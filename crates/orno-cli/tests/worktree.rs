@@ -507,3 +507,102 @@ export async function run(ctx) {
         "one\n"
     );
 }
+
+fn missing_target_verify_fixture(diagnostic: &str) -> (Fixture, String, String) {
+    let fx = Fixture::new("");
+
+    let repo = fx.repo.path();
+    std::fs::write(repo.join("verify.txt"), diagnostic).expect("write diagnostic fixture");
+    git(repo, &["add", "verify.txt"]);
+    git(repo, &["commit", "-qm", "workspace diagnostic"]);
+    git(repo, &["branch", "workspace-base"]);
+    let base = git(repo, &["rev-parse", "workspace-base"]);
+    git(
+        repo,
+        &["commit", "-q", "--allow-empty", "-m", "checkout-only"],
+    );
+    let checkout = git(repo, &["rev-parse", "HEAD"]);
+    assert_ne!(base, checkout);
+    std::fs::write(
+        fx.script(),
+        r#"
+export function plan() {
+  return {
+    budget: { max_agent_calls: 1, timeout_secs: 30 },
+    git: { repo: ".", max_worktrees: 1, merge_into: ["orno/*"] },
+    middleware: { pii: { recognizers: [{ kind: "email", id: "contact", action: "redact" }] } },
+    commands: {
+      edit: { argv: ["sh", "-c", "echo change > change.txt"] },
+      verify: { argv: ["sh", "-c", `
+        test -e change.txt &&
+        test "$(git rev-parse --abbrev-ref HEAD)" = HEAD &&
+        test -s verify.txt && cat verify.txt >&2 &&
+        echo emitted > "$(git rev-parse --git-common-dir)/verify-emitted"
+        exit 1
+      `] },
+    },
+  };
+}
+export async function run(ctx) {
+  const workspace = await ctx.worktree.create({ name: "topic", base: "workspace-base" });
+  const edit = await ctx.cmd.edit([], { workspace });
+  if (!edit.ok) throw new Error(edit.stderr);
+  return await ctx.merge({ into: "orno/land", branches: [workspace], verify: "verify" });
+}
+"#,
+    )
+    .expect("write pipeline");
+    (fx, base, checkout)
+}
+
+#[test]
+fn merge_verify_failure_leaves_a_missing_target_absent_in_cli_events_and_git() {
+    const PRIVATE_CONTACT: &str = "merge-cli-fixture@example.invalid";
+    const PROTECTED_DIAGNOSTIC: &str = "[output omitted: incomplete git diagnostic]";
+
+    let (fx, base, checkout) = missing_target_verify_fixture(PRIVATE_CONTACT);
+    let repo = fx.repo.path();
+    let output = orno(repo)
+        .timeout(std::time::Duration::from_secs(45))
+        .env_remove("RUST_LOG")
+        .args(["run", "--verbose"])
+        .arg(fx.script())
+        .output()
+        .expect("run pipeline");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(fx.git_dir().join("verify-emitted"))
+            .expect("verifier acknowledgement"),
+        "emitted\n"
+    );
+    let stream = events(&output.stdout);
+    let step = &stream
+        .iter()
+        .find(|envelope| envelope["event"]["type"] == "merge_step")
+        .expect("merge step")["event"];
+    assert_eq!(step["node_id"], "merge#1");
+    assert_eq!(step["status"], "verify_failed");
+    assert_eq!(step["stderr_tail"], PROTECTED_DIAGNOSTIC);
+    let finished = &stream.last().expect("run finished")["event"];
+    assert_eq!(finished["type"], "run_finished");
+    assert_eq!(finished["ok"], true);
+    assert_eq!(finished["output"]["head_sha"], base);
+    assert_eq!(
+        finished["output"]["results"][0]["stderr_tail"],
+        PROTECTED_DIAGNOSTIC
+    );
+    assert!(
+        !String::from_utf8_lossy(&output.stdout).contains(PRIVATE_CONTACT),
+        "the unreleased diagnostic reached the event stream"
+    );
+    assert!(
+        !String::from_utf8_lossy(&output.stderr).contains(PRIVATE_CONTACT),
+        "the unreleased diagnostic reached tracing stderr"
+    );
+    assert_eq!(git(repo, &["branch", "--list", "orno/land"]), "");
+    assert_eq!(git(repo, &["rev-parse", "HEAD"]), checkout);
+}

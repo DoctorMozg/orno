@@ -41,7 +41,7 @@ fn merge_script_with_check(body: &str, check: Option<Value>) -> Script {
         check.unwrap_or_else(|| json!({ "argv": ["sh", "-c", "test ! -e BAD"] }));
     // Notes where the target stood while verify ran.
     spec["commands"]["seen"] = json!({ "argv": ["sh", "-c",
-        "git rev-parse refs/heads/orno/integrate > \"$(git rev-parse --git-common-dir)/seen\""] });
+        "if git show-ref --verify --quiet refs/heads/orno/integrate; then git rev-parse refs/heads/orno/integrate; else echo absent; fi >> \"$(git rev-parse --git-common-dir)/seen\""] });
     // Passes, but rewrites a tracked file of the merged tree.
     spec["commands"]["dirty"] = json!({ "argv": ["sh", "-c", "echo junk >> a.txt"] });
     script(&spec, &format!("{PRELUDE}\n{body}"))
@@ -123,12 +123,19 @@ fn staging_dirs(fx: &Fixture) -> Vec<PathBuf> {
 #[tokio::test]
 async fn disjoint_worktrees_merge_into_a_new_branch_and_the_checkout_is_untouched() {
     let fx = Fixture::new();
+    let base = fx.git(&["rev-parse", "HEAD"]);
+    fx.git(&["commit", "-q", "--allow-empty", "-m", "second base"]);
+    let second_base = fx.git(&["rev-parse", "HEAD"]);
+    fx.git(&["commit", "-q", "--allow-empty", "-m", "checkout-only"]);
     let before = checkout_state(&fx);
-    let s = merge_script(
-        r#"const a = await mk("a"); const b = await mk("b");
+    assert_ne!(base, before[0]);
+    let s = merge_script(&format!(
+        r#"const a = await mk("a", {base}); const b = await mk("b", {second_base});
            await put(a, "fa.txt", "A"); await put(b, "fb.txt", "B");
-           return { a, res: await ctx.merge({ into, branches: [a, b], verify: "check" }) };"#,
-    );
+           return {{ a, res: await ctx.merge({{ into, branches: [a, b], verify: "seen" }}) }};"#,
+        base = json!(base),
+        second_base = json!(second_base),
+    ));
 
     let done = run(&fx, &s).await;
 
@@ -136,19 +143,38 @@ async fn disjoint_worktrees_merge_into_a_new_branch_and_the_checkout_is_untouche
     let res = &out["res"];
     assert_eq!(statuses(res), pairs(&[("a", "merged"), ("b", "merged")]));
     let tip = fx.git(&["rev-parse", "orno/integrate"]);
+    let first_tip = fx.git(&["rev-parse", "orno/integrate^1"]);
+    assert_eq!(res["results"][0]["sha"], first_tip);
     assert_eq!(res["head_sha"], json!(tip));
     assert_eq!(res["results"][1]["sha"], json!(tip));
     let files = files_in(&fx, "orno/integrate");
     assert!(files.contains(&"fa.txt".to_string()) && files.contains(&"fb.txt".to_string()));
+    assert_eq!(out["a"]["base_sha"], base);
     assert_eq!(
         fx.git(&["rev-parse", "orno/integrate^1^1"]),
-        out["a"]["base_sha"].as_str().expect("base"),
+        base,
         "a new target starts at the first worktree's base"
     );
     assert_eq!(checkout_state(&fx), before);
     assert!(!files_in(&fx, "HEAD").contains(&"fa.txt".to_string()));
-    let kinds: Vec<_> = steps(&done).iter().map(|e| e["branch"].clone()).collect();
-    assert_eq!(kinds, [json!("a"), json!("b")]);
+    let events = steps(&done);
+    let [first, second] = events.as_slice() else {
+        panic!("expected two ordered merge steps: {events:?}");
+    };
+    assert_eq!(first["branch"], "a");
+    assert_eq!(first["status"], "merged");
+    assert_eq!(first["sha"], first_tip);
+    assert_eq!(second["branch"], "b");
+    assert_eq!(second["status"], "merged");
+    assert_eq!(second["sha"], tip);
+    assert_eq!(fx.git(&["show", &format!("{first_tip}:fa.txt")]), "A");
+    assert!(!files_in(&fx, &first_tip).contains(&"fb.txt".to_string()));
+    let seen = std::fs::read_to_string(fx.path().join(".git/seen")).expect("both verifiers ran");
+    assert_eq!(
+        seen,
+        format!("absent\n{first_tip}\n"),
+        "the second verifier must see the first published tip"
+    );
 }
 
 #[tokio::test]
@@ -253,6 +279,16 @@ async fn a_failed_verify_undoes_that_merge_and_later_branches_still_merge() {
     let files = files_in(&fx, "orno/integrate");
     assert!(!files.contains(&"BAD".to_string()));
     assert!(files.contains(&"fa.txt".to_string()) && files.contains(&"fc.txt".to_string()));
+    let published = fx.git(&["rev-parse", "refs/heads/orno/integrate"]);
+    let events = steps(&done);
+    let [_, _, third] = events.as_slice() else {
+        panic!("expected three merge steps: {events:?}");
+    };
+    assert_eq!(third["branch"], "c");
+    assert_eq!(third["status"], "merged");
+    assert_eq!(third["sha"], published);
+    assert_eq!(res["results"][2]["sha"], published);
+    assert_eq!(res["head_sha"], published);
 }
 
 #[cfg(all(feature = "sandbox", target_os = "linux"))]
@@ -590,10 +626,17 @@ async fn replay_serves_a_merge_without_git_or_a_repository() {
         },
     )
     .await;
+    let result = output(&recorded);
     assert_eq!(
-        statuses(&output(&recorded)),
+        statuses(&result),
         pairs(&[("a", "merged"), ("b", "verify_failed")])
     );
+    let published = fx.git(&["rev-parse", "refs/heads/orno/integrate"]);
+    assert_eq!(result["head_sha"], published);
+    assert_eq!(result["results"][0]["sha"], published);
+    assert!(result["results"][1].get("sha").is_none());
+    assert_eq!(fx.git(&["show", "orno/integrate:fa.txt"]), "A");
+    assert!(!files_in(&fx, "orno/integrate").contains(&"BAD".to_string()));
     let again = merge_script(body);
     let repo = fx.path();
     drop(fx);
@@ -626,20 +669,36 @@ async fn replay_serves_a_merge_without_git_or_a_repository() {
     assert!(!repo.exists(), "replay created nothing");
 }
 
+#[rstest]
+#[case::absent(false)]
+#[case::existing(true)]
 #[tokio::test]
-async fn the_target_moves_only_after_verify_passes() {
+async fn the_target_moves_only_after_verify_passes(#[case] existing: bool) {
     let fx = Fixture::new();
-    let s = merge_script(
-        r#"const a = await mk("a"); await put(a, "fa.txt", "A");
-           return { a, res: await ctx.merge({ into, branches: [a], verify: "seen" }) };"#,
-    );
+    let base = fx.git(&["rev-parse", "HEAD"]);
+    fx.git(&["commit", "-q", "--allow-empty", "-m", "existing target tip"]);
+    let target_tip = fx.git(&["rev-parse", "HEAD"]);
+    if existing {
+        fx.git(&["branch", "orno/integrate", &target_tip]);
+    }
+    fx.git(&["commit", "-q", "--allow-empty", "-m", "checkout-only"]);
+    let s = merge_script(&format!(
+        r#"const a = await mk("a", {base}); await put(a, "fa.txt", "A");
+           return {{ a, res: await ctx.merge({{ into, branches: [a], verify: "seen" }}) }};"#,
+        base = json!(base),
+    ));
 
     let done = run(&fx, &s).await;
 
     let out = output(&done);
     assert_eq!(statuses(&out["res"]), pairs(&[("a", "merged")]));
     let seen = std::fs::read_to_string(fx.path().join(".git/seen")).expect("verify ran");
-    assert_eq!(seen.trim(), out["a"]["base_sha"].as_str().expect("base"));
+    assert_eq!(out["a"]["base_sha"], base);
+    assert_eq!(seen.trim(), if existing { &target_tip } else { "absent" });
+    assert_eq!(
+        fx.git(&["rev-parse", "orno/integrate^1"]),
+        if existing { target_tip } else { base }
+    );
     assert_eq!(
         fx.git(&["rev-parse", "orno/integrate"]),
         out["res"]["head_sha"].as_str().expect("head")
@@ -941,5 +1000,1737 @@ async fn a_git_file_an_agent_replaced_never_makes_orno_run_its_config() {
     assert!(
         !marker.exists(),
         "orno ran git with the worktree's own config"
+    );
+}
+
+#[rstest]
+#[case::detached("checkout --detach")]
+#[case::local_branch("checkout -b local/rewound")]
+#[tokio::test]
+async fn a_second_workspace_with_an_invalid_actual_head_refuses_the_queue(#[case] checkout: &str) {
+    invalid_workspace_head_refuses_the_queue(checkout, "[a, b]").await;
+}
+
+#[tokio::test]
+async fn a_first_workspace_with_an_invalid_actual_head_refuses_the_queue() {
+    invalid_workspace_head_refuses_the_queue("checkout --detach", "[b, a]").await;
+}
+
+async fn invalid_workspace_head_refuses_the_queue(checkout: &str, queue: &str) {
+    let fx = Fixture::new();
+    let ancestor = fx.git(&["rev-parse", "HEAD"]);
+    fx.git(&["commit", "-q", "--allow-empty", "-m", "recorded base"]);
+    let base = fx.git(&["rev-parse", "HEAD"]);
+    let s = merge_script(&format!(
+        r#"const a = await mk("a", "HEAD^"); const b = await mk("b");
+           const rewound = await ctx.cmd.sh(["git {checkout} HEAD^"], {{ workspace: b }});
+           const first = await put(a, "pending.txt", "first");
+           const second = await put(b, "pending.txt", "second");
+           if (!rewound.ok || !first.ok || !second.ok) throw new Error("workspace setup failed");
+           try {{ await ctx.merge({{ into, branches: {queue} }}); }}
+           catch (e) {{ return {{ kind: e.kind, message: e.message, aBase: a.base_sha, bBase: b.base_sha }}; }}
+           return {{ kind: "unexpected-success" }};"#
+    ));
+
+    let done = run(&fx, &s).await;
+
+    let out = output(&done);
+    assert_eq!(out["kind"], "executor_error", "{out}");
+    assert_eq!(out["aBase"], ancestor);
+    assert_eq!(out["bBase"], base);
+    let error = out["message"].as_str().expect("typed base diagnostic");
+    assert!(error.contains(&base) && error.contains("`b`"), "{error}");
+    assert!(steps(&done).is_empty());
+    assert_eq!(fx.git(&["branch", "--list", "orno/integrate"]), "");
+    assert_eq!(fx.git(&["rev-parse", "refs/heads/orno/run_test/b"]), base);
+    for (name, pending) in [("a", "first\n"), ("b", "second\n")] {
+        let workspace = fx.run_dir().join(name);
+        assert_eq!(test_repo::git(&workspace, &["rev-parse", "HEAD"]), ancestor);
+        assert_eq!(
+            test_repo::git(&workspace, &["status", "--porcelain"]),
+            "?? pending.txt"
+        );
+        assert_eq!(
+            std::fs::read_to_string(workspace.join("pending.txt")).expect("pending file"),
+            pending
+        );
+    }
+}
+
+#[rstest]
+#[case::detached("checkout --detach")]
+#[case::local_branch("checkout -b local/topic")]
+#[tokio::test]
+async fn merge_lands_a_switched_workspace_head_and_its_pending_files(#[case] checkout: &str) {
+    let fx = Fixture::new();
+    let base = fx.git(&["rev-parse", "HEAD"]);
+    let s = merge_script(&format!(
+        r#"const a = await mk("a");
+           const changed = await ctx.cmd.sh(
+             ["git {checkout} && echo landed > topic.txt && git add topic.txt && git commit -qm topic"],
+             {{ workspace: a }});
+           if (!changed.ok) throw new Error(changed.stderr);
+           const head = await ctx.cmd.git(["rev-parse", "HEAD"], {{ workspace: a }});
+           const pending = await put(a, "pending.txt", "pending");
+           if (!head.ok || !pending.ok) throw new Error("workspace setup failed");
+           return {{ head: head.stdout.trim(), merged: await ctx.merge({{ into, branches: [a], verify: "check" }}) }};"#,
+    ));
+
+    let done = run(&fx, &s).await;
+
+    let out = output(&done);
+    assert_eq!(statuses(&out["merged"]), pairs(&[("a", "merged")]));
+    let head = out["head"].as_str().expect("workspace head");
+    assert_ne!(head, base);
+    fx.git(&["merge-base", "--is-ancestor", head, "orno/integrate"]);
+    assert_eq!(fx.git(&["show", "orno/integrate:topic.txt"]), "landed");
+    assert_eq!(fx.git(&["show", "orno/integrate:pending.txt"]), "pending");
+    assert_eq!(
+        out["merged"]["head_sha"],
+        fx.git(&["rev-parse", "orno/integrate"])
+    );
+}
+
+#[rstest]
+#[case::missing(false)]
+#[case::existing(true)]
+#[tokio::test]
+async fn a_failed_first_verify_preserves_the_target_ref(#[case] exists: bool) {
+    let fx = Fixture::new();
+    let base = fx.git(&["rev-parse", "HEAD"]);
+    fx.git(&["commit", "-q", "--allow-empty", "-m", "existing target tip"]);
+    let target_tip = fx.git(&["rev-parse", "HEAD"]);
+    if exists {
+        fx.git(&["branch", "orno/integrate", &target_tip]);
+    }
+    fx.git(&["commit", "-q", "--allow-empty", "-m", "checkout-only"]);
+    let s = merge_script(&format!(
+        r#"const a = await mk("a", {base}); await put(a, "BAD", "blocked");
+           return await ctx.merge({{ into, branches: [a], verify: "check" }});"#,
+        base = json!(base),
+    ));
+
+    let done = run(&fx, &s).await;
+
+    let out = output(&done);
+    assert_eq!(statuses(&out), pairs(&[("a", "verify_failed")]));
+    assert_eq!(
+        out["head_sha"].as_str(),
+        Some(if exists {
+            target_tip.as_str()
+        } else {
+            base.as_str()
+        })
+    );
+    assert!(out["results"][0].get("sha").is_none());
+    if exists {
+        assert_eq!(fx.git(&["rev-parse", "orno/integrate"]), target_tip);
+    } else {
+        assert_eq!(fx.git(&["branch", "--list", "orno/integrate"]), "");
+    }
+    let workspace = fx.run_dir().join("a");
+    assert_eq!(
+        done.outcome.kept_worktrees,
+        [workspace.to_string_lossy().into_owned()]
+    );
+    assert_eq!(test_repo::git(&workspace, &["show", "HEAD:BAD"]), "blocked");
+}
+
+#[tokio::test]
+async fn first_success_creates_the_missing_target_after_an_earlier_failed_verification() {
+    let fx = Fixture::new();
+    let first_base = fx.git(&["rev-parse", "HEAD"]);
+    fx.git(&[
+        "commit",
+        "-q",
+        "--allow-empty",
+        "-m",
+        "second worktree base",
+    ]);
+    let check = json!({
+        "argv": ["sh", "-c", r#"
+            if git show-ref --verify --quiet refs/heads/orno/integrate; then
+                state=present
+            else
+                state=absent
+            fi
+            if test -e BAD; then branch=first; else branch=second; fi
+            printf '%s %s\n' "$branch" "$state" >> "$(git rev-parse --git-common-dir)/verify-refs"
+            test "$branch" = second
+        "#]
+    });
+    let s = merge_script_with_check(
+        &format!(
+            r#"const a = await mk("a", {base}); const b = await mk("b");
+               await put(a, "BAD", "blocked"); await put(b, "landed.txt", "second");
+               return await ctx.merge({{ into, branches: [a, b], verify: "check" }});"#,
+            base = json!(first_base),
+        ),
+        Some(check),
+    );
+
+    let done = run(&fx, &s).await;
+
+    let out = output(&done);
+    assert_eq!(
+        statuses(&out),
+        pairs(&[("a", "verify_failed"), ("b", "merged")])
+    );
+    let events = steps(&done);
+    let [first, second] = events.as_slice() else {
+        panic!("expected two ordered verify steps: {events:?}");
+    };
+    assert_eq!(first["branch"], "a");
+    assert_eq!(first["status"], "verify_failed");
+    assert!(first["sha"].is_null());
+    assert!(out["results"][0].get("sha").is_none());
+    assert_eq!(second["branch"], "b");
+    assert_eq!(second["status"], "merged");
+
+    let published = fx.git(&["rev-parse", "orno/integrate"]);
+    assert_eq!(second["sha"], published);
+    assert_eq!(out["results"][1]["sha"], published);
+    assert_eq!(out["head_sha"], published);
+    assert_eq!(fx.git(&["rev-parse", "orno/integrate^1"]), first_base);
+    assert_eq!(fx.git(&["show", "orno/integrate:landed.txt"]), "second");
+    assert!(!files_in(&fx, "orno/integrate").contains(&"BAD".to_string()));
+    assert_eq!(
+        std::fs::read_to_string(fx.path().join(".git/verify-refs")).expect("both verifiers ran"),
+        "first absent\nsecond absent\n"
+    );
+}
+
+#[tokio::test]
+async fn a_verified_advance_refuses_a_target_checked_out_while_verify_ran() {
+    let fx = Fixture::new();
+    let original = fx.git(&["rev-parse", "HEAD"]);
+    fx.git(&["branch", "orno/integrate", &original]);
+    let check = json!({
+        "argv": ["sh", "-c", "git worktree add -q ../../during-verify orno/integrate"]
+    });
+    let s = merge_script_with_check(
+        r#"const a = await mk("a"); await put(a, "topic.txt", "topic");
+           try { await ctx.merge({ into, branches: [a], verify: "check" }); }
+           catch (e) { return { kind: e.kind, message: e.message }; }
+           return { kind: "unexpected-success" };"#,
+        Some(check),
+    );
+
+    let done = run(&fx, &s).await;
+
+    let out = output(&done);
+    assert_eq!(out["kind"], "executor_error", "{out}");
+    assert!(
+        out["message"]
+            .as_str()
+            .expect("message")
+            .contains("checked out")
+    );
+    assert_eq!(fx.git(&["rev-parse", "orno/integrate"]), original);
+    let checkout = fx.run_dir().join("../during-verify");
+    assert_eq!(
+        test_repo::git(&checkout, &["branch", "--show-current"]),
+        "orno/integrate"
+    );
+    assert!(!checkout.join("topic.txt").exists());
+}
+
+#[tokio::test]
+async fn staging_directory_uses_a_full_128_bit_target_suffix() {
+    let fx = Fixture::new();
+    let s = merge_script(
+        r#"const a = await mk("a"); await put(a, "topic.txt", "topic");
+           await ctx.merge({ into, branches: [a] });
+           throw new Error("retain staging for inspection");"#,
+    );
+
+    let done = run(&fx, &s).await;
+
+    assert!(
+        matches!(
+            &done.outcome.error,
+            Some(RunFailure::Exception { message, .. })
+                if message.contains("retain staging for inspection")
+        ),
+        "{:?}",
+        done.outcome
+    );
+    let published = fx.git(&["rev-parse", "orno/integrate"]);
+    assert_eq!(fx.git(&["show", "orno/integrate:topic.txt"]), "topic");
+    let events = steps(&done);
+    let [step] = events.as_slice() else {
+        panic!("expected one successful merge step: {events:?}");
+    };
+    assert_eq!(step["status"], "merged");
+    assert_eq!(step["sha"], published);
+    let staging = staging_dirs(&fx);
+    let [path] = staging.as_slice() else {
+        panic!("exactly one staging directory: {staging:?}");
+    };
+    let name = path
+        .file_name()
+        .expect("staging name")
+        .to_str()
+        .expect("UTF-8");
+    let suffix = name.strip_prefix(".merge-").expect("staging prefix");
+    assert_eq!(suffix.len(), 32, "{name}");
+    assert!(
+        suffix.bytes().all(|digit| digit.is_ascii_hexdigit()),
+        "{name}"
+    );
+}
+
+#[cfg(unix)]
+const GIT_PROBE_DIR: &str = "ORNO_TEST_MERGE_GIT_PROBE";
+
+#[cfg(unix)]
+async fn run_git_probe(test: &str, command: &str) {
+    use std::os::unix::fs::PermissionsExt;
+
+    // Only the child test resolves Git through the shim.
+    let probe = tempfile::tempdir().expect("Git probe directory");
+    let original_path = std::env::var_os("PATH").expect("Git needs PATH");
+    std::fs::write(
+        probe.path().join("original-path"),
+        original_path.as_encoded_bytes(),
+    )
+    .expect("save real Git lookup path");
+    let shim = probe.path().join("git");
+    let prefix = r#"#!/bin/sh
+set -eu
+probe=${0%/*}
+PATH=$(cat "$probe/original-path")
+export PATH
+git_command() {
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            -C|-c|--git-dir|--work-tree) shift 2 ;;
+            -*) shift ;;
+            *) printf '%s\n' "$1"; return ;;
+        esac
+    done
+}
+has_arg() {
+    expected=$1
+    shift
+    for arg do
+        if [ "$arg" = "$expected" ]; then return 0; fi
+    done
+    return 1
+}
+pause_git() {
+    : > "$probe/paused"
+    polls=0
+    while [ ! -e "$probe/resume" ]; do
+        polls=$((polls + 1))
+        [ "$polls" -lt 1000 ] || exit 124
+        sleep 0.01
+    done
+}
+"#;
+    std::fs::write(&shim, format!("{prefix}{command}")).expect("write Git probe");
+    std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o700))
+        .expect("make Git probe executable");
+
+    let path = std::env::join_paths(
+        std::iter::once(probe.path().to_path_buf()).chain(std::env::split_paths(&original_path)),
+    )
+    .expect("prepend probe to PATH");
+    let output = tokio::time::timeout(
+        Duration::from_secs(20),
+        tokio::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args(["--exact", test, "--nocapture"])
+            .env(GIT_PROBE_DIR, probe.path())
+            .env("PATH", path)
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .expect("isolated Git probe finishes")
+    .expect("start isolated Git probe");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[cfg(unix)]
+async fn wait_for_git_checkpoint(marker: &Path) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !marker.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("Git did not reach {}", marker.display()));
+}
+
+#[cfg(unix)]
+const ISOLATED_SOURCE_COMMIT_TEST: &str = "ORNO_TEST_ISOLATED_SOURCE_COMMIT";
+
+#[cfg(unix)]
+async fn run_isolated_source_commit_test() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use crate::util::child_guard::{ChildGuard, Finished};
+
+    let probe = tempfile::tempdir().expect("isolated Git directory");
+    let path = std::env::var_os("PATH").expect("Git needs PATH");
+    std::fs::write(probe.path().join("original-path"), path.as_encoded_bytes())
+        .expect("save real Git lookup path");
+    let shim = probe.path().join("git");
+    // The merge executor scrubs Git environment variables before each call.
+    std::fs::write(
+        &shim,
+        r#"#!/bin/sh
+set -eu
+PATH=$(cat "${0%/*}/original-path")
+export PATH GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+exec git -c core.hooksPath=/dev/null "$@"
+"#,
+    )
+    .expect("write isolated Git wrapper");
+    std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o700))
+        .expect("make isolated Git wrapper executable");
+    let path = std::env::join_paths(
+        std::iter::once(probe.path().to_path_buf()).chain(std::env::split_paths(&path)),
+    )
+    .expect("prepend isolated Git wrapper to PATH");
+
+    let thread = std::thread::current();
+    let test = thread.name().expect("libtest case name");
+    let mut command = tokio::process::Command::new(std::env::current_exe().expect("test binary"));
+    command
+        .args(["--exact", test, "--nocapture"])
+        .env_clear()
+        .env("PATH", path)
+        // Keep the fixture and signer under the parent's cleanup even on timeout.
+        .env("TMPDIR", probe.path())
+        .env(ISOLATED_SOURCE_COMMIT_TEST, "1");
+    let output = match ChildGuard::spawn(&mut command, None)
+        .expect("start isolated source commit case")
+        .run_capped_within(64 * 1024, Some(Duration::from_secs(20)))
+        .await
+        .expect("collect isolated source commit case")
+    {
+        Finished::Exited(output) => output,
+        Finished::TimedOut { stdout, stderr } => panic!(
+            "isolated source commit case timed out: {test}\n{}\n{}",
+            String::from_utf8_lossy(&stdout.bytes),
+            String::from_utf8_lossy(&stderr.bytes)
+        ),
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout.bytes);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr.bytes)
+    );
+}
+
+#[cfg(unix)]
+fn configure_source_signing_checkpoint(fx: &Fixture) -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt;
+
+    let probe = tempfile::tempdir().expect("signing checkpoint directory");
+    let signer = probe.path().join("signer");
+    // Signing pauses Git during commit creation, before it updates a ref.
+    std::fs::write(
+        &signer,
+        r#"#!/bin/sh
+set -eu
+probe=${0%/*}
+if [ ! -e "$probe/paused" ]; then
+    cat > "$probe/payload"
+    : > "$probe/paused"
+    polls=0
+    until [ -e "$probe/resume" ]; do
+        polls=$((polls + 1))
+        [ "$polls" -lt 1000 ] || exit 124
+        sleep 0.01
+    done
+else
+    cat > /dev/null
+fi
+printf '%s\n' '[GNUPG:] SIG_CREATED D 1 10 00 1 ABC' >&2
+printf '%s\n' '-----BEGIN PGP SIGNATURE-----' fixture '-----END PGP SIGNATURE-----'
+"#,
+    )
+    .expect("write test signer");
+    std::fs::set_permissions(&signer, std::fs::Permissions::from_mode(0o700))
+        .expect("make test signer executable");
+    fx.git(&["config", "gpg.format", "openpgp"]);
+    fx.git(&[
+        "config",
+        "gpg.openpgp.program",
+        signer.to_str().expect("signer path"),
+    ]);
+    fx.git(&["config", "commit.gpgsign", "true"]);
+    probe
+}
+
+#[cfg(unix)]
+fn pending_commit_workspace(fx: &Fixture, base: &str, detached: bool) -> PathBuf {
+    let excludes = fx.path().join(".git/empty-source-commit-excludes");
+    std::fs::write(&excludes, []).expect("write empty excludes file");
+    fx.git(&[
+        "config",
+        "core.excludesFile",
+        excludes.to_str().expect("excludes path"),
+    ]);
+    let work = fx.run_dir().join("source");
+    fx.git(&[
+        "worktree",
+        "add",
+        "-b",
+        "orno/run_test/source",
+        work.to_str().expect("workspace path"),
+        base,
+    ]);
+    if detached {
+        test_repo::git(&work, &["checkout", "--detach", base]);
+    }
+    std::fs::write(work.join("a.txt"), "staged\n").expect("write staged content");
+    test_repo::git(&work, &["add", "a.txt"]);
+    std::fs::write(work.join("a.txt"), "working\n").expect("write unstaged content");
+    std::fs::write(work.join("pending.txt"), "pending\n").expect("write untracked file");
+    work
+}
+
+#[cfg(unix)]
+fn assert_pending_commit_preserved(work: &Path, index_before: &str) {
+    let git = |args: &[&str]| test_repo::git(work, args);
+    assert_eq!(
+        git(&["ls-files", "--stage"]),
+        index_before,
+        "the index changed"
+    );
+    assert_eq!(
+        git(&["status", "--porcelain", "--untracked-files=all"]),
+        "MM a.txt\n?? pending.txt"
+    );
+    assert_eq!(
+        std::fs::read(work.join("a.txt")).expect("working file"),
+        b"working\n"
+    );
+    assert_eq!(
+        std::fs::read(work.join("pending.txt")).expect("pending file"),
+        b"pending\n"
+    );
+}
+
+#[cfg(unix)]
+fn source_commit_executor(fx: &Fixture, sink: Arc<dyn EventSink>) -> crate::node::MergeExecutor {
+    use crate::node::{MergeDeps, MergeExecutor, WorktreeExecutor};
+    use crate::pipeline::GitSpec;
+
+    MergeExecutor::new(MergeDeps {
+        worktrees: Arc::new(WorktreeExecutor::new(fx.path(), Arc::clone(&sink))),
+        shell: Arc::new(GenericOnlyShell::default()),
+        sink,
+        redactor: Arc::new(Redactor::new(&BTreeMap::new())),
+        git: GitSpec {
+            repo: ".".into(),
+            max_worktrees: 1,
+            merge_into: vec!["orno/*".into()],
+        },
+        max_output_bytes: 1024,
+    })
+    .expect("merge executor")
+}
+
+#[cfg(unix)]
+fn assert_pending_commit_payload(work: &Path, probe: &Path, base: &str) {
+    let payload =
+        std::fs::read_to_string(probe.join("payload")).expect("read source commit payload");
+    let parent = format!("parent {base}");
+    assert!(payload.lines().any(|line| line == parent), "{payload}");
+    let tree = payload
+        .lines()
+        .find_map(|line| line.strip_prefix("tree "))
+        .expect("source commit tree");
+    let git = |args: &[&str]| test_repo::git(work, args);
+    assert_eq!(git(&["show", &format!("{tree}:a.txt")]), "working");
+    assert_eq!(git(&["show", &format!("{tree}:pending.txt")]), "pending");
+}
+
+#[cfg(unix)]
+fn assert_stable_source_commit(
+    work: &Path,
+    base: &str,
+    initial_ref: &str,
+    response: &NodeResponse,
+) {
+    let git = |args: &[&str]| test_repo::git(work, args);
+    let head = git(&["rev-parse", "HEAD"]);
+    let target = "refs/heads/orno/integrate";
+    assert_eq!(statuses(&response.output), pairs(&[("source", "merged")]));
+    assert_eq!(
+        git(&["rev-parse", "--symbolic-full-name", "HEAD"]),
+        initial_ref
+    );
+    assert_eq!(git(&["rev-parse", "HEAD^"]), base);
+    let commit = git(&["cat-file", "commit", &head]);
+    let (headers, _) = commit.split_once("\n\n").expect("commit headers");
+    let (_, signature) = headers
+        .split_once("\ngpgsig ")
+        .expect("source commit signature");
+    assert!(
+        signature.lines().take(3).eq([
+            "-----BEGIN PGP SIGNATURE-----",
+            " fixture",
+            " -----END PGP SIGNATURE-----",
+        ]),
+        "unexpected source commit signature: {signature}"
+    );
+    git(&["merge-base", "--is-ancestor", &head, target]);
+    assert_eq!(git(&["rev-parse", target]), response.output["head_sha"]);
+    assert_eq!(git(&["show", "HEAD:a.txt"]), "working");
+    assert_eq!(git(&["show", &format!("{target}:a.txt")]), "working");
+    assert_eq!(git(&["show", &format!("{target}:pending.txt")]), "pending");
+    assert!(git(&["status", "--porcelain", "--untracked-files=all"]).is_empty());
+}
+
+#[cfg(unix)]
+fn switch_source_ref_during_signing(work: &Path, replacement: &str, base: &str) {
+    let git = |args: &[&str]| test_repo::git(work, args);
+    // Changing the symbolic ref at the same OID avoids touching the index.
+    git(&[
+        "symbolic-ref",
+        "-m",
+        "competing checkout",
+        "HEAD",
+        replacement,
+    ]);
+    assert_eq!(
+        git(&["rev-parse", "--symbolic-full-name", "HEAD"]),
+        replacement
+    );
+    assert_eq!(git(&["rev-parse", "HEAD"]), base);
+}
+
+#[cfg(unix)]
+const SOURCE_COMMIT_REF: &str = "refs/heads/orno/run_test/source";
+#[cfg(unix)]
+const COMPETING_SOURCE_REF: &str = "refs/heads/replacement";
+#[cfg(unix)]
+const SOURCE_COMMIT_TARGET: &str = "refs/heads/orno/integrate";
+
+#[cfg(unix)]
+fn source_commit_reflogs(work: &Path) -> [String; 4] {
+    [
+        SOURCE_COMMIT_REF,
+        COMPETING_SOURCE_REF,
+        "HEAD",
+        SOURCE_COMMIT_TARGET,
+    ]
+    .map(|reference| test_repo::git(work, &["reflog", "show", "--format=%H:%gs", reference]))
+}
+
+#[cfg(unix)]
+async fn merge_at_source_signing(
+    merge: &crate::node::MergeExecutor,
+    source: &crate::node::MergeBranch,
+    probe: &Path,
+    switch: bool,
+) -> (Result<NodeResponse, NodeError>, [String; 4]) {
+    use crate::node::MergeNodeRequest;
+
+    let request = NodeRequest::Merge(Box::new(MergeNodeRequest {
+        into: "orno/integrate".into(),
+        branches: vec![source.clone()],
+        verify: None,
+        message: None,
+    }));
+    let mut merging = std::pin::pin!(merge.execute("run_test", "merge#1", request));
+    let paused = probe.join("paused");
+    tokio::select! {
+        () = wait_for_git_checkpoint(&paused) => {},
+        result = &mut merging => panic!("merge finished before signing the source commit: {result:?}"),
+    }
+    let work = &source.dir;
+    let base = &source.base_sha;
+    assert_pending_commit_payload(work, probe, base);
+    assert_eq!(test_repo::git(work, &["rev-parse", "HEAD"]), *base);
+    if switch {
+        switch_source_ref_during_signing(work, COMPETING_SOURCE_REF, base);
+    }
+    let before = source_commit_reflogs(work);
+    std::fs::write(probe.join("resume"), []).expect("release the signer");
+    let result = tokio::time::timeout(Duration::from_secs(5), merging)
+        .await
+        .expect("merge finishes after signing");
+    (result, before)
+}
+
+#[cfg(unix)]
+fn assert_source_commit_refs_preserved(source: &crate::node::MergeBranch, before: &[String; 4]) {
+    let git = |args: &[&str]| test_repo::git(&source.dir, args);
+    let base = &source.base_sha;
+    assert_eq!(
+        git(&["rev-parse", SOURCE_COMMIT_REF]),
+        *base,
+        "the validated ref advanced"
+    );
+    assert_eq!(
+        git(&["rev-parse", COMPETING_SOURCE_REF]),
+        *base,
+        "the competing ref advanced"
+    );
+    assert_eq!(
+        git(&["rev-parse", "--symbolic-full-name", "HEAD"]),
+        COMPETING_SOURCE_REF
+    );
+    assert_eq!(
+        git(&["rev-parse", SOURCE_COMMIT_TARGET]),
+        *base,
+        "the target advanced"
+    );
+    assert_eq!(
+        &source_commit_reflogs(&source.dir),
+        before,
+        "a ref moved before the refusal"
+    );
+}
+
+#[cfg(unix)]
+#[rstest]
+#[case::switched_attached(false, true)]
+#[case::switched_detached(true, true)]
+#[case::stable_attached(false, false)]
+#[case::stable_detached(true, false)]
+#[tokio::test]
+async fn automatic_source_commit_guards_checkout_identity(
+    #[case] detached: bool,
+    #[case] switch: bool,
+) {
+    if std::env::var_os(ISOLATED_SOURCE_COMMIT_TEST).is_none() {
+        run_isolated_source_commit_test().await;
+        return;
+    }
+    check_automatic_source_commit(detached, switch).await;
+}
+
+#[cfg(unix)]
+async fn check_automatic_source_commit(detached: bool, switch: bool) {
+    use crate::error::MergeError;
+    use crate::events::InMemorySink;
+    use crate::node::MergeBranch;
+
+    let fx = Fixture::new();
+    fx.git(&["config", "core.logAllRefUpdates", "true"]);
+    let base = fx.git(&["rev-parse", "HEAD"]);
+    fx.git(&["branch", "orno/integrate", &base]);
+    fx.git(&["branch", "replacement", &base]);
+    let source = MergeBranch {
+        name: "source".into(),
+        dir: pending_commit_workspace(&fx, &base, detached),
+        base_sha: base,
+    };
+    let work = &source.dir;
+    let git = |args: &[&str]| test_repo::git(work, args);
+    let initial_ref = if detached { "HEAD" } else { SOURCE_COMMIT_REF };
+    assert_eq!(
+        git(&["rev-parse", "--symbolic-full-name", "HEAD"]),
+        initial_ref
+    );
+    let index_before = git(&["ls-files", "--stage"]);
+    assert_eq!(
+        git(&["status", "--porcelain", "--untracked-files=all"]),
+        "MM a.txt\n?? pending.txt"
+    );
+
+    let probe = configure_source_signing_checkpoint(&fx);
+    let sink = Arc::new(InMemorySink::new());
+    let merge = source_commit_executor(&fx, sink.clone());
+    let (result, before) = merge_at_source_signing(&merge, &source, probe.path(), switch).await;
+
+    if switch {
+        assert_source_commit_refs_preserved(&source, &before);
+        assert_pending_commit_preserved(work, &index_before);
+        assert!(
+            matches!(
+                &result,
+                Err(NodeError::Execution { source, .. })
+                    if matches!(source.downcast_ref::<MergeError>(), Some(MergeError::SourceChanged { name }) if name == "source")
+            ),
+            "{result:?}"
+        );
+        assert!(
+            !sink
+                .snapshot()
+                .iter()
+                .any(|entry| matches!(entry.event, Event::MergeStep { .. }))
+        );
+    } else {
+        assert_stable_source_commit(
+            work,
+            &source.base_sha,
+            initial_ref,
+            &result.expect("stable source merges"),
+        );
+        assert_eq!(git(&["rev-parse", COMPETING_SOURCE_REF]), source.base_sha);
+        if detached {
+            assert_eq!(git(&["rev-parse", SOURCE_COMMIT_REF]), source.base_sha);
+        }
+    }
+}
+
+#[cfg(unix)]
+const GIT_WITHOUT_REFERENCE_TRANSACTION_HOOK: &str = r#"#!/bin/sh
+set -eu
+probe=${0%/*}
+PATH=$(cat "$probe/original-path")
+export PATH GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+git_command() {
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            -C|-c|--git-dir|--work-tree) shift 2 ;;
+            -*) shift ;;
+            *) printf '%s\n' "$1"; return ;;
+        esac
+    done
+}
+has_arg() {
+    expected=$1
+    shift
+    for arg do
+        if [ "$arg" = "$expected" ]; then return 0; fi
+    done
+    return 1
+}
+if [ -f "$probe/source-worktree" ]; then
+    command=$(git_command "$@")
+    source=$(cat "$probe/source-worktree")
+    admin=$(cat "$probe/source-admin")
+    if { [ "$command" = add ] || [ "$command" = commit ]; } &&
+       { [ "$PWD" = "$source" ] || has_arg "$source" "$@" || has_arg "$admin" "$@" ||
+         has_arg "--work-tree=$source" "$@" || has_arg "--git-dir=$admin" "$@"; }; then
+        printf '%s\n' "$command" >> "$probe/source-writes"
+    fi
+fi
+# Leave every other hook visible when emulating missing reference-transaction support.
+for arg do
+    shift
+    case "$arg" in
+        core.hooksPath=*)
+            hooks=${arg#*=}
+            if [ -f "$hooks/reference-transaction" ]; then
+                hooks=$(cd "$hooks" && pwd -P)
+                without_reference=$(mktemp -d "$probe/hooks.XXXXXXXX")
+                for hook in "$hooks"/* "$hooks"/.[!.]* "$hooks"/..?*; do
+                    name=${hook##*/}
+                    [ "$name" != reference-transaction ] || continue
+                    [ -e "$hook" ] || [ -L "$hook" ] || continue
+                    ln -s "$hook" "$without_reference/$name"
+                done
+                arg=core.hooksPath=$without_reference
+            fi
+            ;;
+    esac
+    set -- "$@" "$arg"
+done
+exec git "$@"
+"#;
+
+#[cfg(unix)]
+const ISOLATED_GIT_CAPABILITY_TEST: &str = "ORNO_TEST_ISOLATED_GIT_CAPABILITY";
+
+#[cfg(unix)]
+async fn run_isolated_git_capability_test() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use crate::util::child_guard::{ChildGuard, Finished};
+
+    let temp = tempfile::tempdir().expect("isolated Git capability directory");
+    let probe = temp.path().canonicalize().expect("absolute probe path");
+    let original_path = std::env::var_os("PATH").expect("Git needs PATH");
+    std::fs::write(
+        probe.join("original-path"),
+        original_path.as_encoded_bytes(),
+    )
+    .expect("save real Git lookup path");
+    let shim = probe.join("git");
+    std::fs::write(&shim, GIT_WITHOUT_REFERENCE_TRANSACTION_HOOK)
+        .expect("write Git capability shim");
+    std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o700))
+        .expect("make Git capability shim executable");
+    let path = std::env::join_paths(
+        std::iter::once(probe.clone()).chain(std::env::split_paths(&original_path)),
+    )
+    .expect("prepend Git capability shim to PATH");
+
+    let thread = std::thread::current();
+    let test = thread.name().expect("libtest case name");
+    let mut command = tokio::process::Command::new(std::env::current_exe().expect("test binary"));
+    command
+        .args(["--exact", test, "--nocapture"])
+        .env_clear()
+        .env("PATH", path)
+        .env("HOME", &probe)
+        .env("XDG_CONFIG_HOME", &probe)
+        .env("TMPDIR", &probe)
+        .env(ISOLATED_GIT_CAPABILITY_TEST, &probe);
+    let output = match ChildGuard::spawn(&mut command, None)
+        .expect("start isolated Git capability case")
+        .run_capped_within(64 * 1024, Some(Duration::from_secs(20)))
+        .await
+        .expect("collect isolated Git capability case")
+    {
+        Finished::Exited(output) => output,
+        Finished::TimedOut { stdout, stderr } => panic!(
+            "isolated Git capability case timed out: {test}\n{}\n{}",
+            String::from_utf8_lossy(&stdout.bytes),
+            String::from_utf8_lossy(&stderr.bytes)
+        ),
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout.bytes);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{test}\n{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr.bytes)
+    );
+}
+
+#[cfg(unix)]
+#[rstest]
+#[case::dirty(true)]
+#[case::clean(false)]
+#[tokio::test]
+async fn merges_without_reference_transaction_hook(#[case] dirty: bool) {
+    let Some(probe) = std::env::var_os(ISOLATED_GIT_CAPABILITY_TEST) else {
+        run_isolated_git_capability_test().await;
+        return;
+    };
+    check_merge_without_reference_transaction_hook(Path::new(&probe), dirty).await;
+}
+
+#[cfg(unix)]
+async fn check_merge_without_reference_transaction_hook(probe: &Path, dirty: bool) {
+    use crate::events::InMemorySink;
+    use crate::node::{MergeBranch, MergeNodeRequest};
+
+    let fx = Fixture::new();
+    let base = fx.git(&["rev-parse", "HEAD"]);
+    fx.git(&["branch", "orno/integrate", &base]);
+    let work = pending_commit_workspace(&fx, &base, false);
+    let git = |args: &[&str]| test_repo::git(&work, args);
+    prepare_source_without_guard(&work, probe, dirty);
+    let hook_marker = configure_repository_hook_canary(&fx, probe);
+    let config_path = fx.path().join(".git/config");
+    let config_before = std::fs::read(&config_path).expect("read Git config before merge");
+    let initial_head = git(&["rev-parse", "HEAD"]);
+    let index_path = PathBuf::from(git(&["rev-parse", "--git-path", "index"]));
+    let index_before = std::fs::read(&index_path).expect("read source index before merge");
+
+    let source = MergeBranch {
+        name: "source".into(),
+        dir: work.clone(),
+        base_sha: base,
+    };
+    let request = NodeRequest::Merge(Box::new(MergeNodeRequest {
+        into: "orno/integrate".into(),
+        branches: vec![source.clone()],
+        verify: None,
+        message: None,
+    }));
+    let merge = source_commit_executor(&fx, Arc::new(InMemorySink::new()));
+    let result = merge.execute("run_test", "merge#1", request).await;
+
+    let source_writes = probe.join("source-writes");
+    assert!(
+        !source_writes.exists(),
+        "attempted to stage or commit the source on Git without the guard: {}",
+        std::fs::read_to_string(source_writes).expect("read attempted source writes")
+    );
+    assert_eq!(
+        std::fs::read(config_path).expect("read Git config after merge"),
+        config_before,
+        "merge changed the repository config"
+    );
+    assert!(!hook_marker.exists(), "merge enabled a repository hook");
+    assert_eq!(git(&["symbolic-ref", "HEAD"]), SOURCE_COMMIT_REF);
+    assert_eq!(git(&["rev-parse", SOURCE_COMMIT_REF]), initial_head);
+    let published = fx.git(&["rev-parse", SOURCE_COMMIT_TARGET]);
+    if dirty {
+        assert_eq!(published, source.base_sha);
+        assert_pending_source_unchanged(&work, &index_path, &index_before);
+        assert_source_commit_guard_unavailable(result);
+    } else {
+        let response = result.expect("a manually committed source merges without the guard");
+        assert_clean_source_published(&source, &initial_head, &published, &response);
+    }
+}
+
+#[cfg(unix)]
+fn configure_repository_hook_canary(fx: &Fixture, probe: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
+    let marker = probe.join("repository-hook-ran");
+    let quoted_marker = marker
+        .to_str()
+        .expect("hook marker path")
+        .replace('\'', "'\"'\"'");
+    let script = format!("#!/bin/sh\n: > '{quoted_marker}'\n");
+    let hooks = fx.path().join(".git/repository-hooks");
+    std::fs::create_dir(&hooks).expect("create repository hook directory");
+    for name in ["pre-commit", "pre-merge-commit", "post-checkout"] {
+        let hook = hooks.join(name);
+        std::fs::write(&hook, &script).expect("write repository hook");
+        std::fs::set_permissions(hook, std::fs::Permissions::from_mode(0o700))
+            .expect("make repository hook executable");
+    }
+    fx.git(&[
+        "config",
+        "--local",
+        "core.hooksPath",
+        hooks.to_str().expect("repository hook path"),
+    ]);
+    marker
+}
+
+#[cfg(unix)]
+fn prepare_source_without_guard(work: &Path, probe: &Path, dirty: bool) {
+    let git = |args: &[&str]| test_repo::git(work, args);
+    if dirty {
+        let staged = work.join("staged.txt");
+        std::fs::write(&staged, "staged only\n").expect("write staged-only file");
+        git(&["add", "staged.txt"]);
+        // Git could refresh this entry even though its contents did not change.
+        std::fs::File::open(staged)
+            .expect("open staged file")
+            .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(3600))
+            .expect("age the staged file's stat data");
+    } else {
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "manual source commit"]);
+    }
+    assert_eq!(
+        git(&[
+            "--no-optional-locks",
+            "status",
+            "--porcelain",
+            "--untracked-files=all"
+        ]),
+        if dirty {
+            "MM a.txt\nA  staged.txt\n?? pending.txt"
+        } else {
+            ""
+        }
+    );
+    std::fs::write(
+        probe.join("source-admin"),
+        git(&["rev-parse", "--absolute-git-dir"]),
+    )
+    .expect("observe writes through the source Git directory");
+    std::fs::write(
+        probe.join("source-worktree"),
+        work.as_os_str().as_encoded_bytes(),
+    )
+    .expect("observe writes to the source worktree");
+}
+
+#[cfg(unix)]
+fn assert_pending_source_unchanged(work: &Path, index: &Path, before: &[u8]) {
+    let git = |args: &[&str]| test_repo::git(work, args);
+    assert_eq!(
+        std::fs::read(index).expect("read source index after refusal"),
+        before,
+        "refusal changed the source index bytes"
+    );
+    assert_eq!(git(&["show", ":a.txt"]), "staged");
+    assert_eq!(git(&["show", ":staged.txt"]), "staged only");
+    assert_eq!(
+        std::fs::read(work.join("a.txt")).expect("unstaged file"),
+        b"working\n"
+    );
+    assert_eq!(
+        std::fs::read(work.join("staged.txt")).expect("staged file"),
+        b"staged only\n"
+    );
+    assert_eq!(
+        std::fs::read(work.join("pending.txt")).expect("untracked file"),
+        b"pending\n"
+    );
+}
+
+#[cfg(unix)]
+fn assert_clean_source_published(
+    source: &crate::node::MergeBranch,
+    initial_head: &str,
+    published: &str,
+    response: &NodeResponse,
+) {
+    let git = |args: &[&str]| test_repo::git(&source.dir, args);
+    assert_ne!(initial_head, source.base_sha);
+    assert_eq!(statuses(&response.output), pairs(&[("source", "merged")]));
+    assert_eq!(response.output["head_sha"], published);
+    assert_eq!(
+        git(&["rev-parse", &format!("{published}^1")]),
+        source.base_sha
+    );
+    assert_eq!(git(&["rev-parse", &format!("{published}^2")]), initial_head);
+    assert_eq!(git(&["show", &format!("{published}:a.txt")]), "working");
+    assert_eq!(
+        git(&["show", &format!("{published}:pending.txt")]),
+        "pending"
+    );
+}
+
+#[cfg(unix)]
+fn assert_source_commit_guard_unavailable(result: Result<NodeResponse, NodeError>) {
+    use crate::error::MergeError;
+
+    let error = result.expect_err("dirty source requires the prepared hook");
+    let NodeError::Execution { source, .. } = error else {
+        panic!("expected a merge execution error: {error:?}");
+    };
+    let error = source
+        .downcast_ref::<MergeError>()
+        .expect("typed merge error");
+    // The variant does not exist on the baseline used for the runtime RED.
+    let kind = format!("{error:?}");
+    assert_eq!(
+        kind.split_whitespace().next(),
+        Some("SourceCommitGuardUnavailable"),
+        "{kind}"
+    );
+    let guidance = error.to_string().to_lowercase();
+    for word in ["source", "commit", "manual", "upgrad", "git"] {
+        assert!(guidance.contains(word), "missing {word} in: {error}");
+    }
+}
+
+#[cfg(unix)]
+const TARGET_BRANCH_QUERY: [&str; 4] =
+    ["branch", "--list", "--format=%(refname)", "orno/integrate"];
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_merge_without_verify_keeps_the_target_absent_until_the_staged_merge() {
+    let Some(probe) = std::env::var_os(GIT_PROBE_DIR) else {
+        run_git_probe(
+            "execution::script_run::merge_tests::a_merge_without_verify_keeps_the_target_absent_until_the_staged_merge",
+            r#"
+if [ "$(git_command "$@")" = merge ] && ! has_arg --abort "$@" &&
+   [ ! -e "$probe/paused" ]; then
+    pause_git
+fi
+exec git "$@"
+"#,
+        )
+        .await;
+        return;
+    };
+    let fx = Fixture::new();
+    let base = fx.git(&["rev-parse", "HEAD"]);
+    fx.git(&["commit", "-q", "--allow-empty", "-m", "checkout-only"]);
+    assert_ne!(fx.git(&["rev-parse", "HEAD"]), base);
+    assert!(fx.git(&TARGET_BRANCH_QUERY).is_empty());
+    let s = merge_script(&format!(
+        r#"const a = await mk("a", {base});
+           const written = await put(a, "topic.txt", "topic");
+           if (!written.ok) throw new Error(written.stderr);
+           return {{ a, res: await ctx.merge({{ into, branches: [a] }}) }};"#,
+        base = json!(base),
+    ));
+
+    let (done, target_before_merge, staged_head) =
+        run_with_staged_merge_checkpoint(&fx, &s, Path::new(&probe)).await;
+
+    let out = output(&done);
+    assert_eq!(out["a"]["base_sha"], base);
+    assert_eq!(statuses(&out["res"]), pairs(&[("a", "merged")]));
+    let published = fx.git(&["rev-parse", "refs/heads/orno/integrate"]);
+    assert_eq!(fx.git(&["show", "orno/integrate:topic.txt"]), "topic");
+    let events = steps(&done);
+    let [step] = events.as_slice() else {
+        panic!("expected one successful merge step: {events:?}");
+    };
+    assert_eq!(step["branch"], "a");
+    assert_eq!(step["status"], "merged");
+    assert_eq!(step["sha"], published);
+    assert_eq!(out["res"]["results"][0]["sha"], published);
+    assert_eq!(out["res"]["head_sha"], published);
+    assert_eq!(staged_head, base, "staging starts at the recorded base");
+    assert!(
+        target_before_merge.is_empty(),
+        "the target must stay absent until Git merges, found {target_before_merge}"
+    );
+}
+
+#[cfg(unix)]
+async fn run_with_staged_merge_checkpoint(
+    fx: &Fixture,
+    s: &Script,
+    probe: &Path,
+) -> (Finished, String, String) {
+    let mut merging = std::pin::pin!(run(fx, s));
+    let paused = probe.join("paused");
+    tokio::select! {
+        () = wait_for_git_checkpoint(&paused) => {},
+        finished = &mut merging => panic!("merge finished before the staged Git merge: {:?}", finished.outcome),
+    }
+    let staging = staging_dirs(fx);
+    let [staged] = staging.as_slice() else {
+        panic!("expected one staging worktree at the Git merge: {staging:?}");
+    };
+    let repo = fx.path();
+    let (target_before_merge, staged_head) = tokio::time::timeout(Duration::from_secs(5), async {
+        let target = crate::util::git::checked(&repo, &TARGET_BRANCH_QUERY)
+            .await
+            .expect("read target during the staged Git merge");
+        let head = crate::util::git::checked(staged, &["rev-parse", "--verify", "HEAD"])
+            .await
+            .expect("read staging HEAD before Git merges");
+        (target, head)
+    })
+    .await
+    .expect("observe Git refs before releasing the checkpoint");
+    std::fs::write(probe.join("resume"), []).expect("allow Git to merge");
+
+    let done = tokio::time::timeout(Duration::from_secs(5), merging)
+        .await
+        .expect("Git merge finishes after release");
+    (done, target_before_merge, staged_head)
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy)]
+enum SourceSwitch {
+    DifferentCommit,
+    SameCommit,
+    AfterCleanStatus,
+    AfterDirtyStatus,
+}
+
+#[cfg(unix)]
+impl SourceSwitch {
+    fn has_pending(self) -> bool {
+        !matches!(self, Self::AfterCleanStatus)
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_source_switch_after_validation_refuses_commit_and_publication() {
+    run_source_switch(
+        SourceSwitch::DifferentCommit,
+        "execution::script_run::merge_tests::a_source_switch_after_validation_refuses_commit_and_publication",
+    )
+    .await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_same_commit_source_switch_refuses_the_pending_commit() {
+    run_source_switch(
+        SourceSwitch::SameCommit,
+        "execution::script_run::merge_tests::a_same_commit_source_switch_refuses_the_pending_commit",
+    )
+    .await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_source_switch_after_clean_status_refuses_publication() {
+    run_source_switch(
+        SourceSwitch::AfterCleanStatus,
+        "execution::script_run::merge_tests::a_source_switch_after_clean_status_refuses_publication",
+    )
+    .await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_source_switch_after_dirty_status_refuses_the_pending_commit() {
+    run_source_switch(
+        SourceSwitch::AfterDirtyStatus,
+        "execution::script_run::merge_tests::a_source_switch_after_dirty_status_refuses_the_pending_commit",
+    )
+    .await;
+}
+
+#[cfg(unix)]
+async fn run_source_switch(change: SourceSwitch, test: &str) {
+    let Some(probe) = std::env::var_os(GIT_PROBE_DIR) else {
+        let command = match change {
+            SourceSwitch::AfterCleanStatus | SourceSwitch::AfterDirtyStatus => {
+                r#"
+case "$(git_command "$@")" in
+    merge-base)
+        if has_arg --is-ancestor "$@"; then
+            git "$@"
+            : > "$probe/ancestry-checked"
+            exit 0
+        fi
+        ;;
+    status)
+        if [ -e "$probe/ancestry-checked" ] && [ ! -e "$probe/paused" ]; then
+            source_dir=$(cat "$probe/source-dir")
+            if { has_arg "$source_dir" "$@" || has_arg "--work-tree=$source_dir" "$@"; } &&
+               { has_arg --porcelain "$@" || has_arg --porcelain=v1 "$@"; }; then
+                git "$@" > "$probe/status-output"
+                pause_git
+                exec cat "$probe/status-output"
+            fi
+        fi
+        ;;
+esac
+exec git "$@"
+"#
+            },
+            SourceSwitch::DifferentCommit | SourceSwitch::SameCommit => {
+                r#"
+if [ "$(git_command "$@")" = merge-base ] && has_arg --is-ancestor "$@" &&
+   [ ! -e "$probe/paused" ]; then
+    git "$@"
+    pause_git
+    exit 0
+fi
+exec git "$@"
+"#
+            },
+        };
+        run_git_probe(test, command).await;
+        return;
+    };
+    probe_source_switch(Path::new(&probe), change).await;
+}
+
+#[cfg(unix)]
+fn source_switch_script(base: &str, pending: bool) -> Script {
+    merge_script(&format!(
+        r#"const a = await mk("source", {base});
+           const changed = await ctx.cmd.sh(
+             ["echo intended > intended.txt && git add intended.txt && git commit -qm intended"],
+             {{ workspace: a }});
+           if (!changed.ok) throw new Error(changed.stderr);
+           if ({pending}) {{
+               const written = await put(a, "pending.txt", "keep");
+               if (!written.ok) throw new Error(written.stderr);
+           }}
+           try {{ await ctx.merge({{ into, branches: [a] }}); }}
+           catch (e) {{ return {{ kind: e.kind, message: e.message }}; }}
+           return {{ kind: "unexpected-success" }};"#,
+        base = json!(base)
+    ))
+}
+
+#[cfg(unix)]
+fn source_switch_fixture() -> (Fixture, String, String) {
+    let fx = Fixture::new();
+    let base = fx.git(&["rev-parse", "HEAD"]);
+    fx.git(&["branch", "orno/integrate", &base]);
+    std::fs::write(fx.path().join("replacement.txt"), "replacement\n").expect("write replacement");
+    fx.git(&["add", "replacement.txt"]);
+    fx.git(&["commit", "-qm", "replacement"]);
+    let other_commit = fx.git(&["rev-parse", "HEAD"]);
+    (fx, base, other_commit)
+}
+
+#[cfg(unix)]
+async fn probe_source_switch(probe: &Path, change: SourceSwitch) {
+    let (fx, base, other_commit) = source_switch_fixture();
+    let work = fx.run_dir().join("source");
+    std::fs::write(
+        probe.join("source-dir"),
+        work.as_os_str().as_encoded_bytes(),
+    )
+    .expect("save the intended source path for the Git probe");
+    let pending = change.has_pending();
+    let s = source_switch_script(&base, pending);
+    let mut merging = std::pin::pin!(run(&fx, &s));
+    let paused = probe.join("paused");
+    tokio::select! {
+        () = wait_for_git_checkpoint(&paused) => {},
+        finished = &mut merging => panic!("merge finished before the source checkpoint: {:?}", finished.outcome),
+    }
+    if matches!(
+        change,
+        SourceSwitch::AfterCleanStatus | SourceSwitch::AfterDirtyStatus
+    ) {
+        assert!(probe.join("ancestry-checked").exists());
+        let status =
+            std::fs::read_to_string(probe.join("status-output")).expect("observed Git status");
+        assert_eq!(
+            status.trim_end(),
+            if pending { "?? pending.txt" } else { "" }
+        );
+    }
+    let (intended, replacement) = switch_validated_source(&work, change, &other_commit);
+    std::fs::write(probe.join("resume"), []).expect("allow merge to continue");
+
+    let done = tokio::time::timeout(Duration::from_secs(5), merging)
+        .await
+        .expect("source switch settles the merge");
+    let out = output(&done);
+    assert_eq!(out["kind"], "executor_error", "{out}");
+    assert!(
+        out["message"]
+            .as_str()
+            .expect("source diagnostic")
+            .contains("source")
+    );
+    assert!(steps(&done).is_empty());
+    assert_eq!(fx.git(&["rev-parse", "orno/integrate"]), base);
+    assert_eq!(fx.git(&["rev-parse", "orno/run_test/source"]), intended);
+    assert_eq!(fx.git(&["rev-parse", "replacement"]), replacement);
+    assert_eq!(
+        test_repo::git(&work, &["symbolic-ref", "HEAD"]),
+        "refs/heads/replacement"
+    );
+    assert_source_worktree_status(&work, pending);
+}
+
+#[cfg(unix)]
+fn switch_validated_source(
+    work: &Path,
+    change: SourceSwitch,
+    other_commit: &str,
+) -> (String, String) {
+    let intended = test_repo::git(work, &["rev-parse", "HEAD"]);
+    assert_ne!(intended, other_commit);
+    assert_eq!(
+        test_repo::git(work, &["symbolic-ref", "HEAD"]),
+        "refs/heads/orno/run_test/source"
+    );
+    assert_eq!(
+        test_repo::git(work, &["show", "HEAD:intended.txt"]),
+        "intended"
+    );
+    assert_source_worktree_status(work, change.has_pending());
+    let replacement = if matches!(
+        change,
+        SourceSwitch::SameCommit | SourceSwitch::AfterDirtyStatus
+    ) {
+        &intended
+    } else {
+        other_commit
+    };
+    test_repo::git(work, &["branch", "replacement", replacement]);
+    test_repo::git(work, &["checkout", "-q", "replacement"]);
+    assert_eq!(
+        test_repo::git(work, &["symbolic-ref", "HEAD"]),
+        "refs/heads/replacement"
+    );
+    assert_eq!(test_repo::git(work, &["rev-parse", "HEAD"]), replacement);
+    let replacement = replacement.to_owned();
+    (intended, replacement)
+}
+
+#[cfg(unix)]
+fn assert_source_worktree_status(work: &Path, pending: bool) {
+    assert_eq!(
+        test_repo::git(work, &["status", "--porcelain"]),
+        if pending { "?? pending.txt" } else { "" }
+    );
+    if pending {
+        assert_eq!(
+            std::fs::read_to_string(work.join("pending.txt")).expect("pending file"),
+            "keep\n"
+        );
+    }
+}
+
+#[cfg(unix)]
+fn switch_later_source_during_verify(
+    base: &str,
+    later: &Path,
+    acknowledgment: &Path,
+    replacement: &str,
+) -> Script {
+    let verifier = r#"
+        set -eu
+        if [ -e "$2" ]; then exit 0; fi
+        test "$(cat first.txt)" = first
+        test ! -e intended.txt
+        test ! -e replacement.txt
+        test "$(git rev-parse --abbrev-ref HEAD)" = HEAD
+        test "$(git -C "$1" symbolic-ref HEAD)" = refs/heads/orno/run_test/later
+        status=$(git -C "$1" status --porcelain)
+        test -z "$status"
+        test "$(git -C "$1" show HEAD:intended.txt)" = intended
+        intended=$(git -C "$1" rev-parse HEAD)
+        test "$intended" != "$3"
+        git -C "$1" -c core.hooksPath=/dev/null checkout -q replacement
+        test "$(git -C "$1" symbolic-ref HEAD)" = refs/heads/replacement
+        switched=$(git -C "$1" rev-parse HEAD)
+        test "$switched" = "$3"
+        test "$(git -C "$1" show HEAD:replacement.txt)" = replacement
+        status=$(git -C "$1" status --porcelain)
+        test -z "$status"
+        printf '%s\n%s\n' "$intended" "$switched" > "$2"
+    "#;
+    merge_script_with_check(
+        &format!(
+            r#"const a = await mk("a", {base});
+               const b = await mk("later", {base});
+               const first = await ctx.cmd.sh(
+                 ["echo first > first.txt && git add first.txt && git commit -qm first"],
+                 {{ workspace: a }});
+               const later = await ctx.cmd.sh(
+                 ["echo intended > intended.txt && git add intended.txt && git commit -qm intended"],
+                 {{ workspace: b }});
+               if (!first.ok || !later.ok) throw new Error("source setup failed");
+               try {{ await ctx.merge({{ into, branches: [a, b], verify: "check" }}); }}
+               catch (e) {{ return {{ kind: e.kind, message: e.message }}; }}
+               return {{ kind: "unexpected-success" }};"#,
+            base = json!(base),
+        ),
+        Some(json!({
+            "argv": ["sh", "-c", verifier, "verify", later, acknowledgment, replacement],
+            "timeout_secs": 5,
+        })),
+    )
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_verifier_switching_a_prepared_later_source_refuses_to_land_it() {
+    let (fx, base, replacement) = source_switch_fixture();
+    fx.git(&["branch", "replacement", &replacement]);
+    let later = fx.run_dir().join("later");
+    let acknowledgment = fx.path().join(".git/first-verified");
+    let s = switch_later_source_during_verify(&base, &later, &acknowledgment, &replacement);
+    let done = run(&fx, &s).await;
+
+    let out = output(&done);
+    let seen = std::fs::read_to_string(acknowledgment).expect("A's verifier confirmed B's switch");
+    let [intended, switched] = seen.lines().collect::<Vec<_>>()[..] else {
+        panic!("expected both observed source SHAs: {seen:?}");
+    };
+    assert_ne!(intended, switched);
+    assert_eq!(switched, replacement);
+    assert_eq!(out["kind"], "executor_error", "{out}");
+    let diagnostic = out["message"].as_str().expect("source diagnostic");
+    assert!(
+        diagnostic.contains("source") && diagnostic.contains("later"),
+        "{diagnostic}"
+    );
+
+    let merged: Vec<_> = steps(&done)
+        .into_iter()
+        .filter(|step| step["status"] == "merged")
+        .collect();
+    let [first] = merged.as_slice() else {
+        panic!("only A should land: {merged:?}");
+    };
+    let published = fx.git(&["rev-parse", "refs/heads/orno/integrate"]);
+    assert_eq!(first["branch"], "a");
+    assert_eq!(first["sha"], published);
+    assert_eq!(fx.git(&["rev-parse", "orno/integrate^1"]), base);
+    assert_eq!(fx.git(&["show", "orno/integrate:first.txt"]), "first");
+    let files = files_in(&fx, "orno/integrate");
+    assert!(!files.iter().any(|file| file == "intended.txt"));
+    assert!(!files.iter().any(|file| file == "replacement.txt"));
+    let history = fx.git(&["rev-list", &published]);
+    assert!(
+        history
+            .lines()
+            .all(|sha| sha != intended && sha != replacement)
+    );
+    assert_eq!(fx.git(&["rev-parse", &format!("{intended}^")]), base);
+    assert_eq!(fx.git(&["rev-parse", &format!("{replacement}^")]), base);
+    assert_later_source_preserved(&fx, &later, intended, &replacement);
+}
+
+#[cfg(unix)]
+fn assert_later_source_preserved(fx: &Fixture, later: &Path, intended: &str, replacement: &str) {
+    assert_eq!(
+        fx.git(&["rev-parse", "refs/heads/orno/run_test/later"]),
+        intended
+    );
+    assert_eq!(
+        fx.git(&["rev-parse", "refs/heads/replacement"]),
+        replacement
+    );
+    assert_eq!(
+        fx.git(&["show", &format!("{intended}:intended.txt")]),
+        "intended"
+    );
+    assert_eq!(
+        test_repo::git(later, &["symbolic-ref", "HEAD"]),
+        "refs/heads/replacement"
+    );
+    assert_eq!(test_repo::git(later, &["rev-parse", "HEAD"]), replacement);
+    assert_source_worktree_status(later, false);
+    assert_eq!(
+        test_repo::git(later, &["show", "HEAD:replacement.txt"]),
+        "replacement"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_verified_merge_preserves_a_target_created_during_ref_publication() {
+    probe_ref_publication(
+        false,
+        "execution::script_run::merge_tests::a_verified_merge_preserves_a_target_created_during_ref_publication",
+    )
+    .await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_verified_merge_preserves_a_target_advanced_during_ref_publication() {
+    probe_ref_publication(
+        true,
+        "execution::script_run::merge_tests::a_verified_merge_preserves_a_target_advanced_during_ref_publication",
+    )
+    .await;
+}
+
+#[cfg(unix)]
+async fn probe_ref_publication(existing: bool, test: &str) {
+    let Some(probe) = std::env::var_os(GIT_PROBE_DIR) else {
+        run_git_probe(
+            test,
+            r#"
+if [ "$(git_command "$@")" = update-ref ] && has_arg refs/heads/orno/integrate "$@" &&
+   [ -e "$probe/verified" ]; then
+    pause_git
+fi
+exec git "$@"
+"#,
+        )
+        .await;
+        return;
+    };
+    race_verified_ref_write(Path::new(&probe), existing, RefWriteCheckpoint::UpdateRef).await;
+}
+
+#[cfg(unix)]
+#[rstest]
+#[case::missing(false)]
+#[case::existing(true)]
+#[tokio::test]
+async fn a_merge_preserves_a_competing_target_written_before_verify_returns(
+    #[case] existing: bool,
+) {
+    let probe = tempfile::tempdir().expect("verifier probe");
+    race_verified_ref_write(probe.path(), existing, RefWriteCheckpoint::Verifying).await;
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy)]
+enum RefWriteCheckpoint {
+    Verifying,
+    UpdateRef,
+}
+
+#[cfg(unix)]
+fn verified_publication_script(base: &str, probe: &Path, wait_for_writer: bool) -> Script {
+    let verifier = r#"
+        set -eu
+        test "$(cat topic.txt)" = topic
+        test "$(git rev-parse --abbrev-ref HEAD)" = HEAD
+        : > "$1/verified"
+        if [ "$2" = wait ]; then
+            polls=0
+            while [ ! -e "$1/resume" ]; do
+                polls=$((polls + 1))
+                [ "$polls" -lt 1000 ] || exit 124
+                sleep 0.01
+            done
+        fi
+        : > "$1/verify-returning"
+    "#;
+    merge_script_with_check(
+        &format!(
+            r#"const a = await mk("a", {base});
+               const written = await put(a, "topic.txt", "topic");
+               if (!written.ok) throw new Error(written.stderr);
+               try {{ await ctx.merge({{ into, branches: [a], verify: "check" }}); }}
+               catch (e) {{ return {{ kind: e.kind, message: e.message }}; }}
+               return {{ kind: "unexpected-success" }};"#,
+            base = json!(base),
+        ),
+        Some(json!({
+            "argv": ["sh", "-c", verifier, "verify", probe, if wait_for_writer { "wait" } else { "done" }],
+        })),
+    )
+}
+
+#[cfg(unix)]
+async fn write_competing_target(repo: &Path, competing_tip: &str) -> String {
+    use crate::util::git;
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let prior = git::checked(
+            repo,
+            &[
+                "branch",
+                "--list",
+                "--format=%(objectname)",
+                "orno/integrate",
+            ],
+        )
+        .await
+        .expect("read the publication target before the competing write");
+        git::checked(repo, &["branch", "-f", "orno/integrate", competing_tip])
+            .await
+            .expect("independent Git writer updates the publication target");
+        let written = git::checked(repo, &["rev-parse", "refs/heads/orno/integrate"])
+            .await
+            .expect("read the competing tip at the publication target");
+        assert_eq!(written, competing_tip);
+        prior
+    })
+    .await
+    .expect("independent Git writer finishes before its deadline")
+}
+
+#[cfg(unix)]
+async fn race_verified_ref_write(probe: &Path, existing: bool, checkpoint: RefWriteCheckpoint) {
+    let fx = Fixture::new();
+    let base = fx.git(&["rev-parse", "HEAD"]);
+    if existing {
+        fx.git(&["branch", "orno/integrate", &base]);
+    }
+    fx.git(&["commit", "-q", "--allow-empty", "-m", "competing tip"]);
+    let competing_tip = fx.git(&["rev-parse", "HEAD"]);
+    assert_ne!(base, competing_tip);
+    let verifying = matches!(checkpoint, RefWriteCheckpoint::Verifying);
+    let marker = probe.join(if verifying { "verified" } else { "paused" });
+    let s = verified_publication_script(&base, probe, verifying);
+    let mut merging = std::pin::pin!(run(&fx, &s));
+    tokio::select! {
+        () = wait_for_git_checkpoint(&marker) => {},
+        finished = &mut merging => panic!("merge finished before the {} checkpoint: {:?}", marker.display(), finished.outcome),
+    }
+    assert!(
+        probe.join("verified").exists(),
+        "verification checked the detached staged merge"
+    );
+    let verifier_returning = probe.join("verify-returning");
+    assert_eq!(verifier_returning.exists(), !verifying);
+    let prior = write_competing_target(&fx.path(), &competing_tip).await;
+    std::fs::write(probe.join("resume"), []).expect("release the ref write");
+
+    let done = tokio::time::timeout(Duration::from_secs(5), merging)
+        .await
+        .expect("the competing write settles the merge");
+    assert!(
+        verifier_returning.exists(),
+        "verification completed after the probe"
+    );
+    let out = output(&done);
+    assert_eq!(fx.git(&["rev-parse", "orno/integrate"]), competing_tip);
+    assert!(!files_in(&fx, "orno/integrate").contains(&"topic.txt".to_string()));
+    assert_eq!(out["kind"], "executor_error", "{out}");
+    assert!(
+        out["message"]
+            .as_str()
+            .expect("ref update error")
+            .contains("orno/integrate")
+    );
+    assert!(steps(&done).is_empty());
+    assert_eq!(
+        prior,
+        if existing { base.as_str() } else { "" },
+        "the pre-publication target must still match its initial state"
     );
 }

@@ -126,8 +126,8 @@ pub struct WorktreeExecutor {
     /// The repository, resolved against the working directory at run start.
     repo: PathBuf,
     sink: Arc<dyn EventSink>,
-    /// Git takes a lock on `.git/worktrees` while it adds one, so parallel
-    /// creates would fail on each other instead of waiting their turn.
+    /// Serializes worktree changes and keeps checkout exclusion and ref
+    /// publication together.
     add_lock: Mutex<()>,
     /// Names this process created, to tell a duplicate from a worktree an
     /// interrupted attempt of the same run left behind.
@@ -329,30 +329,37 @@ impl WorktreeExecutor {
     }
 
     /// True when removing the worktree would lose work: uncommitted changes,
-    /// or commits on its branch or detached HEAD that no other ref holds.
+    /// or commits on its managed branch or actual HEAD that no other ref holds.
     /// A failed check counts as work, since keeping is the safe mistake.
     async fn holds_unlanded_work(&self, run_id: &str, name: &str, path: &Path) -> bool {
         let branch = branch_of(run_id, name);
-        let exclude = format!("--exclude={branch}");
         let checked = async {
             let tree = self.tree(path).await?;
-            let dirty = git::checked(&tree, &["status", "--porcelain"]).await?;
-            let head = git::checked(&tree, &["rev-parse", "HEAD"]).await?;
-            // Not `--all`: it counts every worktree's HEAD, including this one's.
-            let unique = self
-                .git(&[
-                    "rev-list",
-                    "--max-count=1",
-                    &branch,
-                    &head,
-                    "--not",
-                    &exclude,
-                    "--branches",
-                    "--tags",
-                    "--remotes",
-                ])
-                .await?;
-            Ok::<_, WorktreeError>(!dirty.is_empty() || !unique.is_empty())
+            if !git::checked(&tree, &["--no-optional-locks", "status", "--porcelain"])
+                .await?
+                .is_empty()
+            {
+                return Ok(true);
+            }
+            let head = CheckoutHead::read(&tree).await?;
+            let exclude_managed = format!("--exclude={branch}");
+            let mut args = vec![
+                "rev-list",
+                "--max-count=1",
+                &branch,
+                &head.sha,
+                "--not",
+                &exclude_managed,
+            ];
+            // The checked-out branch by itself cannot show that its work landed.
+            let exclude_checkout;
+            if let Some(current) = head.reference.strip_prefix("refs/heads/") {
+                exclude_checkout = format!("--exclude={current}");
+                args.push(&exclude_checkout);
+            }
+            args.extend(["--branches", "--tags", "--remotes"]);
+            let unique = self.git(&args).await?;
+            Ok::<_, WorktreeError>(!unique.is_empty())
         };
         match checked.await {
             Ok(holds) => holds,
@@ -364,9 +371,8 @@ impl WorktreeExecutor {
     }
 
     /// The staging worktree `ctx.merge` builds `into` in, on a detached
-    /// HEAD at `into`'s tip so the branch moves only through [`Self::advance`].
-    /// Made on the first merge into `into` and reset to its tip after. A
-    /// missing `into` is created at `base_sha`.
+    /// HEAD at the current target tip or `base_sha` for an absent target.
+    /// Returns the staging tree and the target tip if the ref exists.
     ///
     /// Errors: `MergeError::BranchCheckedOut` when `into` is checked out in
     /// any worktree, which is never touched.
@@ -375,27 +381,28 @@ impl WorktreeExecutor {
         run_id: &str,
         into: &str,
         base_sha: &str,
-    ) -> Result<Tree, MergeError> {
+    ) -> Result<(Tree, Option<String>), MergeError> {
         let _held = self.add_lock.lock().await;
         let branch_ref = format!("refs/heads/{into}");
         self.refuse_checked_out(into, &branch_ref).await?;
-        let exists = git::attempt(
-            &self.repo,
-            &["rev-parse", "--verify", "--quiet", &branch_ref],
-        )
-        .await?
-        .success;
-        if !exists {
-            // The empty old value makes this a create that loses any race.
-            self.git(&["update-ref", &branch_ref, base_sha, ""]).await?;
-        }
-        let tip = self.git(&["rev-parse", "--verify", &branch_ref]).await?;
+        let refs = self
+            .git(&[
+                "for-each-ref",
+                "--format=%(refname) %(objectname)",
+                &branch_ref,
+            ])
+            .await?;
+        let target = refs.lines().find_map(|line| {
+            let (name, sha) = line.split_once(' ')?;
+            (name == branch_ref).then(|| sha.to_string())
+        });
+        let tip = target.as_deref().unwrap_or(base_sha);
         let path = self.run_dir(run_id).await?.join(staging_name(into));
         if !path.is_dir() {
             let path_text = path.to_string_lossy().into_owned();
-            self.git(&["worktree", "add", "--detach", &path_text, &tip])
+            self.git(&["worktree", "add", "--detach", &path_text, tip])
                 .await?;
-            return Ok(self.tree(&path).await?);
+            return Ok((self.tree(&path).await?, target));
         }
         // A run cut off mid-merge or mid-verify left the staging anywhere.
         let tree = self.tree(&path).await?;
@@ -405,17 +412,19 @@ impl WorktreeExecutor {
         {
             git::checked(&tree, &["merge", "--abort"]).await?;
         }
-        git::checked(&tree, &["reset", "--hard", "-q", &tip]).await?;
+        git::checked(&tree, &["reset", "--hard", "-q", tip]).await?;
         git::checked(&tree, &["clean", "-fdq"]).await?;
-        Ok(tree)
+        Ok((tree, target))
     }
 
-    /// Move `into` from `old` to `new`. Fails when the branch moved since
-    /// `old` was read or got checked out somewhere in the meantime.
+    /// Publish `new` only if `into` still matches `old` and is not checked out.
+    /// Git interprets an empty `old` as requiring an absent ref.
     pub(crate) async fn advance(&self, into: &str, new: &str, old: &str) -> Result<(), MergeError> {
+        let _held = self.add_lock.lock().await;
         let branch_ref = format!("refs/heads/{into}");
         self.refuse_checked_out(into, &branch_ref).await?;
-        self.git(&["update-ref", &branch_ref, new, old]).await?;
+        self.git(&["update-ref", "--no-deref", &branch_ref, new, old])
+            .await?;
         Ok(())
     }
 
@@ -433,6 +442,28 @@ impl WorktreeExecutor {
     /// The repository's directory, as the run resolved it.
     pub(crate) fn repo(&self) -> &Path {
         &self.repo
+    }
+}
+
+/// The actual commit and ref of a checkout. Git prints `HEAD` for a detached ref.
+#[derive(PartialEq, Eq)]
+pub(super) struct CheckoutHead {
+    pub(super) sha: String,
+    pub(super) reference: String,
+}
+
+impl CheckoutHead {
+    pub(super) async fn read(tree: &Tree) -> Result<Self, WorktreeError> {
+        let head =
+            git::checked(tree, &["rev-parse", "HEAD", "--symbolic-full-name", "HEAD"]).await?;
+        let (sha, reference) = head.split_once('\n').ok_or_else(|| WorktreeError::Io {
+            context: format!("cannot identify checkout at `{}`", tree.work.display()),
+            source: std::io::Error::new(ErrorKind::InvalidData, "Git did not report the HEAD ref"),
+        })?;
+        Ok(Self {
+            sha: sha.to_string(),
+            reference: reference.to_string(),
+        })
     }
 }
 
@@ -464,7 +495,7 @@ pub(crate) fn branch_of(run_id: &str, name: &str) -> String {
 /// keeps it one safe component whatever the branch name holds.
 fn staging_name(into: &str) -> String {
     let hash = blake3::hash(into.as_bytes()).to_hex();
-    format!("{STAGING_PREFIX}{}", &hash.as_str()[..8])
+    format!("{STAGING_PREFIX}{}", &hash.as_str()[..32])
 }
 
 const STAGING_PREFIX: &str = ".merge-";
@@ -711,6 +742,267 @@ mod tests {
             Arc::new(InMemorySink::new()),
         )
     }
+
+    // U5b Git publication test region begins.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_ref_advance_holds_the_same_gate_as_worktree_checkout() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Duration;
+
+        const PROBE_DIR: &str = "ORNO_TEST_REF_UPDATE_PROBE";
+        if let Some(dir) = std::env::var_os(PROBE_DIR) {
+            probe_checkout_during_ref_update(Path::new(&dir)).await;
+            return;
+        }
+
+        // A child test isolates the Git shim's PATH from other libtest cases.
+        let probe = tempfile::tempdir().expect("Git probe directory");
+        let original_path = std::env::var_os("PATH").expect("Git needs PATH");
+        std::fs::write(
+            probe.path().join("original-path"),
+            original_path.as_encoded_bytes(),
+        )
+        .expect("save real Git lookup path");
+        let shim = probe.path().join("git");
+        std::fs::write(
+            &shim,
+            r#"#!/bin/sh
+set -eu
+probe=${0%/*}
+PATH=$(cat "$probe/original-path")
+export PATH
+git_command() {
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            -C|-c|--git-dir|--work-tree) shift 2 ;;
+            -*) shift ;;
+            worktree) printf 'worktree %s\n' "${2-}"; return ;;
+            *) printf '%s\n' "$1"; return ;;
+        esac
+    done
+}
+has_arg() {
+    expected=$1
+    shift
+    for arg do
+        if [ "$arg" = "$expected" ]; then return 0; fi
+    done
+    return 1
+}
+pause_at() {
+    phase=$1
+    : > "$probe/$phase-entered"
+    polls=0
+    while [ ! -e "$probe/release-$phase" ]; do
+        polls=$((polls + 1))
+        [ "$polls" -lt 1000 ] || exit 124
+        sleep 0.01
+    done
+}
+case "$(git_command "$@")" in
+    'worktree list')
+        if has_arg --porcelain "$@"; then pause_at guard; fi
+        ;;
+    update-ref)
+        if has_arg refs/heads/orno/target "$@"; then
+            pause_at update
+            git "$@"
+            : > "$probe/update-done"
+            exit 0
+        fi
+        ;;
+    'worktree add')
+        if has_arg -b "$@" && has_arg orno/run_x/during-advance "$@"; then
+            test -e "$probe/update-done"
+            pause_at checkout
+        fi
+        ;;
+esac
+exec git "$@"
+"#,
+        )
+        .expect("write Git probe");
+        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o700))
+            .expect("make Git probe executable");
+
+        let path = std::env::join_paths(
+            std::iter::once(probe.path().to_path_buf())
+                .chain(std::env::split_paths(&original_path)),
+        )
+        .expect("prepend probe to PATH");
+        let output = tokio::time::timeout(
+            Duration::from_secs(20),
+            tokio::process::Command::new(std::env::current_exe().expect("test binary"))
+                .args([
+                    "--exact",
+                    "node::worktree::tests::a_ref_advance_holds_the_same_gate_as_worktree_checkout",
+                    "--nocapture",
+                ])
+                .env(PROBE_DIR, probe.path())
+                .env("PATH", path)
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .expect("isolated Git lock test finishes")
+        .expect("start isolated Git lock test");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[cfg(unix)]
+    fn checkout_probe_repo() -> (tempfile::TempDir, String, String) {
+        let repo = test_repo::init();
+        let old = test_repo::git(repo.path(), &["rev-parse", "HEAD"]);
+        test_repo::git(repo.path(), &["branch", "orno/target", &old]);
+        test_repo::git(
+            repo.path(),
+            &["commit", "-q", "--allow-empty", "-m", "new tip"],
+        );
+        let new = test_repo::git(repo.path(), &["rev-parse", "HEAD"]);
+        test_repo::git(repo.path(), &["branch", "checkout-base", &new]);
+        (repo, old, new)
+    }
+
+    #[cfg(unix)]
+    async fn probe_checkout_during_ref_update(probe: &Path) {
+        use std::future::Future as _;
+        use std::task::{Context, Waker};
+
+        let (repo, old, new) = checkout_probe_repo();
+        let exec = executor(repo.path());
+        let mut advancing = std::pin::pin!(exec.advance("orno/target", &new, &old));
+        let guard_entered = probe.join("guard-entered");
+        tokio::select! {
+            () = wait_for_git_probe(&guard_entered) => {},
+            result = &mut advancing => panic!("advance finished before listing check: {result:?}"),
+        }
+        assert!(
+            exec.add_lock.try_lock().is_err(),
+            "the checkout gate must be held before Git publishes its checkout listing"
+        );
+
+        let mut contender = std::pin::pin!(exec.add_lock.lock());
+        assert!(
+            contender
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending(),
+            "a competing waiter must queue at the checkout gate during the guard"
+        );
+        std::fs::write(probe.join("release-guard"), []).expect("release the checkout listing");
+
+        let update_entered = probe.join("update-entered");
+        tokio::select! {
+            () = wait_for_git_probe(&update_entered) => {},
+            _ = &mut contender => panic!("the checkout gate opened between the guard and the update"),
+            result = &mut advancing => panic!("advance finished before update checkpoint: {result:?}"),
+        }
+        assert_eq!(
+            test_repo::git(repo.path(), &["rev-parse", "orno/target"]),
+            old
+        );
+        assert!(
+            exec.add_lock.try_lock().is_err(),
+            "the checkout gate must remain held during the actual ref update"
+        );
+        assert!(
+            contender
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending(),
+            "the queued waiter cannot acquire the gate during the ref update"
+        );
+
+        let checkout = release_update_and_check_checkout(&exec, probe, advancing, contender).await;
+        assert_eq!(
+            test_repo::git(repo.path(), &["rev-parse", "orno/target"]),
+            new
+        );
+        assert_eq!(
+            test_repo::git(Path::new(&checkout.path), &["rev-parse", "HEAD"]),
+            new
+        );
+        assert!(
+            exec.add_lock.try_lock().is_ok(),
+            "checkout gate is released"
+        );
+    }
+
+    #[cfg(unix)]
+    async fn release_update_and_check_checkout<'a>(
+        exec: &WorktreeExecutor,
+        probe: &Path,
+        advancing: impl Future<Output = Result<(), MergeError>>,
+        contender: impl Future<Output = tokio::sync::MutexGuard<'a, ()>>,
+    ) -> Created {
+        use std::time::Duration;
+
+        let mut checkout = std::pin::pin!(exec.create("run_x", "during-advance", "checkout-base"));
+        // Poll checkout at entry without requiring base resolution to run outside the gate.
+        tokio::select! {
+            biased;
+            result = &mut checkout => panic!("checkout passed the held ref update: {result:?}"),
+            () = std::future::ready(()) => {},
+        }
+        assert!(!probe.join("update-done").exists());
+        let path = exec.repo.join(".git/orno-worktrees/run_x/during-advance");
+        assert!(!path.exists(), "the checkout must wait for the update");
+
+        std::fs::write(probe.join("release-update"), []).expect("release Git update");
+        let (waiter_done, released) = tokio::sync::oneshot::channel();
+        let acquire_after_update = async {
+            let guard = contender.await;
+            assert!(
+                probe.join("update-done").exists(),
+                "the queued waiter overtook the ref update"
+            );
+            drop(guard);
+            waiter_done.send(()).expect("observe waiter release");
+        };
+        let inspect_checkout_gate = async {
+            released
+                .await
+                .expect("the earlier waiter released the gate");
+            wait_for_git_probe(&probe.join("checkout-entered")).await;
+            assert!(
+                exec.add_lock.try_lock().is_err(),
+                "the checkout must hold the same gate while Git adds the worktree"
+            );
+            std::fs::write(probe.join("release-checkout"), []).expect("release Git checkout");
+        };
+        let (advance, checkout, (), ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                advancing,
+                checkout,
+                acquire_after_update,
+                inspect_checkout_gate
+            )
+        })
+        .await
+        .expect("advance and checkout finish after release");
+        advance.expect("ref advances");
+        checkout.expect("checkout starts after the update")
+    }
+
+    #[cfg(unix)]
+    async fn wait_for_git_probe(marker: &Path) {
+        use std::time::Duration;
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !marker.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("Git did not reach {}", marker.display()));
+    }
+    // U5b Git publication test region ends.
 
     #[tokio::test]
     async fn a_run_dir_inside_a_subdirectory_still_lands_in_the_common_git_dir() {

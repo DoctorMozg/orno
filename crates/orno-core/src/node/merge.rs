@@ -9,6 +9,9 @@
 //! with the next branch.
 
 use std::collections::HashMap;
+use std::fs;
+use std::io::{self, ErrorKind};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, PoisonError};
 
 use async_trait::async_trait;
@@ -23,7 +26,7 @@ use crate::events::{Event, EventSink, MergeStatus, Redactor};
 use crate::pipeline::GitSpec;
 use crate::util::git::{self, GitOutput, Tree};
 
-use super::worktree::branch_of;
+use super::worktree::CheckoutHead;
 use super::{
     MergeBranch, MergeNodeRequest, NodeExecutor, NodeRequest, NodeResponse, ShellNodeRequest,
     ShellOutput, WorktreeExecutor, move_sandbox_from_current_dir,
@@ -114,40 +117,6 @@ impl MergeExecutor {
         Ok(())
     }
 
-    /// Commit what a worktree holds uncommitted, so the merge sees it.
-    async fn commit_pending(&self, branch: &MergeBranch) -> Result<(), MergeError> {
-        let tree = self.deps.worktrees.tree(&branch.dir).await?;
-        if git::checked(&tree, &["status", "--porcelain"])
-            .await?
-            .is_empty()
-        {
-            return Ok(());
-        }
-        git::checked(&tree, &["add", "-A"]).await?;
-        let message = format!("orno: {}", branch.name);
-        git::checked(&tree, &["commit", "-q", "-m", &message]).await?;
-        info!(worktree.name = %branch.name, "committed uncommitted changes before merging");
-        Ok(())
-    }
-
-    /// The recorded base must be a commit the branch grew from; it seeds
-    /// `into` when `into` does not exist yet.
-    async fn check_base(&self, first: &MergeBranch) -> Result<(), MergeError> {
-        let base = &first.base_sha;
-        let invalid = || MergeError::InvalidBase {
-            name: first.name.clone(),
-            base_sha: base.clone(),
-        };
-        if base.is_empty() || base.starts_with('-') {
-            return Err(invalid());
-        }
-        let tree = self.deps.worktrees.tree(&first.dir).await?;
-        let ancestor = git::attempt(&tree, &["merge-base", "--is-ancestor", base, "HEAD"])
-            .await?
-            .success;
-        if ancestor { Ok(()) } else { Err(invalid()) }
-    }
-
     async fn merge(
         &self,
         run_id: &str,
@@ -171,20 +140,28 @@ impl MergeExecutor {
             }
         }
         self.check_into(&into).await?;
-        self.check_base(first).await?;
-
         let queue = self.queue_of(&into);
         let _turn = queue.lock().await;
+
+        let mut sources = Vec::with_capacity(branches.len());
+        for branch in &branches {
+            sources.push(Source::validate(&self.deps.worktrees, branch).await?);
+        }
         self.require_identity().await?;
-        // Staging first: a refused `into` must leave the worktrees as they were.
-        let staging = self
+        let mut prepared = Vec::with_capacity(sources.len());
+        for source in &mut sources {
+            let guard = source.prepare_commit().await?;
+            prepared.push((source, guard));
+        }
+        // A refused target must leave the source worktrees as they were.
+        let (staging, mut published_tip) = self
             .deps
             .worktrees
             .staging(run_id, &into, &first.base_sha)
             .await?;
         debug!(merge.into = %into, staging = %staging.work.display(), "staging ready");
-        for branch in &branches {
-            self.commit_pending(branch).await?;
+        for (source, guard) in prepared {
+            source.commit_pending(guard).await?;
         }
 
         let pass = Pass {
@@ -196,24 +173,14 @@ impl MergeExecutor {
             verify: verify.as_ref(),
             message: message.as_deref(),
         };
-        let mut results = Vec::with_capacity(branches.len());
-        for branch in &branches {
-            let step = pass.branch(branch).await?;
-            self.deps
-                .sink
-                .record(Event::MergeStep {
-                    run_id: run_id.to_string(),
-                    node_id: id.to_string(),
-                    into: into.clone(),
-                    branch: branch.name.clone(),
-                    status: step.status,
-                    sha: step.sha.clone(),
-                    stderr_tail: step.stderr_tail.clone(),
-                })
-                .await;
-            results.push(step.to_json(&branch.name));
+        let mut results = Vec::with_capacity(sources.len());
+        for source in &sources {
+            let before = published_tip.as_deref().unwrap_or(&first.base_sha);
+            let step = pass.branch(source, before).await?;
+            pass.publish(source.name, &step, &mut published_tip).await?;
+            results.push(step.to_json(source.name));
         }
-        let head_sha = git::checked(&staging, &["rev-parse", "HEAD"]).await?;
+        let head_sha = published_tip.as_deref().unwrap_or(&first.base_sha);
         Ok(json!({ "into": into, "head_sha": head_sha, "results": results }))
     }
 
@@ -223,6 +190,295 @@ impl MergeExecutor {
             .redact_bounded(text.trim(), self.deps.max_output_bytes, Keep::Tail)
     }
 }
+
+/// A source checkout whose actual HEAD passed the recorded-base check.
+struct Source<'a> {
+    name: &'a str,
+    tree: Tree,
+    head: CheckoutHead,
+}
+
+impl<'a> Source<'a> {
+    async fn validate(
+        worktrees: &WorktreeExecutor,
+        branch: &'a MergeBranch,
+    ) -> Result<Self, MergeError> {
+        let base = &branch.base_sha;
+        let invalid = || MergeError::InvalidBase {
+            name: branch.name.clone(),
+            base_sha: base.clone(),
+        };
+        if base.is_empty() || base.starts_with('-') {
+            return Err(invalid());
+        }
+        let tree = worktrees.tree(&branch.dir).await?;
+        let head = CheckoutHead::read(&tree).await?;
+        let ancestor =
+            git::attempt(&tree, &["merge-base", "--is-ancestor", base, &head.sha]).await?;
+        if !ancestor.success {
+            return Err(invalid());
+        }
+        Ok(Self {
+            name: &branch.name,
+            tree,
+            head,
+        })
+    }
+
+    async fn require_unchanged(&self) -> Result<(), MergeError> {
+        if CheckoutHead::read(&self.tree).await? != self.head {
+            return Err(self.changed());
+        }
+        Ok(())
+    }
+
+    fn changed(&self) -> MergeError {
+        MergeError::SourceChanged {
+            name: self.name.to_string(),
+        }
+    }
+
+    async fn prepare_commit(&self) -> Result<Option<SourceCommitGuard>, MergeError> {
+        let status = git::checked(
+            &self.tree,
+            &["--no-optional-locks", "status", "--porcelain"],
+        )
+        .await?;
+        self.require_unchanged().await?;
+        if status.is_empty() {
+            return Ok(None);
+        }
+        SourceCommitGuard::probe(self).await.map(Some)
+    }
+
+    async fn commit_pending(&mut self, guard: Option<SourceCommitGuard>) -> Result<(), MergeError> {
+        self.require_unchanged().await?;
+        let Some(guard) = guard else {
+            return Ok(());
+        };
+
+        let admin = self.tree.admin.clone();
+        let (guard, _index_lock) = tokio::task::spawn_blocking(move || {
+            let lock = SourceIndexLock::acquire(&admin)?;
+            lock.copy_to(&guard.dir.path().join("index"))?;
+            Ok::<_, WorktreeError>((guard, lock))
+        })
+        .await
+        .map_err(|err| {
+            index_io(
+                "prepare the source index in",
+                &self.tree.admin,
+                io::Error::other(err),
+            )
+        })??;
+        let index = guard.dir.path().join("index");
+        let isolated = git::At::TreeWithIndex(&self.tree, &index);
+        git::checked(isolated, &["add", "-A"]).await?;
+        self.require_unchanged().await?;
+
+        let message = format!("orno: {}", self.name);
+        let args = ["-c", &guard.config, "commit", "-q", "-m", &message];
+        let out = git::attempt(isolated, &args).await?;
+        self.head.sha = guard.source_commit(self, &args, out).await?;
+        info!(worktree.name = %self.name, "committed uncommitted changes before merging");
+        Ok(())
+    }
+}
+
+struct SourceCommitGuard {
+    dir: tempfile::TempDir,
+    config: String,
+}
+
+impl SourceCommitGuard {
+    async fn probe(source: &Source<'_>) -> Result<Self, MergeError> {
+        // The guard publishes by renaming the staged index on the same filesystem.
+        let dir = tempfile::Builder::new()
+            .prefix("orno-commit-")
+            .tempdir_in(&source.tree.admin)
+            .map_err(|err| {
+                index_io(
+                    "create a source commit directory in",
+                    &source.tree.admin,
+                    err,
+                )
+            })?;
+        let hooks = dir.path().to_str().ok_or_else(|| {
+            index_io(
+                "configure hooks at",
+                dir.path(),
+                io::Error::new(ErrorKind::InvalidData, "the path is not UTF-8"),
+            )
+        })?;
+        let config = format!("core.hooksPath={hooks}");
+        let hook = dir.path().join("reference-transaction");
+        fs::write(&hook, SOURCE_COMMIT_HOOK)
+            .map_err(|err| index_io("write the source commit guard to", &hook, err))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            fs::set_permissions(&hook, fs::Permissions::from_mode(0o700)).map_err(|err| {
+                index_io("make the source commit guard executable at", &hook, err)
+            })?;
+        }
+
+        git::checked(
+            dir.path(),
+            &["init", "--quiet", "--bare", "--template=", "probe"],
+        )
+        .await?;
+        let out = git::attempt(
+            &dir.path().join("probe"),
+            &["-c", &config, "update-ref", "-d", "refs/orno/guard-probe"],
+        )
+        .await?;
+        let marker = dir.path().join("probe-prepared");
+        if out.success || !path_exists(&marker)? {
+            return Err(MergeError::SourceCommitGuardUnavailable {
+                name: source.name.to_string(),
+            });
+        }
+        let expected = dir.path().join("expected");
+        fs::write(
+            &expected,
+            format!("{}\n{}\n", source.head.reference, source.head.sha),
+        )
+        .map_err(|err| index_io("write the expected source checkout to", &expected, err))?;
+        Ok(Self { dir, config })
+    }
+
+    async fn source_commit(
+        &self,
+        source: &Source<'_>,
+        args: &[&str],
+        out: GitOutput,
+    ) -> Result<String, MergeError> {
+        let published = self.dir.path().join("published");
+        let sha = match fs::read_to_string(&published) {
+            Ok(sha) => sha.trim().to_string(),
+            Err(err) if !out.success && err.kind() == ErrorKind::NotFound => {
+                if path_exists(&self.dir.path().join("source-changed"))? {
+                    return Err(source.changed());
+                }
+                source.require_unchanged().await?;
+                return Err(git_failure(args, out).into());
+            },
+            Err(err) => {
+                return Err(
+                    index_io("read the guarded source commit from", &published, err).into(),
+                );
+            },
+        };
+        if path_exists(&self.dir.path().join("index"))? {
+            return Err(MergeError::SourceCommitIndexInstall {
+                name: source.name.to_string(),
+                sha,
+                detail: out.stderr.trim().to_string(),
+            });
+        }
+        if !out.success {
+            return Err(git_failure(args, out).into());
+        }
+        Ok(sha)
+    }
+}
+
+struct SourceIndexLock {
+    dir: PathBuf,
+}
+
+impl SourceIndexLock {
+    fn acquire(dir: &Path) -> Result<Self, WorktreeError> {
+        let path = dir.join("index.lock");
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map_err(|err| index_io("lock the source index at", &path, err))?;
+        Ok(Self {
+            dir: dir.to_owned(),
+        })
+    }
+
+    fn copy_to(&self, staged: &Path) -> Result<(), WorktreeError> {
+        let index = self.dir.join("index");
+        match fs::copy(&index, staged) {
+            Ok(_) => Ok(()),
+            Err(err) if err.kind() == ErrorKind::NotFound && !path_exists(&index)? => Ok(()),
+            Err(err) => Err(index_io("copy the source index from", &index, err)),
+        }
+    }
+}
+
+impl Drop for SourceIndexLock {
+    fn drop(&mut self) {
+        let path = self.dir.join("index.lock");
+        if let Err(error) = fs::remove_file(&path) {
+            warn!(index.path = %path.display(), %error, "could not release the source index lock");
+        }
+    }
+}
+
+fn path_exists(path: &Path) -> Result<bool, WorktreeError> {
+    path.try_exists()
+        .map_err(|err| index_io("check", path, err))
+}
+
+fn index_io(operation: &str, path: &Path, source: io::Error) -> WorktreeError {
+    WorktreeError::Io {
+        context: format!("cannot {operation} {}: {source}", path.display()),
+        source,
+    }
+}
+
+// The prepared transaction holds the checkout's HEAD/ref locks. Git 2.28
+// includes HEAD in the attached transaction payload, while newer Git can omit it.
+const SOURCE_COMMIT_HOOK: &str = r#"#!/bin/sh
+set -eu
+dir=${0%/*}
+
+case "$1" in prepared|committed) ;; *) exit 0 ;; esac
+if [ ! -f "$dir/expected" ]; then
+    [ "$1" = prepared ] || exit 0
+    : > "$dir/probe-prepared"
+    exit 1
+fi
+# Git may clean up AUTO_MERGE in a separate transaction after publishing HEAD.
+[ ! -f "$dir/published" ] || exit 0
+{ IFS= read -r expected_ref && IFS= read -r expected_old; } < "$dir/expected"
+
+read_update() {
+    candidate=
+    target_seen=
+    while IFS=' ' read -r old new ref; do
+        case "$ref" in HEAD|"$expected_ref") ;; *) return 1 ;; esac
+        case "$new" in ""|*[!0-9a-f]*) return 1 ;; esac
+        [ "$old" = "$expected_old" ] && [ "${#new}" -eq "${#old}" ] || return 1
+        [ -z "$candidate" ] || [ "$candidate" = "$new" ] || return 1
+        candidate=$new
+        [ "$ref" != "$expected_ref" ] || target_seen=1
+    done
+    [ -n "$target_seen" ]
+}
+
+if [ "$1" = prepared ]; then
+    current=$(git -c core.hooksPath=/dev/null symbolic-ref -q HEAD) || {
+        [ "$?" -eq 1 ] || exit 1
+        current=HEAD
+    }
+    if [ "$current" != "$expected_ref" ] || ! read_update; then
+        : > "$dir/source-changed"
+        exit 1
+    fi
+    printf '%s\n' "$candidate" > "$dir/approved"
+else
+    IFS= read -r approved < "$dir/approved"
+    read_update && [ "$candidate" = "$approved" ] || exit 1
+    printf '%s\n' "$candidate" > "$dir/published"
+    mv -f -- "$dir/index" "$dir/../index"
+fi
+"#;
 
 /// How one branch fared.
 struct Step {
@@ -276,34 +532,55 @@ impl Pass<'_> {
         git::checked(self.staging, &["rev-parse", "HEAD"]).await
     }
 
-    async fn branch(&self, branch: &MergeBranch) -> Result<Step, MergeError> {
-        let before = self.head().await?;
-        let step = match self.merge_in(branch).await? {
-            Some(failed) => failed,
-            None => self.verified(branch, &before).await?,
-        };
+    async fn branch(&self, source: &Source<'_>, before: &str) -> Result<Step, MergeError> {
+        source.require_unchanged().await?;
+        match self.merge_in(source).await? {
+            Some(failed) => Ok(failed),
+            None => self.verified(source.name, before).await,
+        }
+    }
+
+    async fn publish(
+        &self,
+        name: &str,
+        step: &Step,
+        published_tip: &mut Option<String>,
+    ) -> Result<(), MergeError> {
         if let Some(sha) = &step.sha {
             self.exec
                 .deps
                 .worktrees
-                .advance(self.into, sha, &before)
+                .advance(self.into, sha, published_tip.as_deref().unwrap_or_default())
                 .await?;
+            *published_tip = Some(sha.clone());
         }
         info!(
             merge.into = %self.into,
-            merge.branch = %branch.name,
+            merge.branch = %name,
             merge.status = ?step.status,
             "merge step finished"
         );
-        Ok(step)
+        self.exec
+            .deps
+            .sink
+            .record(Event::MergeStep {
+                run_id: self.run_id.to_string(),
+                node_id: self.id.to_string(),
+                into: self.into.to_string(),
+                branch: name.to_string(),
+                status: step.status,
+                sha: step.sha.clone(),
+                stderr_tail: step.stderr_tail.clone(),
+            })
+            .await;
+        Ok(())
     }
 
-    /// `Some` when git could not combine the branch with `into`.
-    async fn merge_in(&self, branch: &MergeBranch) -> Result<Option<Step>, MergeError> {
-        let default_message = format!("orno: merge {}", branch.name);
+    /// `Some` when git could not combine the source with the staged target.
+    async fn merge_in(&self, source: &Source<'_>) -> Result<Option<Step>, MergeError> {
+        let default_message = format!("orno: merge {}", source.name);
         let message = self.message.unwrap_or(&default_message);
-        let source = branch_of(self.run_id, &branch.name);
-        let args = ["merge", "--no-ff", "-m", message, &source];
+        let args = ["merge", "--no-ff", "-m", message, &source.head.sha];
         let out = git::attempt(self.staging, &args).await?;
         if out.success {
             return Ok(None);
@@ -327,7 +604,7 @@ impl Pass<'_> {
     /// Run the verify command on the merge; on failure put the staging back
     /// at `before`. Either way the tree is left as the merge made it, since
     /// a verify that rewrites tracked files would spoil the next merge.
-    async fn verified(&self, branch: &MergeBranch, before: &str) -> Result<Step, MergeError> {
+    async fn verified(&self, name: &str, before: &str) -> Result<Step, MergeError> {
         let Some(template) = self.verify else {
             return Ok(Step::merged(self.head().await?));
         };
@@ -341,7 +618,7 @@ impl Pass<'_> {
             self.rewind(&merged).await?;
             return Ok(Step::merged(merged));
         };
-        warn!(merge.branch = %branch.name, "verify failed; undoing the merge");
+        warn!(merge.branch = %name, "verify failed; undoing the merge");
         self.rewind(before).await?;
         Ok(Step::failed(
             MergeStatus::VerifyFailed,
@@ -403,8 +680,8 @@ impl NodeExecutor for MergeExecutor {
         let NodeRequest::Merge(req) = req else {
             return Err(NodeError::Execution {
                 id: id.to_string(),
-                source: std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
+                source: io::Error::new(
+                    ErrorKind::InvalidInput,
                     "MergeExecutor received non-merge NodeRequest",
                 )
                 .into(),

@@ -31,6 +31,8 @@ pub(crate) enum At<'a> {
     /// A worktree orno made, addressed by its administrative directory so a
     /// `.git` file the work tree's writer replaced is never followed.
     Tree(&'a Tree),
+    /// A pinned worktree with an invocation-scoped, Orno-owned index.
+    TreeWithIndex(&'a Tree, &'a Path),
 }
 
 impl<'a> From<&'a Path> for At<'a> {
@@ -66,11 +68,12 @@ pub(crate) struct Tree {
 /// Errors: `std::io::Error` when `git` cannot be started or supervised.
 pub(crate) async fn run(at: impl Into<At<'_>>, args: &[&str]) -> std::io::Result<GitOutput> {
     let mut cmd = Command::new("git");
-    match at.into() {
+    let at = at.into();
+    match at {
         At::Repo(dir) => {
             cmd.arg("-C").arg(dir);
         },
-        At::Tree(tree) => {
+        At::Tree(tree) | At::TreeWithIndex(tree, _) => {
             cmd.current_dir(&tree.work)
                 .arg("--git-dir")
                 .arg(&tree.admin)
@@ -88,6 +91,9 @@ pub(crate) async fn run(at: impl Into<At<'_>>, args: &[&str]) -> std::io::Result
         .args(args);
     // `GIT_DIR` and friends from an outer hook would redirect git.
     child_env::scrub(&mut cmd, false);
+    if let At::TreeWithIndex(_, index) = at {
+        cmd.env("GIT_INDEX_FILE", index);
+    }
     let finished = ChildGuard::spawn(&mut cmd, None)?
         .run_capped_within(CAPTURE_BYTES, None)
         .await?;

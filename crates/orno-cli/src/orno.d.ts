@@ -146,11 +146,17 @@ interface MergeOptions extends CallMetadata {
   /**
    * Branch to advance, without `refs/heads/`. Must match a `git.merge_into`
    * glob, where `*` does not cross `/`: `orno/*` covers `orno/integrate`, not
-   * `orno/<run id>/<name>`. Created at the first worktree's base when absent;
-   * refused when it is checked out anywhere.
+   * `orno/<run id>/<name>`. An absent target starts staging at the first
+   * worktree's base and is created only after a merge and its optional
+   * verification succeed. The target must stay at the expected tip or
+   * remain absent until publication. A checked-out target is refused.
    */
   into: string;
-  /** Worktrees from `ctx.worktree.create`, merged one at a time in this order. At least one. */
+  /**
+   * Worktrees from `ctx.worktree.create`, merged one at a time in this order.
+   * At least one. Pending changes are committed before merging if Git supports
+   * the prepared reference-transaction hook. Otherwise commit them manually.
+   */
   branches: Worktree[];
   /** A command declared in `plan()`, run in the merged tree after each merge. A failure undoes that merge. */
   verify?: string;

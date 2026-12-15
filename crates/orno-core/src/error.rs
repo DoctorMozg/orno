@@ -235,9 +235,30 @@ pub enum MergeError {
     #[error("worktree `{name}` is queued twice")]
     DuplicateBranch { name: String },
 
-    /// The recorded base is not a commit of the branch's history.
+    /// The recorded base is missing from the source checkout's history.
     #[error("`{base_sha}` is not a commit the branch of worktree `{name}` was made from")]
     InvalidBase { name: String, base_sha: String },
+
+    /// The source commit or symbolic HEAD changed after validation.
+    #[error("source checkout for worktree `{name}` changed during merge preparation")]
+    SourceChanged { name: String },
+
+    /// This Git installation did not honor the prepared source commit guard.
+    #[error(
+        "cannot guard an automatic source commit for worktree `{name}`; commit its pending changes \
+         manually or upgrade Git to a version with the prepared reference-transaction hook"
+    )]
+    SourceCommitGuardUnavailable { name: String },
+
+    /// Git published the source commit, but the guard could not install its index.
+    #[error(
+        "source commit `{sha}` was published for worktree `{name}`, but its index was not installed ({detail})"
+    )]
+    SourceCommitIndexInstall {
+        name: String,
+        sha: String,
+        detail: String,
+    },
 
     /// Git has no author identity to commit with.
     #[error(

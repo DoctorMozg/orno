@@ -551,8 +551,8 @@ Every `create` call counts against `git.max_worktrees`, one that fails included.
 
 When the run succeeds (`run_finished.ok: true`), orno removes every worktree the run created, and its branch, unless removing it would lose work:
 
-- The worktree has uncommitted changes, or
-- its branch has commits that no other branch, tag or remote-tracking branch has (it was never merged).
+- The worktree has uncommitted changes.
+- Its managed branch or actual `HEAD` has commits that no branch, tag, or remote-tracking branch outside the workspace contains. This includes work on a local branch or detached `HEAD`.
 
 Those stay on disk with their branches. After a failed run, or one stopped by SIGINT or SIGTERM, all of its worktrees stay, merge staging included. Either way `run_finished.kept_worktrees` lists the paths that stayed. orno never prunes them later. To drop one, run `git worktree remove --force <path>` and `git branch -D <branch>` yourself. A removal that fails keeps the worktree and logs a warning.
 
@@ -590,7 +590,7 @@ const res = await ctx.merge({
 //   { name: "lexer", status: "conflict", stderr_tail: "CONFLICT (content): ..." } ] }
 ```
 
-`ctx.merge(options)` folds worktree branches into one named branch, one at a time, in the order given. It exists only with a [`git`](#git) block and accepts [call metadata](#call-metadata).
+`ctx.merge(options)` folds worktree commits into one named branch, one at a time, in the order given. It exists only with a [`git`](#git) block and accepts [call metadata](#call-metadata).
 
 | Option     | Type         | Default                | Meaning                                                                                  |
 | ---------- | ------------ | ---------------------- | ---------------------------------------------------------------------------------------- |
@@ -606,7 +606,7 @@ Unknown options and a wrong type are a `TypeError`.
 | Field      | Type     | Meaning                                                                       |
 | ---------- | -------- | ----------------------------------------------------------------------------- |
 | `into`     | string   | As passed.                                                                    |
-| `head_sha` | string   | The head of `into` once the queue is done.                                    |
+| `head_sha` | string   | The last published tip. With no publication, this is the original target tip or the first worktree's `base_sha` if the target was absent. |
 | `results`  | object[] | One per branch, in queue order.                                               |
 
 Each entry is `{ name, status, sha?, stderr_tail? }`:
@@ -615,21 +615,21 @@ Each entry is `{ name, status, sha?, stderr_tail? }`:
 | --------------- | ------------------------------------------------------------------------------------------------ | ------------- |
 | `merged`        | The branch is in `into`. `sha` is the head of `into` after it. A branch with nothing new also reads `merged`. | `sha`         |
 | `conflict`      | Git could not combine the branch with `into`. The merge is aborted and `into` is unchanged.      | `stderr_tail` |
-| `verify_failed` | The verify command failed on the merge. `into` is back where it was before this branch.          | `stderr_tail` |
+| `verify_failed` | The verify command failed on the merge. `into` stays unchanged, including when it is absent.    | `stderr_tail` |
 
 `stderr_tail` is git's output for a conflict and the verify command's stderr for a failed verify, redacted and bounded like a command's. A `conflict` or `verify_failed` does not stop the queue, so the next branch is tried on top of what has landed. Even then the call resolves and its node finishes `ok: true`: the script decides what a non-`merged` status means.
 
 #### How it works
 
-1. `into` and the queue are checked. After that the call waits its turn: merges into one branch run one after another, merges into different branches in parallel.
-2. Git needs an identity. When `user.name` or `user.email` is missing the call rejects before it changes anything.
-3. The merges happen in a staging worktree at `<git directory>/orno-worktrees/<run id>/.merge-<hash>`, never in your checkout. It sits on a detached `HEAD` at `into`'s tip, so it never holds `into` checked out. Made at the first merge into a branch, it is reset to the tip and reused by later merges in the run. When `into` does not exist, it is created at the first worktree's `base_sha`.
-4. A worktree with uncommitted changes gets them committed first, on its own branch, as `orno: <name>` (author from your git config), so the agent need not run `git commit`. Whatever is in the tree is committed, conflict markers included.
-5. For each branch: `git merge --no-ff -m <message> <branch>` in the staging worktree. On a conflict orno aborts the merge. Then the verify command runs, when there is one, and `into` moves to the merge only once it passes. A run cut off during verify leaves `into` where it was.
+1. orno checks the target and the queue. Merges into the same branch run in order. Merges into different branches can run in parallel.
+2. Each source worktree's actual `HEAD` must contain its recorded `base_sha` in its history. Git also needs `user.name` and `user.email` before it can commit. When a source has pending changes, orno checks that Git supports the prepared reference-transaction hook before creating or rewinding the staging worktree. If Git lacks the hook, commit the pending changes manually or upgrade Git. Clean source worktrees can merge without the hook.
+3. orno uses a detached staging worktree at `<git directory>/orno-worktrees/<run id>/.merge-<hash>`, with a 32-digit hexadecimal suffix. It starts at the target tip or, if the target is absent, at the first worktree's `base_sha`. Later merges into the same target reuse the staging worktree.
+4. orno commits pending source files as `orno: <name>` on the worktree's current branch or detached `HEAD`, using your Git identity and signing settings. It checks the source commit and checkout identity while Git holds the ref locks and checks the resulting commit and checkout again before merging.
+5. orno merges each prepared commit with `git merge --no-ff` in staging, aborts conflicts, and runs the optional verify command after each merge. The first successful merge creates an absent target. Each publication checks that the target still has the expected tip or is still absent. A failed or interrupted verification leaves the target unchanged, and the next branch in a continuing queue starts at the last successful tip or the original staging base.
 
 orno never moves your checkout, your `HEAD` or its index. It refuses an `into` that is checked out in any worktree, yours included (`` merge target `main` is checked out at `...`; orno never moves a checked-out branch ``). Land on a branch of your own, such as `orno/integrate-<run id>`, and merge or push it yourself. orno never pushes.
 
-An agent can write anything in its worktree, so orno's own git commands never let those files decide what runs. They run with hooks and fsmonitor off (`core.hooksPath=/dev/null`, `core.fsmonitor=false`), without looking inside embedded repositories (`diff.ignoreSubmodules=dirty`), and with a cleared environment. In a worktree, orno names the worktree's git directory from the repository's own records instead of following the `.git` file there, which an agent could point at a repository it made. Commands you declare and tools an agent calls are not affected. A `git commit` there runs hooks as usual.
+An agent can write anything in its worktree, so orno's own git commands disable repository hooks and fsmonitor and avoid looking inside embedded repositories (`diff.ignoreSubmodules=dirty`). An automatic source commit uses only orno's temporary guard hook. Git runs with a cleared environment, and orno names the worktree's git directory from the repository's own records. Commands you declare and tools an agent calls use their usual Git configuration.
 
 An error ends the call. Branches already merged stay in `into`. The errors a script can catch are `OrnoError`s of kind `executor_error`, and `e.message` says which:
 
@@ -640,6 +640,10 @@ An error ends the call. Branches already merged stay in `into`. The errors a scr
 | `into` is checked out somewhere                      | `` merge target `x` is checked out at ``                                      |
 | A worktree is queued twice                           | `` worktree `x` is queued twice ``                                            |
 | A worktree is not this run's, or is gone             | `` workspace `x` ``                                                           |
+| A worktree's actual HEAD lacks its recorded base     | `` `<base>` is not a commit the branch of worktree `x` was made from ``          |
+| A source checkout changes during preparation        | `` source checkout for worktree `x` changed ``                                 |
+| Git lacks the prepared hook for an automatic commit | `` cannot guard an automatic source commit for worktree `x` ``                |
+| The source commit succeeds but Git cannot install its staged index | `` source commit `<sha>` was published for worktree `x`, but its index was not installed `` |
 | `verify` names no declared command                   | `` the spec declares no command named `x` ``                                  |
 | No git identity                                      | `git has no identity to commit with`                                          |
 | Git itself fails                                     | `` `git <args>` failed (<status>): <stderr> ``                                |
