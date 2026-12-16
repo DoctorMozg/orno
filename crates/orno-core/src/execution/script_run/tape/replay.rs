@@ -150,6 +150,11 @@ impl ReplayTape {
         matches!(self.on_miss, OnMiss::Fail)
     }
 
+    /// Whether live resume still has a prefix to match.
+    pub(crate) fn resumes_calls(&self) -> bool {
+        !self.is_offline() && !self.closed
+    }
+
     /// Read the hash of a recorded identity refusal for offline replay.
     pub(crate) fn identity_refusal_hash(&self, node_id: &str) -> Option<&str> {
         if !self.is_offline() {
@@ -177,12 +182,39 @@ impl ReplayTape {
         hash: &str,
         ordered_node: Option<&str>,
     ) -> Decision {
+        self.decide_matching(node_id, ordered_node, |recorded| recorded == hash)
+    }
+
+    /// Strict replay uses the historical raw key, while resume needs admitted input evidence.
+    pub(crate) fn decide_custom(
+        &mut self,
+        node_id: &str,
+        raw_hash: &str,
+        admitted_key: Option<&str>,
+        ordered_node: Option<&str>,
+    ) -> Decision {
+        let offline = self.is_offline();
+        self.decide_matching(node_id, ordered_node, |recorded| {
+            if offline {
+                recorded.split_once(':').map_or(recorded, |(raw, _)| raw) == raw_hash
+            } else {
+                admitted_key == Some(recorded)
+            }
+        })
+    }
+
+    fn decide_matching(
+        &mut self,
+        node_id: &str,
+        ordered_node: Option<&str>,
+        matches: impl Fn(&str) -> bool,
+    ) -> Decision {
         if self.closed {
             return Decision::Live;
         }
         let recorded_id = ordered_node.unwrap_or(node_id);
         let own = self.calls.get(recorded_id).map(|(_, entry)| entry);
-        let own_matches = own.is_some_and(|entry| entry.request_hash == hash);
+        let own_matches = own.is_some_and(|entry| matches(&entry.request_hash));
         let lacks_reply = ordered_node.is_none()
             && own_matches
             && own.is_some_and(|entry| !entry.result.has_reply());
@@ -200,7 +232,7 @@ impl ReplayTape {
         } else {
             self.calls
                 .iter()
-                .filter(|(_, (_, entry))| entry.request_hash == hash && entry.result.has_reply())
+                .filter(|(_, (_, entry))| matches(&entry.request_hash) && entry.result.has_reply())
                 .min_by_key(|(_, (order, _))| *order)
                 .map(|(id, _)| id.clone())
         };
