@@ -1201,7 +1201,10 @@ impl<'a> Driver<'a> {
         } else {
             self.env.replay_charge(output.usage);
         }
-        if self.env.recorder.is_some() && !self.env.records_order() {
+        if self.env.recorder.is_some()
+            && !self.env.records_order()
+            && !self.rechecks_custom_output(&call)
+        {
             self.env.record(&start.running, &output);
         }
         self.settle(&start.running, call, output).await
@@ -1410,7 +1413,8 @@ impl<'a> Driver<'a> {
             return Some(end);
         }
         let mut running = self.running.remove(&id)?;
-        self.record_completed_custom(&mut running, &completed).await;
+        self.prepare_completed_custom(&mut running, &completed)
+            .await;
         self.settle(&running, completed.call, completed.output)
             .await
     }
@@ -1427,42 +1431,76 @@ impl<'a> Driver<'a> {
         self.retain_refused_worktree(&call, output.failure.as_ref());
         let cutoff = self.custom_wall_clock(&call);
         self.finish_node(running, output.failure.as_ref()).await;
-        if let Some(end) = cutoff.or_else(|| self.custom_wall_clock(&call)) {
-            if self.env.records_order() {
-                self.env.record_result(
-                    running,
-                    output.failure.as_ref(),
-                    CallResult::Unsettled,
-                    output.usage,
-                );
+        let recheck = self.rechecks_custom_output(&call);
+        let env = Arc::clone(&self.env);
+        let publish = |snapshot: Option<&RedactionSnapshot<'_>>| {
+            let was_successful = output.failure.is_none();
+            let output = match snapshot {
+                Some(snapshot) => env.recheck_custom_output(output, snapshot),
+                None => output,
+            };
+            let (end, withheld) =
+                if let Some(end) = cutoff.or_else(|| self.custom_wall_clock(&call)) {
+                    (Some(end), Some(CallResult::Unsettled))
+                } else if let Some(budget_kind) = self.budget.over_limit() {
+                    // In-flight siblings may have charged usage they have yet to publish.
+                    (
+                        Some(End::Breach(budget_kind)),
+                        Some(CallResult::BudgetExceeded { budget_kind }),
+                    )
+                } else {
+                    (None, None)
+                };
+            self.record_immediate_settlement(running, &output, withheld, recheck);
+            if end.is_none() {
+                if was_successful && output.failure.is_some() {
+                    self.failed.push(running.node_id.clone());
+                }
+                match output.js {
+                    Ok(value) => call.resolve(&value),
+                    Err(mut detail) => {
+                        let node_id = &running.node_id;
+                        if snapshot.is_none_or(|snapshot| {
+                            snapshot.protect_json(
+                                &mut Value::String(node_id.clone()),
+                                Boundary::Identity,
+                            )
+                        }) {
+                            attach_node_id(&mut detail, node_id);
+                        }
+                        call.reject(&detail);
+                    },
+                }
             }
-            return Some(end);
+            end
+        };
+        // Tape and reply commit together, under the same current matcher.
+        if recheck {
+            env.redactor
+                .with_snapshot(|snapshot| publish(Some(snapshot)))
+        } else {
+            publish(None)
         }
-        if let Some(budget_kind) = self.budget.over_limit() {
-            if self.env.records_order() {
-                // In-flight siblings may already have charged the run. Preserve
-                // this decision even if their usage is published later.
-                self.env.record_result(
-                    running,
-                    output.failure.as_ref(),
-                    CallResult::BudgetExceeded { budget_kind },
-                    output.usage,
-                );
-            }
-            return Some(End::Breach(budget_kind));
+    }
+
+    fn rechecks_custom_output(&self, call: &HostCall) -> bool {
+        call.kind == HostKind::Custom && !self.replay.as_ref().is_some_and(ReplayTape::is_offline)
+    }
+
+    fn record_immediate_settlement(
+        &self,
+        running: &Running,
+        output: &CallOutput,
+        withheld: Option<CallResult>,
+        custom: bool,
+    ) {
+        let ordered = self.env.records_order();
+        if ordered && let Some(result) = withheld {
+            self.env
+                .record_result(running, output.failure.as_ref(), result, output.usage);
+        } else if ordered || (custom && self.env.recorder.is_some()) {
+            self.env.record(running, output);
         }
-        if self.env.records_order() {
-            self.env.record(running, &output);
-        }
-        match output.js {
-            Ok(value) => call.resolve(&value),
-            Err(mut detail) => {
-                // Added after recording, so replay attaches it the same way.
-                attach_node_id(&mut detail, &running.node_id);
-                call.reject(&detail);
-            },
-        }
-        None
     }
 
     fn offer_settlement(
@@ -1643,10 +1681,27 @@ impl<'a> Driver<'a> {
             return;
         };
         let aborted;
-        let failure = match &joined {
-            Ok((_, completed)) => {
+        let failure = match joined {
+            Ok((_, completed)) if completed.call.kind == HostKind::Custom => {
+                self.prepare_completed_custom(&mut running, &completed)
+                    .await;
+                self.finish_node(&running, completed.output.failure.as_ref())
+                    .await;
+                if self.env.recorder.is_some() {
+                    self.env.redactor.with_snapshot(|snapshot| {
+                        let output = self.env.recheck_custom_output(completed.output, snapshot);
+                        self.record_immediate_settlement(
+                            &running,
+                            &output,
+                            Some(CallResult::Unsettled),
+                            true,
+                        );
+                    });
+                }
+                return;
+            },
+            Ok((_, ref completed)) => {
                 self.retain_refused_worktree(&completed.call, completed.output.failure.as_ref());
-                self.record_completed_custom(&mut running, completed).await;
                 completed.output.failure.as_ref()
             },
             Err(error) => {
@@ -1670,7 +1725,7 @@ impl<'a> Driver<'a> {
             .await;
     }
 
-    async fn record_completed_custom(&self, running: &mut Running, completed: &CompletedCall) {
+    async fn prepare_completed_custom(&self, running: &mut Running, completed: &CompletedCall) {
         if completed.call.kind != HostKind::Custom {
             return;
         }
@@ -1679,9 +1734,6 @@ impl<'a> Driver<'a> {
         }
         self.record_custom_timeout(running, completed.custom_timeout_elapsed)
             .await;
-        if self.env.recorder.is_some() && !self.env.records_order() {
-            self.env.record(running, &completed.output);
-        }
     }
 
     async fn record_custom_timeout(&self, running: &Running, elapsed: Option<Duration>) {

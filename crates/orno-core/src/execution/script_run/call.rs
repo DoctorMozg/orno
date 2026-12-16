@@ -540,6 +540,41 @@ impl CallEnv {
         output
     }
 
+    pub(super) fn recheck_custom_output(
+        &self,
+        mut output: CallOutput,
+        snapshot: &RedactionSnapshot<'_>,
+    ) -> CallOutput {
+        let policy = self.spec.middleware.resolve(None);
+        match &mut output.js {
+            Ok(value) => {
+                if protect_custom_publication(value, Boundary::Content, &policy, snapshot)
+                    && self.check_custom_size("result", value).is_ok()
+                {
+                    return output;
+                }
+            },
+            Err(detail) => {
+                let boundary = Boundary::Structured {
+                    protected: &["/kind"],
+                    is_valid: &|value| value["message"].is_string(),
+                };
+                if protect_custom_publication(detail, boundary, &policy, snapshot)
+                    && let Ok(failure) = serde_json::from_value::<NodeFailure>(detail.clone())
+                {
+                    output.failure = Some(failure);
+                    return output;
+                }
+            },
+        }
+
+        let mut refused = output.privacy_blocked();
+        if let Err(detail) = &mut refused.js {
+            snapshot.protect_json(&mut detail["message"], Boundary::Content);
+        }
+        refused
+    }
+
     fn protect_result(
         &self,
         call: &HostCall,
@@ -1285,6 +1320,41 @@ pub(super) fn usage_of(scope: Option<&BudgetScope>, pii: bool) -> CallUsage {
         cache_read_tokens: cache(scope.cache_read_tokens_used()),
         cache_write_tokens: cache(scope.cache_write_tokens_used()),
         cost_usd: (cost > 0.0).then_some(cost),
+    }
+}
+
+fn protect_custom_publication(
+    value: &mut Value,
+    boundary: Boundary<'_>,
+    policy: &ResolvedMiddleware,
+    snapshot: &RedactionSnapshot<'_>,
+) -> bool {
+    if policy.pii.is_none() {
+        return snapshot.protect_json(value, boundary);
+    }
+
+    // Active PII policy treats a change to any JSON key as a refusal.
+    if !custom_keys_are_safe(value, snapshot) || !snapshot.protect_json(value, boundary) {
+        return false;
+    }
+    match privacy::apply(Payload::Json(value), boundary, policy, None).disposition {
+        Disposition::Unchanged => true,
+        // A middleware replacement must also be safe under the current matcher.
+        Disposition::Redacted => snapshot.protect_json(value, Boundary::Identity),
+        Disposition::Blocked(_) => false,
+    }
+}
+
+fn custom_keys_are_safe(value: &Value, snapshot: &RedactionSnapshot<'_>) -> bool {
+    match value {
+        Value::Object(entries) => entries.iter().all(|(key, item)| {
+            snapshot.protect_json(&mut Value::String(key.clone()), Boundary::Identity)
+                && custom_keys_are_safe(item, snapshot)
+        }),
+        Value::Array(items) => items
+            .iter()
+            .all(|item| custom_keys_are_safe(item, snapshot)),
+        _ => true,
     }
 }
 
