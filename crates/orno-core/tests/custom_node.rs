@@ -1997,6 +1997,141 @@ fn recording_plan(quota: u32, ordered: bool) -> Value {
     spec
 }
 
+const RESUME_EMAIL: &str = "resume-fixture@example.invalid";
+
+fn email_resume_fixture(redact: bool) -> (Value, Value) {
+    let mut spec = recording_plan(1, true);
+    let admitted_email = if redact {
+        spec["middleware"]["pii"]["recognizers"] = json!([
+            { "kind": "email", "id": "contact", "action": "redact" }
+        ]);
+        "[REDACTED:EMAIL]"
+    } else {
+        RESUME_EMAIL
+    };
+    (spec, json!({ "contact": admitted_email }))
+}
+
+#[rstest]
+#[case::unchanged_redaction(true, true)]
+#[case::starts_redacting(false, true)]
+#[case::stops_redacting(true, false)]
+#[tokio::test]
+async fn custom_resume_reuses_a_reply_only_for_equivalent_admitted_input(
+    #[case] recorded_redaction: bool,
+    #[case] current_redaction: bool,
+) {
+    let temp = tempfile::tempdir().expect("recording directory");
+    let original = temp.path().join("original.ndjson");
+    let resumed = temp.path().join("resumed.ndjson");
+    let raw = json!({ "contact": RESUME_EMAIL });
+    let (recorded_spec, previously_admitted) = email_resume_fixture(recorded_redaction);
+    let recorded_executor = Arc::new(FixtureExecutor {
+        custom_tag: Some("recorded"),
+        ..FixtureExecutor::default()
+    });
+    let record = Run::record(
+        recorded_spec,
+        registry(&recorded_executor, &["ok"]),
+        Arc::default(),
+        &original,
+    );
+    let (outcome, saved) = record
+        .drive(async |client| custom_reply(client, &raw).await)
+        .await;
+    assert!(outcome.ok && saved.ok, "{outcome:?}, {saved:?}");
+    assert_eq!(
+        recorded_executor.seen(),
+        [("ok".into(), previously_admitted.clone())]
+    );
+    assert_eq!(
+        saved.value,
+        json!({ "executor": "recorded", "echo": previously_admitted })
+    );
+    record.sync_tape();
+    let entries = tape_entries(&original);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["result"]["resolved"], saved.value);
+    if recorded_redaction {
+        assert_protected(&record, &original, &saved.value, &[RESUME_EMAIL]);
+    }
+
+    let (current_spec, admitted_now) = email_resume_fixture(current_redaction);
+    let current_executor = Arc::new(FixtureExecutor {
+        custom_tag: Some("live"),
+        ..FixtureExecutor::default()
+    });
+    let mut resume = Run::record(
+        current_spec,
+        registry(&current_executor, &["ok"]),
+        Arc::default(),
+        &resumed,
+    );
+    resume.inputs.tape.replay =
+        Some(ReplayTape::load(&original, OnMiss::GoLive).expect("resumable tape"));
+    let (outcome, reply) = resume
+        .drive(async |client| custom_reply(client, &raw).await)
+        .await;
+    assert!(outcome.ok && reply.ok, "{outcome:?}, {reply:?}");
+    if previously_admitted == admitted_now {
+        assert_eq!(reply.value, saved.value);
+        assert!(current_executor.seen().is_empty());
+    } else {
+        assert_eq!(
+            reply.value,
+            json!({ "executor": "live", "echo": admitted_now })
+        );
+        assert_eq!(current_executor.seen(), [("ok".into(), admitted_now)]);
+    }
+    resume.sync_tape();
+    let entries = tape_entries(&resumed);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["result"]["resolved"], reply.value);
+    if current_redaction {
+        assert_protected(&resume, &resumed, &reply.value, &[RESUME_EMAIL]);
+    }
+}
+
+#[tokio::test]
+async fn strict_custom_replay_reads_legacy_protected_results_without_the_recording_redactor() {
+    let temp = tempfile::tempdir().expect("recording directory");
+    let path = temp.path().join("legacy-protected.ndjson");
+    let header = json!({
+        "type": "header", "format_version": 1,
+        "script": { "path": "fixture.js", "blake3": "0".repeat(64) },
+        "run_id": RUN_ID, "clock_ms": 0.0, "env": {},
+    });
+    let protected_reply = json!({ "echo": "***" });
+    // The predecessor fingerprint binds the raw custom call but has no admitted-input evidence.
+    let call = json!({
+        "type": "call", "node_id": "custom/ok#1",
+        "request_hash": "53edfb3f048fd585f12ca65650668150b9f26cd5edc0e2217b13746c11c6d1c9",
+        "failure": null, "result": { "resolved": protected_reply },
+        "usage": { "tokens": 0, "input_tokens": 0, "output_tokens": 0 }, "events": [],
+    });
+    std::fs::write(&path, format!("{header}\n{call}\n")).expect("legacy tape");
+
+    let offline = Arc::new(FixtureExecutor::default());
+    let mut replay = Run::new(
+        plan(1),
+        registry(&offline, &["ok"]),
+        Arc::default(),
+        RunnerConfig {
+            max_node_output_bytes: BYTE_CAP,
+            ..RunnerConfig::default()
+        },
+    );
+    replay.inputs.tape.replay = Some(ReplayTape::load(&path, OnMiss::Fail).expect("strict tape"));
+    let payload = json!(INPUT_SECRET);
+    let (outcome, answer) = replay
+        .drive(async |client| custom_reply(client, &payload).await)
+        .await;
+    assert!(outcome.ok && answer.ok, "{outcome:?}, {answer:?}");
+    assert_eq!(answer.value, protected_reply);
+    assert!(offline.seen().is_empty());
+    assert_protected(&replay, &path, &answer.value, &[INPUT_SECRET]);
+}
+
 #[rstest]
 #[case::input(json!({"item": BLOCKED_INPUT}), BLOCKED_INPUT, false)]
 #[case::result(json!("produce blocked result"), BLOCKED_OUTPUT, true)]

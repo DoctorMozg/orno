@@ -542,10 +542,7 @@ impl CustomTiming {
         }
     }
 
-    async fn execute(
-        self,
-        execute: impl Future<Output = CallOutput>,
-    ) -> Result<CallOutput, Duration> {
+    async fn execute<T>(self, execute: impl Future<Output = T>) -> Result<T, Duration> {
         let mut execute = pin!(execute);
         let expired = || {
             let now = Instant::now();
@@ -591,6 +588,7 @@ struct CompletedCall {
     call: HostCall,
     output: CallOutput,
     custom_timeout_elapsed: Option<Duration>,
+    custom_input_hash: Option<blake3::Hash>,
 }
 
 struct CallStart {
@@ -1112,7 +1110,7 @@ impl<'a> Driver<'a> {
         if let Some(watch) = &cancel_watch {
             watch.abort();
         }
-        let start = match self.prepare_admitted_call(&call, admission, None) {
+        let mut start = match self.prepare_admitted_call(&call, admission, None) {
             Ok(start) => start,
             Err(miss) => return Some(End::ReplayMiss(miss)),
         };
@@ -1121,6 +1119,7 @@ impl<'a> Driver<'a> {
             self.retain_refused_worktree(&call, Some(&NodeFailure::PrivacyBlocked));
         }
         self.start_node(&start.running).await;
+        self.match_custom_resume(&call, &mut start);
         if cancel_watch.is_some()
             && call
                 .controls
@@ -1144,6 +1143,38 @@ impl<'a> Driver<'a> {
         }
         self.spawn_call(call, start);
         None
+    }
+
+    fn match_custom_resume(&mut self, call: &HostCall, start: &mut CallStart) {
+        if call.kind != HostKind::Custom || start.identity_blocked {
+            return;
+        }
+        let Some(tape) = self.replay.as_mut().filter(|tape| tape.resumes_calls()) else {
+            return;
+        };
+        let running = &mut start.running;
+        // Publishing the start can let other calls register secrets.
+        let key = self
+            .env
+            .admit_custom_input(call, &start.policy)
+            .ok()
+            .map(|input| {
+                custom_tape_key(&running.request_hash, call::custom_input_hash_of(&input))
+            });
+        start.decision = tape.decide_custom(
+            &running.node_id,
+            &running.request_hash,
+            key.as_deref(),
+            None,
+        );
+        if let Decision::Replay(entry) = &start.decision {
+            running.request_hash.clone_from(&entry.request_hash);
+        }
+        tracing::debug!(
+            node.id = %running.node_id,
+            replayed = matches!(start.decision, Decision::Replay(_)),
+            "checked custom resume"
+        );
     }
 
     async fn replay_call_block(
@@ -1195,16 +1226,20 @@ impl<'a> Driver<'a> {
         let handle = self.tasks.spawn(async move {
             let execute = async {
                 if identity_blocked {
-                    CallOutput::rejected(NodeFailure::PrivacyBlocked)
+                    (CallOutput::rejected(NodeFailure::PrivacyBlocked), None)
                 } else {
                     env.execute(&call, &policy, prepared_input, call_budget)
                         .await
                 }
             };
-            let (output, custom_timeout_elapsed) = if let Some(timing) = timing {
+            let ((output, custom_input_hash), custom_timeout_elapsed) = if let Some(timing) = timing
+            {
                 match timing.execute(execute).await {
                     Ok(output) => (output, None),
-                    Err(elapsed) => (CallOutput::rejected(timing.failure()), Some(elapsed)),
+                    Err(elapsed) => (
+                        (CallOutput::rejected(timing.failure()), None),
+                        Some(elapsed),
+                    ),
                 }
             } else {
                 (execute.await, None)
@@ -1216,6 +1251,7 @@ impl<'a> Driver<'a> {
                 call,
                 output,
                 custom_timeout_elapsed,
+                custom_input_hash,
             }
         });
         self.running.insert(handle.id(), running);
@@ -1259,14 +1295,20 @@ impl<'a> Driver<'a> {
         } else {
             self.env.request_hash(call, prepared_input.as_ref())
         };
-        let (offline, decision) =
-            self.decide_replay(call, &node_id, &request_hash, ordered_node)?;
+        let defer_custom_resume = call.kind == HostKind::Custom
+            && !identity_blocked
+            && self.replay.as_ref().is_some_and(ReplayTape::resumes_calls);
+        let (offline, decision) = if defer_custom_resume {
+            (false, Decision::Live)
+        } else {
+            self.decide_replay(call, &node_id, &request_hash, ordered_node)?
+        };
         let node_kind = call.node_kind(identity_blocked);
         tracing::debug!(
             node.id = %node_id,
             node.kind = %node_kind,
             call.hash = %request_hash,
-            replayed = matches!(decision, Decision::Replay(_)),
+            replayed = (!defer_custom_resume).then_some(matches!(decision, Decision::Replay(_))),
             "host call starting"
         );
         // Resume uses the current labels so editing them keeps cached results usable.
@@ -1279,6 +1321,10 @@ impl<'a> Driver<'a> {
             && call.kind == HostKind::Agent
             && matches!(decision, Decision::Live))
         .then(|| BudgetScope::new(0, None, 0, Some(Arc::clone(&self.budget))));
+        let request_hash = match &decision {
+            Decision::Replay(entry) if call.kind == HostKind::Custom => entry.request_hash.clone(),
+            _ => request_hash,
+        };
         let running = Running {
             node_id,
             node_kind,
@@ -1308,7 +1354,11 @@ impl<'a> Driver<'a> {
             return Ok((false, Decision::Live));
         };
         let offline = tape.is_offline();
-        let decision = tape.decide(node_id, request_hash, ordered_node);
+        let decision = if offline && call.kind == HostKind::Custom {
+            tape.decide_custom(node_id, request_hash, None, ordered_node)
+        } else {
+            tape.decide(node_id, request_hash, ordered_node)
+        };
         if let Decision::Miss(reason) = decision {
             return Err(ReplayMiss {
                 node_id: node_id.to_owned(),
@@ -1359,8 +1409,8 @@ impl<'a> Driver<'a> {
                 .await;
             return Some(end);
         }
-        let running = self.running.remove(&id)?;
-        self.record_completed_custom(&running, &completed).await;
+        let mut running = self.running.remove(&id)?;
+        self.record_completed_custom(&mut running, &completed).await;
         self.settle(&running, completed.call, completed.output)
             .await
     }
@@ -1589,14 +1639,14 @@ impl<'a> Driver<'a> {
             Ok((id, _)) => *id,
             Err(error) => error.id(),
         };
-        let Some(running) = self.running.remove(&id) else {
+        let Some(mut running) = self.running.remove(&id) else {
             return;
         };
         let aborted;
         let failure = match &joined {
             Ok((_, completed)) => {
                 self.retain_refused_worktree(&completed.call, completed.output.failure.as_ref());
-                self.record_completed_custom(&running, completed).await;
+                self.record_completed_custom(&mut running, completed).await;
                 completed.output.failure.as_ref()
             },
             Err(error) => {
@@ -1620,9 +1670,12 @@ impl<'a> Driver<'a> {
             .await;
     }
 
-    async fn record_completed_custom(&self, running: &Running, completed: &CompletedCall) {
+    async fn record_completed_custom(&self, running: &mut Running, completed: &CompletedCall) {
         if completed.call.kind != HostKind::Custom {
             return;
+        }
+        if let Some(input_hash) = completed.custom_input_hash {
+            running.request_hash = custom_tape_key(&running.request_hash, input_hash);
         }
         self.record_custom_timeout(running, completed.custom_timeout_elapsed)
             .await;
@@ -1638,6 +1691,10 @@ impl<'a> Driver<'a> {
                 .await;
         }
     }
+}
+
+fn custom_tape_key(raw_hash: &str, input_hash: blake3::Hash) -> String {
+    format!("{raw_hash}:{}", input_hash.to_hex())
 }
 
 fn run_params(inputs: &ScriptRunInputs, deadline_at: Instant) -> RunParams {

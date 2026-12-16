@@ -351,19 +351,11 @@ impl CallEnv {
         entry: &CallEntry,
         policy: &ResolvedMiddleware,
     ) -> Option<(CallOutput, bool)> {
-        let mut output = CallOutput::from_entry(entry)?;
-        let admitted = self.admit_custom_input(call, policy).and_then(|payload| {
-            // The old hash does not say which protected input reached the executor.
-            if payload != call.payload {
-                return Err(NodeFailure::PrivacyBlocked);
-            }
-            if let Ok(value) = &output.js {
-                self.check_custom_size("result", value)?;
-            }
-            Ok(())
-        });
-        if let Err(failure) = admitted {
-            output = self.protect_settlement(call, CallOutput::rejected(failure), policy);
+        let output = CallOutput::from_entry(entry)?;
+        if let Ok(value) = &output.js
+            && let Err(failure) = self.check_custom_size("result", value)
+        {
+            let output = self.protect_settlement(call, CallOutput::rejected(failure), policy);
             return Some((output, false));
         }
 
@@ -417,20 +409,23 @@ impl CallEnv {
         policy: &ResolvedMiddleware,
         prepared_input: Option<Result<AdmittedInput, NodeFailure>>,
         call_budget: Option<Arc<BudgetScope>>,
-    ) -> CallOutput {
+    ) -> (CallOutput, Option<blake3::Hash>) {
         let node_id = call.node_id();
         let kind = call.node_kind(false);
         let Some(exec) = self.executor(call) else {
             tracing::warn!(node.id = %node_id, node.kind = kind, "no executor registered");
-            return CallOutput::rejected(NodeFailure::NoExecutorRegistered { node_kind: kind });
+            let failure = NodeFailure::NoExecutorRegistered { node_kind: kind };
+            return (CallOutput::rejected(failure), None);
         };
-        if matches!(call.kind, HostKind::Worktree | HostKind::Merge)
+        let git = matches!(call.kind, HostKind::Worktree | HostKind::Merge);
+        if git
             && !self
                 .redactor
                 .protect_json(&mut call.payload.clone(), policy, Boundary::Identity)
         {
-            return CallOutput::rejected(NodeFailure::PrivacyBlocked);
+            return (CallOutput::rejected(NodeFailure::PrivacyBlocked), None);
         }
+        let mut custom_input_hash = None;
         let dispatch = async {
             match call.kind {
                 HostKind::Agent => {
@@ -456,12 +451,14 @@ impl CallEnv {
                     .await
                 },
                 HostKind::Merge => self.run_merge(call, &node_id, &exec).await,
-                HostKind::Custom => self.run_custom(call, &node_id, &exec, policy).await,
+                HostKind::Custom => {
+                    let (output, input_hash) = self.run_custom(call, &node_id, &exec, policy).await;
+                    custom_input_hash = input_hash;
+                    output
+                },
             }
         };
-        let raw = if matches!(call.kind, HostKind::Worktree | HostKind::Merge)
-            && (policy.pii.is_some() || !self.redactor.is_noop())
-        {
+        let raw = if git && (policy.pii.is_some() || !self.redactor.is_noop()) {
             // Git's internal diagnostics can contain paths and excerpts.
             // The host logs the outcome when the complete payload is available.
             dispatch.with_subscriber(tracing::Dispatch::none()).await
@@ -472,7 +469,7 @@ impl CallEnv {
         if let Err(detail) = &output.js {
             tracing::warn!(node.id = %node_id, node.kind = kind, failure = %detail["kind"], "call rejected");
         }
-        output
+        (output, custom_input_hash)
     }
 
     fn executor(&self, call: &HostCall) -> Option<Arc<dyn NodeExecutor>> {
@@ -641,9 +638,16 @@ impl CallEnv {
         node_id: &str,
         exec: &Arc<dyn NodeExecutor>,
         policy: &ResolvedMiddleware,
-    ) -> CallOutput {
+    ) -> (CallOutput, Option<blake3::Hash>) {
+        let payload = match self.admit_custom_input(call, policy) {
+            Ok(payload) => payload,
+            Err(failure) => return (CallOutput::rejected(failure), None),
+        };
+        let input_hash = self
+            .recorder
+            .as_ref()
+            .map(|_| custom_input_hash_of(&payload));
         let result = async {
-            let payload = self.admit_custom_input(call, policy)?;
             let request = NodeRequest::Custom(CustomNodeRequest {
                 name: call.name.clone(),
                 payload,
@@ -658,7 +662,7 @@ impl CallEnv {
             Ok(response.output)
         }
         .await;
-        match result {
+        let output = match result {
             Ok(value) => CallOutput {
                 failure: None,
                 js: Ok(value),
@@ -666,10 +670,11 @@ impl CallEnv {
                 cutoff_publication: None,
             },
             Err(failure) => CallOutput::rejected(failure),
-        }
+        };
+        (output, input_hash)
     }
 
-    fn admit_custom_input(
+    pub(super) fn admit_custom_input(
         &self,
         call: &HostCall,
         policy: &ResolvedMiddleware,
@@ -1243,6 +1248,12 @@ impl CallEnv {
             .await;
         tracing::warn!(node.id = %node_id, limit_secs = limit.as_secs(), elapsed_ms, "call timed out");
     }
+}
+
+pub(super) fn custom_input_hash_of(payload: &Value) -> blake3::Hash {
+    let mut hasher = blake3::Hasher::new_derive_key("orno Rust custom admitted input v1");
+    serde_json::to_writer(&mut hasher, payload).expect("JSON payload serialization is infallible");
+    hasher.finalize()
 }
 
 fn callback_cutoff(err: &mut NodeError) -> Option<&mut CutOffCause> {
