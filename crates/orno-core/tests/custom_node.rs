@@ -10,7 +10,7 @@ use std::task::Poll;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use orno_core::error::NodeError;
+use orno_core::error::{NodeError, ScriptError};
 use orno_core::events::{
     BudgetKind, CallMetadata, Event, EventSink, InMemorySink, NodeFailure, Redactor, RunFailure,
 };
@@ -37,6 +37,7 @@ const RESULT_EMAIL: &str = "fixture-result@example.invalid";
 const RESULT_SECRET: &str = "fixture-output-secret-token";
 const INPUT_SECRET: &str = "fixture-input-secret-token";
 const DIAGNOSTIC_MARKER: &str = "sample-diagnostic-label";
+const PANIC_MARKER: &str = "sample-panic-label";
 const PRIVATE_NAME: &str = "privateNode";
 const PRIVATE_OVERLAP: &str = "privateOverlap";
 const BLOCKED_INPUT: &str = "fixture-blocked-custom-input";
@@ -136,6 +137,7 @@ impl NodeExecutor for FixtureExecutor {
                         ))),
                     });
                 }
+                assert!(request.payload != "panic fixture", "{PANIC_MARKER}");
                 self.custom_output(request.payload)
             },
             NodeRequest::Agent(request) => {
@@ -1239,6 +1241,90 @@ fn assert_recorded_executor_error(run: &Run, path: &Path, rejection: &Value, fai
             "raw executor error was published"
         );
     }
+}
+
+#[rstest]
+#[case::legacy(false)]
+#[case::ordered(true)]
+#[tokio::test]
+async fn custom_executor_panic_settles_with_a_generic_diagnostic(#[case] ordered: bool) {
+    const NODE_ID: &str = "custom/panic#1";
+    const DIAGNOSTIC: &str = "custom executor panicked";
+
+    let temp = tempfile::tempdir().expect("recording directory");
+    let path = temp.path().join("executor-panic.ndjson");
+    let fixture = Arc::new(FixtureExecutor::default());
+    let redactor = Arc::new(Redactor::default());
+    redactor.register(PANIC_MARKER);
+    let run = Run::record(
+        recording_plan(1, ordered),
+        registry(&fixture, &["panic"]),
+        redactor,
+        &path,
+    );
+    let (outcome, (reply, mut replies)) = run
+        .drive(async |client| {
+            client.custom(49, ("panic", 1), json!("panic fixture"), None);
+            // Let an unsettled call close the reply channel when its task unwinds.
+            let mut replies = client.take_replies();
+            let reply = replies.recv().await;
+            if let Some(reply) = &reply {
+                client
+                    .events
+                    .send(ScriptEvent::Finished(Err(ScriptError::Exception {
+                        message: reply.value["message"]
+                            .as_str()
+                            .expect("reply message")
+                            .into(),
+                        stack: String::new(),
+                    })))
+                    .expect("propagate the rejection to the run result");
+            }
+            (reply, replies)
+        })
+        .await;
+
+    let failure = json!(NodeFailure::ExecutorError {
+        error: DIAGNOSTIC.into()
+    });
+    let frames = run.node_frames();
+    let [started, finished] = frames.as_slice() else {
+        panic!("expected one executor lifecycle pair: {frames:?}");
+    };
+    assert_eq!(started["type"], "node_started");
+    assert_eq!(finished["type"], "node_finished");
+    assert_eq!(finished["node_id"], NODE_ID);
+    assert_eq!(finished["ok"], false);
+    assert_eq!(finished["failure"], failure);
+
+    let reply = reply.expect("executor panic settles with a reply");
+    assert_eq!(reply.id, 49);
+    assert!(replies.try_recv().is_err(), "expected only one reply");
+    assert!(!reply.ok);
+    assert_eq!(outcome.failed_nodes, [NODE_ID]);
+    assert!(
+        matches!(&outcome.error, Some(RunFailure::Exception { message, .. }) if message == DIAGNOSTIC)
+    );
+    assert!(matches!(
+        &run.sink.snapshot().last().expect("run-finished event").event,
+        Event::RunFinished { ok: false, error: Some(RunFailure::Exception { message, .. }), .. }
+            if message == DIAGNOSTIC
+    ));
+
+    run.sync_tape();
+    let entries = tape_entries(&path);
+    let [entry] = entries.as_slice() else {
+        panic!("expected one recorded executor panic: {entries:?}");
+    };
+    assert_eq!(entry["node_id"], NODE_ID);
+    assert_eq!(entry["order"].is_array(), ordered);
+    assert_eq!(entry["failure"], failure);
+    let mut rejection = failure;
+    rejection["message"] = json!(DIAGNOSTIC);
+    assert_eq!(entry["result"]["rejected"], rejection);
+    rejection["node_id"] = json!(NODE_ID);
+    assert_eq!(reply.value, rejection);
+    assert_protected(&run, &path, &reply.value, &[PANIC_MARKER]);
 }
 
 fn assert_size_refusal(
