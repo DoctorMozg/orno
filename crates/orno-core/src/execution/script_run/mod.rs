@@ -14,7 +14,6 @@ mod tape;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::poll_fn;
-use std::pin::pin;
 use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
@@ -43,7 +42,10 @@ use crate::script::{
     ScriptVm, SettlementDisposition, SettlementGate, SettlementNotice, Thrown,
 };
 use crate::tool::callback::CutoffPublication;
-use call::{AdmittedInput, CallAdmission, CallEnv, CallOutput};
+use call::{
+    AdmittedInput, AgentDispatch, CallAdmission, CallEnv, CallOutput, catch_custom_unwind,
+    custom_panic_failure,
+};
 pub use tape::{
     CallEntry, CallResult, CallUsage, OnMiss, ReplayTape, ScriptRef, ScriptTape,
     TAPE_FORMAT_VERSION, TapeHeader, TapePhase, TapeRecorder, digest_of, masked_secrets,
@@ -558,38 +560,47 @@ impl CustomTiming {
         }
     }
 
-    async fn execute<T>(self, execute: impl Future<Output = T>) -> Result<T, Duration> {
-        let mut execute = pin!(execute);
+    async fn execute<T>(
+        self,
+        execute: impl Future<Output = T>,
+    ) -> Result<Result<T, Duration>, NodeFailure> {
+        let mut execute = Box::pin(execute);
         let expired = || {
             let now = Instant::now();
             (now >= self.deadline_at).then_some(now - self.started_at)
         };
         let completion = poll_fn(|cx| {
             if let Some(elapsed) = expired() {
-                return Poll::Ready(Err(elapsed));
+                return Poll::Ready(Ok(Err(elapsed)));
             }
-            let response = execute.as_mut().poll(cx);
+            let response = match catch_custom_unwind(|| execute.as_mut().poll(cx)) {
+                Ok(response) => response,
+                Err(failure) => return Poll::Ready(Err(failure)),
+            };
             // An executor can cross the deadline within a single poll.
             if let Some(elapsed) = expired() {
-                return Poll::Ready(Err(elapsed));
+                return Poll::Ready(Ok(Err(elapsed)));
             }
-            response.map(Ok)
+            response.map(|value| Ok(Ok(value)))
         });
 
         // The driver aborts still-pending work when the run deadline wins.
-        if self.per_call {
+        let result = if self.per_call {
             let expiry = async {
                 tokio::time::sleep_until(self.deadline_at).await;
                 self.started_at.elapsed()
             };
             tokio::select! {
                 biased;
-                elapsed = expiry => Err(elapsed),
+                elapsed = expiry => Ok(Err(elapsed)),
                 completion = completion => completion,
             }
         } else {
             completion.await
-        }
+        };
+        // A poll panic or timer win can leave executor-owned state to drop here.
+        catch_custom_unwind(|| drop(execute))?;
+        result
     }
 
     fn failure(self) -> NodeFailure {
@@ -1246,22 +1257,31 @@ impl<'a> Driver<'a> {
         running.custom_timing = timing;
         let call_budget = running.call_budget.clone();
         let handle = self.tasks.spawn(async move {
+            let mut custom_input_hash = None;
             let execute = async {
                 if identity_blocked {
-                    (CallOutput::rejected(NodeFailure::PrivacyBlocked), None)
+                    CallOutput::rejected(NodeFailure::PrivacyBlocked)
                 } else {
-                    env.execute(&call, &policy, prepared_input, call_budget)
-                        .await
+                    env.execute(
+                        &call,
+                        &policy,
+                        AgentDispatch {
+                            input: prepared_input,
+                            budget: call_budget,
+                        },
+                        &mut custom_input_hash,
+                    )
+                    .await
                 }
             };
-            let ((output, custom_input_hash), custom_timeout_elapsed) = if let Some(timing) = timing
-            {
+            let (output, custom_timeout_elapsed) = if let Some(timing) = timing {
                 match timing.execute(execute).await {
-                    Ok(output) => (output, None),
-                    Err(elapsed) => (
-                        (CallOutput::rejected(timing.failure()), None),
-                        Some(elapsed),
-                    ),
+                    Ok(Ok(output)) => (output, None),
+                    Ok(Err(elapsed)) => {
+                        custom_input_hash = None;
+                        (CallOutput::rejected(timing.failure()), Some(elapsed))
+                    },
+                    Err(failure) => (env.custom_panic_output(failure), None),
                 }
             } else {
                 (execute.await, None)
@@ -1417,6 +1437,20 @@ impl<'a> Driver<'a> {
         let (id, completed) = match joined {
             Ok(done) => done,
             Err(error) => {
+                if error.is_panic()
+                    && self
+                        .running
+                        .get(&error.id())
+                        .is_some_and(|running| running.custom_timing.is_some())
+                {
+                    let running = self.running.remove(&error.id()).expect("known custom call");
+                    let failure = custom_panic_failure();
+                    let message = failure.message();
+                    let output = self.env.custom_panic_output(failure);
+                    self.finish_node(&running, output.failure.as_ref(), true)
+                        .await;
+                    return Some(End::Internal(message));
+                }
                 if let Some(running) = self.running.remove(&error.id()) {
                     let failure = NodeFailure::ExecutorError {
                         error: format!("the call task failed: {error}"),
@@ -1735,25 +1769,23 @@ impl<'a> Driver<'a> {
             Ok((_, completed)) if completed.call.kind == HostKind::Custom => {
                 self.prepare_completed_custom(&mut running, &completed)
                     .await;
-                let failure = completed.output.failure.as_ref();
-                let terminal_succeeded = failure.is_none();
-                self.finish_node(&running, failure, true).await;
-                if self.env.recorder.is_some() {
-                    self.env.redactor.with_snapshot(|snapshot| {
-                        let output = self.env.recheck_custom_output(completed.output, snapshot);
-                        self.record_immediate_settlement(
-                            &running,
-                            &output,
-                            Some(CallResult::Unsettled),
-                            terminal_succeeded,
-                        );
-                    });
-                }
+                self.finish_custom_at_cutoff(
+                    &running,
+                    completed.output,
+                    self.env.recorder.is_some(),
+                )
+                .await;
                 return;
             },
             Ok((_, ref completed)) => {
                 self.retain_refused_worktree(&completed.call, completed.output.failure.as_ref());
                 completed.output.failure.as_ref()
+            },
+            Err(error) if running.custom_timing.is_some() && error.is_panic() => {
+                let output = self.env.custom_panic_output(custom_panic_failure());
+                self.finish_custom_at_cutoff(&running, output, self.env.records_order())
+                    .await;
+                return;
             },
             Err(error) => {
                 aborted = if let (Some(timing), Some(at)) =
@@ -1778,6 +1810,28 @@ impl<'a> Driver<'a> {
         };
         self.finish_unsettled(&running, outcome, CallResult::Unsettled, usage)
             .await;
+    }
+
+    async fn finish_custom_at_cutoff(
+        &mut self,
+        running: &Running,
+        output: CallOutput,
+        record: bool,
+    ) {
+        let terminal_succeeded = output.failure.is_none();
+        self.finish_node(running, output.failure.as_ref(), true)
+            .await;
+        if record {
+            self.env.redactor.with_snapshot(|snapshot| {
+                let output = self.env.recheck_custom_output(output, snapshot);
+                self.record_immediate_settlement(
+                    running,
+                    &output,
+                    Some(CallResult::Unsettled),
+                    terminal_succeeded,
+                );
+            });
+        }
     }
 
     async fn prepare_completed_custom(&self, running: &mut Running, completed: &CompletedCall) {

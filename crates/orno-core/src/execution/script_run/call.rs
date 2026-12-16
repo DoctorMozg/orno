@@ -2,13 +2,10 @@
 //! the outcome into what the script and the event stream each see.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::future::poll_fn;
 use std::io::{self, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
-use std::pin::pin;
 use std::sync::Arc;
-use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -102,6 +99,12 @@ pub(super) struct AdmittedInput {
     pub(super) prompt: String,
     /// The `history` option, not yet parsed; `null` when the call gave none.
     pub(super) history: Value,
+}
+
+/// Agent-specific inputs prepared by the driver.
+pub(super) struct AgentDispatch {
+    pub(super) input: Option<Result<AdmittedInput, NodeFailure>>,
+    pub(super) budget: Option<Arc<BudgetScope>>,
 }
 
 /// Everything a call needs that outlives it.
@@ -420,15 +423,15 @@ impl CallEnv {
         &self,
         call: &HostCall,
         policy: &ResolvedMiddleware,
-        prepared_input: Option<Result<AdmittedInput, NodeFailure>>,
-        call_budget: Option<Arc<BudgetScope>>,
-    ) -> (CallOutput, Option<blake3::Hash>) {
+        AgentDispatch { input, budget }: AgentDispatch,
+        custom_input_hash: &mut Option<blake3::Hash>,
+    ) -> CallOutput {
         let node_id = call.node_id();
         let kind = call.node_kind(false);
         let Some(exec) = self.executor(call) else {
             tracing::warn!(node.id = %node_id, node.kind = kind, "no executor registered");
             let failure = NodeFailure::NoExecutorRegistered { node_kind: kind };
-            return (CallOutput::rejected(failure), None);
+            return CallOutput::rejected(failure);
         };
         let git = matches!(call.kind, HostKind::Worktree | HostKind::Merge);
         if git
@@ -436,22 +439,17 @@ impl CallEnv {
                 .redactor
                 .protect_json(&mut call.payload.clone(), policy, Boundary::Identity)
         {
-            return (CallOutput::rejected(NodeFailure::PrivacyBlocked), None);
+            return CallOutput::rejected(NodeFailure::PrivacyBlocked);
         }
-        let mut custom_input_hash = None;
         let dispatch = async {
             match call.kind {
-                HostKind::Agent => {
-                    match prepared_input.unwrap_or_else(|| self.admit_input(call, policy)) {
-                        Ok(input) => {
-                            let mut output = self
-                                .run_agent(call, &exec, input, call_budget.clone())
-                                .await;
-                            output.usage = usage_of(call_budget.as_deref(), policy.pii.is_some());
-                            output
-                        },
-                        Err(failure) => CallOutput::rejected(failure),
-                    }
+                HostKind::Agent => match input.unwrap_or_else(|| self.admit_input(call, policy)) {
+                    Ok(input) => {
+                        let mut output = self.run_agent(call, &exec, input, budget.clone()).await;
+                        output.usage = usage_of(budget.as_deref(), policy.pii.is_some());
+                        output
+                    },
+                    Err(failure) => CallOutput::rejected(failure),
                 },
                 HostKind::Cmd => self.run_cmd(call, &node_id, &exec).await,
                 HostKind::Worktree => {
@@ -465,9 +463,8 @@ impl CallEnv {
                 },
                 HostKind::Merge => self.run_merge(call, &node_id, &exec).await,
                 HostKind::Custom => {
-                    let (output, input_hash) = self.run_custom(call, &node_id, &exec, policy).await;
-                    custom_input_hash = input_hash;
-                    output
+                    self.run_custom(call, &exec, policy, custom_input_hash)
+                        .await
                 },
             }
         };
@@ -482,7 +479,7 @@ impl CallEnv {
         if let Err(detail) = &output.js {
             tracing::warn!(node.id = %node_id, node.kind = kind, failure = %detail["kind"], "call rejected");
         }
-        (output, custom_input_hash)
+        output
     }
 
     fn executor(&self, call: &HostCall) -> Option<Arc<dyn NodeExecutor>> {
@@ -511,46 +508,54 @@ impl CallEnv {
                 output = CallOutput::rejected(failure);
             }
         }
-        match &mut output.js {
-            Ok(value) => {
-                if let Some(
-                    NodeFailure::NodePayloadFailure { stderr_tail, .. }
-                    | NodeFailure::TimedOut { stderr_tail, .. },
-                ) = &mut output.failure
-                {
-                    *stderr_tail = value["stderr"]
-                        .as_str()
-                        .map(|stderr| truncate_tail(stderr, self.max_output_bytes));
-                }
-            },
-            Err(detail) => {
-                let boundary = Boundary::Structured {
-                    protected: &["/kind"],
-                    is_valid: &|value| value["message"].is_string(),
-                };
-                if !self.redactor.protect_json(detail, policy, boundary) {
-                    return output.privacy_blocked();
-                }
-                let Ok(mut failure) = serde_json::from_value::<NodeFailure>(detail.clone()) else {
-                    return output.privacy_blocked();
-                };
-                let message = (detail["message"] != failure.message()).then(|| {
-                    truncate_excerpt(
-                        detail["message"].as_str().unwrap_or_default(),
-                        self.max_output_bytes,
-                    )
-                });
-                self.bound_failure(&mut failure);
-                let mut safe = CallOutput::rejected(failure);
-                if let (Some(message), Err(detail)) = (message, &mut safe.js) {
-                    detail["message"] = Value::String(message);
-                }
-                safe.usage = output.usage;
-                safe.cutoff_publication = output.cutoff_publication;
-                return safe;
-            },
+        let Ok(value) = &output.js else {
+            return self.protect_rejection(output, policy);
+        };
+        if let Some(
+            NodeFailure::NodePayloadFailure { stderr_tail, .. }
+            | NodeFailure::TimedOut { stderr_tail, .. },
+        ) = &mut output.failure
+        {
+            *stderr_tail = value["stderr"]
+                .as_str()
+                .map(|stderr| truncate_tail(stderr, self.max_output_bytes));
         }
         output
+    }
+
+    fn protect_rejection(&self, mut output: CallOutput, policy: &ResolvedMiddleware) -> CallOutput {
+        let Err(detail) = &mut output.js else {
+            unreachable!("rejection protection requires a rejected call");
+        };
+        let boundary = Boundary::Structured {
+            protected: &["/kind"],
+            is_valid: &|value| value["message"].is_string(),
+        };
+        if !self.redactor.protect_json(detail, policy, boundary) {
+            return output.privacy_blocked();
+        }
+        let Ok(mut failure) = serde_json::from_value::<NodeFailure>(detail.clone()) else {
+            return output.privacy_blocked();
+        };
+        let message = (detail["message"] != failure.message()).then(|| {
+            truncate_excerpt(
+                detail["message"].as_str().unwrap_or_default(),
+                self.max_output_bytes,
+            )
+        });
+        self.bound_failure(&mut failure);
+        let mut safe = CallOutput::rejected(failure);
+        if let (Some(message), Err(detail)) = (message, &mut safe.js) {
+            detail["message"] = Value::String(message);
+        }
+        safe.usage = output.usage;
+        safe.cutoff_publication = output.cutoff_publication;
+        safe
+    }
+
+    pub(super) fn custom_panic_output(&self, failure: NodeFailure) -> CallOutput {
+        let policy = self.spec.middleware.resolve(None);
+        self.protect_rejection(CallOutput::rejected(failure), &policy)
     }
 
     pub(super) fn recheck_custom_output(
@@ -683,15 +688,15 @@ impl CallEnv {
     async fn run_custom(
         &self,
         call: &HostCall,
-        node_id: &str,
         exec: &Arc<dyn NodeExecutor>,
         policy: &ResolvedMiddleware,
-    ) -> (CallOutput, Option<blake3::Hash>) {
+        input_hash: &mut Option<blake3::Hash>,
+    ) -> CallOutput {
         let payload = match self.admit_custom_input(call, policy) {
             Ok(payload) => payload,
-            Err(failure) => return (CallOutput::rejected(failure), None),
+            Err(failure) => return CallOutput::rejected(failure),
         };
-        let input_hash = self
+        *input_hash = self
             .recorder
             .as_ref()
             .map(|_| custom_input_hash_of(&payload));
@@ -700,24 +705,20 @@ impl CallEnv {
                 name: call.name.clone(),
                 payload,
             });
-            let mut execute = pin!(async { exec.execute(&self.run_id, node_id, request).await });
-            let response = poll_fn(|cx| {
-                let polled = catch_unwind(AssertUnwindSafe(|| execute.as_mut().poll(cx)));
-                match polled {
-                    Ok(result) => result.map_err(|error| NodeFailure::ExecutorError {
-                        error: render_error_chain(&error),
-                    }),
-                    Err(_) => Poll::Ready(Err(NodeFailure::ExecutorError {
-                        error: "custom executor panicked".into(),
-                    })),
-                }
-            })
-            .await?;
+            let response = match exec.execute(&self.run_id, &call.node_id(), request).await {
+                Ok(response) => response,
+                Err(error) => {
+                    // Rendering can panic too, so release the source after the unwind is caught.
+                    let diagnostic = catch_custom_unwind(|| render_error_chain(&error));
+                    drop(error);
+                    return Err(NodeFailure::ExecutorError { error: diagnostic? });
+                },
+            };
             self.check_custom_size("result", &response.output)?;
             Ok(response.output)
         }
         .await;
-        let output = match result {
+        match result {
             Ok(value) => CallOutput {
                 failure: None,
                 js: Ok(value),
@@ -725,8 +726,7 @@ impl CallEnv {
                 cutoff_publication: None,
             },
             Err(failure) => CallOutput::rejected(failure),
-        };
-        (output, input_hash)
+        }
     }
 
     pub(super) fn admit_custom_input(
@@ -1302,6 +1302,16 @@ impl CallEnv {
             })
             .await;
         tracing::warn!(node.id = %node_id, limit_secs = limit.as_secs(), elapsed_ms, "call timed out");
+    }
+}
+
+pub(super) fn catch_custom_unwind<T>(execute: impl FnOnce() -> T) -> Result<T, NodeFailure> {
+    catch_unwind(AssertUnwindSafe(execute)).map_err(|_| custom_panic_failure())
+}
+
+pub(super) fn custom_panic_failure() -> NodeFailure {
+    NodeFailure::ExecutorError {
+        error: "custom executor panicked".into(),
     }
 }
 
