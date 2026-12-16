@@ -109,7 +109,7 @@ All four features are on by default. Turn them off with `default-features = fals
 
 | Feature    | Adds                                                                 | Without it                                                                                       |
 | ---------- | -------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
-| `script`   | The JS VM (`rquickjs`), `orno_core::script`, `execution::script_run` | No pipelines. The agent loop, tools and transport are unaffected.                                |
+| `script`   | The JS VM (`rquickjs`), `orno_core::script`, the runner and tape re-exports in `orno_core::execution` | No pipelines. The agent loop, tools and transport are unaffected.                                |
 | `mcp`      | `RmcpClient` (rmcp, process-wrap)                                    | `McpClient`, `McpTool` and `McpToolHandler` stay, so a custom client still works.                |
 | `mcp-auth` | OAuth client credentials for http MCP servers, pulling in `oauth2` and `chrono`. Implies `mcp`. | `RmcpClient::new_http` refuses `oauth_client_secret` and `oauth_private_key_jwt` servers with a `McpError::HandshakeFailed` that names `mcp-auth`. Bearer, basic and header auth keep working. |
 | `sandbox`  | The bubblewrap runtime. In a direct embed, pass a backend to `builtin_handlers` (see [tools](#register-tools-on-the-agent-allow-them-per-request)). | `SandboxSpec` still parses. A spec that declares a sandbox fails at run start, and a sandboxed `Bash` call in a direct embed is denied. With the feature on but no backend, every sandboxed `Bash` call is denied too. |
@@ -153,7 +153,7 @@ With the `script` feature enabled, register a trusted in-process `NodeExecutor` 
 use std::sync::Arc;
 use std::time::Duration;
 
-use orno_core::execution::{RunnerConfig, script_run::ScriptRunner};
+use orno_core::execution::{RunnerConfig, ScriptRunner};
 use orno_core::node::{CustomNodeRequest, NodeRegistry};
 use orno_core::script::{HostCall, ScriptEvent, ScriptRun};
 use serde_json::json;

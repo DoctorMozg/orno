@@ -107,6 +107,7 @@ enum Replier {
     Settlement {
         id: u32,
         candidates: UnboundedSender<ExternalSettlement>,
+        fallback_replies: Option<UnboundedSender<ExternalReply>>,
     },
 }
 
@@ -370,13 +371,33 @@ impl HostCall {
     }
 
     /// Create an external call whose publisher commits its terminal event and reply together.
-    /// Use with a live, unrecorded run and consume or drop each candidate once.
+    /// Live unrecorded runs offer candidates. For recording or replay, attach
+    /// [`Self::with_immediate_replies`] to receive the direct reply.
     pub fn external_with_settlement(
         id: u32,
         request: CallRequest,
         candidates: UnboundedSender<ExternalSettlement>,
     ) -> Result<Self, ScriptError> {
-        Self::external_call(request, Replier::Settlement { id, candidates })
+        Self::external_call(
+            request,
+            Replier::Settlement {
+                id,
+                candidates,
+                fallback_replies: None,
+            },
+        )
+    }
+
+    /// Route direct settlements to `replies` when the runner bypasses candidates.
+    #[must_use]
+    pub fn with_immediate_replies(mut self, replies: UnboundedSender<ExternalReply>) -> Self {
+        if let Replier::Settlement {
+            fallback_replies, ..
+        } = &mut self.reply
+        {
+            *fallback_replies = Some(replies);
+        }
+        self
     }
 
     /// Create a Rust-only call with an immediate external reply.
@@ -462,7 +483,7 @@ impl HostCall {
 
     pub(crate) fn settlement(&self) -> Option<(u32, &UnboundedSender<ExternalSettlement>)> {
         match &self.reply {
-            Replier::Settlement { id, candidates } => Some((*id, candidates)),
+            Replier::Settlement { id, candidates, .. } => Some((*id, candidates)),
             _ => None,
         }
     }
@@ -548,7 +569,12 @@ impl Replier {
                     json: value.to_string(),
                 }))
                 .is_ok(),
-            Self::External { replies, .. } | Self::Custom { replies, .. } => replies
+            Self::External { replies, .. }
+            | Self::Custom { replies, .. }
+            | Self::Settlement {
+                fallback_replies: Some(replies),
+                ..
+            } => replies
                 .send(ExternalReply {
                     id,
                     ok,

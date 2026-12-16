@@ -4,6 +4,8 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 
+use tracing::instrument;
+
 use crate::error::TapeError;
 use crate::events::Event;
 use crate::script::HostCall;
@@ -39,7 +41,7 @@ pub(crate) enum Decision {
 /// and otherwise the earliest unused entry with the same hash. Ids count
 /// calls in start order. On a tape without active publication ordering, sibling
 /// completion can differ from the recording. Equal hashes mean equal requests,
-/// so either recorded answer is valid. Configured strict replay with complete
+/// so either recorded answer is valid. Strict replay with complete
 /// ordering data matches requests against the recorded start positions.
 /// A matching entry without a reply can only publish in ordered replay. It
 /// is a miss on resume, where a hit must supply an answer.
@@ -80,7 +82,7 @@ impl ReplayTape {
         let header = read_header(lines.next(), &shown)?;
         let mut calls = HashMap::new();
         let mut run_events = Vec::new();
-        let mut capture_order = header.policy_digest.is_some() && on_miss == OnMiss::Fail;
+        let mut capture_order = on_miss == OnMiss::Fail;
         let mut positions = Vec::new();
         for (order, line) in lines.enumerate() {
             match line {
@@ -127,6 +129,25 @@ impl ReplayTape {
         })
     }
 
+    /// Load and decode a recording off the async scheduler.
+    ///
+    /// Reports the same file and format errors as [`Self::load`].
+    #[instrument(level = "debug", skip_all)]
+    pub async fn load_async(path: &Path, on_miss: OnMiss) -> Result<Self, TapeError> {
+        let path = path.to_path_buf();
+        let shown = path.display().to_string();
+        let dispatch = tracing::dispatcher::get_default(Clone::clone);
+        tokio::task::spawn_blocking(move || {
+            tracing::dispatcher::with_default(&dispatch, || Self::load(&path, on_miss))
+        })
+        .await
+        .map_err(|source| TapeError::Io {
+            path: shown,
+            source: std::io::Error::other(source),
+        })?
+    }
+
+    /// The recorded entry digest, environment, and deterministic run inputs.
     #[must_use]
     pub fn header(&self) -> &TapeHeader {
         &self.header

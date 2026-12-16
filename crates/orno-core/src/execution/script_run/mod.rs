@@ -121,6 +121,7 @@ impl ScriptRunner {
     /// Always returns an outcome: a failure of the script, a budget breach
     /// or a VM fault is a failed run, not an `Err`. Dropping the future
     /// aborts the script and every call in flight.
+    #[instrument(skip_all, fields(pipeline.run_id = %inputs.run_id))]
     pub async fn run(&self, vm: &ScriptVm, inputs: ScriptRunInputs) -> ScriptRunOutcome {
         vm.admit_console_async(&inputs.spec, &self.redactor).await;
         self.run_with(inputs, |params| vm.run(params)).await
@@ -292,6 +293,27 @@ impl ScriptRunner {
         } else {
             cleanup.await
         };
+        if policy.pii.is_none() {
+            if self.redactor.is_noop() {
+                return paths;
+            }
+            return self.redactor.with_snapshot(|snapshot| {
+                if !snapshot.protect_json(&mut json!("kept_worktrees"), Boundary::Identity) {
+                    return Vec::new();
+                }
+                paths
+                    .into_iter()
+                    .map(|path| {
+                        let mut value = Value::String(path);
+                        snapshot.protect_json(&mut value, Boundary::Content);
+                        let Value::String(path) = value else {
+                            unreachable!("redacting text preserves its JSON type");
+                        };
+                        path
+                    })
+                    .collect()
+            });
+        }
         let mut details = json!({ "kept_worktrees": paths });
         if !self
             .redactor
@@ -1229,13 +1251,6 @@ impl<'a> Driver<'a> {
         } else {
             self.env.replay_charge(output.usage);
         }
-        if self.env.recorder.is_some()
-            && !self.env.records_order()
-            && !self.rechecks_custom_output(&call)
-        {
-            self.env
-                .record(&start.running, &output, line.terminal_succeeded);
-        }
         self.settle(&start.running, call, output, line.terminal_succeeded)
             .await
     }
@@ -1250,8 +1265,6 @@ impl<'a> Driver<'a> {
         } = start;
         let env = Arc::clone(&self.env);
         let custom = call.kind == HostKind::Custom;
-        let legacy_recording =
-            (env.recorder.is_some() && !env.records_order() && !custom).then(|| running.clone());
         let timing = (custom && !identity_blocked)
             .then(|| CustomTiming::start(call.custom_timeout(), self.deadline_at));
         running.custom_timing = timing;
@@ -1286,9 +1299,6 @@ impl<'a> Driver<'a> {
             } else {
                 (execute.await, None)
             };
-            if let Some(recording) = legacy_recording {
-                env.record(&recording, &output, false);
-            }
             CompletedCall {
                 call,
                 output,
@@ -1447,15 +1457,23 @@ impl<'a> Driver<'a> {
                     let failure = custom_panic_failure();
                     let message = failure.message();
                     let output = self.env.custom_panic_output(failure);
-                    self.finish_node(&running, output.failure.as_ref(), true)
-                        .await;
+                    self.finish_custom_at_cutoff(&running, output).await;
                     return Some(End::Internal(message));
                 }
                 if let Some(running) = self.running.remove(&error.id()) {
                     let failure = NodeFailure::ExecutorError {
                         error: format!("the call task failed: {error}"),
                     };
-                    self.finish_node(&running, Some(&failure), false).await;
+                    self.finish_unsettled(
+                        &running,
+                        TerminalOutcome {
+                            failure: Some(&failure),
+                            succeeded_before_refusal: false,
+                        },
+                        CallResult::Unsettled,
+                        CallUsage::default(),
+                    )
+                    .await;
                 }
                 return Some(End::Internal(format!("a call task failed: {error}")));
             },
@@ -1479,9 +1497,10 @@ impl<'a> Driver<'a> {
         output: CallOutput,
         recorded_terminal_success: bool,
     ) -> Option<End> {
-        let Some(output) = self.offer_settlement(running, &call, output) else {
+        let Some(mut output) = self.offer_settlement(running, &call, output) else {
             return self.budget.over_limit().map(End::Breach);
         };
+        let _cutoff_publication = output.cutoff_publication.take();
         self.retain_refused_worktree(&call, output.failure.as_ref());
         let cutoff = self.custom_wall_clock(&call);
         let recheck = self.rechecks_custom_output(&call);
@@ -1499,7 +1518,7 @@ impl<'a> Driver<'a> {
                 None => output,
             };
             let (end, withheld) = self.immediate_settlement_limit(&call, cutoff);
-            if self.env.records_order() || (recheck && self.env.recorder.is_some()) {
+            if self.env.recorder.is_some() {
                 self.record_immediate_settlement(running, &output, withheld, terminal_succeeded);
             }
             if end.is_none() {
@@ -1567,15 +1586,12 @@ impl<'a> Driver<'a> {
             succeeded_before_refusal: terminal_succeeded
                 && matches!(output.failure, Some(NodeFailure::PrivacyBlocked)),
         };
-        if self.env.records_order()
-            && let Some(result) = withheld
-        {
-            self.env
-                .record_result(running, outcome, result, output.usage);
-        } else {
-            self.env
-                .record(running, output, outcome.succeeded_before_refusal);
-        }
+        let result = withheld.unwrap_or_else(|| match &output.js {
+            Ok(value) => CallResult::Resolved(value.clone()),
+            Err(detail) => CallResult::Rejected(detail.clone()),
+        });
+        self.env
+            .record_result(running, outcome, result, output.usage);
     }
 
     fn offer_settlement(
@@ -1704,9 +1720,7 @@ impl<'a> Driver<'a> {
     ) {
         self.finish_node(running, outcome.event_failure(), false)
             .await;
-        if self.env.records_order() {
-            self.env.record_result(running, outcome, result, usage);
-        }
+        self.env.record_result(running, outcome, result, usage);
     }
 
     /// Abort whatever is still running, so every `node_started` gets its
@@ -1769,12 +1783,8 @@ impl<'a> Driver<'a> {
             Ok((_, completed)) if completed.call.kind == HostKind::Custom => {
                 self.prepare_completed_custom(&mut running, &completed)
                     .await;
-                self.finish_custom_at_cutoff(
-                    &running,
-                    completed.output,
-                    self.env.recorder.is_some(),
-                )
-                .await;
+                self.finish_custom_at_cutoff(&running, completed.output)
+                    .await;
                 return;
             },
             Ok((_, ref completed)) => {
@@ -1783,8 +1793,7 @@ impl<'a> Driver<'a> {
             },
             Err(error) if running.custom_timing.is_some() && error.is_panic() => {
                 let output = self.env.custom_panic_output(custom_panic_failure());
-                self.finish_custom_at_cutoff(&running, output, self.env.records_order())
-                    .await;
+                self.finish_custom_at_cutoff(&running, output).await;
                 return;
             },
             Err(error) => {
@@ -1812,16 +1821,11 @@ impl<'a> Driver<'a> {
             .await;
     }
 
-    async fn finish_custom_at_cutoff(
-        &mut self,
-        running: &Running,
-        output: CallOutput,
-        record: bool,
-    ) {
+    async fn finish_custom_at_cutoff(&mut self, running: &Running, output: CallOutput) {
         let terminal_succeeded = output.failure.is_none();
         self.finish_node(running, output.failure.as_ref(), true)
             .await;
-        if record {
+        if self.env.recorder.is_some() {
             self.env.redactor.with_snapshot(|snapshot| {
                 let output = self.env.recheck_custom_output(output, snapshot);
                 self.record_immediate_settlement(
