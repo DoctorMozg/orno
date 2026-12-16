@@ -154,10 +154,15 @@ impl SettlementGate {
     }
 }
 
-/// A provisional outcome whose publisher owns admission of the event and reply.
+/// A provisional node outcome, or a reply for a call rejected before admission.
 #[derive(Debug)]
 pub struct ExternalSettlement {
     reply: ExternalReply,
+    terminal: Option<SettlementTerminal>,
+}
+
+#[derive(Debug)]
+struct SettlementTerminal {
     event: Box<Event>,
     gate: Arc<SettlementGate>,
     key: Option<u64>,
@@ -172,9 +177,18 @@ impl ExternalSettlement {
     ) -> Self {
         Self {
             reply,
-            event: Box::new(event),
-            gate,
-            key: Some(key),
+            terminal: Some(SettlementTerminal {
+                event: Box::new(event),
+                gate,
+                key: Some(key),
+            }),
+        }
+    }
+
+    fn rejected(reply: ExternalReply) -> Self {
+        Self {
+            reply,
+            terminal: None,
         }
     }
 
@@ -184,50 +198,82 @@ impl ExternalSettlement {
         &self.reply
     }
 
+    /// Whether the publisher must settle a terminal node event with the reply.
+    #[must_use]
+    pub const fn has_terminal_event(&self) -> bool {
+        self.terminal.is_some()
+    }
+
+    /// Consume the candidate for its reply. A pending terminal event goes to the runner.
+    #[must_use]
+    pub fn into_reply(self) -> ExternalReply {
+        self.reply
+    }
+
     /// The actual node identity assigned by the runner.
+    /// Panics if the call was rejected before becoming a node.
     #[must_use]
     pub fn node_id(&self) -> &str {
-        match self.event.as_ref() {
+        match self
+            .terminal
+            .as_ref()
+            .expect("a node identity requires a terminal event")
+            .event
+            .as_ref()
+        {
             Event::NodeFinished { node_id, .. } => node_id,
             _ => unreachable!("a settlement always carries a node finish"),
         }
     }
 
     /// The terminal event to publish for the chosen disposition.
+    /// Panics if the call was rejected before becoming a node.
     #[must_use]
     pub fn node_finished(&self, disposition: SettlementDisposition) -> Event {
-        let mut event = self.event.as_ref().clone();
+        self.terminal_event(disposition)
+            .expect("the settlement has no terminal event")
+    }
+
+    /// The terminal event for the chosen disposition, if the call became a node.
+    #[must_use]
+    pub fn terminal_event(&self, disposition: SettlementDisposition) -> Option<Event> {
+        let mut event = self.terminal.as_ref()?.event.as_ref().clone();
         if matches!(disposition, SettlementDisposition::PrivacyBlocked)
             && let Event::NodeFinished { ok, failure, .. } = &mut event
         {
             *ok = false;
             *failure = Some(NodeFailure::PrivacyBlocked);
         }
-        event
+        Some(event)
     }
 
-    /// Admit the terminal frames synchronously and report their disposition to the runner.
-    /// Prepare frames and acquire any publication locks first. Returns `Ok(false)` on retirement or run limit.
+    /// Admit the frames synchronously after acquiring publication locks. Eventless replies use no gate.
+    /// For a terminal event, report its disposition to the runner or return `Ok(false)` on retirement or limit.
     pub fn commit<E>(
         mut self,
         admit: impl FnOnce(&Self) -> Result<SettlementDisposition, E>,
     ) -> Result<bool, E> {
-        let gate = self
-            .gate
-            .notices
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let Some(notices) = gate.as_ref() else {
+        let Some(terminal) = &self.terminal else {
+            admit(&self)?;
+            return Ok(true);
+        };
+        let gate = Arc::clone(&terminal.gate);
+        let notices = gate.notices.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(notices) = notices.as_ref() else {
             return Ok(false);
         };
         // The publisher already holds its FIFO lock. Charges take only the root spend lock.
-        let spend = self.gate.budget.lock_spend();
-        if self.gate.budget.over_limit().is_some() || Instant::now() >= self.gate.deadline {
+        let spend = gate.budget.lock_spend();
+        if gate.budget.over_limit().is_some() || Instant::now() >= gate.deadline {
             return Ok(false);
         }
         let disposition = admit(&self)?;
         drop(spend);
-        let key = self.key.take().expect("one admission per settlement");
+        let key = self
+            .terminal
+            .as_mut()
+            .and_then(|terminal| terminal.key.take())
+            .expect("one admission per settlement");
         // The same gate orders notifications with admission and run teardown.
         drop(notices.send(SettlementNotice {
             key,
@@ -287,7 +333,7 @@ impl ExternalSettlement {
     }
 }
 
-impl Drop for ExternalSettlement {
+impl Drop for SettlementTerminal {
     fn drop(&mut self) {
         if let Some(key) = self.key.take()
             && let Some(notices) = self
@@ -413,6 +459,13 @@ impl Replier {
                     ok,
                     value: value.clone(),
                 })
+                .is_ok(),
+            Self::Settlement { candidates, .. } if !ok => candidates
+                .send(ExternalSettlement::rejected(ExternalReply {
+                    id,
+                    ok,
+                    value: value.clone(),
+                }))
                 .is_ok(),
             Self::Settlement { .. } => false,
         };
