@@ -831,10 +831,7 @@ impl InFlight {
             permit,
         } = slot;
         let id = candidate.reply().id;
-        let call = self
-            .calls
-            .get(&id)
-            .ok_or_else(|| ScriptError::Engine("SDK reply has no in-flight call".to_string()))?;
+        let call = self.reply_call(id)?;
         let deltas = call
             .agent
             .as_ref()
@@ -908,10 +905,7 @@ impl InFlight {
         mut reply: ExternalReply,
     ) -> Result<(), ScriptError> {
         let id = reply.id;
-        let call = self
-            .calls
-            .get(&id)
-            .ok_or_else(|| ScriptError::Engine("SDK reply has no in-flight call".to_string()))?;
+        let call = self.reply_call(id)?;
         let deltas_safe = call
             .agent
             .as_ref()
@@ -941,6 +935,23 @@ impl InFlight {
             flushed,
         });
         Ok(())
+    }
+
+    fn reply_call(&self, id: u32) -> Result<&PendingCall, ScriptError> {
+        let call = self
+            .calls
+            .get(&id)
+            .ok_or_else(|| ScriptError::Engine("SDK reply has no in-flight call".to_string()))?;
+        if !matches!(
+            call.kind,
+            HostKind::Agent | HostKind::Cmd | HostKind::Worktree | HostKind::Merge
+        ) {
+            return Err(ScriptError::Engine(format!(
+                "unsupported SDK reply kind `{}`",
+                call.kind.as_str()
+            )));
+        }
+        Ok(call)
     }
 
     fn queue_callback(
@@ -5620,3 +5631,59 @@ pub(in crate::commands::run) mod tests {
     }
 }
 // U5d SDK settlement test region end
+
+// BEGIN U5 RUST CUSTOM SDK TESTS
+#[cfg(test)]
+mod rust_custom_tests {
+    use super::tests::{CapturedFrames, drain_captured_frames};
+    use super::{InFlight, PendingCall, SdkOut};
+    use orno_core::error::ScriptError;
+    use orno_core::events::Redactor;
+    use orno_core::script::{ExternalReply, HostKind};
+    use serde_json::json;
+    use std::sync::Arc;
+
+    #[test]
+    fn sdk_reply_adapter_refuses_rust_only_custom_kind() {
+        let captured = CapturedFrames::default();
+        let out = SdkOut::new(captured.clone(), 4096).expect("start FIFO writer");
+        let redactor = Redactor::default();
+        let mut in_flight = InFlight::default();
+        for (id, ok, value) in [
+            (41, true, json!({"visible": "value"})),
+            (
+                42,
+                false,
+                json!({
+                    "kind": "executor_error",
+                    "error": "custom fixture failed",
+                    "message": "custom fixture failed",
+                    "node_id": "custom/fixture#1",
+                }),
+            ),
+        ] {
+            in_flight.calls.insert(
+                id,
+                PendingCall {
+                    kind: HostKind::Custom,
+                    node_id: Arc::from("custom/fixture#1"),
+                    structured_reply: None,
+                    agent: None,
+                },
+            );
+            let result = in_flight.queue_reply(&out, &redactor, ExternalReply { id, ok, value });
+            let Err(ScriptError::Engine(message)) = result else {
+                panic!("expected an explicit SDK refusal for the Rust-only reply: {result:?}");
+            };
+            let reason = message.to_ascii_lowercase();
+            assert!(
+                reason.contains("custom")
+                    || (reason.contains("unsupported") && reason.contains("kind")),
+                "{message}"
+            );
+            assert!(in_flight.writing.is_none());
+        }
+        assert!(drain_captured_frames(&out, &captured).is_empty());
+    }
+}
+// END U5 RUST CUSTOM SDK TESTS

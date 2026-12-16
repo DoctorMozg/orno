@@ -105,6 +105,34 @@ fn names_option_and_value(stderr: &str, option: &str, value: &str) -> bool {
 }
 
 #[test]
+fn sdk_v1_parser_refuses_custom_kinds() {
+    for kind in ["custom", "custom/fixture"] {
+        let call = json!({
+            "type": "call", "id": 41, "kind": kind, "name": "fixture", "payload": {}
+        });
+        let output = assert_cmd::Command::from_std(sdk_command())
+            .timeout(Duration::from_secs(5))
+            .write_stdin(format!("{call}\n"))
+            .output()
+            .expect("run SDK worker");
+        let stdout = String::from_utf8(output.stdout).expect("UTF-8 SDK stdout");
+        let stderr = String::from_utf8(output.stderr).expect("UTF-8 SDK stderr");
+        assert_eq!(output.status.code(), Some(1), "{kind}: {stderr}");
+
+        let mut lines = stdout.lines();
+        let ready: Value = serde_json::from_str(lines.next().expect("SDK ready frame"))
+            .expect("SDK ready frame JSON");
+        assert_eq!(ready["type"], "ready");
+        assert!(lines.next().is_none(), "{kind}: {stdout}");
+        assert!(stderr.contains("invalid SDK run request"), "{stderr}");
+        assert!(
+            stderr.contains(&format!("unknown variant `{kind}`")),
+            "{stderr}"
+        );
+    }
+}
+
+#[test]
 fn drives_orno_from_callbacks_without_a_pipeline_file() {
     let mut child = sdk();
     let mut stdin = child.stdin.take().expect("SDK stdin");

@@ -2,6 +2,7 @@
 //! the outcome into what the script and the event stream each see.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -21,8 +22,8 @@ use crate::middleware::ResolvedMiddleware;
 use crate::middleware::privacy::{self, Boundary, Disposition, FieldRule, Payload};
 use crate::node::worktree::{CreateError, with_worktree_privacy};
 use crate::node::{
-    AgentNodeRequest, MergeBranch, MergeNodeRequest, NodeExecutor, NodeRegistry, NodeRequest,
-    NodeResponse, ShellNodeRequest, ShellOutput, WorktreeNodeRequest,
+    AgentNodeRequest, CustomNodeRequest, MergeBranch, MergeNodeRequest, NodeExecutor, NodeRegistry,
+    NodeRequest, NodeResponse, ShellNodeRequest, ShellOutput, WorktreeNodeRequest,
 };
 use crate::pipeline::PipelineSpec;
 use crate::script::{HostCall, HostKind};
@@ -108,6 +109,7 @@ pub(super) struct CallEnv {
     pub(super) redactor: Arc<Redactor>,
     pub(super) budget: Arc<BudgetScope>,
     pub(super) max_output_bytes: usize,
+    pub(super) max_node_output_bytes: usize,
     /// The spec as `plan()` returned it, secrets still handles. A call's
     /// request hash covers its agent or command entry and any effort set
     /// on reachable subagents, so a changed model or argv is a different request.
@@ -176,6 +178,7 @@ impl CallEnv {
             matches!(decision.disposition, Disposition::Blocked(_))
         };
         [call.name.as_str(), requested].into_iter().any(blocked)
+            || (call.kind == HostKind::Custom && blocked(&call.node_kind(false)))
     }
 
     pub(super) fn policy(&self, call: &HostCall) -> ResolvedMiddleware {
@@ -227,6 +230,15 @@ impl CallEnv {
         call: &HostCall,
         prepared_input: Option<&Result<AdmittedInput, NodeFailure>>,
     ) -> String {
+        if call.kind == HostKind::Custom {
+            // Workspace- and usage-shaped JSON belongs to the embedder's payload.
+            let mut payload = call.payload.clone();
+            payload.sort_all_objects();
+            let mut hasher = blake3::Hasher::new_derive_key("orno Rust custom request v1");
+            serde_json::to_writer(&mut hasher, &(&call.name, payload, call.custom_timeout()))
+                .expect("JSON request serialization is infallible");
+            return hasher.finalize().to_hex().to_string();
+        }
         // A worktree call is bound to the repository, not to a budget the
         // user may raise to resume a run that ran out of worktrees.
         let config = match call.kind {
@@ -250,6 +262,7 @@ impl CallEnv {
                     .as_str()
                     .map(|name| &self.plan_value["commands"][name]),
             ]),
+            HostKind::Custom => unreachable!("custom requests have their own tape key"),
         };
         let mut payload = portable_payload(&call.payload);
         match prepared_input {
@@ -362,12 +375,10 @@ impl CallEnv {
         call_budget: Option<Arc<BudgetScope>>,
     ) -> CallOutput {
         let node_id = call.node_id();
-        let kind = call.kind.as_str();
-        let Some(exec) = self.registry.get(executor_key(call.kind)) else {
+        let kind = call.node_kind(false);
+        let Some(exec) = self.executor(call) else {
             tracing::warn!(node.id = %node_id, node.kind = kind, "no executor registered");
-            return CallOutput::rejected(NodeFailure::NoExecutorRegistered {
-                node_kind: kind.to_string(),
-            });
+            return CallOutput::rejected(NodeFailure::NoExecutorRegistered { node_kind: kind });
         };
         if matches!(call.kind, HostKind::Worktree | HostKind::Merge)
             && !self
@@ -401,6 +412,7 @@ impl CallEnv {
                     .await
                 },
                 HostKind::Merge => self.run_merge(call, &node_id, &exec).await,
+                HostKind::Custom => self.run_custom(call, &node_id, &exec, policy).await,
             }
         };
         let raw = if matches!(call.kind, HostKind::Worktree | HostKind::Merge)
@@ -419,17 +431,34 @@ impl CallEnv {
         output
     }
 
+    fn executor(&self, call: &HostCall) -> Option<Arc<dyn NodeExecutor>> {
+        match call.kind {
+            HostKind::Agent => self.registry.get("agent"),
+            HostKind::Cmd => self.registry.get("shell"),
+            HostKind::Worktree => self.registry.get("worktree"),
+            HostKind::Merge => self.registry.get("merge"),
+            HostKind::Custom => self.registry.get_custom(&call.name),
+        }
+    }
+
     pub(super) fn protect_settlement(
         &self,
         call: &HostCall,
         mut output: CallOutput,
         policy: &ResolvedMiddleware,
     ) -> CallOutput {
+        if let Ok(value) = &mut output.js {
+            if !self.protect_result(call, value, policy) {
+                return output.privacy_blocked();
+            }
+            if call.kind == HostKind::Custom
+                && let Err(failure) = self.check_custom_size("result", value)
+            {
+                output = CallOutput::rejected(failure);
+            }
+        }
         match &mut output.js {
             Ok(value) => {
-                if !self.protect_result(call, value, policy) {
-                    return output.privacy_blocked();
-                }
                 if let Some(
                     NodeFailure::NodePayloadFailure { stderr_tail, .. }
                     | NodeFailure::TimedOut { stderr_tail, .. },
@@ -483,6 +512,7 @@ impl CallEnv {
                 is_valid: &|value| value["stdout"].is_string() && value["stderr"].is_string(),
             },
             HostKind::Worktree => Boundary::Identity,
+            HostKind::Custom => Boundary::Content,
             HostKind::Merge => {
                 if policy.pii.is_some()
                     && let Some(steps) = value["results"].as_array_mut()
@@ -559,6 +589,72 @@ impl CallEnv {
             },
             _ => {},
         }
+    }
+
+    async fn run_custom(
+        &self,
+        call: &HostCall,
+        node_id: &str,
+        exec: &Arc<dyn NodeExecutor>,
+        policy: &ResolvedMiddleware,
+    ) -> CallOutput {
+        let result = async {
+            self.check_custom_size("input", &call.payload)?;
+            let mut payload = call.payload.clone();
+            if !self
+                .redactor
+                .protect_json(&mut payload, policy, Boundary::Content)
+            {
+                return Err(NodeFailure::PrivacyBlocked);
+            }
+            self.check_custom_size("input", &payload)?;
+            let request = NodeRequest::Custom(CustomNodeRequest {
+                name: call.name.clone(),
+                payload,
+            });
+            let response = exec
+                .execute(&self.run_id, node_id, request)
+                .await
+                .map_err(|error| NodeFailure::ExecutorError {
+                    error: render_error_chain(&error),
+                })?;
+            self.check_custom_size("result", &response.output)?;
+            Ok(response.output)
+        }
+        .await;
+        match result {
+            Ok(value) => CallOutput {
+                failure: None,
+                js: Ok(value),
+                usage: CallUsage::default(),
+                cutoff_publication: None,
+            },
+            Err(failure) => CallOutput::rejected(failure),
+        }
+    }
+
+    fn check_custom_size(&self, side: &str, value: &Value) -> Result<(), NodeFailure> {
+        struct ByteLimit(usize);
+
+        impl Write for ByteLimit {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0 = self
+                    .0
+                    .checked_sub(bytes.len())
+                    .ok_or(io::ErrorKind::FileTooLarge)?;
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        serde_json::to_writer(ByteLimit(self.max_node_output_bytes), value).map_err(|_| {
+            NodeFailure::ExecutorError {
+                error: format!("custom {side} exceeds {} bytes", self.max_node_output_bytes),
+            }
+        })
     }
 
     async fn run_merge(
@@ -828,7 +924,7 @@ impl CallEnv {
         {
             return Ok(inner);
         }
-        self.record_timeout(node_id, limit, started).await;
+        self.record_timeout(node_id, limit, started.elapsed()).await;
         Err(limit)
     }
 
@@ -956,7 +1052,7 @@ impl CallEnv {
         };
         let failure = if timed_out {
             let limit = limit.unwrap_or_default();
-            self.record_timeout(node_id, limit, started).await;
+            self.record_timeout(node_id, limit, started.elapsed()).await;
             Some(NodeFailure::TimedOut {
                 limit_secs: limit.as_secs(),
                 stderr_tail: None,
@@ -1082,8 +1178,8 @@ impl CallEnv {
         output
     }
 
-    async fn record_timeout(&self, node_id: &str, limit: Duration, started: Instant) {
-        let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    pub(super) async fn record_timeout(&self, node_id: &str, limit: Duration, elapsed: Duration) {
+        let elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
         self.sink
             .record(Event::NodeTimedOut {
                 run_id: self.run_id.clone(),
@@ -1125,16 +1221,6 @@ pub(super) fn usage_of(scope: Option<&BudgetScope>, pii: bool) -> CallUsage {
         cache_read_tokens: cache(scope.cache_read_tokens_used()),
         cache_write_tokens: cache(scope.cache_write_tokens_used()),
         cost_usd: (cost > 0.0).then_some(cost),
-    }
-}
-
-/// Commands run through the shell executor; the script-facing kind is `cmd`.
-fn executor_key(kind: HostKind) -> &'static str {
-    match kind {
-        HostKind::Agent => "agent",
-        HostKind::Cmd => "shell",
-        HostKind::Worktree => "worktree",
-        HostKind::Merge => "merge",
     }
 }
 

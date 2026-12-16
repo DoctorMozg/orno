@@ -1,9 +1,8 @@
 //! Node executor trait and shared wire types.
 //!
 //! `NodeRequest` and `NodeResponse` are the contracts every host call of a
-//! script run flows through. Built-in executors implement the same trait; a
-//! future subprocess plugin transport would reuse the same wire format
-//! rather than add a sibling kind.
+//! script run flows through. Built-in and Rust custom executors implement
+//! the same trait.
 
 pub(crate) mod agent;
 mod merge;
@@ -45,6 +44,32 @@ pub enum NodeRequest {
     Shell(ShellNodeRequest),
     Worktree(WorktreeNodeRequest),
     Merge(Box<MergeNodeRequest>),
+    /// A trusted executor registered by a Rust embedder.
+    Custom(CustomNodeRequest),
+}
+
+/// Opaque JSON input to a Rust custom executor.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CustomNodeRequest {
+    /// The bare name passed to [`NodeRegistry::register_custom`].
+    pub name: String,
+    /// The executor's application-specific input.
+    pub payload: serde_json::Value,
+}
+
+impl CustomNodeRequest {
+    pub(crate) fn validate_name(name: &str) -> Result<(), &'static str> {
+        if matches!(name, "agent" | "cmd" | "shell" | "worktree" | "merge") {
+            return Err("name is reserved for a built-in executor");
+        }
+        let mut bytes = name.bytes();
+        if !bytes.next().is_some_and(|byte| byte.is_ascii_alphabetic())
+            || !bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+        {
+            return Err("name must match [A-Za-z][A-Za-z0-9_-]*");
+        }
+        Ok(())
+    }
 }
 
 /// Runtime payload of an agent call. The runner resolves the agent's name

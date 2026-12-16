@@ -1,0 +1,1639 @@
+//! Rust embedders use custom nodes through the external `ScriptRun` channel.
+#![cfg(feature = "script")]
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use orno_core::error::NodeError;
+use orno_core::events::{
+    BudgetKind, CallMetadata, Event, InMemorySink, NodeFailure, Redactor, RunFailure,
+};
+use orno_core::execution::{
+    OnMiss, ReplayTape, RunnerConfig, ScriptRef, ScriptRunInputs, ScriptRunOutcome, ScriptRunner,
+    ScriptTape, TAPE_FORMAT_VERSION, TapeHeader, TapeRecorder,
+};
+use orno_core::node::{
+    CustomNodeRequest, NodeExecutor, NodeRegistry, NodeRequest, NodeResponse, ShellNodeRequest,
+    ShellOutput,
+};
+use orno_core::pipeline::PipelineSpec;
+use orno_core::script::{
+    CallRequest, ExternalReply, HostCall, HostKind, ScriptEvent, ScriptLimits, ScriptRun, ScriptVm,
+};
+use rstest::rstest;
+use serde_json::{Value, json};
+use tokio::sync::{Notify, mpsc};
+use tokio::time::Instant;
+
+const BOUND: Duration = Duration::from_secs(10);
+const RUN_ID: &str = "run_custom_fixture";
+const RESULT_EMAIL: &str = "fixture-result@example.invalid";
+const RESULT_SECRET: &str = "fixture-output-secret-token";
+const INPUT_SECRET: &str = "fixture-input-secret-token";
+const ERROR_SECRET: &str = "fixture-error-secret-token";
+const PRIVATE_NAME: &str = "privateNode";
+const PRIVATE_OVERLAP: &str = "privateOverlap";
+const BLOCKED_INPUT: &str = "fixture-blocked-custom-input";
+const BLOCKED_OUTPUT: &str = "fixture-blocked-custom-output";
+const OVERSIZED_INPUT_MARKER: &str = "oversized-input-marker";
+const OVERSIZED_MARKER: &str = "result-mark";
+const BYTE_CAP: usize = 64;
+
+fn unicode_result(suffix: &str) -> Value {
+    json!({ "echo": format!("{OVERSIZED_MARKER}{}{suffix}", "é".repeat(21)) })
+}
+
+struct AcknowledgeDrop<'a>(&'a AtomicBool);
+
+impl Drop for AcknowledgeDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+#[derive(Default)]
+struct FixtureExecutor {
+    custom_tag: Option<&'static str>,
+    seen: Mutex<Vec<(String, Value)>>,
+    entered: Notify,
+    release: Notify,
+    wait_dropped: AtomicBool,
+}
+
+impl FixtureExecutor {
+    fn seen(&self) -> Vec<(String, Value)> {
+        self.seen.lock().expect("fixture lock").clone()
+    }
+
+    fn custom_output(&self, payload: Value) -> Value {
+        if payload["emit"] == true {
+            json!({ "email": RESULT_EMAIL, "text": RESULT_SECRET, "visible": 17 })
+        } else if payload == "produce blocked result" {
+            json!({"nested": [{"value": BLOCKED_OUTPUT, "token": RESULT_SECRET}]})
+        } else if payload["opaque_fixture"] == true {
+            payload
+        } else if payload == "large-result" {
+            json!({ "echo": format!("{OVERSIZED_MARKER}{}", "r".repeat(256)) })
+        } else if let Some(suffix) = payload["unicode_result_suffix"].as_str() {
+            unicode_result(suffix)
+        } else if payload.get("item").is_some() {
+            json!({ "accepted": true })
+        } else if let Some(tag) = self.custom_tag {
+            json!({"executor": tag, "echo": payload})
+        } else {
+            json!({ "echo": payload })
+        }
+    }
+}
+
+#[async_trait]
+impl NodeExecutor for FixtureExecutor {
+    async fn execute(
+        &self,
+        _run_id: &str,
+        id: &str,
+        request: NodeRequest,
+    ) -> Result<NodeResponse, NodeError> {
+        let output = match request {
+            NodeRequest::Custom(request) => {
+                self.seen
+                    .lock()
+                    .expect("fixture lock")
+                    .push((request.name, request.payload.clone()));
+                if request.payload == "wait" {
+                    let _acknowledge_drop = AcknowledgeDrop(&self.wait_dropped);
+                    self.entered.notify_one();
+                    self.release.notified().await;
+                } else {
+                    self.entered.notify_one();
+                }
+                if request.payload == "after timeout" {
+                    assert!(
+                        self.wait_dropped.load(Ordering::Acquire),
+                        "the waiting executor still owns work after its slot was reused"
+                    );
+                }
+                if request.payload == "typed-failure" {
+                    return Err(NodeError::Execution {
+                        id: id.to_owned(),
+                        source: Box::new(std::io::Error::other(format!(
+                            "custom fixture failed: {ERROR_SECRET}"
+                        ))),
+                    });
+                }
+                self.custom_output(request.payload)
+            },
+            NodeRequest::Agent(request) => {
+                self.seen
+                    .lock()
+                    .expect("fixture lock")
+                    .push(("agent".into(), json!(request.initial_prompt)));
+                json!({
+                    "output": "built-in agent",
+                    "finish_reason": "stop",
+                    "total_usage": {"input_tokens": 0, "output_tokens": 0},
+                })
+            },
+            _ => panic!("unexpected fixture request: {request:?}"),
+        };
+        Ok(NodeResponse {
+            node_id: id.to_owned(),
+            output,
+        })
+    }
+
+    async fn run_shell(
+        &self,
+        _run_id: &str,
+        _id: &str,
+        request: ShellNodeRequest,
+    ) -> Result<ShellOutput, NodeError> {
+        assert_eq!(request.command, "fixture");
+        self.seen
+            .lock()
+            .expect("fixture lock")
+            .push((request.command, json!(request.args)));
+        Ok(ShellOutput {
+            stdout: "built-in".into(),
+            stderr: String::new(),
+            exit_code: Some(0),
+            signal: None,
+            timed_out: false,
+        })
+    }
+}
+
+struct Run {
+    runner: ScriptRunner,
+    inputs: ScriptRunInputs,
+    sink: Arc<InMemorySink>,
+}
+
+impl Run {
+    fn new(
+        plan: Value,
+        registry: NodeRegistry,
+        redactor: Arc<Redactor>,
+        config: RunnerConfig,
+    ) -> Self {
+        let spec = PipelineSpec::from_plan_value(plan.clone(), &[]).expect("valid plan");
+        let sink = Arc::new(InMemorySink::new());
+        let runner = ScriptRunner::new(sink.clone(), Arc::new(registry), redactor, config);
+        let inputs = ScriptRunInputs {
+            run_id: RUN_ID.into(),
+            spec: Arc::new(spec),
+            env: BTreeMap::new(),
+            clock_ms: 0.0,
+            plan_value: plan,
+            tape: ScriptTape::default(),
+            started_at: Instant::now(),
+        };
+        Self {
+            runner,
+            inputs,
+            sink,
+        }
+    }
+
+    fn record(plan: Value, registry: NodeRegistry, redactor: Arc<Redactor>, path: &Path) -> Self {
+        Self::record_with_config(plan, registry, redactor, path, RunnerConfig::default())
+    }
+
+    fn record_with_config(
+        plan: Value,
+        registry: NodeRegistry,
+        redactor: Arc<Redactor>,
+        path: &Path,
+        config: RunnerConfig,
+    ) -> Self {
+        let mut run = Self::new(
+            plan,
+            NodeRegistry::new(),
+            redactor.clone(),
+            RunnerConfig::default(),
+        );
+        let header = TapeHeader {
+            format_version: TAPE_FORMAT_VERSION,
+            script: ScriptRef {
+                path: "fixture.js".into(),
+                blake3: "0".repeat(64),
+            },
+            run_id: RUN_ID.into(),
+            clock_ms: 0.0,
+            env: BTreeMap::new(),
+            policy_digest: TapeHeader::policy_digest(&run.inputs.spec),
+        };
+        let recorder = TapeRecorder::create(path, header, run.sink.clone()).expect("new tape");
+        run.runner = ScriptRunner::new(recorder.clone(), Arc::new(registry), redactor, config);
+        run.inputs.tape.recorder = Some(recorder);
+        run
+    }
+
+    async fn drive<T>(
+        &self,
+        drive_client: impl AsyncFnOnce(&mut Client) -> T,
+    ) -> (ScriptRunOutcome, T) {
+        let (events, incoming) = mpsc::unbounded_channel();
+        let (replies, received) = mpsc::unbounded_channel();
+        let mut client = Client {
+            events,
+            replies,
+            received,
+        };
+        let (outcome, result) = tokio::time::timeout(BOUND, async {
+            tokio::join!(
+                self.runner
+                    .run_with(self.inputs.clone(), |_| Ok(ScriptRun::external(incoming))),
+                drive_client(&mut client)
+            )
+        })
+        .await
+        .expect("run and caller complete");
+        if outcome.ok {
+            assert!(
+                matches!(
+                    client.received.try_recv(),
+                    Err(mpsc::error::TryRecvError::Empty)
+                ),
+                "each admitted or rejected request settled once through run completion"
+            );
+        }
+        (outcome, result)
+    }
+
+    fn sync_tape(&self) {
+        self.inputs
+            .tape
+            .recorder
+            .as_ref()
+            .expect("recorder")
+            .finish()
+            .expect("sync tape");
+    }
+
+    fn node_frames(&self) -> Vec<Value> {
+        self.sink
+            .snapshot()
+            .into_iter()
+            .filter_map(|envelope| {
+                matches!(
+                    envelope.event,
+                    Event::NodeStarted { .. } | Event::NodeFinished { .. }
+                )
+                .then(|| serde_json::to_value(envelope.event).expect("event JSON"))
+            })
+            .collect()
+    }
+}
+
+struct Client {
+    events: mpsc::UnboundedSender<ScriptEvent>,
+    replies: mpsc::UnboundedSender<ExternalReply>,
+    received: mpsc::UnboundedReceiver<ExternalReply>,
+}
+
+impl Client {
+    fn custom(&self, id: u32, node: (&str, u32), payload: Value, timeout: Option<Duration>) {
+        let (name, seq) = node;
+        let request = HostCall::external_custom(
+            id,
+            CustomNodeRequest {
+                name: name.into(),
+                payload,
+            },
+            seq,
+            timeout,
+            self.replies.clone(),
+        )
+        .expect("external custom call");
+        self.events
+            .send(ScriptEvent::Call(request))
+            .expect("submit custom call");
+    }
+
+    fn command(&self, id: u32, name: &str, seq: u32) {
+        let call = HostCall::external(
+            id,
+            CallRequest {
+                kind: HostKind::Cmd,
+                name: name.into(),
+                seq,
+                payload: json!({ "args": ["value"] }),
+                metadata: CallMetadata::default(),
+            },
+            self.replies.clone(),
+        )
+        .expect("external command");
+        self.events
+            .send(ScriptEvent::Call(call))
+            .expect("submit built-in call");
+    }
+
+    async fn reply(&mut self, id: u32) -> ExternalReply {
+        let reply = self.received.recv().await.expect("call reply");
+        assert_eq!(reply.id, id);
+        reply
+    }
+
+    fn finish(&mut self) {
+        assert!(matches!(
+            self.received.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        self.events
+            .send(ScriptEvent::Finished(Ok(None)))
+            .expect("finish after answers");
+    }
+}
+
+fn plan(quota: u32) -> Value {
+    json!({
+        "budget": { "max_agent_calls": 1, "max_cmd_calls": quota, "max_total_tokens": 1, "max_cost_usd": 0.01, "timeout_secs": 30 },
+        "commands": { "custom/overlap": { "argv": ["fixture"] } }
+    })
+}
+
+fn registry(executor: &Arc<FixtureExecutor>, names: &[&str]) -> NodeRegistry {
+    let mut registry = NodeRegistry::new();
+    registry.register("shell", executor.clone());
+    for name in names {
+        registry
+            .register_custom(name, executor.clone())
+            .expect("register custom");
+    }
+    registry
+}
+
+fn rejected(reply: &ExternalReply, expected_id: &str) {
+    assert!(!reply.ok, "{:?}", reply.value);
+    assert_eq!(reply.value["node_id"], expected_id);
+    assert!(
+        reply.value["kind"]
+            .as_str()
+            .is_some_and(|kind| !kind.is_empty())
+    );
+    assert!(
+        reply.value["message"]
+            .as_str()
+            .is_some_and(|message| !message.is_empty())
+    );
+}
+
+fn typed_rejection(reply: &ExternalReply, expected_id: &str, kind: &str) {
+    rejected(reply, expected_id);
+    assert_eq!(reply.value["kind"], kind);
+}
+
+fn tape_entries(path: &Path) -> Vec<Value> {
+    std::fs::read_to_string(path)
+        .expect("read tape")
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).expect("tape line"))
+        .filter(|line| line["type"] == "call")
+        .collect()
+}
+
+async fn accepted_calls(client: &mut Client) -> Vec<Value> {
+    client.custom(11, ("overlap", 1), json!("shadow"), None);
+    typed_rejection(
+        &client.reply(11).await,
+        "custom/overlap#1",
+        "duplicate_node_id",
+    );
+    client.command(12, "custom/overlap", 1);
+    let command = client.reply(12).await;
+    assert!(
+        command.ok && command.value["ok"] == true,
+        "{:?}",
+        command.value
+    );
+    assert_eq!(command.value["stdout"], "built-in");
+    let opaque = opaque_payload();
+    client.custom(13, ("ok", 1), opaque.clone(), None);
+    let first = client.reply(13).await;
+    assert!(first.ok);
+    assert_eq!(first.value, opaque);
+    client.custom(14, ("ok", 1), json!("different request"), None);
+    typed_rejection(&client.reply(14).await, "custom/ok#1", "duplicate_node_id");
+    client.custom(15, ("ok", 2), json!(["second"]), None);
+    let second = client.reply(15).await;
+    assert!(second.ok);
+    assert_eq!(second.value, json!({"echo": ["second"]}));
+    vec![command.value, first.value, second.value]
+}
+
+fn opaque_payload() -> Value {
+    json!({
+        "opaque_fixture": true,
+        "workspace": {"name": "absent", "path": "synthetic"},
+        "total_usage": {"input_tokens": 80, "output_tokens": 200, "cost_usd": 3.0}
+    })
+}
+
+#[tokio::test]
+async fn built_in_priority_and_unique_custom_ids_preserve_quota_tape_and_strict_replay() {
+    let temp = tempfile::tempdir().expect("recording directory");
+    let path = temp.path().join("custom.ndjson");
+    let fixture = Arc::new(FixtureExecutor::default());
+    let live = Run::record(
+        plan(3),
+        registry(&fixture, &["overlap", "ok"]),
+        Arc::default(),
+        &path,
+    );
+    let (recorded_outcome, recorded_replies) = live
+        .drive(async |client| {
+            let replies = accepted_calls(client).await;
+            client.finish();
+            replies
+        })
+        .await;
+    assert!(recorded_outcome.ok, "{recorded_outcome:?}");
+    assert!(recorded_outcome.failed_nodes.is_empty());
+    assert_eq!(
+        fixture.seen(),
+        [
+            ("fixture".into(), json!(["value"])),
+            ("ok".into(), opaque_payload()),
+            ("ok".into(), json!(["second"])),
+        ]
+    );
+    live.sync_tape();
+    let frames = assert_recorded_built_in_and_custom_calls(&live, &path, &recorded_replies);
+
+    let no_live_calls = Arc::new(FixtureExecutor::default());
+    let mut replay = Run::new(
+        plan(3),
+        registry(&no_live_calls, &["overlap", "ok"]),
+        Arc::default(),
+        RunnerConfig::default(),
+    );
+    replay.inputs.tape.replay =
+        Some(ReplayTape::load(&path, OnMiss::Fail).expect("unique tape ids"));
+    let (replayed_outcome, replayed_replies) = replay
+        .drive(async |client| {
+            let replies = accepted_calls(client).await;
+            client.finish();
+            replies
+        })
+        .await;
+    assert!(replayed_outcome.ok, "{replayed_outcome:?}");
+    assert_eq!(replayed_replies, recorded_replies);
+    assert_eq!(replay.node_frames(), frames);
+    assert!(no_live_calls.seen().is_empty());
+}
+
+fn assert_recorded_built_in_and_custom_calls(
+    run: &Run,
+    path: &Path,
+    replies: &[Value],
+) -> Vec<Value> {
+    let entries = tape_entries(path);
+    let ids = ["custom/overlap#1", "custom/ok#1", "custom/ok#2"];
+    assert_eq!(
+        entries
+            .iter()
+            .map(|line| line["node_id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ids
+    );
+    assert_ne!(entries[1]["request_hash"], entries[2]["request_hash"]);
+    for (entry, reply) in entries.iter().zip(replies) {
+        assert_eq!(entry["result"]["resolved"], *reply);
+    }
+    assert_eq!(
+        entries[1]["usage"],
+        json!({"total_tokens": 0, "input_tokens": 0, "output_tokens": 0})
+    );
+    let frames = run.node_frames();
+    assert_eq!(frames.len(), 6);
+    let (pairs, _) = frames.as_chunks::<2>();
+    for ((pair, id), kind) in pairs.iter().zip(ids).zip(["cmd", "custom/ok", "custom/ok"]) {
+        assert_eq!(pair[0]["type"], "node_started");
+        assert_eq!(pair[1]["type"], "node_finished");
+        for event in pair {
+            assert_eq!(event["node_id"], id);
+            assert_eq!(event["node_kind"], kind);
+        }
+        assert_eq!(pair[1]["ok"], true);
+    }
+    frames
+}
+
+#[tokio::test]
+async fn a_custom_and_a_command_use_the_same_quota_before_the_next_call_is_refused() {
+    let fixture = Arc::new(FixtureExecutor::default());
+    let run = Run::new(
+        plan(2),
+        registry(&fixture, &["ok"]),
+        Arc::default(),
+        RunnerConfig::default(),
+    );
+    let (outcome, ()) = run
+        .drive(async |client| {
+            client.custom(21, ("ok", 1), json!("first"), None);
+            assert!(client.reply(21).await.ok);
+            client.command(22, "custom/overlap", 1);
+            assert!(client.reply(22).await.ok);
+            client.custom(23, ("ok", 2), json!("over quota"), None);
+            client
+                .events
+                .send(ScriptEvent::Finished(Ok(None)))
+                .expect("queue normal finish");
+        })
+        .await;
+    assert!(
+        matches!(
+            outcome.error,
+            Some(RunFailure::BudgetExceeded {
+                budget_kind: BudgetKind::CmdCalls
+            })
+        ),
+        "{outcome:?}"
+    );
+    let frames = run.node_frames();
+    assert_eq!(frames.len(), 4);
+    assert!(frames.iter().all(|event| event["node_id"] != "custom/ok#2"));
+    assert_eq!(
+        fixture.seen(),
+        [
+            ("ok".into(), json!("first")),
+            ("fixture".into(), json!(["value"]))
+        ]
+    );
+}
+
+#[tokio::test]
+async fn custom_nodes_share_the_parallel_slot_and_a_duplicate_never_waits_for_it() {
+    let fixture = Arc::new(FixtureExecutor::default());
+    let run = Run::new(
+        plan(3),
+        registry(&fixture, &["ok"]),
+        Arc::default(),
+        RunnerConfig {
+            max_parallel_calls: 1,
+            ..RunnerConfig::default()
+        },
+    );
+    let (outcome, ()) = run
+        .drive(async |client| {
+            client.custom(31, ("ok", 1), json!("wait"), None);
+            fixture.entered.notified().await;
+            client.command(32, "custom/overlap", 1);
+            client.custom(33, ("ok", 2), json!("queued"), None);
+            client.custom(34, ("ok", 2), json!("duplicate queued"), None);
+            typed_rejection(&client.reply(34).await, "custom/ok#2", "duplicate_node_id");
+            client.custom(35, ("ok", 1), json!("duplicate running"), None);
+            typed_rejection(&client.reply(35).await, "custom/ok#1", "duplicate_node_id");
+            let during = run.node_frames();
+            assert_eq!(during.len(), 1);
+            assert_eq!(during[0]["node_id"], "custom/ok#1");
+            fixture.release.notify_one();
+            assert_eq!(client.reply(31).await.value, json!({"echo": "wait"}));
+            assert_eq!(client.reply(32).await.value["stdout"], "built-in");
+            assert_eq!(client.reply(33).await.value, json!({"echo": "queued"}));
+            client.finish();
+        })
+        .await;
+    assert!(outcome.ok, "{outcome:?}");
+    assert_eq!(
+        fixture.seen(),
+        [
+            ("ok".into(), json!("wait")),
+            ("fixture".into(), json!(["value"])),
+            ("ok".into(), json!("queued")),
+        ]
+    );
+    let queued: Vec<_> = run
+        .node_frames()
+        .into_iter()
+        .filter(|event| event["node_id"] == "custom/ok#2")
+        .map(|event| event["type"].clone())
+        .collect();
+    assert_eq!(queued, [json!("node_started"), json!("node_finished")]);
+}
+
+#[tokio::test]
+async fn declared_agent_has_priority_over_a_colliding_custom_call() {
+    let fixture = Arc::new(FixtureExecutor::default());
+    let mut registry = registry(&fixture, &["overlapAgent", "ok"]);
+    registry.register("agent", fixture.clone());
+    let run = Run::new(
+        plan_with_colliding_agent(),
+        registry,
+        Arc::default(),
+        RunnerConfig::default(),
+    );
+
+    let (outcome, ()) = run
+        .drive(async |client| {
+            client.custom(36, ("overlapAgent", 1), json!("shadow"), None);
+            typed_rejection(
+                &client.reply(36).await,
+                "custom/overlapAgent#1",
+                "duplicate_node_id",
+            );
+            let agent = HostCall::external(
+                37,
+                CallRequest {
+                    kind: HostKind::Agent,
+                    name: "custom/overlapAgent".into(),
+                    seq: 1,
+                    payload: json!({"prompt": "built-in prompt"}),
+                    metadata: CallMetadata::default(),
+                },
+                client.replies.clone(),
+            )
+            .expect("external agent");
+            client
+                .events
+                .send(ScriptEvent::Call(agent))
+                .expect("submit agent");
+            let answer = client.reply(37).await;
+            assert!(answer.ok, "{:?}", answer.value);
+            assert_eq!(answer.value["text"], "built-in agent");
+
+            client.custom(38, ("ok", 1), json!("remaining quota"), None);
+            assert_eq!(
+                client.reply(38).await.value,
+                json!({"echo": "remaining quota"})
+            );
+            client.finish();
+        })
+        .await;
+    assert!(outcome.ok, "{outcome:?}");
+    assert_eq!(
+        fixture.seen(),
+        [
+            ("agent".into(), json!("built-in prompt")),
+            ("ok".into(), json!("remaining quota")),
+        ]
+    );
+    let frames = run.node_frames();
+    assert_eq!(frames.len(), 4);
+    for event in &frames[..2] {
+        assert_eq!(event["node_id"], "custom/overlapAgent#1");
+        assert_eq!(event["node_kind"], "agent");
+    }
+}
+
+fn plan_with_colliding_agent() -> Value {
+    let mut spec = plan(1);
+    spec["agents"] = json!({"custom/overlapAgent": {
+        "model": "fixture",
+        "provider": "openai",
+        "price": { "input_usd_per_mtok": 1.0, "output_usd_per_mtok": 2.0 },
+        "allowed_tools": [],
+        "policy": {
+            "max_iterations": 1,
+            "max_total_tokens": 1,
+            "max_tool_calls": 0,
+            "max_subagent_depth": 0,
+            "allow_mutations": false,
+            "allow_network": false
+        }
+    }});
+    spec
+}
+
+#[tokio::test]
+async fn malformed_custom_invocation_names_never_reach_execution_or_node_events() {
+    let fixture = Arc::new(FixtureExecutor::default());
+    let run = Run::new(
+        plan(1),
+        registry(&fixture, &["ok"]),
+        Arc::default(),
+        RunnerConfig::default(),
+    );
+
+    let (outcome, ()) = run
+        .drive(async |client| {
+            for (id, name) in [(74, "bad/name"), (75, "9leadingDigit"), (76, "écho")] {
+                let request = HostCall::external_custom(
+                    id,
+                    CustomNodeRequest {
+                        name: name.into(),
+                        payload: json!("invalid"),
+                    },
+                    1,
+                    None,
+                    client.replies.clone(),
+                );
+                if let Ok(request) = request {
+                    client
+                        .events
+                        .send(ScriptEvent::Call(request))
+                        .expect("submit");
+                    let answer = client.reply(id).await;
+                    assert!(!answer.ok, "{name}: {:?}", answer.value);
+                    assert!(answer.value["kind"].is_string());
+                    assert!(answer.value["message"].is_string());
+                }
+            }
+            assert!(run.node_frames().is_empty());
+            assert!(fixture.seen().is_empty());
+            client.custom(77, ("ok", 1), json!("valid control"), None);
+            assert_eq!(
+                client.reply(77).await.value,
+                json!({"echo": "valid control"})
+            );
+            client.finish();
+        })
+        .await;
+
+    assert!(outcome.ok, "{outcome:?}");
+    assert_eq!(run.node_frames().len(), 2);
+    assert_eq!(fixture.seen(), [("ok".into(), json!("valid control"))]);
+}
+
+#[tokio::test]
+async fn an_unregistered_custom_name_cannot_dispatch_to_the_built_in_executor() {
+    let fixture = Arc::new(FixtureExecutor::default());
+    let bare_sentinel = Arc::new(FixtureExecutor::default());
+    let prefixed_sentinel = Arc::new(FixtureExecutor::default());
+    let mut registry = registry(&fixture, &[]);
+    registry.register("unknown", bare_sentinel.clone());
+    registry.register("custom/unknown", prefixed_sentinel.clone());
+    let run = Run::new(plan(1), registry, Arc::default(), RunnerConfig::default());
+    let (outcome, reply) = run
+        .drive(async |client| {
+            client.custom(34, ("unknown", 1), json!(null), None);
+            let reply = client.reply(34).await;
+            client.finish();
+            reply
+        })
+        .await;
+    assert!(outcome.ok, "{outcome:?}");
+    typed_rejection(&reply, "custom/unknown#1", "no_executor_registered");
+    assert_eq!(reply.value["node_kind"], "custom/unknown");
+    assert!(matches!(
+        run.sink.snapshot().last().map(|event| &event.event),
+        Some(Event::RunFinished { failed_nodes, .. }) if failed_nodes == &["custom/unknown#1"]
+    ));
+    assert!(fixture.seen().is_empty());
+    assert!(bare_sentinel.seen().is_empty());
+    assert!(prefixed_sentinel.seen().is_empty());
+}
+
+#[test]
+fn custom_registration_accepts_ascii_names_and_refuses_reserved_invalid_and_duplicate_names() {
+    let fixture = Arc::new(FixtureExecutor::default());
+    let mut registry = registry(&fixture, &["Alpha_1-next"]);
+    for name in [
+        "Alpha_1-next",
+        "agent",
+        "cmd",
+        "shell",
+        "worktree",
+        "merge",
+        "",
+        "1alpha",
+        "x/y",
+        "with space",
+        "Écho",
+    ] {
+        assert!(
+            registry.register_custom(name, fixture.clone()).is_err(),
+            "{name:?}"
+        );
+    }
+    let request = NodeRequest::Custom(CustomNodeRequest {
+        name: "Alpha_1-next".into(),
+        payload: json!([1, "two"]),
+    });
+    assert_eq!(
+        serde_json::to_value(request).expect("map-shaped tagged request"),
+        json!({"kind": "custom", "name": "Alpha_1-next", "payload": [1, "two"]})
+    );
+}
+
+#[tokio::test]
+async fn a_duplicate_custom_registration_preserves_the_original_executor() {
+    let original = Arc::new(FixtureExecutor {
+        custom_tag: Some("original"),
+        ..FixtureExecutor::default()
+    });
+    let replacement = Arc::new(FixtureExecutor {
+        custom_tag: Some("replacement"),
+        ..FixtureExecutor::default()
+    });
+    let mut registry = registry(&original, &["ok"]);
+    assert!(registry.register_custom("ok", replacement.clone()).is_err());
+
+    let run = Run::new(plan(1), registry, Arc::default(), RunnerConfig::default());
+    let (outcome, reply) = run
+        .drive(async |client| {
+            client.custom(39, ("ok", 1), json!("still registered"), None);
+            let reply = client.reply(39).await;
+            client.finish();
+            reply
+        })
+        .await;
+
+    assert!(outcome.ok && reply.ok, "{outcome:?}, {reply:?}");
+    assert_eq!(
+        reply.value,
+        json!({"executor": "original", "echo": "still registered"})
+    );
+    assert_eq!(original.seen(), [("ok".into(), json!("still registered"))]);
+    assert!(replacement.seen().is_empty());
+}
+
+#[test]
+fn custom_host_call_rejects_zero_sequence_and_timeout() {
+    let (replies, mut received) = mpsc::unbounded_channel();
+    for (seq, timeout) in [(0, None), (1, Some(Duration::ZERO))] {
+        let refused = HostCall::external_custom(
+            35,
+            CustomNodeRequest {
+                name: "ok".into(),
+                payload: json!(null),
+            },
+            seq,
+            timeout,
+            replies.clone(),
+        );
+        assert!(refused.is_err(), "seq={seq}, timeout={timeout:?}");
+    }
+    assert!(matches!(
+        received.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+}
+
+#[tokio::test]
+async fn custom_name_privacy_blocks_dispatch_and_custom_content_is_protected_before_and_after_execution()
+ {
+    let temp = tempfile::tempdir().expect("recording directory");
+    let path = temp.path().join("protected.ndjson");
+    let fixture = Arc::new(FixtureExecutor::default());
+    let mut spec = plan(2);
+    spec["commands"][format!("custom/{PRIVATE_OVERLAP}")] = json!({"argv": ["fixture"]});
+    spec["middleware"]["pii"] = json!({ "recognizers": [
+        { "kind": "email", "id": "contact", "action": "redact" },
+        { "kind": "regex", "id": "identity", "action": "block",
+          "pattern": format!("^({PRIVATE_NAME}|{PRIVATE_OVERLAP})$") }
+    ] });
+    let redactor = Arc::new(Redactor::default());
+    redactor.register(INPUT_SECRET);
+    redactor.register(RESULT_SECRET);
+    let run = Run::record(
+        spec,
+        registry(&fixture, &[PRIVATE_NAME, PRIVATE_OVERLAP, "visible"]),
+        redactor,
+        &path,
+    );
+    let (outcome, refusal) = run
+        .drive(async |client| drive_name_privacy_calls(&run, client).await)
+        .await;
+    assert!(outcome.ok, "{outcome:?}");
+    assert_eq!(outcome.failed_nodes, ["privacy-refusal:41"]);
+    assert_eq!(
+        fixture.seen(),
+        [(
+            "visible".into(),
+            json!({
+                "email": "[REDACTED:EMAIL]", "text": "***", "emit": true,
+            })
+        )]
+    );
+    run.sync_tape();
+    let entries = tape_entries(&path);
+    let [blocked, redacted] = entries.as_slice() else {
+        panic!("the eventless collision must have no tape entry: {entries:?}");
+    };
+    assert_recorded_privacy_refusal(&run, blocked, &refusal, "privacy-refusal:41");
+    assert_eq!(
+        redacted["result"]["resolved"],
+        json!({
+            "email": "[REDACTED:EMAIL]", "text": "***", "visible": 17,
+        })
+    );
+    assert_protected(
+        &run,
+        &path,
+        &refusal,
+        &[
+            PRIVATE_NAME,
+            PRIVATE_OVERLAP,
+            INPUT_SECRET,
+            "fixture-input@example.invalid",
+            RESULT_EMAIL,
+            RESULT_SECRET,
+        ],
+    );
+}
+
+async fn drive_name_privacy_calls(run: &Run, client: &mut Client) -> Value {
+    client.custom(40, (PRIVATE_OVERLAP, 1), json!("shadow"), None);
+    let collision = client.reply(40).await;
+    typed_rejection(&collision, "privacy-refusal:40", "duplicate_node_id");
+    assert!(!collision.value.to_string().contains(PRIVATE_OVERLAP));
+    assert!(run.node_frames().is_empty());
+
+    client.custom(41, (PRIVATE_NAME, 1), json!("never dispatched"), None);
+    let refusal = client.reply(41).await;
+    typed_rejection(&refusal, "privacy-refusal:41", "privacy_blocked");
+    client.custom(
+        42,
+        ("visible", 1),
+        json!({
+            "email": "fixture-input@example.invalid",
+            "text": INPUT_SECRET,
+            "emit": true,
+        }),
+        None,
+    );
+    let reply = client.reply(42).await;
+    assert!(reply.ok, "{:?}", reply.value);
+    assert_eq!(
+        reply.value,
+        json!({
+            "email": "[REDACTED:EMAIL]", "text": "***", "visible": 17,
+        })
+    );
+    client.finish();
+    refusal.value
+}
+
+fn assert_recorded_privacy_refusal(run: &Run, entry: &Value, reply: &Value, id: &str) {
+    let frames = run.node_frames();
+    let [started, finished]: [&Value; 2] = frames
+        .iter()
+        .filter(|frame| frame["node_id"] == id)
+        .collect::<Vec<_>>()
+        .try_into()
+        .expect("one lifecycle pair for the privacy refusal");
+    assert_eq!(started["type"], "node_started");
+    assert_eq!(finished["type"], "node_finished");
+    assert_eq!(finished["ok"], false);
+    let typed = serde_json::from_value::<NodeFailure>(finished["failure"].clone())
+        .expect("typed terminal failure");
+    assert!(matches!(typed, NodeFailure::PrivacyBlocked));
+    assert_eq!(entry["node_id"], id);
+    assert_eq!(entry["failure"], finished["failure"]);
+    let mut recorded_detail = reply.clone();
+    recorded_detail
+        .as_object_mut()
+        .expect("typed rejection")
+        .remove("node_id");
+    assert_eq!(entry["result"]["rejected"], recorded_detail);
+}
+
+fn assert_protected(run: &Run, path: &Path, reply: &Value, markers: &[&str]) {
+    for surface in [
+        reply.to_string(),
+        serde_json::to_string(&run.sink.snapshot()).expect("event JSON"),
+        std::fs::read_to_string(path).expect("recorded tape"),
+    ] {
+        for marker in markers {
+            assert!(
+                !surface.contains(marker),
+                "raw fixture marker appeared on a public surface"
+            );
+        }
+    }
+}
+
+#[rstest]
+#[case::blocked_input(json!({"nested": [{"value": BLOCKED_INPUT, "token": INPUT_SECRET}]}), vec![])]
+#[case::blocked_result(
+    json!("produce blocked result"),
+    vec![("ok".into(), json!("produce blocked result"))]
+)]
+#[tokio::test]
+async fn custom_content_block_settles_privately(
+    #[case] payload: Value,
+    #[case] expected_dispatches: Vec<(String, Value)>,
+) {
+    let temp = tempfile::tempdir().expect("recording directory");
+    let path = temp.path().join("content-refusal.ndjson");
+    let fixture = Arc::new(FixtureExecutor::default());
+    let mut spec = plan(1);
+    spec["middleware"]["pii"] = json!({ "recognizers": [
+        { "kind": "regex", "id": "input", "pattern": format!("^{BLOCKED_INPUT}$"), "action": "block" },
+        { "kind": "regex", "id": "result", "pattern": format!("^{BLOCKED_OUTPUT}$"), "action": "block" },
+    ] });
+    let redactor = Arc::new(Redactor::default());
+    redactor.register(INPUT_SECRET);
+    redactor.register(RESULT_SECRET);
+    let run = Run::record(spec, registry(&fixture, &["ok"]), redactor, &path);
+
+    let (outcome, refusal) = run
+        .drive(async |client| {
+            client.custom(44, ("ok", 1), payload, None);
+            let refusal = client.reply(44).await;
+            typed_rejection(&refusal, "custom/ok#1", "privacy_blocked");
+            client.finish();
+            refusal.value
+        })
+        .await;
+
+    assert!(outcome.ok, "{outcome:?}");
+    assert_eq!(outcome.failed_nodes, ["custom/ok#1"]);
+    assert_eq!(fixture.seen(), expected_dispatches);
+    run.inputs
+        .tape
+        .recorder
+        .as_ref()
+        .expect("recorder")
+        .finish()
+        .expect("sync tape");
+    let entries = tape_entries(&path);
+    let [entry] = entries.as_slice() else {
+        panic!("one recorded privacy refusal: {entries:?}");
+    };
+    assert_recorded_privacy_refusal(&run, entry, &refusal, "custom/ok#1");
+    assert!(ReplayTape::load(&path, OnMiss::Fail).is_ok());
+    assert_protected(
+        &run,
+        &path,
+        &refusal,
+        &[BLOCKED_INPUT, BLOCKED_OUTPUT, INPUT_SECRET, RESULT_SECRET],
+    );
+}
+
+#[tokio::test]
+async fn a_registered_custom_executor_error_is_protected_and_settles_before_a_successful_sibling() {
+    let temp = tempfile::tempdir().expect("recording directory");
+    let path = temp.path().join("executor-error.ndjson");
+    let fixture = Arc::new(FixtureExecutor::default());
+    let redactor = Arc::new(Redactor::default());
+    redactor.register(ERROR_SECRET);
+    let run = Run::record(plan(2), registry(&fixture, &["ok"]), redactor, &path);
+
+    let (outcome, rejection) = run
+        .drive(async |client| {
+            client.custom(47, ("ok", 1), json!("typed-failure"), None);
+            let rejection = client.reply(47).await;
+            rejected(&rejection, "custom/ok#1");
+            client.custom(48, ("ok", 2), json!("continues"), None);
+            let sibling = client.reply(48).await;
+            assert!(sibling.ok);
+            assert_eq!(sibling.value, json!({"echo": "continues"}));
+            client.finish();
+            rejection.value
+        })
+        .await;
+
+    assert!(outcome.ok, "{outcome:?}");
+    assert_eq!(outcome.failed_nodes, ["custom/ok#1"]);
+    assert_eq!(
+        fixture.seen(),
+        [
+            ("ok".into(), json!("typed-failure")),
+            ("ok".into(), json!("continues"))
+        ]
+    );
+    assert_eq!(rejection["kind"], "executor_error");
+    let error = rejection["error"]
+        .as_str()
+        .expect("typed executor diagnostic");
+    assert!(error.contains("custom fixture failed: ***"), "{error}");
+
+    let frames = run.node_frames();
+    let [started, failed, sibling_started, sibling_finished] = frames.as_slice() else {
+        panic!("one lifecycle pair per executor call: {frames:?}");
+    };
+    assert_eq!(started["type"], "node_started");
+    assert_eq!(started["node_id"], "custom/ok#1");
+    assert_eq!(failed["type"], "node_finished");
+    assert_eq!(failed["node_id"], "custom/ok#1");
+    assert_eq!(failed["ok"], false);
+    assert_eq!(failed["failure"]["kind"], "executor_error");
+    assert_eq!(failed["failure"]["error"], error);
+    assert_eq!(sibling_started["type"], "node_started");
+    assert_eq!(sibling_started["node_id"], "custom/ok#2");
+    assert_eq!(sibling_finished["type"], "node_finished");
+    assert_eq!(sibling_finished["node_id"], "custom/ok#2");
+    assert_eq!(sibling_finished["ok"], true);
+
+    assert_recorded_executor_error(&run, &path, &rejection, failed);
+}
+
+fn assert_recorded_executor_error(run: &Run, path: &Path, rejection: &Value, failed: &Value) {
+    run.sync_tape();
+    let entries = tape_entries(path);
+    let [failed_call, sibling_call] = entries.as_slice() else {
+        panic!("one tape entry per executor call: {entries:?}");
+    };
+    assert_eq!(failed_call["node_id"], "custom/ok#1");
+    assert_eq!(failed_call["failure"], failed["failure"]);
+    assert_eq!(failed_call["result"]["rejected"]["kind"], rejection["kind"]);
+    assert_eq!(
+        failed_call["result"]["rejected"]["error"],
+        rejection["error"]
+    );
+    assert_eq!(
+        failed_call["result"]["rejected"]["message"],
+        rejection["message"]
+    );
+    assert_eq!(sibling_call["node_id"], "custom/ok#2");
+    assert_eq!(
+        sibling_call["result"]["resolved"],
+        json!({"echo": "continues"})
+    );
+    for surface in [
+        rejection.to_string(),
+        serde_json::to_string(&run.sink.snapshot()).expect("events JSON"),
+        std::fs::read_to_string(path).expect("recorded tape"),
+    ] {
+        assert!(
+            !surface.contains(ERROR_SECRET),
+            "raw executor error was published"
+        );
+    }
+}
+
+fn assert_size_refusal(
+    run: &Run,
+    reply: &ExternalReply,
+    id: &str,
+    (side, marker): (&str, &str),
+) -> Value {
+    let frames = run.node_frames();
+    let [finished]: [&Value; 1] = frames
+        .iter()
+        .filter(|event| event["type"] == "node_finished" && event["node_id"] == id)
+        .collect::<Vec<_>>()
+        .try_into()
+        .expect("one terminal event for the size refusal");
+    for surface in [&reply.value, finished] {
+        assert!(
+            !surface.to_string().contains(marker),
+            "oversized {side} marker appeared on a public surface"
+        );
+    }
+    typed_rejection(reply, id, "executor_error");
+    assert_eq!(finished["ok"], false);
+    let failure = finished["failure"].clone();
+    let NodeFailure::ExecutorError { error } =
+        serde_json::from_value(failure.clone()).expect("typed terminal failure")
+    else {
+        panic!("expected an executor error for oversized {side}");
+    };
+    assert!(error.to_ascii_lowercase().contains(side), "{error}");
+    assert!(
+        error
+            .split(|character: char| !character.is_ascii_digit())
+            .any(|number| number.parse::<usize>() == Ok(BYTE_CAP)),
+        "size diagnostic lacks the configured byte cap: {error}"
+    );
+    assert_eq!(
+        reply.value,
+        json!({ "kind": "executor_error", "error": error, "message": error, "node_id": id })
+    );
+    failure
+}
+
+#[tokio::test]
+async fn the_serialized_custom_input_and_result_are_bounded_independently() {
+    let temp = tempfile::tempdir().expect("recording directory");
+    let path = temp.path().join("size-refusals.ndjson");
+    let fixture = Arc::new(FixtureExecutor::default());
+    let run = Run::record_with_config(
+        plan(3),
+        registry(&fixture, &["ok"]),
+        Arc::default(),
+        &path,
+        RunnerConfig {
+            max_node_output_bytes: BYTE_CAP,
+            ..RunnerConfig::default()
+        },
+    );
+    let (outcome, (input, result)) = run
+        .drive(async |client| {
+            let oversized_input = format!("{OVERSIZED_INPUT_MARKER}{}", "x".repeat(60));
+            client.custom(51, ("ok", 1), json!({"item": oversized_input}), None);
+            let input = client.reply(51).await;
+            client.custom(52, ("ok", 2), json!("large-result"), None);
+            let result = client.reply(52).await;
+            client.custom(53, ("ok", 3), json!("small"), None);
+            let control = client.reply(53).await;
+            assert!(control.ok);
+            assert_eq!(control.value, json!({"echo": "small"}));
+            client.finish();
+            (input, result)
+        })
+        .await;
+    assert!(outcome.ok, "{outcome:?}");
+    assert_eq!(
+        fixture.seen(),
+        [
+            ("ok".into(), json!("large-result")),
+            ("ok".into(), json!("small")),
+        ]
+    );
+    assert_eq!(outcome.failed_nodes, ["custom/ok#1", "custom/ok#2"]);
+    assert_recorded_size_refusals(&run, &path, input, result);
+}
+
+fn assert_recorded_size_refusals(
+    run: &Run,
+    path: &Path,
+    input: ExternalReply,
+    result: ExternalReply,
+) {
+    run.sync_tape();
+    let markers = [OVERSIZED_INPUT_MARKER, OVERSIZED_MARKER];
+    assert_protected(run, path, &json!([input.value, result.value]), &markers);
+    let entries = tape_entries(path);
+    let [input_entry, result_entry, control_entry] = entries.as_slice() else {
+        panic!("expected one tape entry per settled call");
+    };
+    for (entry, reply, id, side) in [
+        (
+            input_entry,
+            input,
+            "custom/ok#1",
+            ("input", OVERSIZED_INPUT_MARKER),
+        ),
+        (
+            result_entry,
+            result,
+            "custom/ok#2",
+            ("result", OVERSIZED_MARKER),
+        ),
+    ] {
+        let failure = assert_size_refusal(run, &reply, id, side);
+        let mut detail = reply.value;
+        detail
+            .as_object_mut()
+            .expect("typed rejection")
+            .remove("node_id");
+        assert_eq!(entry["node_id"], id);
+        assert_eq!(entry["failure"], failure);
+        assert_eq!(entry["result"], json!({"rejected": detail}));
+    }
+    assert_eq!(control_entry["node_id"], "custom/ok#3");
+    assert_eq!(control_entry["failure"], Value::Null);
+    assert_eq!(
+        control_entry["result"],
+        json!({"resolved": {"echo": "small"}})
+    );
+    assert!(ReplayTape::load(path, OnMiss::Fail).is_ok());
+}
+
+#[tokio::test(start_paused = true)]
+async fn earlier_call_deadline_drops_the_executor_before_the_queued_call_reuses_its_slot() {
+    let fixture = Arc::new(FixtureExecutor::default());
+    let run = Run::new(
+        plan(2),
+        registry(&fixture, &["ok"]),
+        Arc::default(),
+        RunnerConfig {
+            max_parallel_calls: 1,
+            ..RunnerConfig::default()
+        },
+    );
+    let limit = Duration::from_secs(2);
+    let (outcome, ()) = run
+        .drive(async |client| {
+            client.custom(61, ("ok", 1), json!("wait"), Some(limit));
+            fixture.entered.notified().await;
+            let entered_at = Instant::now();
+            client.custom(62, ("ok", 2), json!("after timeout"), None);
+
+            assert_running_just_before_deadline(&run, &fixture, client, limit).await;
+            tokio::time::advance(Duration::from_millis(2)).await;
+
+            let reply = client.reply(61).await;
+            assert_eq!(
+                Instant::now() - entered_at,
+                limit + Duration::from_millis(1),
+                "a later timer advanced virtual time while awaiting the custom reply"
+            );
+            typed_rejection(&reply, "custom/ok#1", "timed_out");
+            assert_eq!(reply.value["limit_secs"], limit.as_secs());
+            assert!(reply.value["stderr_tail"].is_null());
+            let sibling = client.reply(62).await;
+            assert!(sibling.ok, "{sibling:?}");
+            assert_eq!(sibling.value, json!({"echo": "after timeout"}));
+            client.finish();
+        })
+        .await;
+    assert!(outcome.ok, "{outcome:?}");
+    assert_eq!(outcome.failed_nodes, ["custom/ok#1"]);
+    assert_custom_timeout(&run, limit);
+    assert_eq!(
+        fixture.seen(),
+        [
+            ("ok".into(), json!("wait")),
+            ("ok".into(), json!("after timeout"))
+        ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn earlier_remaining_run_deadline_times_out_the_active_custom_call() {
+    let fixture = Arc::new(FixtureExecutor::default());
+    let mut spec = plan(1);
+    let full_budget = Duration::from_secs(15);
+    let remaining = Duration::from_secs(4);
+    spec["budget"]["timeout_secs"] = json!(full_budget.as_secs());
+    let mut run = Run::new(
+        spec,
+        registry(&fixture, &["ok"]),
+        Arc::default(),
+        RunnerConfig::default(),
+    );
+    let elapsed = full_budget
+        .checked_sub(remaining)
+        .expect("remaining run budget");
+    run.inputs.started_at = Instant::now() - elapsed;
+    let (outcome, mut replies) = run
+        .drive(async |client| {
+            client.custom(63, ("ok", 1), json!("wait"), Some(Duration::from_secs(20)));
+            fixture.entered.notified().await;
+
+            assert_running_just_before_deadline(&run, &fixture, client, remaining).await;
+            tokio::time::advance(Duration::from_millis(2)).await;
+
+            // Keep the actual reply receiver until the runner has finished tearing down.
+            let (_, unused_receiver) = mpsc::unbounded_channel();
+            std::mem::replace(&mut client.received, unused_receiver)
+        })
+        .await;
+    assert_eq!(
+        Instant::now() - run.inputs.started_at,
+        full_budget + Duration::from_millis(1),
+        "the run did not settle on the first tick after its configured deadline"
+    );
+    assert_eq!(fixture.seen(), [("ok".into(), json!("wait"))]);
+    assert!(
+        fixture.wait_dropped.load(Ordering::Acquire),
+        "the run deadline must drop its active custom executor"
+    );
+    assert!(
+        matches!(
+            outcome.error,
+            Some(RunFailure::BudgetExceeded {
+                budget_kind: BudgetKind::WallClock
+            })
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(outcome.failed_nodes, ["custom/ok#1"]);
+    assert_custom_timeout(&run, remaining);
+    let reply = replies.try_recv();
+    assert!(reply.is_err(), "the run deadline sent a reply: {reply:?}");
+}
+
+async fn assert_running_just_before_deadline(
+    run: &Run,
+    fixture: &FixtureExecutor,
+    client: &mut Client,
+    limit: Duration,
+) {
+    let just_before = limit
+        .checked_sub(Duration::from_millis(1))
+        .expect("deadline is at least one tick away");
+    tokio::time::advance(just_before).await;
+    tokio::task::yield_now().await;
+
+    assert!(matches!(
+        client.received.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+    assert!(!fixture.wait_dropped.load(Ordering::Acquire));
+    assert_eq!(fixture.seen(), [("ok".into(), json!("wait"))]);
+    let frames = run.node_frames();
+    assert_eq!(frames.len(), 1, "{frames:?}");
+    assert_eq!(frames[0]["type"], "node_started");
+    assert_eq!(frames[0]["node_id"], "custom/ok#1");
+    assert!(run.sink.snapshot().iter().all(
+        |frame| !matches!(&frame.event, Event::NodeTimedOut { node_id, .. } if node_id == "custom/ok#1")
+    ));
+}
+
+fn assert_custom_timeout(run: &Run, applied: Duration) {
+    let events = run.sink.snapshot();
+    let [started, timed_out, finished]: [&Event; 3] = events
+        .iter()
+        .filter(|frame| frame.event.node_id() == Some("custom/ok#1"))
+        .map(|frame| &frame.event)
+        .collect::<Vec<_>>()
+        .try_into()
+        .expect("one start, one timeout and one terminal custom event");
+    assert!(matches!(started, Event::NodeStarted { node_kind, .. } if node_kind == "custom/ok"));
+    assert!(
+        matches!(
+            timed_out,
+            Event::NodeTimedOut { limit_secs, .. } if *limit_secs == applied.as_secs()
+        ),
+        "{timed_out:?}"
+    );
+    assert!(
+        matches!(
+            finished,
+            Event::NodeFinished {
+                node_kind,
+                ok: false,
+                failure: Some(NodeFailure::TimedOut { limit_secs, stderr_tail: None }),
+                ..
+            } if node_kind == "custom/ok" && *limit_secs == applied.as_secs()
+        ),
+        "{finished:?}"
+    );
+}
+
+#[tokio::test]
+async fn strict_replay_refuses_a_changed_custom_payload_under_the_same_node_id() {
+    let temp = tempfile::tempdir().expect("recording directory");
+    let path = temp.path().join("payload.ndjson");
+    let fixture = Arc::new(FixtureExecutor::default());
+    let record = Run::record(plan(1), registry(&fixture, &["ok"]), Arc::default(), &path);
+    let (outcome, ()) = record
+        .drive(async |client| {
+            client.custom(71, ("ok", 1), json!({"label": "original"}), None);
+            assert_eq!(
+                client.reply(71).await.value,
+                json!({"echo": {"label": "original"}})
+            );
+            client.finish();
+        })
+        .await;
+    assert!(outcome.ok, "{outcome:?}");
+    record
+        .inputs
+        .tape
+        .recorder
+        .as_ref()
+        .expect("recorder")
+        .finish()
+        .expect("sync tape");
+
+    let offline = Arc::new(FixtureExecutor::default());
+    let mut replay = Run::new(
+        plan(1),
+        registry(&offline, &["ok"]),
+        Arc::default(),
+        RunnerConfig::default(),
+    );
+    replay.inputs.tape.replay = Some(ReplayTape::load(&path, OnMiss::Fail).expect("strict tape"));
+    let (events, incoming) = mpsc::unbounded_channel();
+    let (replies, received) = mpsc::unbounded_channel();
+    let client = Client {
+        events,
+        replies,
+        received,
+    };
+    client.custom(71, ("ok", 1), json!({"label": "different"}), None);
+
+    let outcome = tokio::time::timeout(
+        BOUND,
+        replay
+            .runner
+            .run_with(replay.inputs, |_| Ok(ScriptRun::external(incoming))),
+    )
+    .await
+    .expect("strict replay misses without dispatch");
+
+    assert!(
+        matches!(outcome.error, Some(RunFailure::ReplayMiss { ref node_id, .. }) if node_id == "custom/ok#1"),
+        "{outcome:?}"
+    );
+    assert!(offline.seen().is_empty());
+}
+
+#[tokio::test]
+async fn runner_exposes_only_declared_javascript_bindings_with_a_registered_custom_executor() {
+    let temp = tempfile::tempdir().expect("pipeline directory");
+    let path = temp.path().join("pipeline.js");
+    let vm = load_binding_fixture(&path);
+    let spec = vm.plan(BTreeMap::new()).expect("evaluate pipeline plan");
+    let fixture = Arc::new(FixtureExecutor::default());
+    let run = Run::new(
+        spec,
+        registry(&fixture, &["rustOnly"]),
+        Arc::default(),
+        RunnerConfig::default(),
+    );
+
+    let outcome = tokio::time::timeout(BOUND, run.runner.run(&vm, run.inputs.clone()))
+        .await
+        .expect("VM run finishes");
+
+    assert!(outcome.ok, "{outcome:?}");
+    assert_eq!(
+        outcome.output,
+        Some(json!({
+            "builtIn": "built-in",
+            "bindings": ["undefined", "undefined", "undefined"],
+            "unknown": [true, true, true, true],
+        }))
+    );
+    assert_eq!(fixture.seen(), [("fixture".into(), json!(["from VM"]))]);
+    let frames = run.node_frames();
+    let [started, finished] = frames.as_slice() else {
+        panic!("expected one command lifecycle: {frames:?}");
+    };
+    assert_eq!(started["node_id"], "custom/overlap#1");
+    assert_eq!(started["node_kind"], "cmd");
+    assert_eq!(finished["node_id"], "custom/overlap#1");
+    assert_eq!(finished["ok"], true);
+}
+
+fn load_binding_fixture(path: &Path) -> ScriptVm {
+    let spec = plan(1);
+    let body = r#"
+        export async function run(ctx) {
+            const builtIn = await ctx.cmd["custom/overlap"](["from VM"]);
+            const missing = async (kind, invoke) => {
+                try {
+                    await invoke();
+                    return false;
+                } catch (error) {
+                    return error instanceof TypeError && error.message.includes("unknown " + kind);
+                }
+            };
+            return {
+                builtIn: builtIn.stdout,
+                bindings: [
+                    typeof ctx.custom, typeof ctx.rustOnly, typeof ctx["custom/rustOnly"],
+                ],
+                unknown: [
+                    await missing("agent", () => ctx.agent.rustOnly("fixture")),
+                    await missing("agent", () => ctx.agent["custom/rustOnly"]("fixture")),
+                    await missing("cmd", () => ctx.cmd.rustOnly([])),
+                    await missing("cmd", () => ctx.cmd["custom/rustOnly"]([])),
+                ],
+            };
+        }
+    "#;
+    std::fs::write(
+        path,
+        format!("export function plan() {{ return {spec}; }}\n{body}"),
+    )
+    .expect("write pipeline");
+    ScriptVm::load(path, &ScriptLimits::default()).expect("load pipeline")
+}
+
+#[tokio::test]
+async fn custom_serialization_caps_count_utf8_bytes_and_accept_values_at_the_limit() {
+    let fixture = Arc::new(FixtureExecutor::default());
+    let run = Run::new(
+        plan(4),
+        registry(&fixture, &["ok"]),
+        Arc::default(),
+        RunnerConfig {
+            max_node_output_bytes: BYTE_CAP,
+            ..RunnerConfig::default()
+        },
+    );
+    let input_at_cap = json!({"item": format!("{}x", "é".repeat(26))});
+    let input_over_cap = json!({"item": "é".repeat(27)});
+    let output_at_cap = unicode_result("");
+    let output_over_cap = unicode_result("x");
+    for value in [&input_at_cap, &output_at_cap] {
+        assert_eq!(value.to_string().len(), BYTE_CAP);
+    }
+    for value in [&input_over_cap, &output_over_cap] {
+        let serialized = value.to_string();
+        assert_eq!(serialized.len(), BYTE_CAP + 1);
+        assert!(serialized.chars().count() < BYTE_CAP);
+    }
+    let (outcome, (over_cap_input, over_cap_result)) = run
+        .drive(async |client| {
+            client.custom(91, ("ok", 1), input_over_cap, None);
+            let over_cap_input = client.reply(91).await;
+
+            client.custom(92, ("ok", 2), input_at_cap.clone(), None);
+            let input = client.reply(92).await;
+            assert!(input.ok);
+            assert_eq!(input.value, json!({"accepted": true}));
+
+            client.custom(93, ("ok", 3), json!({"unicode_result_suffix": "x"}), None);
+            let over_cap_result = client.reply(93).await;
+
+            client.custom(94, ("ok", 4), json!({"unicode_result_suffix": ""}), None);
+            let output = client.reply(94).await;
+            assert!(output.ok);
+            assert_eq!(output.value, output_at_cap);
+            client.finish();
+            (over_cap_input, over_cap_result)
+        })
+        .await;
+
+    assert!(outcome.ok, "{outcome:?}");
+    assert_eq!(
+        fixture.seen(),
+        [
+            ("ok".into(), input_at_cap),
+            ("ok".into(), json!({"unicode_result_suffix": "x"})),
+            ("ok".into(), json!({"unicode_result_suffix": ""})),
+        ]
+    );
+    assert_eq!(outcome.failed_nodes, ["custom/ok#1", "custom/ok#3"]);
+    assert_size_refusal(&run, &over_cap_input, "custom/ok#1", ("input", "éé"));
+    assert_size_refusal(
+        &run,
+        &over_cap_result,
+        "custom/ok#3",
+        ("result", OVERSIZED_MARKER),
+    );
+}
