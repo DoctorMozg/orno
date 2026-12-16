@@ -71,6 +71,7 @@ Upgrading from 2.x: [How to upgrade from 2.3 to 3.0](docs/how-to/upgrade-to-3.md
 - 3.x releases are not marked Latest on GitHub, so `install.sh` without `ORNO_VERSION` and 2.x action refs without `version` install 2.x. ([#73](https://github.com/DoctorMozg/orno/pull/73))
 - The GitHub release body is the version's changelog section. ([#73](https://github.com/DoctorMozg/orno/pull/73))
 - README banner and animated GIFs restyled to the SGON brand, with a new orno mark and a light and dark banner. ([#66](https://github.com/DoctorMozg/orno/pull/66))
+- Relicense from AGPL-3.0-only to MIT and drop the commercial license and CLA ([#82](https://github.com/DoctorMozg/orno/pull/82))
 
 ### Fixes
 
@@ -78,6 +79,7 @@ Upgrading from 2.x: [How to upgrade from 2.3 to 3.0](docs/how-to/upgrade-to-3.md
 - `WebFetch` connect-time DNS refusals are reported as `tool_denied` with `blocked_address` instead of `executor_error`. ([#67](https://github.com/DoctorMozg/orno/pull/67))
 - Secrets-map values are redacted from provider error bodies in `LlmError` and `AgentError` text. ([#67](https://github.com/DoctorMozg/orno/pull/67))
 - `serde`, `serde_core` and `serde_derive` 1.0.230 replace the yanked 1.0.229. ([#72](https://github.com/DoctorMozg/orno/pull/72))
+- `Read` on a directory is a recoverable `invalid_data` error the model can act on, instead of a denial that failed the node. FIFOs and devices are still denied. ([#83](https://github.com/DoctorMozg/orno/pull/83))
 
 ### Breaking changes
 

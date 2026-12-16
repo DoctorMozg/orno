@@ -501,7 +501,7 @@ pub struct McpAuthFailure {
 pub enum RecoverableKind {
     /// A path the model named does not exist.
     NotFound,
-    /// A file exists but its content cannot be used as asked (not UTF-8).
+    /// A path exists but cannot be used as asked (not UTF-8, or a directory).
     InvalidData,
     /// The tool hit its own time limit.
     Timeout,
