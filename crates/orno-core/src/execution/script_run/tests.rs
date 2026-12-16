@@ -3181,7 +3181,6 @@ async fn runner_preserves_shell_timeout_reply_and_terminal_failure() {
     assert_eq!(finished["failure"]["stderr_tail"], "partial-err\n");
 }
 
-// U6-TEST-RECORDED-EXTERNAL-BEGIN
 #[tokio::test]
 async fn recorded_external_call_uses_immediate_settlement() {
     let mut spec = spec_json(&budget(1, 15));
@@ -3311,9 +3310,7 @@ async fn run_recorded_external(
     drop(settlements);
     (run.finish(fixture, outcome).await, reply)
 }
-// U6-TEST-RECORDED-EXTERNAL-END
 
-// U6-TEST-REAL-AGENT-DENIAL-BEGIN
 const FIXTURE_DENIAL_CAP_BYTES: usize = 64;
 const FIXTURE_DENIAL_REASON: &str = "fixture path is outside its roots";
 
@@ -3406,24 +3403,38 @@ fn assert_real_agent_denial_events(live: &Finished, loop_events: &InMemorySink, 
     assert_eq!(live.outcome.failed_nodes, ["lens#1"]);
 }
 
+/// A failure excerpt fits `cap` bytes, keeps a whole UTF-8 prefix and hides the canary.
+fn assert_bounded_excerpt(value: &Value, cap: usize) -> &str {
+    let excerpt = value.as_str().expect("UTF-8 excerpt");
+    assert!(
+        excerpt.len() <= cap,
+        "excerpt exceeds {cap} bytes: {excerpt:?}"
+    );
+    assert!(
+        excerpt.contains('界'),
+        "split or discarded the UTF-8 prefix: {excerpt:?}"
+    );
+    assert!(
+        !excerpt.contains('\u{fffd}'),
+        "split a UTF-8 character: {excerpt:?}"
+    );
+    assert!(
+        !excerpt.contains(FAILURE_CANARY),
+        "registered value was exposed"
+    );
+    excerpt
+}
+
 fn assert_real_agent_denial_recording(live: &Finished, tape: &std::path::Path) {
     let live_reply = live.outcome.output.as_ref().expect("caught typed denial");
     assert_eq!(live_reply["kind"], "tool_denied");
     assert_eq!(live_reply["reason_code"], "outside_roots");
     assert_eq!(live_reply["reason"], FIXTURE_DENIAL_REASON);
-    let excerpt = live_reply["tool_name"]
-        .as_str()
-        .expect("UTF-8 name excerpt");
-    assert!(
-        excerpt.len() <= FIXTURE_DENIAL_CAP_BYTES,
-        "tool name exceeded {FIXTURE_DENIAL_CAP_BYTES} bytes"
-    );
+    let excerpt = assert_bounded_excerpt(&live_reply["tool_name"], FIXTURE_DENIAL_CAP_BYTES);
     assert!(
         excerpt.starts_with("tool-***-界"),
         "redacted UTF-8 prefix: {excerpt:?}"
     );
-    assert!(!excerpt.contains(FAILURE_CANARY));
-    assert!(!excerpt.contains('\u{fffd}'));
 
     let terminal = live
         .events
@@ -3494,9 +3505,7 @@ async fn a_real_agent_denial_stays_redacted_and_bounded_through_strict_replay() 
     assert_eq!(offline.outcome.failed_nodes, live.outcome.failed_nodes);
     assert_eq!(offline.events, live.events);
 }
-// U6-TEST-REAL-AGENT-DENIAL-END
 
-// U6-TEST-FAILURE-EXCERPT-BEGIN
 #[tokio::test]
 async fn a_typed_denial_preserves_its_reason_code_and_bounds_both_utf8_excerpts() {
     struct RefusingAgent;
@@ -3547,19 +3556,6 @@ async fn a_typed_denial_preserves_its_reason_code_and_bounds_both_utf8_excerpts(
     let value = outcome.output.expect("caught typed denial");
     assert_eq!(value["reason_code"], "outside_roots");
     for key in ["tool_name", "reason"] {
-        let excerpt = value[key].as_str().expect("denial excerpt");
-        assert!(
-            excerpt.len() <= 31,
-            "{key} exceeds the byte cap: {excerpt:?}"
-        );
-        assert!(
-            excerpt.contains("界"),
-            "{key} split or discarded the UTF-8 prefix"
-        );
-        assert!(
-            !excerpt.contains(FAILURE_CANARY),
-            "registered value was exposed"
-        );
+        assert_bounded_excerpt(&value[key], 31);
     }
 }
-// U6-TEST-FAILURE-EXCERPT-END

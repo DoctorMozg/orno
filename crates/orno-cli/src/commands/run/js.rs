@@ -125,11 +125,14 @@ async fn finish_recording(recorder: Option<&TapeRecorder>, redactor: &Redactor) 
             .finish()
             .await
             .context("finishing the recording")
-            .map_err(|error| {
-                anyhow::Error::msg(redactor.redact(&format!("{error:#}")).into_owned())
-            })?;
+            .map_err(|error| redacted_error(redactor, &error))?;
     }
     Ok(())
+}
+
+/// Render the whole error chain once, then scrub registered secrets from it.
+fn redacted_error(redactor: &Redactor, error: &anyhow::Error) -> anyhow::Error {
+    anyhow::Error::msg(redactor.redact(&format!("{error:#}")).into_owned())
 }
 
 pub async fn run_sdk() -> Result<()> {
@@ -305,7 +308,7 @@ async fn run_prepared(
             event_sink.clone(),
         )
         .await
-        .map_err(|error| anyhow::Error::msg(redactor.redact(&format!("{error:#}")).into_owned()))?;
+        .map_err(|error| redacted_error(&redactor, &error))?;
         (**recording).clone_from(&recorder);
         recorder
     } else {
@@ -1022,15 +1025,11 @@ mod tests {
         );
     }
 
-    // U6-TEST-CLI-FINALIZE-BEGIN
     #[tokio::test(flavor = "current_thread")]
-    async fn cli_recording_finalization_waits_for_durable_sync() {
-        assert_cli_recording_finalization(false).await;
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn cli_recording_finalization_reports_a_redacted_sync_failure() {
-        assert_cli_recording_finalization(true).await;
+    async fn cli_recording_finalization_waits_for_durable_sync_and_redacts_its_failure() {
+        for fail_sync in [false, true] {
+            assert_cli_recording_finalization(fail_sync).await;
+        }
     }
 
     use orno_core::execution::TapeRecorder;
@@ -1136,5 +1135,4 @@ mod tests {
             ReplayTape::load(&path, OnMiss::Fail).expect("finished tape is immediately readable");
         }
     }
-    // U6-TEST-CLI-FINALIZE-END
 }

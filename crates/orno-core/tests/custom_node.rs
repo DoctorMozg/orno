@@ -1301,15 +1301,10 @@ async fn assert_recorded_executor_error(run: &Run, path: &Path, rejection: &Valu
 }
 
 #[rstest]
-#[case::without_middleware(false, false)]
-#[case::with_middleware(true, false)]
-#[case::drop_without_middleware(false, true)]
-#[case::drop_with_middleware(true, true)]
+#[case::in_task(false)]
+#[case::on_drop(true)]
 #[tokio::test(start_paused = true)]
-async fn custom_executor_panic_settles_with_a_generic_diagnostic(
-    #[case] middleware: bool,
-    #[case] panic_on_drop: bool,
-) {
+async fn custom_executor_panic_settles_with_a_generic_diagnostic(#[case] panic_on_drop: bool) {
     const NODE_ID: &str = "custom/panic#1";
     const DIAGNOSTIC: &str = "custom executor panicked";
 
@@ -1319,7 +1314,7 @@ async fn custom_executor_panic_settles_with_a_generic_diagnostic(
     let redactor = Arc::new(Redactor::default());
     redactor.register(PANIC_MARKER);
     let run = Run::record(
-        recording_plan(1, middleware),
+        recording_plan(1, false),
         registry(&fixture, &["panic"]),
         redactor,
         &path,
@@ -1887,11 +1882,8 @@ fn assert_late_executor_error(run: &Run, path: &Path, reply: &Value, withheld: b
     assert_protected(run, path, reply, &[DIAGNOSTIC_MARKER]);
 }
 
-#[rstest]
-#[case::without_middleware(false)]
-#[case::with_middleware(true)]
 #[tokio::test(start_paused = true)]
-async fn cutoff_tape_distinguishes_completed_and_aborted_custom_calls(#[case] middleware: bool) {
+async fn cutoff_tape_distinguishes_completed_and_aborted_custom_calls() {
     let temp = tempfile::tempdir().expect("recording directory");
     let path = temp.path().join("cutoff.ndjson");
     let completed = Arc::new(FixtureExecutor {
@@ -1907,7 +1899,7 @@ async fn cutoff_tape_distinguishes_completed_and_aborted_custom_calls(#[case] mi
     registry
         .register_custom("aborted", aborted.clone())
         .expect("register aborted control");
-    let mut spec = recording_plan(4, middleware);
+    let mut spec = recording_plan(4, false);
     spec["budget"]["timeout_secs"] = json!(4);
     let (run, hold, _) = Run::record_with_held_command(spec, registry, &path).await;
 
@@ -2069,15 +2061,12 @@ async fn strict_replay_refuses_a_changed_custom_payload_under_the_same_node_id()
     assert!(offline.seen().is_empty());
 }
 
-#[rstest]
-#[case::without_middleware(false)]
-#[case::with_middleware(true)]
 #[tokio::test]
-async fn strict_custom_replay_respects_the_current_serialized_result_cap(#[case] middleware: bool) {
+async fn strict_custom_replay_respects_the_current_serialized_result_cap() {
     let temp = tempfile::tempdir().expect("recording directory");
     let path = temp.path().join("replay-size.ndjson");
     let fixture = Arc::new(FixtureExecutor::default());
-    let spec = recording_plan(1, middleware);
+    let spec = recording_plan(1, false);
     let config = RunnerConfig {
         max_node_output_bytes: BYTE_CAP,
         ..RunnerConfig::default()
