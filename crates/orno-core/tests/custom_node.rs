@@ -2,15 +2,17 @@
 #![cfg(feature = "script")]
 
 use std::collections::BTreeMap;
+use std::future::{Future, poll_fn};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use orno_core::error::NodeError;
 use orno_core::events::{
-    BudgetKind, CallMetadata, Event, InMemorySink, NodeFailure, Redactor, RunFailure,
+    BudgetKind, CallMetadata, Event, EventSink, InMemorySink, NodeFailure, Redactor, RunFailure,
 };
 use orno_core::execution::{
     OnMiss, ReplayTape, RunnerConfig, ScriptRef, ScriptRunInputs, ScriptRunOutcome, ScriptRunner,
@@ -47,11 +49,12 @@ fn unicode_result(suffix: &str) -> Value {
     json!({ "echo": format!("{OVERSIZED_MARKER}{}{suffix}", "é".repeat(21)) })
 }
 
-struct AcknowledgeDrop<'a>(&'a AtomicBool);
+struct AcknowledgeDrop<'a>(&'a FixtureExecutor);
 
 impl Drop for AcknowledgeDrop<'_> {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::Release);
+        self.0.wait_dropped.store(true, Ordering::Release);
+        self.0.wait_stopped.notify_one();
     }
 }
 
@@ -62,6 +65,9 @@ struct FixtureExecutor {
     entered: Notify,
     release: Notify,
     wait_dropped: AtomicBool,
+    wait_stopped: Notify,
+    ready_after_release: Option<Duration>,
+    result_ready: Notify,
 }
 
 impl FixtureExecutor {
@@ -105,9 +111,14 @@ impl NodeExecutor for FixtureExecutor {
                     .expect("fixture lock")
                     .push((request.name, request.payload.clone()));
                 if request.payload == "wait" {
-                    let _acknowledge_drop = AcknowledgeDrop(&self.wait_dropped);
+                    let _acknowledge_drop = AcknowledgeDrop(self);
                     self.entered.notify_one();
                     self.release.notified().await;
+                } else if let Some(advance) = self.ready_after_release {
+                    self.entered.notify_one();
+                    self.release.notified().await;
+                    advance_in_current_poll(advance).await;
+                    self.result_ready.notify_one();
                 } else {
                     self.entered.notify_one();
                 }
@@ -167,6 +178,38 @@ impl NodeExecutor for FixtureExecutor {
     }
 }
 
+async fn advance_in_current_poll(duration: Duration) {
+    let before = Instant::now();
+    let mut advance = std::pin::pin!(tokio::time::advance(duration));
+    // Tokio advances the paused clock before yielding. Keep this executor poll uninterrupted.
+    poll_fn(|cx| {
+        assert!(advance.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    assert_eq!(Instant::now() - before, duration);
+}
+
+#[derive(Default)]
+struct HoldCommandStart {
+    sink: InMemorySink,
+    held: Notify,
+    release: Notify,
+}
+
+#[async_trait]
+impl EventSink for HoldCommandStart {
+    async fn record(&self, event: Event) {
+        let hold =
+            matches!(&event, Event::NodeStarted { node_id, .. } if node_id == "custom/overlap#1");
+        self.sink.record(event).await;
+        if hold {
+            self.held.notify_one();
+            self.release.notified().await;
+        }
+    }
+}
+
 struct Run {
     runner: ScriptRunner,
     inputs: ScriptRunInputs,
@@ -216,6 +259,13 @@ impl Run {
             redactor.clone(),
             RunnerConfig::default(),
         );
+        let recorder = run.open_tape(path, run.sink.clone());
+        run.runner = ScriptRunner::new(recorder.clone(), Arc::new(registry), redactor, config);
+        run.inputs.tape.recorder = Some(recorder);
+        run
+    }
+
+    fn open_tape(&self, path: &Path, sink: Arc<dyn EventSink>) -> Arc<TapeRecorder> {
         let header = TapeHeader {
             format_version: TAPE_FORMAT_VERSION,
             script: ScriptRef {
@@ -225,12 +275,25 @@ impl Run {
             run_id: RUN_ID.into(),
             clock_ms: 0.0,
             env: BTreeMap::new(),
-            policy_digest: TapeHeader::policy_digest(&run.inputs.spec),
+            policy_digest: TapeHeader::policy_digest(&self.inputs.spec),
         };
-        let recorder = TapeRecorder::create(path, header, run.sink.clone()).expect("new tape");
-        run.runner = ScriptRunner::new(recorder.clone(), Arc::new(registry), redactor, config);
+        TapeRecorder::create(path, header, sink).expect("new tape")
+    }
+
+    fn record_with_held_command(
+        spec: Value,
+        registry: NodeRegistry,
+        config: RunnerConfig,
+        path: &Path,
+    ) -> (Self, Arc<HoldCommandStart>) {
+        let mut run = Self::new(spec, NodeRegistry::new(), Arc::default(), config.clone());
+        let held = Arc::new(HoldCommandStart::default());
+        run.sink = Arc::new(held.sink.clone());
+        let recorder = run.open_tape(path, held.clone());
+        run.runner =
+            ScriptRunner::new(recorder.clone(), Arc::new(registry), Arc::default(), config);
         run.inputs.tape.recorder = Some(recorder);
-        run
+        (run, held)
     }
 
     async fn drive<T>(
@@ -337,6 +400,12 @@ impl Client {
         let reply = self.received.recv().await.expect("call reply");
         assert_eq!(reply.id, id);
         reply
+    }
+
+    fn take_replies(&mut self) -> mpsc::UnboundedReceiver<ExternalReply> {
+        let (replies, received) = mpsc::unbounded_channel();
+        self.replies = replies;
+        std::mem::replace(&mut self.received, received)
     }
 
     fn finish(&mut self) {
@@ -1354,8 +1423,7 @@ async fn earlier_remaining_run_deadline_times_out_the_active_custom_call() {
             tokio::time::advance(Duration::from_millis(2)).await;
 
             // Keep the actual reply receiver until the runner has finished tearing down.
-            let (_, unused_receiver) = mpsc::unbounded_channel();
-            std::mem::replace(&mut client.received, unused_receiver)
+            client.take_replies()
         })
         .await;
     assert_eq!(
@@ -1410,7 +1478,7 @@ async fn assert_running_just_before_deadline(
     ));
 }
 
-fn assert_custom_timeout(run: &Run, applied: Duration) {
+fn assert_custom_timeout(run: &Run, applied: Duration) -> u64 {
     let events = run.sink.snapshot();
     let [started, timed_out, finished]: [&Event; 3] = events
         .iter()
@@ -1420,13 +1488,15 @@ fn assert_custom_timeout(run: &Run, applied: Duration) {
         .try_into()
         .expect("one start, one timeout and one terminal custom event");
     assert!(matches!(started, Event::NodeStarted { node_kind, .. } if node_kind == "custom/ok"));
-    assert!(
-        matches!(
-            timed_out,
-            Event::NodeTimedOut { limit_secs, .. } if *limit_secs == applied.as_secs()
-        ),
-        "{timed_out:?}"
-    );
+    let Event::NodeTimedOut {
+        limit_secs,
+        elapsed_ms,
+        ..
+    } = timed_out
+    else {
+        panic!("expected the custom timeout before its finish: {timed_out:?}");
+    };
+    assert_eq!(*limit_secs, applied.as_secs());
     assert!(
         matches!(
             finished,
@@ -1439,6 +1509,305 @@ fn assert_custom_timeout(run: &Run, applied: Duration) {
         ),
         "{finished:?}"
     );
+    *elapsed_ms
+}
+
+#[rstest]
+#[case::earlier_call_at_deadline(2, 6, 1)]
+#[case::earlier_run_after_deadline(6, 2, 2)]
+#[tokio::test(start_paused = true)]
+async fn ready_custom_results_obey_the_earlier_deadline(
+    #[case] call_secs: u64,
+    #[case] run_secs: u64,
+    #[case] final_step_ms: u64,
+) {
+    let temp = tempfile::tempdir().expect("recording directory");
+    let path = temp.path().join("ready-timeout.ndjson");
+    let call_limit = Duration::from_secs(call_secs);
+    let run_limit = Duration::from_secs(run_secs);
+    let final_step = Duration::from_millis(final_step_ms);
+    let (run, outcome, reply) = run_ready_custom(&path, call_limit, run_limit, final_step).await;
+
+    let applied = call_limit.min(run_limit);
+    let elapsed_ms = assert_custom_timeout(&run, applied);
+    assert_eq!(elapsed_ms, applied.as_secs() * 1000 - 1 + final_step_ms);
+    let entry = ordered_custom_entry(&path);
+    assert_eq!(
+        entry["failure"],
+        json!({"kind": "timed_out", "limit_secs": applied.as_secs()})
+    );
+    assert_eq!(
+        entry["events"].as_array().expect("captured timeout").len(),
+        1
+    );
+    assert_eq!(entry["events"][0]["type"], "node_timed_out");
+    assert_eq!(entry["events"][0]["elapsed_ms"], elapsed_ms);
+    if call_limit < run_limit {
+        assert!(outcome.ok, "{outcome:?}");
+        assert_eq!(outcome.failed_nodes, ["custom/ok#1"]);
+        let reply = reply.expect("call deadline replies");
+        typed_rejection(&reply, "custom/ok#1", "timed_out");
+        assert_eq!(reply.value["limit_secs"], applied.as_secs());
+        assert_eq!(entry["result"]["rejected"]["kind"], "timed_out");
+        assert_eq!(entry["result"]["rejected"]["limit_secs"], applied.as_secs());
+    } else {
+        assert_wall_clock_cutoff(&outcome);
+        assert!(outcome.failed_nodes.iter().any(|id| id == "custom/ok#1"));
+        assert!(reply.is_none());
+        assert_eq!(entry["result"], "unsettled");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_custom_result_ready_before_its_call_deadline_survives_late_publication() {
+    let temp = tempfile::tempdir().expect("recording directory");
+    let path = temp.path().join("ready-before-timeout.ndjson");
+    let (run, outcome, reply) = run_ready_custom(
+        &path,
+        Duration::from_secs(2),
+        Duration::from_secs(6),
+        Duration::ZERO,
+    )
+    .await;
+
+    let reply = reply.expect("earlier result settles");
+    assert!(outcome.ok && reply.ok, "{outcome:?}, {reply:?}");
+    assert_eq!(reply.value, json!({"echo": "ready"}));
+    assert!(outcome.failed_nodes.is_empty());
+    assert!(run.sink.snapshot().iter().all(
+        |frame| !matches!(&frame.event, Event::NodeTimedOut { node_id, .. } if node_id == "custom/ok#1")
+    ));
+    let entry = ordered_custom_entry(&path);
+    assert_eq!(entry["result"]["resolved"], reply.value);
+    assert_eq!(entry["failure"], Value::Null);
+}
+
+async fn run_ready_custom(
+    path: &Path,
+    call_limit: Duration,
+    run_limit: Duration,
+    final_step: Duration,
+) -> (Run, ScriptRunOutcome, Option<ExternalReply>) {
+    let fixture = Arc::new(FixtureExecutor {
+        ready_after_release: Some(final_step),
+        ..FixtureExecutor::default()
+    });
+    let mut spec = recording_plan(2, true);
+    spec["budget"]["timeout_secs"] = json!(run_limit.as_secs());
+    let (run, hold) = Run::record_with_held_command(
+        spec,
+        registry(&fixture, &["ok"]),
+        RunnerConfig::default(),
+        path,
+    );
+    let (outcome, reply) = run
+        .drive(async |client| {
+            client.custom(61, ("ok", 1), json!("ready"), Some(call_limit));
+            fixture.entered.notified().await;
+            let started = Instant::now();
+            client.command(62, "custom/overlap", 1);
+            hold.held.notified().await;
+
+            let just_before = call_limit
+                .min(run_limit)
+                .checked_sub(Duration::from_millis(1))
+                .unwrap();
+            tokio::time::advance(just_before).await;
+            assert_custom_still_unpublished(&run, client);
+            fixture.release.notify_one();
+            fixture.result_ready.notified().await;
+            assert_eq!(Instant::now() - started, just_before + final_step);
+            assert_custom_still_unpublished(&run, client);
+
+            tokio::time::advance(Duration::from_millis(250)).await;
+            hold.release.notify_one();
+            if run_limit < call_limit {
+                return Err(client.take_replies());
+            }
+            let custom = client.reply(61).await;
+            let built_in = client.reply(62).await;
+            assert!(built_in.ok, "{built_in:?}");
+            assert_eq!(built_in.value["stdout"], "built-in");
+            client.finish();
+            Ok(custom)
+        })
+        .await;
+    let reply = match reply {
+        Ok(reply) => Some(reply),
+        Err(mut replies) => {
+            assert!(replies.try_recv().is_err(), "run cutoff sent a reply");
+            None
+        },
+    };
+    assert_eq!(fixture.seen().first(), Some(&("ok".into(), json!("ready"))));
+    run.sync_tape();
+    (run, outcome, reply)
+}
+
+fn assert_custom_still_unpublished(run: &Run, client: &mut Client) {
+    assert!(matches!(
+        client.received.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+    let events = run.sink.snapshot();
+    let custom_events: Vec<_> = events
+        .iter()
+        .filter(|frame| frame.event.node_id() == Some("custom/ok#1"))
+        .map(|frame| &frame.event)
+        .collect();
+    assert!(
+        matches!(custom_events.as_slice(), [Event::NodeStarted { .. }]),
+        "{custom_events:?}"
+    );
+}
+
+fn ordered_custom_entry(path: &Path) -> Value {
+    let mut entries = tape_entries(path);
+    assert_eq!(entries.len(), 2, "{entries:?}");
+    let index = entries
+        .iter()
+        .position(|entry| entry["node_id"] == "custom/ok#1")
+        .expect("custom tape entry");
+    let entry = entries.swap_remove(index);
+    assert!(entry["order"].is_array());
+    assert!(ReplayTape::load(path, OnMiss::Fail).is_ok());
+    entry
+}
+
+fn assert_wall_clock_cutoff(outcome: &ScriptRunOutcome) {
+    assert!(
+        matches!(
+            outcome.error,
+            Some(RunFailure::BudgetExceeded {
+                budget_kind: BudgetKind::WallClock
+            })
+        ),
+        "{outcome:?}"
+    );
+}
+
+#[rstest]
+#[case::legacy(false)]
+#[case::ordered(true)]
+#[tokio::test(start_paused = true)]
+async fn cutoff_tape_distinguishes_completed_and_aborted_custom_calls(#[case] ordered: bool) {
+    let temp = tempfile::tempdir().expect("recording directory");
+    let path = temp.path().join("cutoff.ndjson");
+    let completed = Arc::new(FixtureExecutor {
+        ready_after_release: Some(Duration::ZERO),
+        ..FixtureExecutor::default()
+    });
+    let expired = Arc::new(FixtureExecutor::default());
+    let aborted = Arc::new(FixtureExecutor::default());
+    let mut registry = registry(&completed, &["ok"]);
+    registry
+        .register_custom("expired", expired.clone())
+        .expect("register timed-out control");
+    registry
+        .register_custom("aborted", aborted.clone())
+        .expect("register aborted control");
+    let mut spec = recording_plan(4, ordered);
+    spec["budget"]["timeout_secs"] = json!(4);
+    let (run, hold) = Run::record_with_held_command(spec, registry, RunnerConfig::default(), &path);
+
+    let (outcome, mut replies) = run
+        .drive(async |client| {
+            client.custom(61, ("ok", 1), json!("saved"), None);
+            completed.entered.notified().await;
+            client.custom(
+                62,
+                ("expired", 1),
+                json!("wait"),
+                Some(Duration::from_secs(2)),
+            );
+            expired.entered.notified().await;
+            client.custom(63, ("aborted", 1), json!("wait"), None);
+            aborted.entered.notified().await;
+            client.command(64, "custom/overlap", 1);
+            hold.held.notified().await;
+
+            completed.release.notify_one();
+            completed.result_ready.notified().await;
+            tokio::time::advance(Duration::from_millis(2001)).await;
+            expired.wait_stopped.notified().await;
+            assert_eq!(run.inputs.started_at.elapsed(), Duration::from_millis(2001));
+            assert_custom_still_unpublished(&run, client);
+            assert!(!aborted.wait_dropped.load(Ordering::Acquire));
+
+            tokio::time::advance(Duration::from_secs(2)).await;
+            hold.release.notify_one();
+            client.take_replies()
+        })
+        .await;
+    assert_wall_clock_cutoff(&outcome);
+    assert!(aborted.wait_dropped.load(Ordering::Acquire));
+    assert!(
+        replies.try_recv().is_err(),
+        "cutoff sent a reply for a custom call"
+    );
+    assert_custom_cutoff_tape(&run, &path, ordered);
+}
+
+fn assert_custom_cutoff_tape(run: &Run, path: &Path, ordered: bool) {
+    let frames = run.node_frames();
+    for (id, ok) in [
+        ("custom/ok#1", true),
+        ("custom/expired#1", false),
+        ("custom/aborted#1", false),
+    ] {
+        let [started, finished]: [&Value; 2] = frames
+            .iter()
+            .filter(|frame| frame["node_id"] == id)
+            .collect::<Vec<_>>()
+            .try_into()
+            .expect("one lifecycle pair for each custom cutoff");
+        assert_eq!(started["type"], "node_started");
+        assert_eq!(finished["type"], "node_finished");
+        assert_eq!(finished["ok"], ok);
+        if !ok {
+            assert_eq!(finished["failure"]["kind"], "timed_out");
+            assert_eq!(
+                finished["failure"]["limit_secs"],
+                if id == "custom/expired#1" { 2 } else { 4 }
+            );
+        }
+    }
+    run.sync_tape();
+    let entries = tape_entries(path);
+    assert!(
+        ReplayTape::load(path, OnMiss::Fail).is_ok(),
+        "custom tape IDs must be unique"
+    );
+    let entry = |id: &str| entries.iter().find(|entry| entry["node_id"] == id);
+    let completed = entry("custom/ok#1").expect("cutoff retained its completed custom result");
+    let expired = entry("custom/expired#1").expect("cutoff retained the completed custom timeout");
+    let aborted = entry("custom/aborted#1");
+    assert_eq!(completed["failure"], Value::Null);
+    assert_eq!(expired["failure"]["kind"], "timed_out");
+    assert_eq!(
+        expired["events"]
+            .as_array()
+            .expect("captured timeout")
+            .len(),
+        1
+    );
+    assert_eq!(expired["events"][0]["type"], "node_timed_out");
+    assert_eq!(expired["events"][0]["limit_secs"], 2);
+    if ordered {
+        let aborted = aborted.expect("ordered tape captures the aborted call");
+        for entry in [completed, expired, aborted] {
+            assert!(entry["order"].is_array());
+            assert_eq!(entry["result"], "unsettled");
+        }
+    } else {
+        assert_eq!(entries.len(), 2, "{entries:?}");
+        assert_eq!(completed["result"]["resolved"], json!({"echo": "saved"}));
+        assert_eq!(expired["result"]["rejected"]["kind"], "timed_out");
+        assert!(
+            aborted.is_none(),
+            "legacy tape fabricated a reply for an aborted call"
+        );
+    }
 }
 
 #[tokio::test]
@@ -1498,6 +1867,233 @@ async fn strict_replay_refuses_a_changed_custom_payload_under_the_same_node_id()
         "{outcome:?}"
     );
     assert!(offline.seen().is_empty());
+}
+
+#[rstest]
+#[case::legacy(false)]
+#[case::ordered(true)]
+#[tokio::test]
+async fn strict_custom_replay_respects_the_current_serialized_result_cap(#[case] ordered: bool) {
+    let temp = tempfile::tempdir().expect("recording directory");
+    let path = temp.path().join("replay-size.ndjson");
+    let fixture = Arc::new(FixtureExecutor::default());
+    let spec = recording_plan(1, ordered);
+    let config = RunnerConfig {
+        max_node_output_bytes: BYTE_CAP,
+        ..RunnerConfig::default()
+    };
+    let recorded = Run::record_with_config(
+        spec.clone(),
+        registry(&fixture, &["ok"]),
+        Arc::default(),
+        &path,
+        config.clone(),
+    );
+    let payload = json!({"unicode_result_suffix": ""});
+    let expected = unicode_result("");
+    assert_eq!(expected.to_string().len(), BYTE_CAP);
+    assert!(payload.to_string().len() < BYTE_CAP - 1);
+
+    let (outcome, reply) = recorded
+        .drive(async |client| custom_reply(client, &payload).await)
+        .await;
+    assert!(outcome.ok && reply.ok, "{outcome:?}, {reply:?}");
+    assert_eq!(reply.value, expected);
+    assert_eq!(fixture.seen(), [("ok".into(), payload.clone())]);
+    recorded.sync_tape();
+    let entries = tape_entries(&path);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["result"]["resolved"], expected);
+    assert_eq!(entries[0]["order"].is_array(), ordered);
+
+    let offline = Arc::new(FixtureExecutor::default());
+    let mut same_cap = Run::new(
+        spec.clone(),
+        registry(&offline, &["ok"]),
+        Arc::default(),
+        config,
+    );
+    same_cap.inputs.tape.replay = Some(ReplayTape::load(&path, OnMiss::Fail).expect("strict tape"));
+    let (outcome, reply) = same_cap
+        .drive(async |client| custom_reply(client, &payload).await)
+        .await;
+    assert!(outcome.ok && reply.ok, "{outcome:?}, {reply:?}");
+    assert_eq!(reply.value, expected);
+    assert_eq!(same_cap.node_frames(), recorded.node_frames());
+    assert!(offline.seen().is_empty());
+
+    assert_lower_cap_refusal(spec, &path, &payload, &offline).await;
+}
+
+async fn assert_lower_cap_refusal(
+    spec: Value,
+    path: &Path,
+    payload: &Value,
+    offline: &Arc<FixtureExecutor>,
+) {
+    let mut lower_cap = Run::new(
+        spec,
+        registry(offline, &["ok"]),
+        Arc::default(),
+        RunnerConfig {
+            max_node_output_bytes: BYTE_CAP - 1,
+            ..RunnerConfig::default()
+        },
+    );
+    lower_cap.inputs.tape.replay = Some(ReplayTape::load(path, OnMiss::Fail).expect("strict tape"));
+    let (outcome, mut replies) = lower_cap
+        .drive(async |client| {
+            client.custom(81, ("ok", 1), payload.clone(), None);
+            client.finish();
+            client.take_replies()
+        })
+        .await;
+    let frames = lower_cap.node_frames();
+    if outcome.ok {
+        let reply = replies.try_recv().expect("a typed refusal must settle");
+        typed_rejection(&reply, "custom/ok#1", "executor_error");
+        let [started, finished] = frames.as_slice() else {
+            panic!("expected one rejected custom lifecycle: {frames:?}");
+        };
+        assert_eq!(started["type"], "node_started");
+        assert_eq!(finished["type"], "node_finished");
+        assert_eq!(finished["ok"], false);
+        assert_eq!(finished["failure"]["kind"], "executor_error");
+        assert!(!reply.value.to_string().contains(OVERSIZED_MARKER));
+        assert_eq!(outcome.failed_nodes, ["custom/ok#1"]);
+    } else {
+        assert!(
+            matches!(outcome.error, Some(RunFailure::ReplayMiss { ref node_id, .. }) if node_id == "custom/ok#1"),
+            "{outcome:?}"
+        );
+        assert!(
+            frames.is_empty(),
+            "a replay miss must precede custom publication"
+        );
+    }
+    assert!(replies.try_recv().is_err());
+    assert!(
+        !serde_json::to_string(&frames)
+            .unwrap()
+            .contains(OVERSIZED_MARKER)
+    );
+    assert!(offline.seen().is_empty());
+}
+
+async fn custom_reply(client: &mut Client, payload: &Value) -> ExternalReply {
+    client.custom(81, ("ok", 1), payload.clone(), None);
+    let reply = client.reply(81).await;
+    client.finish();
+    reply
+}
+
+fn recording_plan(quota: u32, ordered: bool) -> Value {
+    let mut spec = plan(quota);
+    if ordered {
+        spec["middleware"]["pii"] = json!({ "recognizers": [
+            { "kind": "regex", "id": "control", "pattern": "^unused-fixture-value$", "action": "block" },
+        ] });
+    }
+    spec
+}
+
+#[rstest]
+#[case::input(json!({"item": BLOCKED_INPUT}), BLOCKED_INPUT, false)]
+#[case::result(json!("produce blocked result"), BLOCKED_OUTPUT, true)]
+#[tokio::test]
+async fn custom_resume_applies_current_content_policy_before_publication(
+    #[case] payload: Value,
+    #[case] blocked_marker: &str,
+    #[case] live_may_dispatch: bool,
+) {
+    let temp = tempfile::tempdir().expect("recording directory");
+    let original = temp.path().join("open-policy.ndjson");
+    let resumed = temp.path().join("blocked-policy.ndjson");
+    let fixture = Arc::new(FixtureExecutor::default());
+    let spec = recording_plan(1, true);
+    let record = Run::record(
+        spec.clone(),
+        registry(&fixture, &["ok"]),
+        Arc::default(),
+        &original,
+    );
+    let (outcome, original_reply) = record
+        .drive(async |client| custom_reply(client, &payload).await)
+        .await;
+    assert!(
+        outcome.ok && original_reply.ok,
+        "{outcome:?}, {original_reply:?}"
+    );
+    assert_eq!(original_reply.value, fixture.custom_output(payload.clone()));
+    assert_eq!(fixture.seen(), [("ok".into(), payload.clone())]);
+    record.sync_tape();
+    let entries = tape_entries(&original);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["result"]["resolved"], original_reply.value);
+
+    let unchanged = Arc::new(FixtureExecutor::default());
+    for mode in [OnMiss::GoLive, OnMiss::Fail] {
+        let mut control = Run::new(
+            spec.clone(),
+            registry(&unchanged, &["ok"]),
+            Arc::default(),
+            RunnerConfig::default(),
+        );
+        control.inputs.tape.replay =
+            Some(ReplayTape::load(&original, mode).expect("unchanged tape"));
+        let (outcome, reply) = control
+            .drive(async |client| custom_reply(client, &payload).await)
+            .await;
+        assert!(outcome.ok && reply.ok, "{mode:?}: {outcome:?}, {reply:?}");
+        assert_eq!(reply.value, original_reply.value);
+        assert_eq!(control.node_frames(), record.node_frames());
+        assert!(unchanged.seen().is_empty(), "{mode:?} ran the live fixture");
+    }
+
+    assert_current_content_refusal(
+        spec,
+        (&original, &resumed),
+        &payload,
+        blocked_marker,
+        live_may_dispatch,
+    )
+    .await;
+}
+
+async fn assert_current_content_refusal(
+    mut spec: Value,
+    (original, resumed): (&Path, &Path),
+    payload: &Value,
+    blocked_marker: &str,
+    live_may_dispatch: bool,
+) {
+    spec["middleware"]["pii"]["recognizers"][0]["pattern"] = json!(format!("^{blocked_marker}$"));
+    let fixture = Arc::new(FixtureExecutor::default());
+    let mut run = Run::record(spec, registry(&fixture, &["ok"]), Arc::default(), resumed);
+    run.inputs.tape.replay =
+        Some(ReplayTape::load(original, OnMiss::GoLive).expect("resumable tape"));
+    let (outcome, reply) = run
+        .drive(async |client| custom_reply(client, payload).await)
+        .await;
+    assert!(outcome.ok, "{outcome:?}");
+    typed_rejection(&reply, "custom/ok#1", "privacy_blocked");
+    assert_eq!(outcome.failed_nodes, ["custom/ok#1"]);
+    let seen = fixture.seen();
+    if live_may_dispatch && !seen.is_empty() {
+        assert_eq!(seen, [("ok".into(), payload.clone())]);
+    } else {
+        assert!(
+            seen.is_empty(),
+            "blocked input reached the executor: {seen:?}"
+        );
+    }
+    run.sync_tape();
+    let entries = tape_entries(resumed);
+    let [entry] = entries.as_slice() else {
+        panic!("expected one recorded resume refusal: {entries:?}");
+    };
+    assert_recorded_privacy_refusal(&run, entry, &reply.value, "custom/ok#1");
+    assert_protected(&run, resumed, &reply.value, &[blocked_marker]);
 }
 
 #[tokio::test]

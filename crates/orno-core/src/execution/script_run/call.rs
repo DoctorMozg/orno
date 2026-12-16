@@ -332,6 +332,50 @@ impl CallEnv {
         }
     }
 
+    pub(super) fn check_custom_replay_size(
+        &self,
+        call: &HostCall,
+        entry: &CallEntry,
+    ) -> Result<(), NodeFailure> {
+        // A recorded rejection can already be the refusal for an oversized input.
+        if let CallResult::Resolved(value) = &entry.result {
+            self.check_custom_size("input", &call.payload)?;
+            self.check_custom_size("result", value)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn resume_custom(
+        &self,
+        call: &HostCall,
+        entry: &CallEntry,
+        policy: &ResolvedMiddleware,
+    ) -> Option<(CallOutput, bool)> {
+        let mut output = CallOutput::from_entry(entry)?;
+        let admitted = self.admit_custom_input(call, policy).and_then(|payload| {
+            // The old hash does not say which protected input reached the executor.
+            if payload != call.payload {
+                return Err(NodeFailure::PrivacyBlocked);
+            }
+            if let Ok(value) = &output.js {
+                self.check_custom_size("result", value)?;
+            }
+            Ok(())
+        });
+        if let Err(failure) = admitted {
+            output = self.protect_settlement(call, CallOutput::rejected(failure), policy);
+            return Some((output, false));
+        }
+
+        let output = self.protect_settlement(call, output, policy);
+        let unchanged = match (&entry.result, &output.js) {
+            (CallResult::Resolved(saved), Ok(value))
+            | (CallResult::Rejected(saved), Err(value)) => saved == value,
+            _ => false,
+        };
+        Some((output, unchanged))
+    }
+
     pub(super) fn records_order(&self) -> bool {
         self.recorder
             .as_ref()
@@ -599,15 +643,7 @@ impl CallEnv {
         policy: &ResolvedMiddleware,
     ) -> CallOutput {
         let result = async {
-            self.check_custom_size("input", &call.payload)?;
-            let mut payload = call.payload.clone();
-            if !self
-                .redactor
-                .protect_json(&mut payload, policy, Boundary::Content)
-            {
-                return Err(NodeFailure::PrivacyBlocked);
-            }
-            self.check_custom_size("input", &payload)?;
+            let payload = self.admit_custom_input(call, policy)?;
             let request = NodeRequest::Custom(CustomNodeRequest {
                 name: call.name.clone(),
                 payload,
@@ -631,6 +667,23 @@ impl CallEnv {
             },
             Err(failure) => CallOutput::rejected(failure),
         }
+    }
+
+    fn admit_custom_input(
+        &self,
+        call: &HostCall,
+        policy: &ResolvedMiddleware,
+    ) -> Result<Value, NodeFailure> {
+        self.check_custom_size("input", &call.payload)?;
+        let mut payload = call.payload.clone();
+        if !self
+            .redactor
+            .protect_json(&mut payload, policy, Boundary::Content)
+        {
+            return Err(NodeFailure::PrivacyBlocked);
+        }
+        self.check_custom_size("input", &payload)?;
+        Ok(payload)
     }
 
     fn check_custom_size(&self, side: &str, value: &Value) -> Result<(), NodeFailure> {
