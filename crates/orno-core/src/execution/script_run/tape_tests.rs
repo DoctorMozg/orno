@@ -2789,6 +2789,170 @@ async fn review_repair_queued_duplicate_releases_quota_while_slot_is_held(
     assert_queued_admission_tape(&path, &memory, [first, shell, follow_up]).await;
 }
 
+#[derive(Clone, Copy)]
+enum Registration {
+    BeforeAdmission,
+    DuringRejection,
+    AfterAdmission,
+}
+
+struct RegisterOnDuplicate {
+    redactor: Arc<Redactor>,
+    registered: std::sync::atomic::AtomicBool,
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for RegisterOnDuplicate {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        let mut duplicate = false;
+        event.record(
+            &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                if field.name() == "message" {
+                    duplicate = format!("{value:?}") == "duplicate host call rejected";
+                }
+            },
+        );
+        if duplicate && !self.registered.swap(true, Ordering::SeqCst) {
+            // Bound the wait so notifying observers under the matcher lock fails instead of hanging.
+            let redactor = self.redactor.clone();
+            let (registered, done) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                redactor.register(PRIVATE_SECOND);
+                let _ = registered.send(());
+            });
+            done.recv_timeout(Duration::from_secs(8))
+                .expect("the matcher is unlocked when rejection is reported");
+        }
+    }
+}
+
+#[rstest::rstest]
+#[case::old_view(Registration::AfterAdmission)]
+#[case::new_view(Registration::BeforeAdmission)]
+#[case::registration_between_scan_and_incoming_identity(Registration::DuringRejection)]
+#[tokio::test]
+async fn coherent_admission_rejects_against_one_secret_view(#[case] registration: Registration) {
+    use tokio::sync::mpsc::{self, error::TryRecvError};
+    use tracing_subscriber::prelude::*;
+
+    let memory = Arc::new(InMemorySink::new());
+    let redactor = Arc::new(Redactor::default());
+    redactor.register(PRIVATE_FIRST);
+    let fixture = Arc::new(AdmissionExecutor::default());
+    let (runner, inputs) = admission_runner(
+        memory.clone(),
+        ScriptTape::default(),
+        &fixture,
+        redactor.clone(),
+    );
+    let mut driver = Driver::new(&runner, &inputs);
+    driver.max_agent_calls = 3;
+    let first = AdmissionRequest::agent(71, PRIVATE_FIRST, 1, "privacy-refusal:71");
+    let trigger = AdmissionRequest::agent(71, PRIVATE_SECOND, 2, "privacy-refusal:71");
+    let stale = AdmissionRequest::agent(71, PRIVATE_SECOND, 1, "privacy-refusal:71");
+    let incoming = AdmissionRequest::agent(72, PRIVATE_SECOND, 1, "privacy-refusal:72");
+    let (reply_to, mut replies) = mpsc::unbounded_channel();
+    let (candidate_to, mut candidates) = mpsc::unbounded_channel();
+    let call = |attempt: AdmissionRequest| {
+        HostCall::external(attempt.id, attempt.request(), reply_to.clone()).expect("external call")
+    };
+
+    assert!(driver.admit(call(first)).is_none());
+    for attempt in [trigger, stale] {
+        let call =
+            HostCall::external_with_settlement(attempt.id, attempt.request(), candidate_to.clone())
+                .expect("external settlement");
+        assert!(driver.admit(call).is_none());
+    }
+    assert_eq!(driver.agent_calls, 3, "the queued calls exhaust the quota");
+    redactor.register(&format!("{PRIVATE_SECOND}#2"));
+    if matches!(registration, Registration::BeforeAdmission) {
+        redactor.register(PRIVATE_SECOND);
+    }
+    let end = if matches!(registration, Registration::DuringRejection) {
+        let subscriber = tracing_subscriber::registry().with(RegisterOnDuplicate {
+            redactor: redactor.clone(),
+            registered: std::sync::atomic::AtomicBool::new(false),
+        });
+        tracing::subscriber::with_default(subscriber, || driver.admit(call(incoming)))
+    } else {
+        driver.admit(call(incoming))
+    };
+    assert!(
+        end.is_none(),
+        "a duplicate must release its quota before charging the incoming call"
+    );
+    assert_eventless_admission_duplicate(&mut candidates, trigger);
+    assert_eq!(driver.agent_calls, 2);
+    assert!(admission_events(&memory).is_empty());
+
+    let admitted = matches!(registration, Registration::BeforeAdmission);
+    if admitted {
+        assert_eventless_admission_duplicate(&mut candidates, stale);
+        assert!(matches!(replies.try_recv(), Err(TryRecvError::Empty)));
+    } else {
+        let reply = replies
+            .try_recv()
+            .expect("incoming call duplicates the pending request");
+        assert_eq!(reply.id, incoming.id);
+        assert!(!reply.ok);
+        assert_eq!(reply.value["kind"], "duplicate_node_id");
+        assert_eq!(reply.value["node_id"], format!("{PRIVATE_SECOND}#1"));
+        assert!(matches!(candidates.try_recv(), Err(TryRecvError::Empty)));
+    }
+    if matches!(registration, Registration::AfterAdmission) {
+        redactor.register(PRIVATE_SECOND);
+    }
+    assert_ne!(redactor.redact(PRIVATE_SECOND), PRIVATE_SECOND);
+    finish_admission_call(&mut driver).await;
+    first.assert_reply(&replies.try_recv().expect("first refusal"), false);
+
+    if !admitted {
+        let before = admission_events(&memory);
+        assert!(driver.start_ready().await.is_none());
+        assert_eventless_admission_duplicate(&mut candidates, stale);
+        assert_eq!(admission_events(&memory), before);
+        assert_eq!(driver.agent_calls, 1);
+        assert!(driver.admit(call(incoming)).is_none());
+        assert_eq!(driver.agent_calls, 2);
+    }
+    finish_admission_call(&mut driver).await;
+    incoming.assert_reply(&replies.try_recv().expect("incoming refusal"), false);
+    let lifecycle = admission_events(&memory);
+    let published: Vec<_> = lifecycle
+        .iter()
+        .map(|event| (event["type"].as_str(), event["node_id"].as_str()))
+        .collect();
+    assert_eq!(
+        published,
+        [
+            (Some("node_started"), Some(first.publication)),
+            (Some("node_finished"), Some(first.publication)),
+            (Some("node_started"), Some(incoming.publication)),
+            (Some("node_finished"), Some(incoming.publication)),
+        ]
+    );
+    assert!(matches!(replies.try_recv(), Err(TryRecvError::Empty)));
+    assert!(matches!(candidates.try_recv(), Err(TryRecvError::Empty)));
+}
+
+fn assert_eventless_admission_duplicate(
+    candidates: &mut tokio::sync::mpsc::UnboundedReceiver<ExternalSettlement>,
+    attempt: AdmissionRequest,
+) {
+    let rejected = candidates.try_recv().expect("queued duplicate replied");
+    assert!(!rejected.has_terminal_event());
+    attempt.assert_reply(&rejected.into_reply(), true);
+}
+
+async fn finish_admission_call(driver: &mut Driver<'_>) {
+    assert!(driver.start_ready().await.is_none());
+    let complete = tokio::time::timeout(Duration::from_secs(8), driver.tasks.join_next_with_id())
+        .await
+        .expect("admitted call completes")
+        .expect("admitted task");
+    assert!(driver.complete(complete).await.is_none());
+}
+
 async fn assert_queued_admission_tape(
     path: &Path,
     memory: &InMemorySink,

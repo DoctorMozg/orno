@@ -12,6 +12,7 @@ use tracing::instrument::WithSubscriber;
 
 use crate::agent::BudgetScope;
 use crate::error::{AgentError, NodeError, ToolError};
+use crate::events::redactor::RedactionSnapshot;
 use crate::events::{
     CallMetadata, Event, EventSink, NodeFailure, Redactor, truncate_excerpt, truncate_tail,
 };
@@ -120,9 +121,11 @@ impl CallEnv {
         call: &HostCall,
         requested: &str,
         recorded_refusal: bool,
+        secrets: Option<&RedactionSnapshot<'_>>,
     ) -> CallAdmission {
         let policy = self.policy(call);
-        let identity_blocked = recorded_refusal || self.identity_blocked(call, requested, &policy);
+        let identity_blocked =
+            recorded_refusal || Self::identity_blocked_in_view(call, requested, &policy, secrets);
         let node_id = if identity_blocked {
             call.identity_refusal_id()
         } else {
@@ -141,15 +144,34 @@ impl CallEnv {
         requested: &str,
         policy: &ResolvedMiddleware,
     ) -> bool {
+        if self.redactor.is_noop() {
+            return Self::identity_blocked_in_view(call, requested, policy, None);
+        }
+        self.redactor.with_snapshot(|secrets| {
+            Self::identity_blocked_in_view(call, requested, policy, Some(secrets))
+        })
+    }
+
+    pub(super) fn identity_blocked_in_view(
+        call: &HostCall,
+        requested: &str,
+        policy: &ResolvedMiddleware,
+        secrets: Option<&RedactionSnapshot<'_>>,
+    ) -> bool {
         let blocked = |value: &str| {
+            if secrets.is_some_and(|secrets| {
+                !secrets.protect_json(&mut Value::String(value.to_owned()), Boundary::Identity)
+            }) {
+                return true;
+            }
             if policy.pii.is_none() {
-                return self.redactor.redact(value) != value;
+                return false;
             }
             let decision = privacy::apply(
                 Payload::Text(&mut value.to_owned()),
                 Boundary::Identity,
                 policy,
-                Some(&self.redactor),
+                None,
             );
             matches!(decision.disposition, Disposition::Blocked(_))
         };
