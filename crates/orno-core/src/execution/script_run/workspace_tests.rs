@@ -540,3 +540,401 @@ async fn a_workspace_bound_call_leaves_the_runtime_free_during_mount_rebasing(
         assert_eq!(output(&done), json!(["executor_error", true]));
     }
 }
+
+async fn run_with_registry(
+    s: &Script,
+    registry: NodeRegistry,
+    sink: Arc<crate::events::InMemorySink>,
+    tape: ScriptTape,
+) -> ScriptRunOutcome {
+    let runner = ScriptRunner::new(
+        sink,
+        Arc::new(registry),
+        Arc::default(),
+        RunnerConfig::default(),
+    );
+    let inputs = ScriptRunInputs {
+        run_id: "run_test".to_string(),
+        spec: Arc::new(s.spec.clone()),
+        env: BTreeMap::new(),
+        clock_ms: 1_700_000_000_000.0,
+        plan_value: s.spec.to_plan_value().expect("plan JSON"),
+        tape,
+        started_at: Instant::now(),
+    };
+    runner.run(&s.vm, inputs).await
+}
+
+#[tokio::test]
+async fn a_worktree_node_alone_neither_binds_nor_cleans_up_a_workspace() {
+    let fx = Fixture::new();
+    let s = script(
+        &spec(),
+        r#"const w = await ctx.worktree.create({ name: "fixture" });
+           try {
+             await ctx.cmd.pwd([], { workspace: w });
+             return { bound: true, path: w.path };
+           } catch (e) { return { kind: e.kind, path: w.path }; }"#,
+    );
+    let sink = Arc::new(crate::events::InMemorySink::new());
+    let mut registry = NodeRegistry::new();
+    registry.register(
+        "worktree",
+        Arc::new(crate::node::WorktreeExecutor::new(fx.path(), sink.clone())),
+    );
+    registry.register("shell", Arc::new(crate::node::ShellExecutor::default()));
+
+    let done = run_with_registry(&s, registry, sink.clone(), ScriptTape::default()).await;
+
+    let checkout = fx.run_dir().join("fixture");
+    assert!(done.ok, "{done:?}");
+    assert_eq!(
+        done.output,
+        Some(json!({"kind": "executor_error", "path": checkout})),
+        "binding through a node-only registration: {done:?}"
+    );
+    assert_eq!(done.failed_nodes, ["pwd#1"]);
+    assert!(done.kept_worktrees.is_empty());
+    let events = sink.snapshot();
+    let failure = events.iter().find_map(|envelope| match &envelope.event {
+        Event::NodeFinished {
+            node_id,
+            ok: false,
+            failure: Some(NodeFailure::ExecutorError { error }),
+            ..
+        } if node_id == "pwd#1" => Some(error),
+        _ => None,
+    });
+    let error = failure.expect("typed terminal refusal for pwd#1");
+    assert!(
+        error.contains("workspace") && error.contains("provider"),
+        "{error}"
+    );
+    let path = checkout.to_str().expect("checkout path");
+    let listing = fx.git(&["worktree", "list", "--porcelain"]);
+    assert!(
+        listing
+            .lines()
+            .any(|line| line.strip_prefix("worktree ") == Some(path)),
+        "{listing}"
+    );
+    assert_eq!(
+        fx.git(&["-C", path, "branch", "--show-current"]),
+        "orno/run_test/fixture"
+    );
+    assert_eq!(fx.git(&["-C", path, "status", "--porcelain"]), "");
+}
+
+mod explicit_provider {
+    use std::sync::Mutex;
+
+    use super::*;
+    use crate::error::NodeError;
+    use crate::events::InMemorySink;
+    use crate::node::{ShellExecutor, WorkspaceProvider, WorktreeExecutor};
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum ProviderCall {
+        Locate {
+            run_id: String,
+            name: String,
+            path: PathBuf,
+        },
+        Finish {
+            run_id: String,
+            ok: bool,
+        },
+    }
+
+    struct ObservedProvider {
+        worktrees: Arc<WorktreeExecutor>,
+        calls: Mutex<Vec<ProviderCall>>,
+    }
+
+    #[async_trait::async_trait]
+    impl WorkspaceProvider for ObservedProvider {
+        async fn locate(&self, run_id: &str, name: &str, path: &str) -> Result<PathBuf, NodeError> {
+            self.calls
+                .lock()
+                .expect("provider calls")
+                .push(ProviderCall::Locate {
+                    run_id: run_id.to_owned(),
+                    name: name.to_owned(),
+                    path: PathBuf::from(path),
+                });
+            WorkspaceProvider::locate(self.worktrees.as_ref(), run_id, name, path).await
+        }
+
+        async fn finish_run(&self, run_id: &str, run_ok: bool) -> Vec<String> {
+            self.calls
+                .lock()
+                .expect("provider calls")
+                .push(ProviderCall::Finish {
+                    run_id: run_id.to_owned(),
+                    ok: run_ok,
+                });
+            self.worktrees.finish_run(run_id, run_ok).await
+        }
+    }
+
+    struct StandaloneProvider {
+        directory: PathBuf,
+        calls: Mutex<Vec<ProviderCall>>,
+    }
+
+    #[async_trait::async_trait]
+    impl WorkspaceProvider for StandaloneProvider {
+        async fn locate(&self, run_id: &str, name: &str, path: &str) -> Result<PathBuf, NodeError> {
+            self.calls
+                .lock()
+                .expect("provider calls")
+                .push(ProviderCall::Locate {
+                    run_id: run_id.to_owned(),
+                    name: name.to_owned(),
+                    path: PathBuf::from(path),
+                });
+            Ok(self.directory.clone())
+        }
+
+        async fn finish_run(&self, run_id: &str, run_ok: bool) -> Vec<String> {
+            self.calls
+                .lock()
+                .expect("provider calls")
+                .push(ProviderCall::Finish {
+                    run_id: run_id.to_owned(),
+                    ok: run_ok,
+                });
+            vec![self.directory.to_str().expect("provider path").to_owned()]
+        }
+    }
+
+    #[tokio::test]
+    async fn a_standalone_provider_supplies_the_bound_cwd_and_retained_path() {
+        let supplied_dir = tempfile::tempdir().expect("handle directory");
+        let provider_dir = tempfile::tempdir().expect("provider directory");
+        let supplied = supplied_dir.path().canonicalize().expect("handle path");
+        let resolved = provider_dir.path().canonicalize().expect("provider path");
+        assert_ne!(supplied, resolved);
+        let handle = json!({ "name": "standalone", "path": supplied });
+        let s = script(
+            &spec(),
+            &format!(
+                r#"return (await ctx.cmd.pwd(["-P"], {{ workspace: {handle} }})).stdout.trim();"#
+            ),
+        );
+        let sink = Arc::new(InMemorySink::new());
+        let provider = Arc::new(StandaloneProvider {
+            directory: resolved.clone(),
+            calls: Mutex::default(),
+        });
+        let mut registry = NodeRegistry::new();
+        registry.register("shell", Arc::new(ShellExecutor::default()));
+        registry.register_workspace_provider(provider.clone());
+
+        let done = run_with_registry(&s, registry, sink.clone(), ScriptTape::default()).await;
+
+        assert!(done.ok, "{done:?}");
+        assert!(done.failed_nodes.is_empty(), "{done:?}");
+        assert_eq!(done.output, Some(json!(resolved)));
+        assert_eq!(
+            *provider.calls.lock().expect("provider calls"),
+            [
+                ProviderCall::Locate {
+                    run_id: "run_test".to_string(),
+                    name: "standalone".to_string(),
+                    path: supplied,
+                },
+                ProviderCall::Finish {
+                    run_id: "run_test".to_string(),
+                    ok: true,
+                },
+            ]
+        );
+        let expected = [resolved.to_str().expect("provider path")];
+        assert_eq!(done.kept_worktrees, expected);
+        assert!(matches!(
+            &sink.snapshot().last().expect("run finished").event,
+            Event::RunFinished { ok: true, kept_worktrees, .. } if *kept_worktrees == expected
+        ));
+        assert!(resolved.is_dir());
+    }
+
+    async fn record_resume_prefix(value: &mut Value, marker: &Path) -> (ReplayTape, String) {
+        value["commands"]["prefix"] = json!({
+            "argv": ["sh", "-c", "touch \"$1\" && printf 'recorded prefix'", "resume-fixture"]
+        });
+        let call = format!("(await ctx.cmd.prefix({})).stdout", json!([marker]));
+        let prefix = script(value, &format!("return {call};"));
+        let path = prefix.dir.path().join("prefix.ndjson");
+        let original = run_script_with(
+            &prefix,
+            FakeTransport::echo(),
+            1,
+            TapeSetup {
+                record_to: Some(path.clone()),
+                ..TapeSetup::default()
+            },
+        )
+        .await;
+        assert_eq!(output(&original), json!("recorded prefix"));
+        std::fs::remove_file(marker).expect("recording ran the prefix");
+        let tape = ReplayTape::load(&path, OnMiss::GoLive).expect("recording loads");
+        assert_eq!(tape.unused(), 1);
+        let verify = format!(
+            r#"if ({call} !== "recorded prefix") throw new Error("prefix was not replayed");"#
+        );
+        (tape, verify)
+    }
+
+    #[rstest::rstest]
+    #[case::succeeded(false, false)]
+    #[case::failed(true, false)]
+    #[case::resumed_success(false, true)]
+    #[tokio::test]
+    async fn an_explicit_provider_binds_commands_and_finalizes_real_checkouts(
+        #[case] fail: bool,
+        #[case] resume: bool,
+    ) {
+        let fx = Fixture::new();
+        let mut value = spec();
+        value["commands"]["touch"] = json!({
+            "argv": ["sh", "-c", "test \"$(pwd -P)\" = \"$1\" && touch keep.txt", "workspace-fixture"]
+        });
+        let marker = fx.path().join("prefix-launched");
+        let (replay, verify_prefix) = if resume {
+            let (tape, verify) = record_resume_prefix(&mut value, &marker).await;
+            (Some(tape), verify)
+        } else {
+            (None, String::new())
+        };
+        let after_commands = if fail {
+            "throw new Error(cwd);"
+        } else {
+            "return cwd;"
+        };
+        let s = script(
+            &value,
+            &format!(
+                r#"{verify_prefix}
+                   const clean = await ctx.worktree.create({{ name: "clean" }});
+                   const dirty = await ctx.worktree.create({{ name: "dirty" }});
+                   const cwd = (await ctx.cmd.pwd([], {{ workspace: clean }})).stdout.trim();
+                   await ctx.cmd.touch([dirty.path], {{ workspace: dirty }});
+                   {after_commands}"#
+            ),
+        );
+        let sink = Arc::new(InMemorySink::new());
+        let worktrees = Arc::new(WorktreeExecutor::new(fx.path(), sink.clone()));
+        let provider = Arc::new(ObservedProvider {
+            worktrees: worktrees.clone(),
+            calls: Mutex::default(),
+        });
+        let mut registry = NodeRegistry::new();
+        registry.register("worktree", worktrees);
+        registry.register("shell", Arc::new(ShellExecutor::default()));
+        registry.register_workspace_provider(provider.clone());
+        let tape = ScriptTape {
+            replay,
+            ..ScriptTape::default()
+        };
+
+        let done = run_with_registry(&s, registry, sink.clone(), tape).await;
+        assert!(
+            !marker.exists(),
+            "resume launched the already recorded command"
+        );
+
+        let clean = fx.run_dir().join("clean");
+        let dirty = fx.run_dir().join("dirty");
+        let cwd = clean.to_str().expect("clean checkout path");
+        assert_eq!(done.ok, !fail, "{done:?}");
+        assert!(done.failed_nodes.is_empty(), "{done:?}");
+        if fail {
+            let Some(RunFailure::Exception { message, .. }) = &done.error else {
+                panic!("expected the deliberate exception after the commands: {done:?}");
+            };
+            assert_eq!(message, cwd);
+        } else {
+            assert_eq!(done.output, Some(json!(cwd)));
+        }
+        assert_eq!(
+            *provider.calls.lock().expect("provider calls"),
+            [
+                ProviderCall::Locate {
+                    run_id: "run_test".to_string(),
+                    name: "clean".to_string(),
+                    path: clean.clone(),
+                },
+                ProviderCall::Locate {
+                    run_id: "run_test".to_string(),
+                    name: "dirty".to_string(),
+                    path: dirty.clone(),
+                },
+                ProviderCall::Finish {
+                    run_id: "run_test".to_string(),
+                    ok: !fail
+                },
+            ]
+        );
+        assert_eq!(clean.exists(), fail);
+        assert!(dirty.join("keep.txt").is_file());
+        let expected: Vec<_> = if fail {
+            vec![clean, dirty]
+        } else {
+            vec![dirty]
+        };
+        let expected: Vec<_> = expected
+            .into_iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(done.kept_worktrees, expected);
+        assert!(matches!(
+            &sink.snapshot().last().expect("run finished").event,
+            Event::RunFinished { ok, kept_worktrees, .. } if *ok != fail && *kept_worktrees == expected
+        ));
+    }
+
+    #[tokio::test]
+    async fn strict_replay_never_calls_a_registered_workspace_provider() {
+        let fx = Fixture::new();
+        let s = script(&spec(), BOUND);
+        let path = s.dir.path().join("workspace.ndjson");
+        let repo = fx.path();
+        let recorded = run_script_with(
+            &s,
+            writer(),
+            1,
+            TapeSetup {
+                record_to: Some(path.clone()),
+                repo: Some(repo.clone()),
+                builtin_tools: true,
+                ..TapeSetup::default()
+            },
+        )
+        .await;
+        assert_eq!(output(&recorded), json!({"stdout": "?? note.txt\n"}));
+        drop(fx);
+
+        let sink = Arc::new(InMemorySink::new());
+        let provider = Arc::new(ObservedProvider {
+            worktrees: Arc::new(WorktreeExecutor::new(repo.clone(), sink.clone())),
+            calls: Mutex::default(),
+        });
+        let mut registry = NodeRegistry::new();
+        registry.register_workspace_provider(provider.clone());
+        assert!(registry.workspace_provider().is_some());
+        let tape = ScriptTape {
+            replay: Some(ReplayTape::load(&path, OnMiss::Fail).expect("recording loads")),
+            ..ScriptTape::default()
+        };
+
+        let replayed = run_with_registry(&s, registry, sink, tape).await;
+
+        assert!(provider.calls.lock().expect("provider calls").is_empty());
+        assert!(replayed.ok, "{replayed:?}");
+        assert_eq!(replayed.output, recorded.outcome.output);
+        assert!(replayed.failed_nodes.is_empty());
+        assert!(replayed.kept_worktrees.is_empty());
+        assert!(!repo.exists(), "replay recreated the repository");
+    }
+}

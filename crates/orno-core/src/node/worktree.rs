@@ -25,7 +25,7 @@ use crate::middleware::ResolvedMiddleware;
 use crate::middleware::privacy::Boundary;
 use crate::util::git::{self, Tree};
 
-use super::{NodeExecutor, NodeRequest, NodeResponse, WorktreeNodeRequest};
+use super::{NodeExecutor, NodeRequest, NodeResponse, WorkspaceProvider, WorktreeNodeRequest};
 
 pub(super) const SOURCE_INDEX_PENDING: &str = "orno-source-index";
 
@@ -122,8 +122,7 @@ fn canonical_target(path: &Path) -> std::io::Result<PathBuf> {
     Err(ErrorKind::NotFound.into())
 }
 
-/// [`NodeExecutor`] for `ctx.worktree.create`, and the run-end cleanup of
-/// what it created.
+/// [`NodeExecutor`] for `ctx.worktree.create` and [`WorkspaceProvider`] for its checkouts.
 pub struct WorktreeExecutor {
     /// The repository, resolved against the working directory at run start.
     repo: PathBuf,
@@ -296,7 +295,12 @@ impl WorktreeExecutor {
 
     /// The directory of worktree `name`, checked against what this run would
     /// have created: a valid name, the path `create` returned, still on disk.
-    async fn locate(&self, run_id: &str, name: &str, path: &str) -> Result<PathBuf, WorktreeError> {
+    async fn locate_worktree(
+        &self,
+        run_id: &str,
+        name: &str,
+        path: &str,
+    ) -> Result<PathBuf, WorktreeError> {
         check_name(name)?;
         let _held = self.add_lock.lock().await;
         let expected = self.run_dir(run_id).await?.join(name);
@@ -623,9 +627,12 @@ impl NodeExecutor for WorktreeExecutor {
             output: made.output(&name, &base),
         })
     }
+}
 
-    async fn workspace(&self, run_id: &str, name: &str, path: &str) -> Result<PathBuf, NodeError> {
-        self.locate(run_id, name, path)
+#[async_trait]
+impl WorkspaceProvider for WorktreeExecutor {
+    async fn locate(&self, run_id: &str, name: &str, path: &str) -> Result<PathBuf, NodeError> {
+        self.locate_worktree(run_id, name, path)
             .await
             .map_err(|source| NodeError::Execution {
                 id: name.to_string(),
@@ -633,9 +640,13 @@ impl NodeExecutor for WorktreeExecutor {
             })
     }
 
-    /// A good run's worktrees go away unless they hold work nothing else has;
-    /// a failed run keeps them all for the operator and for `--resume`.
-    /// Returns the paths still on disk.
+    async fn finish_run(&self, run_id: &str, run_ok: bool) -> Vec<String> {
+        self.end_run(run_id, run_ok).await
+    }
+}
+
+impl WorktreeExecutor {
+    /// Keep failed runs for inspection and resume.
     async fn end_run(&self, run_id: &str, run_ok: bool) -> Vec<String> {
         if !run_ok {
             return self.kept(run_id).await;

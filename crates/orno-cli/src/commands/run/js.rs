@@ -532,6 +532,7 @@ fn assemble_runner(
 ) -> Result<ScriptRunner> {
     let sink = loop_args.sink.clone();
     let redactor = Arc::clone(&loop_args.redactor);
+    let workspaces = git.as_ref().map(|git| Arc::clone(&git.worktrees));
     let git = git
         .map(
             |GitRun {
@@ -553,12 +554,13 @@ fn assemble_runner(
         )
         .transpose()?;
     let agent = build_agent_executor(loop_args);
-    Ok(ScriptRunner::new(
-        sink,
-        build_registry(agent, shell, git),
-        redactor,
-        runner_config,
-    ))
+    let mut registry = build_registry(agent, shell, git);
+    if let Some(provider) = workspaces {
+        Arc::get_mut(&mut registry)
+            .expect("a newly built registry has one owner")
+            .register_workspace_provider(provider);
+    }
+    Ok(ScriptRunner::new(sink, registry, redactor, runner_config))
 }
 
 /// A failed run exits 1 with the reason `run_finished` carries; a broken

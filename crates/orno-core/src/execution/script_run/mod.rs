@@ -94,7 +94,7 @@ pub struct ScriptRunner {
 impl ScriptRunner {
     /// `registry` needs an `agent` and a `shell` executor; commands run
     /// through the latter. A spec with a `git` block also needs a `worktree`
-    /// executor.
+    /// executor for creation and a workspace provider for binding and finalization.
     #[must_use]
     pub fn new(
         sink: Arc<dyn EventSink>,
@@ -231,14 +231,16 @@ impl ScriptRunner {
             &defaults,
             metadata_only,
         );
-        outcome.kept_worktrees = self
-            .finish_worktrees(
-                &inputs.run_id,
-                outcome.ok,
-                &defaults,
-                std::mem::take(&mut driver.refused_worktrees),
-            )
-            .await;
+        if !driver.replay.as_ref().is_some_and(ReplayTape::is_offline) {
+            outcome.kept_worktrees = self
+                .finish_worktrees(
+                    &inputs.run_id,
+                    outcome.ok,
+                    &defaults,
+                    std::mem::take(&mut driver.refused_worktrees),
+                )
+                .await;
+        }
         tracing::info!(
             ok = outcome.ok,
             failed_nodes = outcome.failed_nodes.len(),
@@ -262,6 +264,7 @@ impl ScriptRunner {
             .await;
     }
 
+    #[instrument(level = "debug", skip_all, fields(pipeline.run_id = %run_id, run.ok = run_ok))]
     async fn finish_worktrees(
         &self,
         run_id: &str,
@@ -269,15 +272,14 @@ impl ScriptRunner {
         policy: &ResolvedMiddleware,
         refused: HashSet<String>,
     ) -> Vec<String> {
-        // Offline replay has no worktree executor.
-        let Some(worktrees) = self.registry.get("worktree") else {
+        let Some(provider) = self.registry.workspace_provider() else {
             return Vec::new();
         };
         let cleanup = with_worktree_privacy(
             &self.redactor,
             policy,
             refused,
-            worktrees.end_run(run_id, run_ok),
+            provider.finish_run(run_id, run_ok),
         );
         let paths = if policy.pii.is_some() || !self.redactor.is_noop() {
             cleanup.with_subscriber(tracing::Dispatch::none()).await

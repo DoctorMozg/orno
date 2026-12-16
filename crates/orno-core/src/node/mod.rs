@@ -9,12 +9,14 @@ pub(crate) mod agent;
 mod merge;
 pub mod registry;
 pub(crate) mod shell;
+mod workspace;
 pub(crate) mod worktree;
 
 pub use agent::AgentExecutor;
 pub use merge::{MergeDeps, MergeExecutor};
 pub use registry::NodeRegistry;
 pub use shell::{DEFAULT_MAX_NODE_OUTPUT_BYTES, ShellExecutor, ShellOutput};
+pub use workspace::WorkspaceProvider;
 pub use worktree::WorktreeExecutor;
 
 use std::collections::BTreeMap;
@@ -330,29 +332,6 @@ pub trait NodeExecutor: Send + Sync {
                 "this executor does not support typed shell execution",
             )
             .into(),
-        })
-    }
-
-    /// Called once when a run ends, after every call has settled. An
-    /// executor that leaves things behind (worktrees) cleans up after a run
-    /// that succeeded; `run_ok` is `false` otherwise and it keeps them.
-    /// Returns what it left in place, as paths, for `run_finished`.
-    async fn end_run(&self, _run_id: &str, _run_ok: bool) -> Vec<String> {
-        Vec::new()
-    }
-
-    /// The directory of workspace `name` for `run_id`, when `path` is where
-    /// this run created it and it still exists. Only the executor that makes
-    /// workspaces answers; every other kind refuses.
-    async fn workspace(
-        &self,
-        _run_id: &str,
-        name: &str,
-        _path: &str,
-    ) -> Result<PathBuf, NodeError> {
-        Err(NodeError::Execution {
-            id: name.to_string(),
-            source: "this executor has no workspaces".into(),
         })
     }
 }

@@ -322,10 +322,9 @@ fn overlapping_tape_recorder(
         policy_digest: TapeHeader::policy_digest(&script.spec),
     };
     let recorder = TapeRecorder::create(path, header, published.clone()).expect("recorder");
-    registry.register(
-        "worktree",
-        Arc::new(WorktreeExecutor::new(repo.path(), recorder.clone())),
-    );
+    let worktrees = Arc::new(WorktreeExecutor::new(repo.path(), recorder.clone()));
+    registry.register("worktree", worktrees.clone());
+    registry.register_workspace_provider(worktrees);
     registry.register(
         "agent",
         Arc::new(OverlappingAgent {

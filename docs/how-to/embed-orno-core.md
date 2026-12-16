@@ -128,6 +128,23 @@ Call `vm.plan_async(env).await` to evaluate the plan. Once you have accepted the
 
 Synchronous callers can continue using `ScriptEntry::read`, `ScriptVm::load`, `ScriptVm::load_entry`, `vm.plan`, and `vm.admit_console`.
 
+### Register a workspace provider for live JS runs
+
+Register a `WorktreeExecutor` under the `"worktree"` node kind so `ctx.worktree.create` can create checkouts. Register the same executor with `NodeRegistry::register_workspace_provider` to enable workspace binding and run-end cleanup.
+
+```rust
+use std::sync::Arc;
+
+use orno_core::node::{NodeRegistry, WorktreeExecutor};
+
+let mut registry = NodeRegistry::new();
+let worktrees = Arc::new(WorktreeExecutor::new(repo, sink));
+registry.register("worktree", worktrees.clone());
+registry.register_workspace_provider(worktrees);
+```
+
+A custom `orno_core::node::WorkspaceProvider` can resolve handles and return the paths kept after a run independently of the node executors. A live call with a workspace and no provider rejects with `executor_error`. Strict replay uses recorded answers and skips both provider hooks.
+
 ## Build the transport
 
 `GenAiTransport::from_providers_with_options` builds one client per provider you name. Name every provider your requests use: a request for a provider you did not register fails with `LlmError::ConfigError`, also when it carries a `base_url` override.
