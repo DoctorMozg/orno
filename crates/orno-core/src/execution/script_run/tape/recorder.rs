@@ -68,6 +68,7 @@ pub(crate) struct FinishedCall {
     pub(crate) failure: Option<NodeFailure>,
     pub(crate) result: CallResult,
     pub(crate) usage: CallUsage,
+    pub(crate) terminal_succeeded: bool,
 }
 
 impl TapeRecorder {
@@ -113,7 +114,14 @@ impl TapeRecorder {
             events: captured.events,
         };
         let order = self.records_order().then_some(captured.positions);
-        self.append(&mut state, &TapeLine::Call(CallLine { entry, order }));
+        self.append(
+            &mut state,
+            &TapeLine::Call(CallLine {
+                entry,
+                order,
+                terminal_succeeded: call.terminal_succeeded,
+            }),
+        );
     }
 
     pub(crate) fn records_order(&self) -> bool {

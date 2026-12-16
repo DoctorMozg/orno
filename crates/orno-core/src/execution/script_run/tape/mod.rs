@@ -264,10 +264,13 @@ pub(crate) struct RunEventLine {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct CallLine {
     #[serde(flatten)]
-    entry: CallEntry,
+    pub(super) entry: CallEntry,
     /// Positions of the start, each call event, and the finish publication.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     order: Option<Vec<u64>>,
+    /// The terminal event reported success before the final privacy check refused the result.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) terminal_succeeded: bool,
 }
 
 /// One line of a recording.

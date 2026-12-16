@@ -36,7 +36,7 @@ const RUN_ID: &str = "run_custom_fixture";
 const RESULT_EMAIL: &str = "fixture-result@example.invalid";
 const RESULT_SECRET: &str = "fixture-output-secret-token";
 const INPUT_SECRET: &str = "fixture-input-secret-token";
-const ERROR_SECRET: &str = "fixture-error-secret-token";
+const DIAGNOSTIC_MARKER: &str = "sample-diagnostic-label";
 const PRIVATE_NAME: &str = "privateNode";
 const PRIVATE_OVERLAP: &str = "privateOverlap";
 const BLOCKED_INPUT: &str = "fixture-blocked-custom-input";
@@ -132,7 +132,7 @@ impl NodeExecutor for FixtureExecutor {
                     return Err(NodeError::Execution {
                         id: id.to_owned(),
                         source: Box::new(std::io::Error::other(format!(
-                            "custom fixture failed: {ERROR_SECRET}"
+                            "custom fixture failed: {DIAGNOSTIC_MARKER}"
                         ))),
                     });
                 }
@@ -303,15 +303,20 @@ impl Run {
         registry: NodeRegistry,
         config: RunnerConfig,
         path: &Path,
-    ) -> (Self, Arc<HoldCommandStart>) {
-        let mut run = Self::new(spec, NodeRegistry::new(), Arc::default(), config.clone());
+    ) -> (Self, Arc<HoldCommandStart>, Arc<Redactor>) {
+        let redactor = Arc::new(Redactor::default());
+        let mut run = Self::new(spec, NodeRegistry::new(), redactor.clone(), config.clone());
         let held = Arc::new(HoldCommandStart::default());
         run.sink = Arc::new(held.sink.clone());
         let recorder = run.open_tape(path, held.clone());
-        run.runner =
-            ScriptRunner::new(recorder.clone(), Arc::new(registry), Arc::default(), config);
+        run.runner = ScriptRunner::new(
+            recorder.clone(),
+            Arc::new(registry),
+            redactor.clone(),
+            config,
+        );
         run.inputs.tape.recorder = Some(recorder);
-        (run, held)
+        (run, held, redactor)
     }
 
     async fn drive<T>(
@@ -1150,7 +1155,7 @@ async fn a_registered_custom_executor_error_is_protected_and_settles_before_a_su
     let path = temp.path().join("executor-error.ndjson");
     let fixture = Arc::new(FixtureExecutor::default());
     let redactor = Arc::new(Redactor::default());
-    redactor.register(ERROR_SECRET);
+    redactor.register(DIAGNOSTIC_MARKER);
     let run = Run::record(plan(2), registry(&fixture, &["ok"]), redactor, &path);
 
     let (outcome, rejection) = run
@@ -1230,7 +1235,7 @@ fn assert_recorded_executor_error(run: &Run, path: &Path, rejection: &Value, fai
         std::fs::read_to_string(path).expect("recorded tape"),
     ] {
         assert!(
-            !surface.contains(ERROR_SECRET),
+            !surface.contains(DIAGNOSTIC_MARKER),
             "raw executor error was published"
         );
     }
@@ -1612,7 +1617,7 @@ async fn run_ready_custom(
     });
     let mut spec = recording_plan(2, true);
     spec["budget"]["timeout_secs"] = json!(run_limit.as_secs());
-    let (run, hold) = Run::record_with_held_command(
+    let (run, hold, _) = Run::record_with_held_command(
         spec,
         registry(&fixture, &["ok"]),
         RunnerConfig::default(),
@@ -1705,6 +1710,121 @@ fn assert_wall_clock_cutoff(outcome: &ScriptRunOutcome) {
 }
 
 #[rstest]
+#[case::live_legacy(false, false)]
+#[case::live_ordered(false, true)]
+#[case::cutoff_legacy(true, false)]
+#[case::cutoff_ordered(true, true)]
+#[tokio::test(start_paused = true)]
+async fn custom_executor_error_is_protected_at_terminal_event_handoff(
+    #[case] cutoff: bool,
+    #[case] ordered: bool,
+) {
+    let temp = tempfile::tempdir().expect("recording directory");
+    let path = temp.path().join("late-diagnostic.ndjson");
+    let fixture = Arc::new(FixtureExecutor {
+        ready_after_release: Some(Duration::ZERO),
+        ..FixtureExecutor::default()
+    });
+    let mut spec = recording_plan(2, ordered);
+    spec["budget"]["timeout_secs"] = json!(4);
+    let (run, hold, redactor) = Run::record_with_held_command(
+        spec,
+        registry(&fixture, &["ok"]),
+        RunnerConfig::default(),
+        &path,
+    );
+
+    let (outcome, settlement) = run
+        .drive(async |client| {
+            client.custom(61, ("ok", 1), json!("typed-failure"), None);
+            fixture.entered.notified().await;
+            client.command(62, "custom/overlap", 1);
+            hold.held.notified().await;
+            fixture.release.notify_one();
+            // On this current-thread runtime the executor and task-side protection finish
+            // in the same poll that signals readiness.
+            fixture.result_ready.notified().await;
+            assert_custom_still_unpublished(&run, client);
+            redactor.register(DIAGNOSTIC_MARKER);
+
+            if cutoff {
+                tokio::time::advance(Duration::from_secs(4)).await;
+                hold.release.notify_one();
+                return Err(client.take_replies());
+            }
+            hold.release.notify_one();
+            let reply = client.reply(61).await;
+            assert!(client.reply(62).await.ok);
+            client.finish();
+            Ok(reply)
+        })
+        .await;
+
+    assert!(outcome.failed_nodes.iter().any(|id| id == "custom/ok#1"));
+    let reply = match settlement {
+        Ok(reply) => {
+            assert!(outcome.ok, "{outcome:?}");
+            typed_rejection(&reply, "custom/ok#1", "executor_error");
+            reply.value
+        },
+        Err(mut replies) => {
+            assert_wall_clock_cutoff(&outcome);
+            assert!(replies.try_recv().is_err(), "cutoff published a reply");
+            Value::Null
+        },
+    };
+    run.sync_tape();
+    assert_late_executor_error(&run, &path, &reply, cutoff && ordered);
+}
+
+fn assert_late_executor_error(run: &Run, path: &Path, reply: &Value, withheld: bool) {
+    assert!(ReplayTape::load(path, OnMiss::Fail).is_ok());
+    let entries = tape_entries(path);
+    let entry = entries
+        .iter()
+        .find(|entry| entry["node_id"] == "custom/ok#1")
+        .expect("recorded executor failure");
+    let failure: NodeFailure =
+        serde_json::from_value(entry["failure"].clone()).expect("typed recorded failure");
+    let NodeFailure::ExecutorError { error } = failure else {
+        panic!("expected an executor error: {failure:?}");
+    };
+    assert!(error.contains("custom fixture failed: ***"));
+    if withheld {
+        assert_eq!(entry["result"], "unsettled");
+    } else {
+        let detail = &entry["result"]["rejected"];
+        assert_eq!(detail["kind"], "executor_error");
+        assert_eq!(detail["error"], error);
+        assert!(
+            !detail["message"]
+                .as_str()
+                .unwrap()
+                .contains(DIAGNOSTIC_MARKER)
+        );
+        if !reply.is_null() {
+            let mut expected_reply = detail.clone();
+            expected_reply["node_id"] = json!("custom/ok#1");
+            assert_eq!(*reply, expected_reply);
+        }
+    }
+    let frames = run.node_frames();
+    let terminals: Vec<_> = frames
+        .iter()
+        .filter(|frame| frame["node_id"] == "custom/ok#1" && frame["type"] == "node_finished")
+        .collect();
+    let [terminal] = terminals.as_slice() else {
+        panic!("expected one custom terminal event: {frames:?}");
+    };
+    assert_eq!(terminal["ok"], false);
+    assert_eq!(
+        terminal["failure"], entry["failure"],
+        "terminal failure at sink handoff"
+    );
+    assert_protected(run, path, reply, &[DIAGNOSTIC_MARKER]);
+}
+
+#[rstest]
 #[case::legacy(false)]
 #[case::ordered(true)]
 #[tokio::test(start_paused = true)]
@@ -1726,7 +1846,8 @@ async fn cutoff_tape_distinguishes_completed_and_aborted_custom_calls(#[case] or
         .expect("register aborted control");
     let mut spec = recording_plan(4, ordered);
     spec["budget"]["timeout_secs"] = json!(4);
-    let (run, hold) = Run::record_with_held_command(spec, registry, RunnerConfig::default(), &path);
+    let (run, hold, _) =
+        Run::record_with_held_command(spec, registry, RunnerConfig::default(), &path);
 
     let (outcome, mut replies) = run
         .drive(async |client| {
@@ -2017,23 +2138,31 @@ fn recording_plan(quota: u32, ordered: bool) -> Value {
 
 const DEMO_FIELD: &str = "sample-document-label";
 
+#[derive(Clone, Copy)]
+enum ReplayLayout {
+    Ordered,
+    CallBlock,
+}
+
 #[rstest]
-#[case::live_legacy(false, false, false)]
-#[case::live_ordered(true, false, false)]
-#[case::live_ordered_refusal(true, false, true)]
-#[case::resume_legacy(false, true, false)]
-#[case::resume_ordered(true, true, false)]
-#[case::resume_ordered_refusal(true, true, true)]
+#[case::live_legacy(false, false, None)]
+#[case::live_ordered(true, false, None)]
+#[case::live_ordered_refusal(true, false, Some(ReplayLayout::Ordered))]
+#[case::live_call_block_refusal(true, false, Some(ReplayLayout::CallBlock))]
+#[case::resume_legacy(false, true, None)]
+#[case::resume_ordered(true, true, None)]
+#[case::resume_ordered_refusal(true, true, Some(ReplayLayout::Ordered))]
+#[case::resume_call_block_refusal(true, true, Some(ReplayLayout::CallBlock))]
 #[tokio::test]
 async fn custom_terminal_publication_uses_current_protection(
     #[case] ordered: bool,
     #[case] resume: bool,
-    #[case] refused: bool,
+    #[case] replay: Option<ReplayLayout>,
 ) {
     let temp = tempfile::tempdir().expect("recording directory");
     let path = temp.path().join("terminal.ndjson");
     let spec = recording_plan(1, ordered);
-    let (payload, marker) = if refused {
+    let (payload, marker) = if replay.is_some() {
         (
             json!({"opaque_fixture": true, (DEMO_FIELD): "sample text"}),
             DEMO_FIELD,
@@ -2066,7 +2195,7 @@ async fn custom_terminal_publication_uses_current_protection(
     }
     let (outcome, reply) = run
         .drive(async |client| {
-            client.custom(81, ("ok", 1), payload, None);
+            client.custom(81, ("ok", 1), payload.clone(), None);
             hold.held.notified().await;
             assert!(matches!(
                 client.received.try_recv(),
@@ -2091,22 +2220,99 @@ async fn custom_terminal_publication_uses_current_protection(
     assert_eq!(entry["node_id"], "custom/ok#1");
     assert_eq!(entry["order"].is_array(), ordered);
     assert!(ReplayTape::load(&path, OnMiss::Fail).is_ok());
-    if refused {
+    if let Some(layout) = replay {
+        assert_eq!(entry["order"], json!([0, 1]));
         typed_rejection(&reply, "custom/ok#1", "privacy_blocked");
         let failure = serde_json::from_value::<NodeFailure>(entry["failure"].clone())
             .expect("typed recorded failure");
         assert!(matches!(failure, NodeFailure::PrivacyBlocked));
-        let mut detail = reply.value;
+        let mut detail = reply.value.clone();
         detail
             .as_object_mut()
             .expect("typed rejection")
             .remove("node_id");
         assert_eq!(entry["result"]["rejected"], detail);
-        assert_eq!(run.node_frames().len(), 2, "one lifecycle pair");
+        assert_late_refusal_replays(&run, &path, &payload, &reply, layout).await;
     } else {
         assert!(outcome.failed_nodes.is_empty());
         assert_successful_terminal_publication(&run, entry, &reply);
+        let mut expected = json!({
+            "type": "call",
+            "node_id": "custom/ok#1",
+            "request_hash": entry["request_hash"],
+            "failure": null,
+            "result": {"resolved": reply.value},
+            "usage": {"total_tokens": 0, "input_tokens": 0, "output_tokens": 0},
+            "events": []
+        });
+        if ordered {
+            expected["order"] = json!([0, 1]);
+        }
+        assert_eq!(*entry, expected, "ordinary v1 call wire shape");
     }
+}
+
+async fn assert_late_refusal_replays(
+    live: &Run,
+    path: &Path,
+    payload: &Value,
+    live_reply: &ExternalReply,
+    layout: ReplayLayout,
+) {
+    let frames = live.node_frames();
+    let [started, finished] = frames.as_slice() else {
+        panic!("expected one lifecycle pair: {frames:?}");
+    };
+    assert_eq!(started["type"], "node_started");
+    assert_eq!(finished["type"], "node_finished");
+    assert_eq!(finished["node_id"], "custom/ok#1");
+    assert_eq!(finished["ok"], true);
+    assert!(finished["failure"].is_null());
+
+    let offline = Arc::new(FixtureExecutor::default());
+    let mut replay = Run::new(
+        live.inputs.plan_value.clone(),
+        registry(&offline, &["ok"]),
+        Arc::default(),
+        RunnerConfig::default(),
+    );
+    let block_path = path.with_file_name("call-block.ndjson");
+    let replay_path = match layout {
+        ReplayLayout::Ordered => path,
+        ReplayLayout::CallBlock => {
+            write_call_block_tape(path, &block_path);
+            block_path.as_path()
+        },
+    };
+    replay.inputs.tape.replay =
+        Some(ReplayTape::load(replay_path, OnMiss::Fail).expect("strict replay tape"));
+    let (outcome, rejection) = replay
+        .drive(async |client| custom_reply(client, payload).await)
+        .await;
+    assert!(outcome.ok, "{outcome:?}");
+    assert!(offline.seen().is_empty());
+    typed_rejection(&rejection, "custom/ok#1", "privacy_blocked");
+    assert_eq!(rejection.value, live_reply.value);
+    assert_eq!(
+        replay.node_frames(),
+        frames,
+        "replay of {}",
+        replay_path.display()
+    );
+}
+
+fn write_call_block_tape(path: &Path, block_path: &Path) {
+    let recording = std::fs::read_to_string(path).expect("read ordered tape");
+    let mut lines = String::new();
+    for line in recording.lines() {
+        let mut entry: Value = serde_json::from_str(line).expect("tape line");
+        if entry["type"] == "call" {
+            entry.as_object_mut().expect("call object").remove("order");
+        }
+        lines.push_str(&entry.to_string());
+        lines.push('\n');
+    }
+    std::fs::write(block_path, lines).expect("write call-block layout");
 }
 
 async fn record_terminal_resume_source(spec: Value, path: &Path, payload: &Value) -> ReplayTape {
