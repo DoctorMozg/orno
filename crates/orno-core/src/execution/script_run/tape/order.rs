@@ -22,6 +22,11 @@ pub(crate) struct Publication {
 }
 
 impl Publication {
+    /// Identify the recorded call without advancing the publication order.
+    pub(in crate::execution::script_run) fn start_node_id(&self) -> Option<&str> {
+        matches!(self.action, Action::Start).then_some(self.node_id.as_str())
+    }
+
     pub(super) fn collect(
         schedule: &mut Vec<(u64, Self)>,
         node_id: &str,

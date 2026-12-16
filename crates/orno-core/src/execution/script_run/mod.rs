@@ -24,13 +24,13 @@ use tracing::instrument::WithSubscriber;
 
 use super::RunnerConfig;
 use crate::agent::{BudgetScope, CancelSignal};
-use crate::error::ScriptError;
+use crate::error::{CallAdmissionError, ScriptError};
 use crate::events::{
     BudgetKind, CallMetadata, Event, EventSink, NodeFailure, ORNO_VERSION, Redactor, RunFailure,
     RunUsage, truncate_excerpt, truncate_tail,
 };
 use crate::middleware::ResolvedMiddleware;
-use crate::middleware::privacy::{self, Boundary, Disposition, Payload};
+use crate::middleware::privacy::Boundary;
 use crate::node::NodeRegistry;
 use crate::node::worktree::with_worktree_privacy;
 use crate::pipeline::PipelineSpec;
@@ -39,7 +39,7 @@ use crate::script::{
     ScriptVm, SettlementDisposition, SettlementGate, SettlementNotice, Thrown,
 };
 use crate::tool::callback::CutoffPublication;
-use call::{AdmittedInput, CallEnv, CallOutput};
+use call::{AdmittedInput, CallAdmission, CallEnv, CallOutput};
 pub use tape::{
     CallEntry, CallResult, CallUsage, OnMiss, ReplayTape, ScriptRef, ScriptTape,
     TAPE_FORMAT_VERSION, TapeHeader, TapePhase, TapeRecorder, digest_of, masked_secrets,
@@ -578,6 +578,57 @@ impl PendingCalls {
     }
 }
 
+#[derive(Default)]
+struct CallAdmissions {
+    /// A true entry marks a requested identity hidden by a refusal.
+    claimed: HashMap<String, bool>,
+    queued: HashMap<String, CallAdmission>,
+}
+
+impl CallAdmissions {
+    fn claim(&mut self, requested: &str, published: &str) -> Result<(), CallAdmissionError> {
+        if self.claimed.contains_key(requested) || self.claimed.contains_key(published) {
+            return Err(CallAdmissionError::DuplicateNodeId {
+                node_id: published.to_owned(),
+            });
+        }
+        let identity_blocked = requested != published;
+        if identity_blocked {
+            self.claimed.insert(published.to_owned(), false);
+        }
+        self.claimed.insert(requested.to_owned(), identity_blocked);
+        Ok(())
+    }
+
+    fn was_refused(&self, requested: &str) -> bool {
+        self.claimed.get(requested).copied().unwrap_or(false)
+    }
+
+    fn claim_refusal(
+        &mut self,
+        admission: &mut CallAdmission,
+        published: String,
+    ) -> Result<(), CallAdmissionError> {
+        if self.claimed.contains_key(&published) {
+            return Err(CallAdmissionError::DuplicateNodeId { node_id: published });
+        }
+        self.claimed.insert(published.clone(), false);
+        *self
+            .claimed
+            .get_mut(&admission.node_id)
+            .expect("claimed on admission") = true;
+        admission.node_id = published;
+        admission.identity_blocked = true;
+        Ok(())
+    }
+
+    fn take(&mut self, call: &HostCall) -> CallAdmission {
+        self.queued
+            .remove(&call.node_id())
+            .expect("the call was admitted before it started")
+    }
+}
+
 /// The mutable state of one run: queue, running tasks, counters.
 struct Driver<'a> {
     runner: &'a ScriptRunner,
@@ -595,6 +646,7 @@ struct Driver<'a> {
     worktree_calls: u32,
     /// Admission order also lets a cancel notification remove its own call.
     pending: PendingCalls,
+    admissions: CallAdmissions,
     next_call_id: u64,
     queued_cancels: JoinSet<u64>,
     tasks: JoinSet<(HostCall, CallOutput)>,
@@ -647,6 +699,7 @@ impl<'a> Driver<'a> {
             cmd_calls: 0,
             worktree_calls: 0,
             pending: PendingCalls::default(),
+            admissions: CallAdmissions::default(),
             next_call_id: 0,
             queued_cancels: JoinSet::new(),
             tasks: JoinSet::new(),
@@ -722,6 +775,22 @@ impl<'a> Driver<'a> {
 
     /// Count a new call against the run budget and queue it.
     fn admit(&mut self, call: HostCall) -> Option<BudgetKind> {
+        let requested = call.node_id();
+        // Ordered replay can renumber a refusal. Resolve its identity before claiming IDs.
+        let recorded_refusal = self.admissions.was_refused(&requested)
+            || self.publications.front().map_or_else(
+                || self.has_recorded_refusal(&call.identity_refusal_id()),
+                |publication| {
+                    publication
+                        .start_node_id()
+                        .is_some_and(|id| self.has_recorded_refusal(id))
+                },
+            );
+        let admission = self.env.admission(&call, &requested, recorded_refusal);
+        if let Err(error) = self.admissions.claim(&requested, &admission.node_id) {
+            reject_duplicate_call(call, &error);
+            return None;
+        }
         match call.kind {
             HostKind::Agent => {
                 self.agent_calls += 1;
@@ -744,6 +813,7 @@ impl<'a> Driver<'a> {
             // Bounded by the spec's `merge_into` and the run's wall clock.
             HostKind::Merge => {},
         }
+        self.admissions.queued.insert(requested, admission);
         let id = self.next_call_id;
         self.next_call_id += 1;
         // SDK calls can settle without a slot. Keep recorded starts in the tape's order.
@@ -800,7 +870,20 @@ impl<'a> Driver<'a> {
         if let Some(watch) = &cancel_watch {
             watch.abort();
         }
-        let start = match self.prepare_call(&call, None) {
+        let mut admission = self.admissions.take(&call);
+        if let Err(error) = self.refresh_admission_identity(&call, &mut admission, false) {
+            // The queued call only held its original identity and has not started.
+            self.admissions.claimed.remove(&admission.node_id);
+            match call.kind {
+                HostKind::Agent => self.agent_calls -= 1,
+                HostKind::Cmd => self.cmd_calls -= 1,
+                HostKind::Worktree => self.worktree_calls -= 1,
+                HostKind::Merge => {},
+            }
+            reject_duplicate_call(call, &error);
+            return None;
+        }
+        let start = match self.prepare_admitted_call(&call, admission, None) {
             Ok(start) => start,
             Err(miss) => return Some(End::ReplayMiss(miss)),
         };
@@ -875,11 +958,29 @@ impl<'a> Driver<'a> {
         call: &HostCall,
         ordered_node: Option<&str>,
     ) -> Result<CallStart, ReplayMiss> {
-        let policy = self.env.policy(call);
-        let mut node_id = call.node_id();
-        let identity_blocked = self.identity_blocked(call, &node_id, &policy, ordered_node);
+        let mut admission = self.admissions.take(call);
+        // Ordered replay may map a recorded refusal to a different correlation.
+        let recorded_refusal = ordered_node.is_some_and(|id| self.has_recorded_refusal(id));
+        self.refresh_admission_identity(call, &mut admission, recorded_refusal)
+            .map_err(|error| ReplayMiss {
+                node_id: call.identity_refusal_id(),
+                reason: error.to_string(),
+            })?;
+        self.prepare_admitted_call(call, admission, ordered_node)
+    }
+
+    fn prepare_admitted_call(
+        &mut self,
+        call: &HostCall,
+        admission: CallAdmission,
+        ordered_node: Option<&str>,
+    ) -> Result<CallStart, ReplayMiss> {
+        let CallAdmission {
+            policy,
+            node_id,
+            identity_blocked,
+        } = admission;
         let prepared_input = if identity_blocked {
-            node_id = call.identity_refusal_id();
             None
         } else {
             self.env.prepare_agent_input(call, &policy)
@@ -937,30 +1038,29 @@ impl<'a> Driver<'a> {
         })
     }
 
-    fn identity_blocked(
-        &self,
+    fn refresh_admission_identity(
+        &mut self,
         call: &HostCall,
-        node_id: &str,
-        policy: &ResolvedMiddleware,
-        ordered_node: Option<&str>,
-    ) -> bool {
-        let blocked = |value: &str| {
-            if policy.pii.is_none() {
-                return self.env.redactor.redact(value) != value;
-            }
-            let decision = privacy::apply(
-                Payload::Text(&mut value.to_owned()),
-                Boundary::Identity,
-                policy,
-                Some(&self.env.redactor),
-            );
-            matches!(decision.disposition, Disposition::Blocked(_))
-        };
-        [call.name.as_str(), node_id].into_iter().any(blocked)
-            || self.replay.as_ref().is_some_and(|tape| match ordered_node {
-                Some(recorded) => tape.has_identity_refusal(recorded),
-                None => tape.has_identity_refusal(&call.identity_refusal_id()),
-            })
+        admission: &mut CallAdmission,
+        recorded_refusal: bool,
+    ) -> Result<(), CallAdmissionError> {
+        // The shared redactor can gain secrets while a call waits for a slot.
+        if !admission.identity_blocked
+            && (recorded_refusal
+                || self
+                    .env
+                    .identity_blocked(call, &admission.node_id, &admission.policy))
+        {
+            self.admissions
+                .claim_refusal(admission, call.identity_refusal_id())?;
+        }
+        Ok(())
+    }
+
+    fn has_recorded_refusal(&self, node_id: &str) -> bool {
+        self.replay
+            .as_ref()
+            .is_some_and(|tape| tape.has_identity_refusal(node_id))
     }
 
     async fn start_node(&self, running: &Running) {
@@ -1218,6 +1318,16 @@ fn run_params(inputs: &ScriptRunInputs, deadline_at: Instant) -> RunParams {
         commands: inputs.spec.commands.keys().cloned().collect(),
         worktrees: inputs.spec.git.is_some(),
     }
+}
+
+fn reject_duplicate_call(call: HostCall, error: &CallAdmissionError) {
+    let mut detail = json!(error);
+    detail["message"] = Value::String(error.to_string());
+    tracing::debug!(
+        node.kind = call.kind.as_str(),
+        "duplicate host call rejected"
+    );
+    call.reject(&detail);
 }
 
 fn attach_node_id(detail: &mut Value, node_id: &str) {

@@ -17,7 +17,7 @@ use crate::events::{
 };
 use crate::llm::{Effort, OrnoChatMessage};
 use crate::middleware::ResolvedMiddleware;
-use crate::middleware::privacy::{Boundary, FieldRule};
+use crate::middleware::privacy::{self, Boundary, Disposition, FieldRule, Payload};
 use crate::node::worktree::{CreateError, with_worktree_privacy};
 use crate::node::{
     AgentNodeRequest, MergeBranch, MergeNodeRequest, NodeExecutor, NodeRegistry, NodeRequest,
@@ -83,6 +83,13 @@ impl CallOutput {
     }
 }
 
+/// Policy and publication identity selected before a call starts.
+pub(super) struct CallAdmission {
+    pub(super) policy: ResolvedMiddleware,
+    pub(super) node_id: String,
+    pub(super) identity_blocked: bool,
+}
+
 /// An agent call's input once privacy admitted it.
 pub(super) struct AdmittedInput {
     /// The prompt the agent receives.
@@ -108,6 +115,47 @@ pub(super) struct CallEnv {
 }
 
 impl CallEnv {
+    pub(super) fn admission(
+        &self,
+        call: &HostCall,
+        requested: &str,
+        recorded_refusal: bool,
+    ) -> CallAdmission {
+        let policy = self.policy(call);
+        let identity_blocked = recorded_refusal || self.identity_blocked(call, requested, &policy);
+        let node_id = if identity_blocked {
+            call.identity_refusal_id()
+        } else {
+            requested.to_owned()
+        };
+        CallAdmission {
+            policy,
+            node_id,
+            identity_blocked,
+        }
+    }
+
+    pub(super) fn identity_blocked(
+        &self,
+        call: &HostCall,
+        requested: &str,
+        policy: &ResolvedMiddleware,
+    ) -> bool {
+        let blocked = |value: &str| {
+            if policy.pii.is_none() {
+                return self.redactor.redact(value) != value;
+            }
+            let decision = privacy::apply(
+                Payload::Text(&mut value.to_owned()),
+                Boundary::Identity,
+                policy,
+                Some(&self.redactor),
+            );
+            matches!(decision.disposition, Disposition::Blocked(_))
+        };
+        [call.name.as_str(), requested].into_iter().any(blocked)
+    }
+
     pub(super) fn policy(&self, call: &HostCall) -> ResolvedMiddleware {
         let agent = if call.kind == HostKind::Agent {
             self.spec

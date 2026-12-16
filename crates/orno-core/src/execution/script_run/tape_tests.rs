@@ -2386,3 +2386,534 @@ mod loading {
         assert!(matches!(err, TapeError::DuplicateCall { .. }), "{err}");
     }
 }
+
+const ADMISSION_RUN: &str = "run_admission";
+const PRIVATE_FIRST: &str = "privateFirst";
+const PRIVATE_SECOND: &str = "privateSecond";
+
+#[derive(Clone, Copy)]
+struct AdmissionRequest {
+    id: u32,
+    name: &'static str,
+    seq: u32,
+    kind: HostKind,
+    publication: &'static str,
+}
+
+impl AdmissionRequest {
+    const fn agent(id: u32, name: &'static str, seq: u32, publication: &'static str) -> Self {
+        Self {
+            id,
+            name,
+            seq,
+            kind: HostKind::Agent,
+            publication,
+        }
+    }
+
+    const fn command(id: u32, seq: u32, publication: &'static str) -> Self {
+        Self {
+            id,
+            name: "echo",
+            seq,
+            kind: HostKind::Cmd,
+            publication,
+        }
+    }
+
+    fn request(self) -> crate::script::CallRequest {
+        let payload = if self.kind == HostKind::Agent {
+            json!({"prompt": "privacy fixture"})
+        } else {
+            json!({})
+        };
+        crate::script::CallRequest {
+            kind: self.kind,
+            name: self.name.into(),
+            seq: self.seq,
+            payload,
+            metadata: CallMetadata::default(),
+        }
+    }
+
+    fn assert_reply(self, reply: &ExternalReply, rejected: bool) {
+        assert_eq!(reply.id, self.id);
+        if rejected || self.kind == HostKind::Agent {
+            let kind = if rejected {
+                "duplicate_node_id"
+            } else {
+                "privacy_blocked"
+            };
+            assert!(!reply.ok, "{reply:?}");
+            assert_eq!(reply.value["kind"], kind, "{reply:?}");
+            assert_eq!(reply.value["node_id"], self.publication);
+            assert!(
+                reply.value["message"]
+                    .as_str()
+                    .is_some_and(|message| !message.is_empty())
+            );
+        } else {
+            assert!(reply.ok, "{reply:?}");
+            assert_eq!(
+                reply.value,
+                json!({"stdout":"fixture\n", "stderr":"", "exit_code":0, "signal":null,
+                       "timed_out":false, "ok":true})
+            );
+        }
+        let visible = reply.value.to_string();
+        assert!(!visible.contains(PRIVATE_FIRST) && !visible.contains(PRIVATE_SECOND));
+    }
+}
+
+#[rstest::rstest]
+#[case::publication_id([
+    AdmissionRequest::agent(71, PRIVATE_FIRST, 1, "privacy-refusal:71"),
+    AdmissionRequest::agent(71, PRIVATE_SECOND, 1, "privacy-refusal:71"),
+    AdmissionRequest::agent(72, PRIVATE_SECOND, 1, "privacy-refusal:72"),
+])]
+#[case::requested_id([
+    AdmissionRequest::agent(71, PRIVATE_FIRST, 1, "privacy-refusal:71"),
+    AdmissionRequest::agent(73, PRIVATE_FIRST, 1, "privacy-refusal:73"),
+    AdmissionRequest::agent(73, PRIVATE_SECOND, 2, "privacy-refusal:73"),
+])]
+#[case::built_in_id([
+    AdmissionRequest::command(81, 1, "echo#1"),
+    AdmissionRequest::command(82, 1, "echo#1"),
+    AdmissionRequest::command(83, 2, "echo#2"),
+])]
+#[tokio::test]
+async fn duplicate_admission_leaves_unused_identity_and_budget_for_strict_replay(
+    #[case] attempts: [AdmissionRequest; 3],
+) {
+    let [first, duplicate, follow_up] = attempts;
+    let dir = tmp();
+    let path = dir.path().join("admission.ndjson");
+    let memory = Arc::new(InMemorySink::new());
+    let recorder = TapeRecorder::create(
+        &path,
+        TapeHeader {
+            format_version: TAPE_FORMAT_VERSION,
+            script: ScriptRef {
+                path: "external.js".into(),
+                blake3: "0".repeat(64),
+            },
+            run_id: ADMISSION_RUN.into(),
+            clock_ms: 0.0,
+            env: BTreeMap::new(),
+            policy_digest: Some("0".repeat(64)),
+        },
+        memory.clone(),
+    )
+    .expect("open ordered recording");
+    let fixture = Arc::new(AdmissionExecutor::default());
+    let recording = ScriptTape {
+        recorder: Some(recorder.clone()),
+        replay: None,
+    };
+    let with_collision = [(first, false), (duplicate, true), (follow_up, false)];
+    let (outcome, recorded) =
+        drive_admission_requests(recorder.clone(), recording, &with_collision, &fixture).await;
+    assert!(outcome.ok, "{outcome:?}");
+    recorder.finish().expect("sync recording");
+
+    let accepted = [first, follow_up];
+    let calls: Vec<_> = entries(&path)
+        .into_iter()
+        .filter(|entry| entry["type"] == "call")
+        .collect();
+    assert_eq!(calls.len(), accepted.len());
+    for ((call, attempt), order) in calls.iter().zip(accepted).zip([[0, 1], [2, 3]]) {
+        assert_eq!(call["node_id"], attempt.publication);
+        assert_eq!(call["order"], json!(order));
+        if attempt.kind == HostKind::Agent {
+            assert_eq!(call["failure"]["kind"], "privacy_blocked");
+        } else {
+            assert_eq!(call["result"]["resolved"]["stdout"], "fixture\n");
+        }
+    }
+
+    let expected_dispatches = if first.kind == HostKind::Cmd { 2 } else { 0 };
+    assert_eq!(
+        fixture.shell_calls.load(Ordering::SeqCst),
+        expected_dispatches
+    );
+    let replay =
+        ReplayTape::load(&path, OnMiss::Fail).expect("accepted calls have unique tape keys");
+    let offline = Arc::new(InMemorySink::new());
+    let tape = ScriptTape {
+        recorder: None,
+        replay: Some(replay),
+    };
+    let offline_executor = Arc::new(AdmissionExecutor::default());
+    let (replayed, replies) = drive_admission_requests(
+        offline.clone(),
+        tape,
+        &[(first, false), (follow_up, false)],
+        &offline_executor,
+    )
+    .await;
+    assert!(replayed.ok, "{replayed:?}");
+    assert_eq!(offline_executor.shell_calls.load(Ordering::SeqCst), 0);
+    let [first_reply, _, follow_up_reply]: [Value; 3] =
+        recorded.try_into().expect("three original replies");
+    assert_eq!(replies, [first_reply, follow_up_reply]);
+    assert_eq!(admission_events(&memory), admission_events(&offline));
+    assert_admission_events(&memory, accepted);
+    let expected_failures: Vec<_> = accepted
+        .iter()
+        .filter(|attempt| attempt.kind == HostKind::Agent)
+        .map(|attempt| attempt.publication)
+        .collect();
+    assert_eq!(outcome.failed_nodes, expected_failures);
+    assert_eq!(replayed.failed_nodes, expected_failures);
+}
+
+#[tokio::test]
+async fn ordered_replay_rejects_a_renumbered_refusal_collision() {
+    let directory = tmp();
+    let path = directory.path().join("ordered-refusals.ndjson");
+    let memory = Arc::new(InMemorySink::new());
+    let recorder = TapeRecorder::create(
+        &path,
+        TapeHeader {
+            format_version: TAPE_FORMAT_VERSION,
+            script: ScriptRef {
+                path: "external.js".into(),
+                blake3: "0".repeat(64),
+            },
+            run_id: ADMISSION_RUN.into(),
+            clock_ms: 0.0,
+            env: BTreeMap::new(),
+            policy_digest: Some("0".repeat(64)),
+        },
+        memory,
+    )
+    .expect("record refusals");
+    let original_calls = [
+        (
+            AdmissionRequest::agent(71, PRIVATE_FIRST, 1, "privacy-refusal:71"),
+            false,
+        ),
+        (
+            AdmissionRequest::agent(72, PRIVATE_SECOND, 1, "privacy-refusal:72"),
+            false,
+        ),
+    ];
+    let executor = Arc::new(AdmissionExecutor::default());
+    let recording = ScriptTape {
+        recorder: Some(recorder.clone()),
+        replay: None,
+    };
+    let (original, _) =
+        drive_admission_requests(recorder.clone(), recording, &original_calls, &executor).await;
+    assert!(original.ok, "{original:?}");
+    recorder.finish().expect("finish tape");
+
+    let tape = ScriptTape {
+        recorder: None,
+        replay: Some(ReplayTape::load(&path, OnMiss::Fail).expect("strict replay tape")),
+    };
+    let first = AdmissionRequest::agent(81, PRIVATE_FIRST, 1, "privacy-refusal:81");
+    let duplicate = AdmissionRequest::agent(81, PRIVATE_SECOND, 1, "privacy-refusal:81");
+    let retry = AdmissionRequest::agent(82, PRIVATE_SECOND, 1, "privacy-refusal:82");
+    let offline = Arc::new(InMemorySink::new());
+    let (outcome, _) = drive_admission_requests(
+        offline.clone(),
+        tape,
+        &[(first, false), (duplicate, true), (retry, false)],
+        &executor,
+    )
+    .await;
+    assert!(outcome.ok, "{outcome:?}");
+    assert_eq!(
+        outcome.failed_nodes,
+        ["privacy-refusal:81", "privacy-refusal:82"]
+    );
+    assert_admission_events(&offline, [first, retry]);
+}
+
+fn admission_events(sink: &InMemorySink) -> Vec<Value> {
+    sink.snapshot()
+        .into_iter()
+        .map(|envelope| serde_json::to_value(envelope.event).expect("lifecycle event JSON"))
+        .collect()
+}
+
+fn assert_admission_events(sink: &InMemorySink, accepted: [AdmissionRequest; 2]) {
+    let lifecycle = admission_events(sink);
+    let [
+        start,
+        first_start,
+        first_finish,
+        next_start,
+        next_finish,
+        finish,
+    ] = lifecycle.as_slice()
+    else {
+        panic!("expected only the run and two admitted node pairs: {lifecycle:?}");
+    };
+    assert_eq!(start["type"], "run_started");
+    assert_eq!(finish["type"], "run_finished");
+    for ((started, finished), request) in [(first_start, first_finish), (next_start, next_finish)]
+        .into_iter()
+        .zip(accepted)
+    {
+        assert_eq!(started["type"], "node_started");
+        assert_eq!(finished["type"], "node_finished");
+        assert_eq!(started["node_id"], request.publication);
+        assert_eq!(finished["node_id"], request.publication);
+        if request.kind == HostKind::Agent {
+            assert_eq!(finished["ok"], false);
+            assert_eq!(finished["failure"]["kind"], "privacy_blocked");
+        } else {
+            assert_eq!(finished["ok"], true);
+            assert!(finished["failure"].is_null());
+        }
+    }
+}
+
+async fn drive_admission_requests(
+    sink: Arc<dyn EventSink>,
+    tape: ScriptTape,
+    attempts: &[(AdmissionRequest, bool)],
+    executor: &Arc<AdmissionExecutor>,
+) -> (ScriptRunOutcome, Vec<Value>) {
+    use tokio::sync::mpsc;
+
+    let redactor = Arc::new(Redactor::default());
+    if tape.replay.is_none() {
+        redactor.register(PRIVATE_FIRST);
+        redactor.register(PRIVATE_SECOND);
+    }
+    let (runner, inputs) = admission_runner(sink, tape, executor, redactor);
+    let (events, incoming) = mpsc::unbounded_channel();
+    let (reply_to, mut replies) = mpsc::unbounded_channel();
+    let caller = async {
+        let mut answers = Vec::new();
+        for &(attempt, rejected) in attempts {
+            let call = HostCall::external(attempt.id, attempt.request(), reply_to.clone())
+                .expect("valid external call");
+            events.send(ScriptEvent::Call(call)).expect("submit call");
+            let reply = replies.recv().await.expect("answer external call");
+            attempt.assert_reply(&reply, rejected);
+            answers.push(reply.value);
+        }
+        events
+            .send(ScriptEvent::Finished(Ok(None)))
+            .expect("finish after replies");
+        answers
+    };
+    let mut run = std::pin::pin!(runner.run_with(inputs, |_| Ok(ScriptRun::external(incoming))));
+    let (outcome, answers) = tokio::time::timeout(Duration::from_secs(8), async {
+        let answers = tokio::select! {
+            biased;
+            answers = caller => answers,
+            outcome = run.as_mut() => panic!("run ended before all replies: {outcome:?}"),
+        };
+        (run.await, answers)
+    })
+    .await
+    .expect("external admission fixture completes");
+    assert!(matches!(
+        replies.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+    (outcome, answers)
+}
+
+#[derive(Default)]
+struct AdmissionExecutor {
+    shell_calls: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl NodeExecutor for AdmissionExecutor {
+    async fn execute(
+        &self,
+        _: &str,
+        _: &str,
+        request: NodeRequest,
+    ) -> Result<NodeResponse, NodeError> {
+        panic!("unexpected untyped or private dispatch: {request:?}");
+    }
+
+    async fn run_shell(
+        &self,
+        _: &str,
+        _: &str,
+        _: ShellNodeRequest,
+    ) -> Result<ShellOutput, NodeError> {
+        self.shell_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(ShellOutput {
+            stdout: "fixture\n".into(),
+            stderr: String::new(),
+            exit_code: Some(0),
+            signal: None,
+            timed_out: false,
+        })
+    }
+}
+
+fn admission_runner(
+    sink: Arc<dyn EventSink>,
+    tape: ScriptTape,
+    executor: &Arc<AdmissionExecutor>,
+    redactor: Arc<Redactor>,
+) -> (ScriptRunner, ScriptRunInputs) {
+    let mut plan = spec_json(&budget(2, 20));
+    plan["budget"]["max_cmd_calls"] = json!(2);
+    let agent = plan["agents"]["lens"].clone();
+    plan["agents"] = json!({(PRIVATE_FIRST): agent, (PRIVATE_SECOND): agent});
+    let inputs = ScriptRunInputs {
+        run_id: ADMISSION_RUN.into(),
+        spec: Arc::new(PipelineSpec::from_plan_value(plan.clone(), &[]).expect("admission plan")),
+        env: BTreeMap::new(),
+        clock_ms: 0.0,
+        plan_value: plan,
+        tape,
+        started_at: Instant::now(),
+    };
+    let mut registry = NodeRegistry::new();
+    registry.register("agent", executor.clone());
+    registry.register("shell", executor.clone());
+    let config = RunnerConfig {
+        max_parallel_calls: 1,
+        ..RunnerConfig::default()
+    };
+    (
+        ScriptRunner::new(sink, Arc::new(registry), redactor, config),
+        inputs,
+    )
+}
+
+#[tokio::test]
+async fn duplicate_external_settlements_send_one_reply_without_notifying_the_gate() {
+    use tokio::sync::mpsc::{self, error::TryRecvError};
+
+    let memory = Arc::new(InMemorySink::new());
+    let fixture = Arc::new(AdmissionExecutor::default());
+    let (runner, inputs) = admission_runner(
+        memory.clone(),
+        ScriptTape::default(),
+        &fixture,
+        Arc::default(),
+    );
+    let mut driver = Driver::new(&runner, &inputs);
+    let (sender, mut candidates) = mpsc::unbounded_channel();
+    let call = |id| {
+        let request = AdmissionRequest::command(id, 1, "echo#1").request();
+        HostCall::external_with_settlement(id, request, sender.clone()).expect("external command")
+    };
+    assert!(driver.admit(call(81)).is_none());
+    assert!(driver.start_ready().await.is_none());
+    let complete = tokio::time::timeout(Duration::from_secs(8), driver.tasks.join_next_with_id())
+        .await
+        .expect("command completes")
+        .expect("command task");
+    assert!(driver.complete(complete).await.is_none());
+    let accepted = candidates.try_recv().expect("admitted candidate");
+    AdmissionRequest::command(81, 1, "echo#1").assert_reply(accepted.reply(), false);
+    assert_eq!(accepted.node_id(), "echo#1");
+    assert_eq!(admission_events(&memory).len(), 1);
+    assert_eq!(admission_events(&memory)[0]["type"], "node_started");
+
+    // The accepted candidate holds the only slot until it sends its gate notice.
+    for (id, commit) in [(82, true), (83, false)] {
+        assert!(driver.admit(call(id)).is_none());
+        let rejected = candidates
+            .try_recv()
+            .expect("duplicate replied while the slot is held");
+        AdmissionRequest::command(id, 1, "echo#1").assert_reply(rejected.reply(), true);
+        if commit {
+            rejected
+                .commit(|_| Ok::<_, std::convert::Infallible>(SettlementDisposition::Original))
+                .expect("consume duplicate through commit");
+        } else {
+            drop(rejected);
+        }
+        assert!(matches!(
+            driver.settlements.notices.try_recv(),
+            Err(TryRecvError::Empty)
+        ));
+        assert!(matches!(candidates.try_recv(), Err(TryRecvError::Empty)));
+        assert_eq!(driver.cmd_calls, 1);
+        assert!(driver.pending.is_empty());
+        assert_eq!(driver.settlements.pending.len(), 1);
+    }
+
+    assert_admitted_settlement_finishes_once(&mut driver, &memory, accepted, &mut candidates).await;
+    assert_eq!(fixture.shell_calls.load(Ordering::SeqCst), 1);
+}
+
+async fn assert_admitted_settlement_finishes_once(
+    driver: &mut Driver<'_>,
+    memory: &InMemorySink,
+    accepted: ExternalSettlement,
+    candidates: &mut tokio::sync::mpsc::UnboundedReceiver<ExternalSettlement>,
+) {
+    use tokio::sync::mpsc::error::TryRecvError;
+
+    let terminal = accepted.node_finished(SettlementDisposition::Original);
+    assert!(
+        accepted
+            .commit(|_| Ok::<_, std::convert::Infallible>(SettlementDisposition::Original))
+            .expect("commit admitted reply")
+    );
+    memory.record(terminal).await;
+    let notice = driver
+        .settlements
+        .notices
+        .try_recv()
+        .expect("admitted commit notifies the gate");
+    assert!(matches!(
+        notice.disposition,
+        Some(SettlementDisposition::Original)
+    ));
+    driver.account_settlement(notice).await;
+    assert!(matches!(
+        driver.settlements.notices.try_recv(),
+        Err(TryRecvError::Empty)
+    ));
+    assert!(matches!(candidates.try_recv(), Err(TryRecvError::Empty)));
+    let events = admission_events(memory);
+    let [started, finished] = events.as_slice() else {
+        panic!("expected one node pair: {events:?}");
+    };
+    assert_eq!(started["node_id"], "echo#1");
+    assert_eq!(finished["type"], "node_finished");
+    assert_eq!(finished["node_id"], "echo#1");
+    assert_eq!(finished["ok"], true);
+    assert!(driver.failed.is_empty());
+}
+
+// U5d settlement accessor probe begin
+#[test]
+fn directly_rejected_settlement_exposes_an_eventless_reply() {
+    let (sender, mut candidates) = tokio::sync::mpsc::unbounded_channel();
+    let request = AdmissionRequest::command(82, 1, "echo#1");
+    let call = HostCall::external_with_settlement(request.id, request.request(), sender)
+        .expect("external command");
+    call.reject(
+        &json!({"kind": "duplicate_node_id", "node_id": "echo#1", "message": "duplicate node ID"}),
+    );
+    let rejected = candidates
+        .try_recv()
+        .expect("external rejection uses the settlement channel");
+    assert!(!rejected.has_terminal_event());
+    assert!(
+        rejected
+            .terminal_event(SettlementDisposition::Original)
+            .is_none()
+    );
+    assert!(
+        rejected
+            .terminal_event(SettlementDisposition::PrivacyBlocked)
+            .is_none()
+    );
+    request.assert_reply(&rejected.into_reply(), true);
+    assert!(matches!(
+        candidates.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)
+    ));
+}
+// U5d settlement accessor probe end

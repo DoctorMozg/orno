@@ -12,7 +12,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use async_trait::async_trait;
 use orno_core::agent::{CancelHandle, cancel_pair};
-use orno_core::error::ScriptError;
+use orno_core::error::{CallAdmissionError, ScriptError};
 use orno_core::events::redactor::{RedactionSnapshot, valid_output_schema};
 use orno_core::events::{
     CallMetadata, DeltaRedactor, Event, EventEnvelope, EventSink, NodeFailure, Redactor,
@@ -806,9 +806,10 @@ impl InFlight {
         redactor: &Redactor,
         reply: BridgeReply,
     ) -> Result<(), ScriptError> {
-        #[cfg(not(test))]
-        let _ = (out, redactor);
         match reply {
+            BridgeReply::Settlement(candidate) if !candidate.has_terminal_event() => {
+                self.queue_reply(out, redactor, candidate.into_reply())
+            },
             BridgeReply::Settlement(candidate) => {
                 self.settling = Some(candidate);
                 Ok(())
@@ -900,7 +901,6 @@ impl InFlight {
         Ok((SettlementFrames { event, tail, reply }, protocol_failure))
     }
 
-    #[cfg(test)]
     fn queue_reply(
         &mut self,
         out: &SdkOut,
@@ -920,7 +920,7 @@ impl InFlight {
             .map_err(|err| protocol_error(&err))?;
         let flushed = redactor
             .with_snapshot(|snapshot| {
-                let line = call.encode_original_reply(snapshot, &mut reply, deltas_safe)?;
+                let line = call.encode_original_reply(snapshot, &mut reply, deltas_safe, true)?;
                 let line = match line {
                     Some(line) => line,
                     None => call.encode_privacy_failure(snapshot, reply, &call.node_id)?,
@@ -1106,7 +1106,7 @@ impl PendingCall {
             ok: original.ok,
             value: original.value.clone(),
         };
-        if let Some(line) = self.encode_original_reply(snapshot, &mut reply, deltas_safe)? {
+        if let Some(line) = self.encode_original_reply(snapshot, &mut reply, deltas_safe, false)? {
             Ok((SettlementDisposition::Original, Ok(line)))
         } else {
             Ok((
@@ -1121,8 +1121,10 @@ impl PendingCall {
         snapshot: &RedactionSnapshot<'_>,
         reply: &mut ExternalReply,
         deltas_safe: bool,
+        allow_admission_error: bool,
     ) -> Result<Option<Vec<u8>>> {
-        if (!reply.ok || deltas_safe) && self.protect_reply(reply, snapshot) {
+        if (!reply.ok || deltas_safe) && self.protect_reply(reply, snapshot, allow_admission_error)
+        {
             encode_reply(snapshot, reply)
         } else {
             Ok(None)
@@ -1147,7 +1149,7 @@ impl PendingCall {
         detail["node_id"] = Value::String(node_id.to_owned());
         reply.ok = false;
         reply.value = detail;
-        if self.protect_reply(&mut reply, snapshot)
+        if self.protect_reply(&mut reply, snapshot, false)
             && let Some(line) = encode_reply(snapshot, &reply)?
         {
             return Ok(line);
@@ -1158,7 +1160,7 @@ impl PendingCall {
             .as_object_mut()
             .expect("SDK privacy failure object")
             .remove("node_id");
-        if self.protect_reply(&mut reply, snapshot)
+        if self.protect_reply(&mut reply, snapshot, false)
             && let Some(line) = encode_reply(snapshot, &reply)?
         {
             return Ok(line);
@@ -1166,7 +1168,12 @@ impl PendingCall {
         bail!("SDK reply blocked by privacy rules")
     }
 
-    fn protect_reply(&self, reply: &mut ExternalReply, snapshot: &RedactionSnapshot<'_>) -> bool {
+    fn protect_reply(
+        &self,
+        reply: &mut ExternalReply,
+        snapshot: &RedactionSnapshot<'_>,
+        allow_admission_error: bool,
+    ) -> bool {
         let structured = self.structured_reply.as_deref().filter(|_| reply.ok);
         if structured.is_some() {
             let Some(text) = reply.value.get_mut("text") else {
@@ -1193,9 +1200,7 @@ impl PendingCall {
         } else {
             Boundary::Structured {
                 protected: &["/kind", "/node_id"],
-                is_valid: &|value| {
-                    value["message"].is_string() && NodeFailure::deserialize(value).is_ok()
-                },
+                is_valid: &|value| valid_reply_failure(value, allow_admission_error),
             }
         };
         let transcript = if reply.ok && matches!(self.kind, HostKind::Agent) {
@@ -1222,6 +1227,12 @@ impl PendingCall {
         }
         true
     }
+}
+
+fn valid_reply_failure(value: &Value, allow_admission_error: bool) -> bool {
+    value["message"].is_string()
+        && (NodeFailure::deserialize(value).is_ok()
+            || (allow_admission_error && CallAdmissionError::deserialize(value).is_ok()))
 }
 
 impl StructuredReply {
@@ -1390,7 +1401,6 @@ impl SdkDeltas {
         Ok(line.map(|line| StdoutFrame::new(line, FrameGate::None)))
     }
 
-    #[cfg(test)]
     fn finish(&self) -> Result<bool> {
         let mut redactor = self.redactor.lock().expect("SDK delta redactor poisoned");
         redactor.take().map_or(Ok(false), |mut stream| {
@@ -2220,6 +2230,7 @@ impl StdoutFrame {
     }
 }
 
+// U5d SDK settlement test region begin
 #[cfg(test)]
 pub(in crate::commands::run) mod tests {
     use std::collections::{BTreeMap, HashMap};
@@ -3791,6 +3802,7 @@ pub(in crate::commands::run) mod tests {
 
     struct PausedSettlementWriter {
         captured: CapturedFrames,
+        reply_id: Option<u32>,
         gate: Option<(oneshot::Sender<()>, std::sync::mpsc::Receiver<()>)>,
     }
 
@@ -3801,18 +3813,41 @@ pub(in crate::commands::run) mod tests {
             oneshot::Receiver<()>,
             std::sync::mpsc::Sender<()>,
         ) {
+            Self::start_holding(None)
+        }
+
+        fn start_holding(
+            reply_id: Option<u32>,
+        ) -> (
+            SdkOut,
+            CapturedFrames,
+            oneshot::Receiver<()>,
+            std::sync::mpsc::Sender<()>,
+        ) {
             let captured = CapturedFrames::default();
-            let (entered, first_flush) = oneshot::channel();
+            let (entered, target_flush) = oneshot::channel();
             let (resume, release) = std::sync::mpsc::channel();
             let out = SdkOut::new(
                 Self {
                     captured: captured.clone(),
+                    reply_id,
                     gate: Some((entered, release)),
                 },
                 4096,
             )
             .expect("start writer");
-            (out, captured, first_flush, resume)
+            (out, captured, target_flush, resume)
+        }
+
+        fn is_target_flush(&self) -> bool {
+            self.reply_id.is_none_or(|id| {
+                let bytes = self.captured.0.lock().unwrap();
+                bytes
+                    .strip_suffix(b"\n")
+                    .and_then(|bytes| bytes.rsplit(|byte| *byte == b'\n').next())
+                    .and_then(|line| serde_json::from_slice::<Value>(line).ok())
+                    .is_some_and(|frame| frame["type"] == "reply" && frame["id"] == id)
+            })
         }
     }
 
@@ -3822,11 +3857,14 @@ pub(in crate::commands::run) mod tests {
         }
 
         fn flush(&mut self) -> io::Result<()> {
-            if let Some((entered, release)) = self.gate.take() {
-                entered.send(()).expect("signal first flush");
+            if self.gate.is_some()
+                && self.is_target_flush()
+                && let Some((entered, release)) = self.gate.take()
+            {
+                entered.send(()).expect("signal selected flush");
                 release
                     .recv_timeout(STEP_BOUND)
-                    .expect("resume first flush");
+                    .expect("resume selected flush");
             }
             Ok(())
         }
@@ -4186,6 +4224,179 @@ pub(in crate::commands::run) mod tests {
             },
         );
         (call, in_flight)
+    }
+
+    #[tokio::test]
+    async fn duplicate_sequence_flushes_only_a_redacted_reply_and_retires_the_sdk_call() {
+        let (out, captured, duplicate_flush, release_duplicate) =
+            PausedSettlementWriter::start_holding(Some(42));
+        let sink = super::event_sink(out.clone());
+        let redactor = Arc::new(Redactor::default());
+        let (runner, inputs) = settlement_repair_runner(
+            sink.clone(),
+            redactor.clone(),
+            &json!({"max_agent_calls": 1, "max_cmd_calls": 1, "timeout_secs": 10}),
+            Arc::new(SettlementRepairFixture),
+        );
+        let (events, incoming) = mpsc::unbounded_channel();
+        let (settlements, mut candidates) = mpsc::unbounded_channel();
+        let (first, mut in_flight) = prepare_failed_command(41, 1, settlements.clone());
+        let (duplicate, mut duplicate_flight) = prepare_failed_command(42, 1, settlements);
+        in_flight.calls.extend(duplicate_flight.calls.drain());
+        events
+            .send(ScriptEvent::Call(first))
+            .expect("first SDK call");
+
+        let mut run =
+            std::pin::pin!(runner.run_with(inputs, |_| Ok(super::ScriptRun::external(incoming))));
+        let first = beside(run.as_mut(), "run", candidates.recv())
+            .await
+            .expect("first candidate");
+        let slot = settlement_slot(&sink).await;
+        in_flight
+            .commit_reply(slot, &redactor, first)
+            .expect("commit the first reply");
+        wait_for_settlement_reply(&mut in_flight).await;
+        let seq_before = *sink.seq.lock().await;
+        let failed_before = sink.failed_nodes();
+        assert_eq!(failed_before, ["failed#1"]);
+
+        events
+            .send(ScriptEvent::Call(duplicate))
+            .expect("duplicate SDK call");
+        let duplicate = beside(run.as_mut(), "run", candidates.recv())
+            .await
+            .expect("eventless rejection");
+        let raw_message = receive_duplicate_sdk_reply(&mut in_flight, &sink, &redactor, duplicate);
+        assert_duplicate_sdk_flush_is_held(&mut in_flight, &sink, &redactor, duplicate_flush).await;
+        assert_eq!(*sink.seq.lock().await, seq_before);
+        assert_eq!(sink.failed_nodes(), failed_before);
+        complete_duplicate_sdk_flush(&mut in_flight, &sink, &redactor, release_duplicate).await;
+        assert!(!in_flight.calls.contains_key(&42));
+        assert_eq!(*sink.seq.lock().await, seq_before);
+        assert_eq!(sink.failed_nodes(), failed_before);
+
+        events
+            .send(ScriptEvent::Finished(Ok(None)))
+            .expect("finish after replies");
+        let outcome = tokio::time::timeout(STEP_BOUND, run)
+            .await
+            .expect("finish run");
+        assert!(outcome.ok, "{outcome:?}");
+        assert_eq!(outcome.failed_nodes, failed_before);
+        assert_duplicate_sdk_fifo_frames(&drain_captured_frames(&out, &captured), &raw_message);
+    }
+
+    fn receive_duplicate_sdk_reply(
+        in_flight: &mut InFlight,
+        sink: &super::SdkEventSink,
+        redactor: &Redactor,
+        duplicate: super::ExternalSettlement,
+    ) -> String {
+        assert_eq!(duplicate.reply().id, 42);
+        assert!(!duplicate.reply().ok);
+        assert_eq!(duplicate.reply().value["kind"], "duplicate_node_id");
+        assert_eq!(duplicate.reply().value["node_id"], "failed#1");
+        let raw_message = duplicate.reply().value["message"]
+            .as_str()
+            .expect("typed message")
+            .to_owned();
+        redactor.register(&raw_message);
+        in_flight
+            .receive_reply(
+                &sink.out,
+                redactor,
+                super::BridgeReply::Settlement(duplicate),
+            )
+            .expect("receive duplicate reply");
+        raw_message
+    }
+
+    async fn assert_duplicate_sdk_flush_is_held(
+        in_flight: &mut InFlight,
+        sink: &super::SdkEventSink,
+        redactor: &Redactor,
+        duplicate_flush: oneshot::Receiver<()>,
+    ) {
+        {
+            let mut flush = std::pin::pin!(in_flight.flush_reply(Some(sink), redactor));
+            beside(flush.as_mut(), "duplicate reply flush", duplicate_flush)
+                .await
+                .expect("duplicate reply flush is held");
+            assert!(
+                poll_once(&mut flush).await.is_pending(),
+                "flush_reply must wait for the writer's receipt"
+            );
+        }
+        assert!(
+            in_flight.calls.contains_key(&42),
+            "ID stays live during flush"
+        );
+    }
+
+    async fn complete_duplicate_sdk_flush(
+        in_flight: &mut InFlight,
+        sink: &super::SdkEventSink,
+        redactor: &Redactor,
+        release_duplicate: std::sync::mpsc::Sender<()>,
+    ) {
+        let mut flush = std::pin::pin!(in_flight.flush_reply(Some(sink), redactor));
+        assert!(poll_once(&mut flush).await.is_pending());
+        release_duplicate.send(()).expect("release duplicate flush");
+        assert!(
+            tokio::time::timeout(STEP_BOUND, flush)
+                .await
+                .expect("duplicate reply flush completes")
+                .expect("duplicate reply is written")
+        );
+    }
+
+    fn assert_duplicate_sdk_fifo_frames(frames: &[Value], raw_message: &str) {
+        let nodes: Vec<_> = frames
+            .iter()
+            .filter(|frame| {
+                matches!(
+                    frame["event"]["event"]["type"].as_str(),
+                    Some("node_started" | "node_finished")
+                )
+            })
+            .collect();
+        assert_eq!(nodes.len(), 2);
+        assert_eq!(nodes[0]["event"]["event"]["type"], "node_started");
+        assert_eq!(nodes[1]["event"]["event"]["type"], "node_finished");
+        assert!(
+            nodes
+                .iter()
+                .all(|frame| frame["event"]["event"]["node_id"] == "failed#1")
+        );
+        let terminal = terminal_frames(frames);
+        let [_, accepted, duplicate, summary] = terminal.as_slice() else {
+            panic!(
+                "expected finish, accepted reply, duplicate reply and run summary: {terminal:?}"
+            );
+        };
+        assert_eq!(accepted["id"], 41);
+        assert_eq!(accepted["ok"], true);
+        assert_eq!(accepted["value"]["exit_code"], 3);
+        assert_eq!(duplicate["id"], 42);
+        assert_eq!(duplicate["type"], "reply");
+        assert_eq!(duplicate["ok"], false);
+        assert_eq!(duplicate["value"]["message"], "***");
+        assert_eq!(duplicate["value"]["node_id"], "failed#1");
+        assert_eq!(duplicate["value"]["kind"], "duplicate_node_id");
+        assert!(
+            !serde_json::to_string(frames)
+                .expect("SDK frame JSON")
+                .contains(raw_message)
+        );
+        assert_eq!(
+            summary["event"]["seq"],
+            nodes[1]["event"]["seq"].as_u64().unwrap() + 1
+        );
+        assert_eq!(
+            summary["event"]["event"]["failed_nodes"],
+            json!(["failed#1"])
+        );
     }
 
     fn terminal_frames(frames: &[Value]) -> Vec<&Value> {
@@ -5408,3 +5619,4 @@ pub(in crate::commands::run) mod tests {
         }
     }
 }
+// U5d SDK settlement test region end

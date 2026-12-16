@@ -83,6 +83,16 @@ pub enum ScriptError {
     VmUnavailable,
 }
 
+/// A host call rejected before it becomes a node.
+#[derive(Debug, Deserialize, Error, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum CallAdmissionError {
+    /// A requested or public node identity already belongs to another call.
+    #[error("the node ID is already in use")]
+    DuplicateNodeId { node_id: String },
+}
+
 /// Why a sandbox cannot be set up or applied. The first three variants stop
 /// a run before it starts; the rest surface when a call is wrapped, except
 /// `FeatureDisabled`, which can do either.
