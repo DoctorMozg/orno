@@ -2632,6 +2632,324 @@ async fn ordered_replay_rejects_a_renumbered_refusal_collision() {
     assert_admission_events(&offline, [first, retry]);
 }
 
+fn new_admission_recorder(path: &Path, sink: Arc<InMemorySink>) -> Arc<TapeRecorder> {
+    TapeRecorder::create(
+        path,
+        TapeHeader {
+            format_version: TAPE_FORMAT_VERSION,
+            script: ScriptRef {
+                path: "external.js".into(),
+                blake3: "0".repeat(64),
+            },
+            run_id: ADMISSION_RUN.into(),
+            clock_ms: 0.0,
+            env: BTreeMap::new(),
+            policy_digest: Some("0".repeat(64)),
+        },
+        sink,
+    )
+    .expect("ordered admission recorder")
+}
+
+async fn ordered_admission_tape(path: &Path, calls: [AdmissionRequest; 2]) -> ScriptTape {
+    let recorder = new_admission_recorder(path, Arc::new(InMemorySink::new()));
+    let recording = ScriptTape {
+        recorder: Some(recorder.clone()),
+        replay: None,
+    };
+    let (outcome, _) = drive_admission_requests(
+        recorder.clone(),
+        recording,
+        &calls.map(|call| (call, false)),
+        &Arc::new(AdmissionExecutor::default()),
+    )
+    .await;
+    assert!(outcome.ok, "{outcome:?}");
+    recorder.finish().expect("finish tape");
+    ScriptTape {
+        recorder: None,
+        replay: Some(ReplayTape::load(path, OnMiss::Fail).expect("strict replay tape")),
+    }
+}
+
+#[rstest::rstest]
+#[case::distinct_requested_id(2)]
+#[case::reused_requested_id(1)]
+#[tokio::test]
+async fn review_repair_queued_duplicate_releases_quota_while_slot_is_held(
+    #[case] follow_up_seq: u32,
+) {
+    use tokio::sync::mpsc;
+
+    let dir = tmp();
+    let path = dir.path().join("queued-duplicate.ndjson");
+    let memory = Arc::new(InMemorySink::new());
+    let recorder = new_admission_recorder(&path, memory.clone());
+    let executor = Arc::new(AdmissionExecutor {
+        shell_hold: Some(ShellHold::default()),
+        ..AdmissionExecutor::default()
+    });
+    let hold = executor.shell_hold.as_ref().expect("held shell");
+    let redactor = Arc::new(Redactor::default());
+    redactor.register(PRIVATE_FIRST);
+    let recording = ScriptTape {
+        recorder: Some(recorder.clone()),
+        replay: None,
+    };
+    let (runner, inputs) =
+        admission_runner(recorder.clone(), recording, &executor, redactor.clone());
+    let (events, incoming) = mpsc::unbounded_channel();
+    let (reply_to, mut replies) = mpsc::unbounded_channel();
+    let (candidate_to, mut candidates) = mpsc::unbounded_channel();
+
+    let first = AdmissionRequest::agent(71, PRIVATE_FIRST, 1, "privacy-refusal:71");
+    let shell = AdmissionRequest::command(81, 1, "echo#1");
+    let duplicate_shell = AdmissionRequest::command(82, 1, "echo#1");
+    let stale = AdmissionRequest::agent(71, PRIVATE_SECOND, 1, "privacy-refusal:71");
+    let follow_up =
+        AdmissionRequest::agent(72, PRIVATE_SECOND, follow_up_seq, "privacy-refusal:72");
+    let send = |attempt: AdmissionRequest| {
+        let call = HostCall::external(attempt.id, attempt.request(), reply_to.clone())
+            .expect("valid external call");
+        events.send(ScriptEvent::Call(call)).expect("submit call");
+    };
+
+    let run = runner.run_with(inputs, |_| Ok(ScriptRun::external(incoming)));
+    tokio::pin!(run);
+    let outcome = tokio::time::timeout(Duration::from_secs(8), async {
+        send(first);
+        let reply = tokio::select! {
+            reply = replies.recv() => reply.expect("first refusal"),
+            outcome = &mut run => panic!("first refusal ended the run: {outcome:?}"),
+        };
+        first.assert_reply(&reply, false);
+        send(shell);
+        tokio::select! {
+            () = hold.entered.notified() => {},
+            outcome = &mut run => panic!("shell failed to hold the slot: {outcome:?}"),
+        }
+        let before = admission_events(&memory);
+        assert_eq!(before.len(), 4, "{before:?}");
+        assert_eq!(before[3]["type"], "node_started");
+        assert_eq!(before[3]["node_id"], "echo#1");
+
+        let call = HostCall::external_with_settlement(stale.id, stale.request(), candidate_to)
+            .expect("valid queued agent call");
+        events.send(ScriptEvent::Call(call)).expect("submit queued agent");
+        // The FIFO duplicate reply proves the stale call reached admission with the slot held.
+        send(duplicate_shell);
+        let reply = tokio::select! {
+            reply = replies.recv() => reply.expect("duplicate held shell is rejected"),
+            candidate = candidates.recv() => panic!("queued agent settled before redaction: {candidate:?}"),
+            outcome = &mut run => panic!("run ended while the shell held the slot: {outcome:?}"),
+        };
+        duplicate_shell.assert_reply(&reply, true);
+        assert!(matches!(candidates.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+        assert_eq!(admission_events(&memory), before);
+
+        redactor.register(PRIVATE_SECOND);
+        send(follow_up);
+        let rejected = tokio::select! {
+            candidate = candidates.recv() => candidate.expect("queued duplicate settles with slot still held"),
+            reply = replies.recv() => panic!("only the queued duplicate should settle: {reply:?}"),
+            outcome = &mut run => panic!("stale admission affected the next call: {outcome:?}"),
+        };
+        assert!(!rejected.has_terminal_event());
+        stale.assert_reply(&rejected.into_reply(), true);
+        assert!(matches!(
+            candidates.try_recv(),
+            Err(mpsc::error::TryRecvError::Disconnected)
+        ));
+        assert_eq!(admission_events(&memory), before);
+        assert!(matches!(replies.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+
+        hold.release.notify_one();
+        let caller = async {
+            shell.assert_reply(&replies.recv().await.expect("held shell finishes"), false);
+            follow_up.assert_reply(&replies.recv().await.expect("follow-up keeps its admission"), false);
+            events.send(ScriptEvent::Finished(Ok(None))).expect("finish after replies");
+        };
+        tokio::select! {
+            () = caller => {},
+            outcome = &mut run => panic!("run ended before the admitted follow-up: {outcome:?}"),
+        }
+        run.await
+    })
+    .await
+    .expect("admission completes with the controlled shell barrier");
+    assert!(outcome.ok, "{outcome:?}");
+    assert_eq!(
+        outcome.failed_nodes,
+        ["privacy-refusal:71", "privacy-refusal:72"]
+    );
+    assert_eq!(executor.shell_calls.load(Ordering::SeqCst), 1);
+    assert_admission_events(&memory, [first, shell, follow_up]);
+
+    recorder.finish().expect("sync tape");
+    assert_queued_admission_tape(&path, &memory, [first, shell, follow_up]).await;
+}
+
+async fn assert_queued_admission_tape(
+    path: &Path,
+    memory: &InMemorySink,
+    accepted: [AdmissionRequest; 3],
+) {
+    let calls: Vec<_> = entries(path)
+        .into_iter()
+        .filter(|entry| entry["type"] == "call")
+        .collect();
+    assert_eq!(calls.len(), accepted.len());
+    for ((entry, attempt), order) in calls.iter().zip(accepted).zip([[0, 1], [2, 3], [4, 5]]) {
+        assert_eq!(entry["node_id"], attempt.publication);
+        assert_eq!(entry["order"], json!(order));
+    }
+    let tape = ScriptTape {
+        recorder: None,
+        replay: Some(ReplayTape::load(path, OnMiss::Fail).expect("strict tape loads")),
+    };
+    let offline = Arc::new(InMemorySink::new());
+    let offline_executor = Arc::new(AdmissionExecutor::default());
+    let (replayed, _) = drive_admission_requests(
+        offline.clone(),
+        tape,
+        &accepted.map(|attempt| (attempt, false)),
+        &offline_executor,
+    )
+    .await;
+    assert!(replayed.ok, "{replayed:?}");
+    assert_eq!(offline_executor.shell_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(admission_events(memory), admission_events(&offline));
+}
+
+#[rstest::rstest]
+#[case::remapped_id_available(82)]
+#[case::remapped_id_already_claimed(81)]
+#[tokio::test]
+async fn review_repair_changed_ordered_refusal_is_a_strict_replay_miss(#[case] changed_id: u32) {
+    use tokio::sync::mpsc;
+
+    let dir = tmp();
+    let recorded_next = AdmissionRequest::agent(72, PRIVATE_SECOND, 1, "privacy-refusal:72");
+    let tape = ordered_admission_tape(
+        &dir.path().join("ordered-refusals.ndjson"),
+        [
+            AdmissionRequest::agent(71, PRIVATE_FIRST, 1, "privacy-refusal:71"),
+            recorded_next,
+        ],
+    )
+    .await;
+    let memory = Arc::new(InMemorySink::new());
+    let executor = Arc::new(AdmissionExecutor::default());
+    let (runner, inputs) = admission_runner(memory.clone(), tape, &executor, Arc::default());
+    let (events, incoming) = mpsc::unbounded_channel();
+    let (reply_to, mut replies) = mpsc::unbounded_channel();
+    let first = AdmissionRequest::agent(81, PRIVATE_FIRST, 1, "privacy-refusal:81");
+    let call = HostCall::external(first.id, first.request(), reply_to.clone()).expect("first call");
+    events
+        .send(ScriptEvent::Call(call))
+        .expect("submit first call");
+
+    let run = runner.run_with(inputs, |_| Ok(ScriptRun::external(incoming)));
+    tokio::pin!(run);
+    let outcome = tokio::time::timeout(Duration::from_secs(8), async {
+        let reply = tokio::select! {
+            reply = replies.recv() => reply.expect("first recorded refusal"),
+            outcome = &mut run => panic!("run missed the first refusal: {outcome:?}"),
+        };
+        first.assert_reply(&reply, false);
+
+        let mut request = recorded_next.request();
+        request.payload["prompt"] = json!("changed privacy fixture");
+        let call = HostCall::external(changed_id, request, reply_to.clone()).expect("changed call");
+        events.send(ScriptEvent::Call(call)).expect("submit changed call");
+        tokio::select! {
+            outcome = &mut run => outcome,
+            reply = replies.recv() => panic!("changed request must end strict replay, got {reply:?}"),
+        }
+    })
+    .await
+    .expect("strict replay decides the changed request");
+    drop(reply_to);
+    let remaining_reply = replies.try_recv();
+    assert!(
+        matches!(
+            remaining_reply,
+            Err(mpsc::error::TryRecvError::Disconnected)
+        ),
+        "changed request left the reply channel in an unexpected state: {remaining_reply:?}",
+    );
+    let expected_node_id = format!("privacy-refusal:{changed_id}");
+    assert!(
+        matches!(
+            &outcome.error,
+            Some(RunFailure::ReplayMiss { node_id, reason })
+                if reason == "its request differs from the recorded one"
+                    && node_id == &expected_node_id
+                    && !node_id.contains(PRIVATE_SECOND)
+        ),
+        "{outcome:?}",
+    );
+    assert_eq!(outcome.failed_nodes, [first.publication]);
+    assert_admission_events(&memory, [first]);
+    assert_eq!(executor.shell_calls.load(Ordering::SeqCst), 0);
+}
+
+#[rstest::rstest]
+#[case::public_requested_id(
+    AdmissionRequest::command(81, 1, "echo#1"),
+    AdmissionRequest::command(82, 1, "echo#1")
+)]
+#[case::previously_refused_requested_id(
+    AdmissionRequest::agent(81, PRIVATE_FIRST, 1, "privacy-refusal:81"),
+    AdmissionRequest::agent(82, PRIVATE_FIRST, 1, "privacy-refusal:82")
+)]
+#[tokio::test]
+async fn review_repair_exact_requested_id_duplicate_preserves_unrelated_refusal(
+    #[case] first: AdmissionRequest,
+    #[case] duplicate: AdmissionRequest,
+) {
+    let dir = tmp();
+    let recorded_first = AdmissionRequest {
+        id: 71,
+        publication: if first.kind == HostKind::Agent {
+            "privacy-refusal:71"
+        } else {
+            "echo#1"
+        },
+        ..first
+    };
+    let tape = ordered_admission_tape(
+        &dir.path().join("unrelated-refusal.ndjson"),
+        [
+            recorded_first,
+            AdmissionRequest::agent(72, PRIVATE_SECOND, 1, "privacy-refusal:72"),
+        ],
+    )
+    .await;
+    let memory = Arc::new(InMemorySink::new());
+    let executor = Arc::new(AdmissionExecutor::default());
+    let matching_retry = AdmissionRequest::agent(83, PRIVATE_SECOND, 1, "privacy-refusal:83");
+    let (outcome, _) = drive_admission_requests(
+        memory.clone(),
+        tape,
+        &[(first, false), (duplicate, true), (matching_retry, false)],
+        &executor,
+    )
+    .await;
+    assert!(outcome.ok, "{outcome:?}");
+    let accepted = [first, matching_retry];
+    assert_eq!(
+        outcome.failed_nodes,
+        accepted
+            .iter()
+            .filter(|attempt| attempt.kind == HostKind::Agent)
+            .map(|attempt| attempt.publication)
+            .collect::<Vec<_>>()
+    );
+    assert_admission_events(&memory, accepted);
+    assert_eq!(executor.shell_calls.load(Ordering::SeqCst), 0);
+}
+
 fn admission_events(sink: &InMemorySink) -> Vec<Value> {
     sink.snapshot()
         .into_iter()
@@ -2639,25 +2957,13 @@ fn admission_events(sink: &InMemorySink) -> Vec<Value> {
         .collect()
 }
 
-fn assert_admission_events(sink: &InMemorySink, accepted: [AdmissionRequest; 2]) {
+fn assert_admission_events<const N: usize>(sink: &InMemorySink, accepted: [AdmissionRequest; N]) {
     let lifecycle = admission_events(sink);
-    let [
-        start,
-        first_start,
-        first_finish,
-        next_start,
-        next_finish,
-        finish,
-    ] = lifecycle.as_slice()
-    else {
-        panic!("expected only the run and two admitted node pairs: {lifecycle:?}");
-    };
-    assert_eq!(start["type"], "run_started");
-    assert_eq!(finish["type"], "run_finished");
-    for ((started, finished), request) in [(first_start, first_finish), (next_start, next_finish)]
-        .into_iter()
-        .zip(accepted)
-    {
+    assert_eq!(lifecycle.len(), 2 + 2 * N, "{lifecycle:?}");
+    assert_eq!(lifecycle[0]["type"], "run_started");
+    assert_eq!(lifecycle[1 + 2 * N]["type"], "run_finished");
+    let node_events = &lifecycle[1..=2 * N];
+    for ([started, finished], request) in node_events.as_chunks::<2>().0.iter().zip(accepted) {
         assert_eq!(started["type"], "node_started");
         assert_eq!(finished["type"], "node_finished");
         assert_eq!(started["node_id"], request.publication);
@@ -2722,8 +3028,15 @@ async fn drive_admission_requests(
 }
 
 #[derive(Default)]
+struct ShellHold {
+    entered: Notify,
+    release: Notify,
+}
+
+#[derive(Default)]
 struct AdmissionExecutor {
     shell_calls: AtomicUsize,
+    shell_hold: Option<ShellHold>,
 }
 
 #[async_trait::async_trait]
@@ -2744,6 +3057,10 @@ impl NodeExecutor for AdmissionExecutor {
         _: ShellNodeRequest,
     ) -> Result<ShellOutput, NodeError> {
         self.shell_calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(hold) = &self.shell_hold {
+            hold.entered.notify_one();
+            hold.release.notified().await;
+        }
         Ok(ShellOutput {
             stdout: "fixture\n".into(),
             stderr: String::new(),

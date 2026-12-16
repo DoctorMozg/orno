@@ -557,6 +557,7 @@ impl Drop for Settlements {
 
 struct PendingCall {
     call: HostCall,
+    admission: CallAdmission,
     cancel_watch: Option<AbortHandle>,
 }
 
@@ -570,11 +571,11 @@ impl PendingCalls {
         self.by_id.is_empty()
     }
 
-    fn pop_front(&mut self) -> Option<HostCall> {
+    fn pop_front(&mut self) -> Option<PendingCall> {
         // Ordered replay reads the FIFO head and never registers a watch.
         let (_, pending) = self.by_id.pop_first()?;
         debug_assert!(pending.cancel_watch.is_none());
-        Some(pending.call)
+        Some(pending)
     }
 }
 
@@ -582,12 +583,15 @@ impl PendingCalls {
 struct CallAdmissions {
     /// A true entry marks a requested identity hidden by a refusal.
     claimed: HashMap<String, bool>,
-    queued: HashMap<String, CallAdmission>,
 }
 
 impl CallAdmissions {
+    fn collides(&self, requested: &str, published: &str) -> bool {
+        self.claimed.contains_key(requested) || self.claimed.contains_key(published)
+    }
+
     fn claim(&mut self, requested: &str, published: &str) -> Result<(), CallAdmissionError> {
-        if self.claimed.contains_key(requested) || self.claimed.contains_key(published) {
+        if self.collides(requested, published) {
             return Err(CallAdmissionError::DuplicateNodeId {
                 node_id: published.to_owned(),
             });
@@ -600,8 +604,19 @@ impl CallAdmissions {
         Ok(())
     }
 
-    fn was_refused(&self, requested: &str) -> bool {
-        self.claimed.get(requested).copied().unwrap_or(false)
+    fn refresh_identity(
+        &mut self,
+        env: &CallEnv,
+        call: &HostCall,
+        admission: &mut CallAdmission,
+    ) -> Result<(), CallAdmissionError> {
+        // The shared redactor can gain secrets while a call waits for a slot.
+        if !admission.identity_blocked
+            && env.identity_blocked(call, &admission.node_id, &admission.policy)
+        {
+            self.claim_refusal(admission, call.identity_refusal_id())?;
+        }
+        Ok(())
     }
 
     fn claim_refusal(
@@ -620,12 +635,6 @@ impl CallAdmissions {
         admission.node_id = published;
         admission.identity_blocked = true;
         Ok(())
-    }
-
-    fn take(&mut self, call: &HostCall) -> CallAdmission {
-        self.queued
-            .remove(&call.node_id())
-            .expect("the call was admitted before it started")
     }
 }
 
@@ -761,9 +770,9 @@ impl<'a> Driver<'a> {
                     };
                     match event.event {
                         ScriptEvent::Call(call) => {
-                            if let Some(kind) = self.admit(call) {
+                            if let Some(end) = self.admit(call) {
                                 script.abort();
-                                return End::Breach(kind);
+                                return end;
                             }
                         }
                         ScriptEvent::Finished(result) => return End::Script(result, event.thrown),
@@ -774,46 +783,42 @@ impl<'a> Driver<'a> {
     }
 
     /// Count a new call against the run budget and queue it.
-    fn admit(&mut self, call: HostCall) -> Option<BudgetKind> {
+    fn admit(&mut self, call: HostCall) -> Option<End> {
+        self.reconcile_pending_admissions();
         let requested = call.node_id();
-        // Ordered replay can renumber a refusal. Resolve its identity before claiming IDs.
-        let recorded_refusal = self.admissions.was_refused(&requested)
-            || self.publications.front().map_or_else(
-                || self.has_recorded_refusal(&call.identity_refusal_id()),
-                |publication| {
-                    publication
-                        .start_node_id()
-                        .is_some_and(|id| self.has_recorded_refusal(id))
-                },
-            );
+        let claimed = self.admissions.claimed.get(&requested).copied();
+        let ordered_refusal_matches = self
+            .publications
+            .front()
+            .and_then(Publication::start_node_id)
+            .and_then(|id| self.replay.as_ref()?.identity_refusal_hash(id))
+            .map(|hash| hash == self.env.identity_refusal_hash(&call));
+        // A scheduled refusal can identify this request only if its hash agrees.
+        let recorded_refusal = claimed == Some(true)
+            || ordered_refusal_matches.unwrap_or_else(|| {
+                self.publications.is_empty()
+                    && self
+                        .replay
+                        .as_ref()
+                        .and_then(|tape| tape.identity_refusal_hash(&call.identity_refusal_id()))
+                        .is_some()
+            });
         let admission = self.env.admission(&call, &requested, recorded_refusal);
+        if ordered_refusal_matches == Some(false)
+            && !self.admissions.collides(&requested, &admission.node_id)
+        {
+            return Some(End::ReplayMiss(ReplayMiss {
+                node_id: call.identity_refusal_id(),
+                reason: ReplayTape::REQUEST_DIFFERS.to_owned(),
+            }));
+        }
         if let Err(error) = self.admissions.claim(&requested, &admission.node_id) {
             reject_duplicate_call(call, &error);
             return None;
         }
-        match call.kind {
-            HostKind::Agent => {
-                self.agent_calls += 1;
-                if self.agent_calls > self.max_agent_calls {
-                    return Some(BudgetKind::AgentCalls);
-                }
-            },
-            HostKind::Cmd => {
-                self.cmd_calls += 1;
-                if self.max_cmd_calls.is_some_and(|max| self.cmd_calls > max) {
-                    return Some(BudgetKind::CmdCalls);
-                }
-            },
-            HostKind::Worktree => {
-                self.worktree_calls += 1;
-                if self.worktree_calls > self.max_worktrees {
-                    return Some(BudgetKind::Worktrees);
-                }
-            },
-            // Bounded by the spec's `merge_into` and the run's wall clock.
-            HostKind::Merge => {},
+        if let Some(kind) = self.charge_call(call.kind) {
+            return Some(End::Breach(kind));
         }
-        self.admissions.queued.insert(requested, admission);
         let id = self.next_call_id;
         self.next_call_id += 1;
         // SDK calls can settle without a slot. Keep recorded starts in the tape's order.
@@ -829,10 +834,79 @@ impl<'a> Driver<'a> {
         } else {
             None
         };
-        self.pending
-            .by_id
-            .insert(id, PendingCall { call, cancel_watch });
+        self.pending.by_id.insert(
+            id,
+            PendingCall {
+                call,
+                admission,
+                cancel_watch,
+            },
+        );
         None
+    }
+
+    fn charge_call(&mut self, kind: HostKind) -> Option<BudgetKind> {
+        let (count, limit, budget_kind) = match kind {
+            HostKind::Agent => (
+                &mut self.agent_calls,
+                Some(self.max_agent_calls),
+                BudgetKind::AgentCalls,
+            ),
+            HostKind::Cmd => (
+                &mut self.cmd_calls,
+                self.max_cmd_calls,
+                BudgetKind::CmdCalls,
+            ),
+            HostKind::Worktree => (
+                &mut self.worktree_calls,
+                Some(self.max_worktrees),
+                BudgetKind::Worktrees,
+            ),
+            // Bounded by the spec's `merge_into` and the run's wall clock.
+            HostKind::Merge => return None,
+        };
+        *count += 1;
+        limit.is_some_and(|max| *count > max).then_some(budget_kind)
+    }
+
+    fn reconcile_pending_admissions(&mut self) {
+        if self.env.redactor.is_noop() {
+            return;
+        }
+        let rejected: Vec<_> = self
+            .pending
+            .by_id
+            .iter_mut()
+            .filter_map(|(&id, pending)| {
+                self.admissions
+                    .refresh_identity(&self.env, &pending.call, &mut pending.admission)
+                    .err()
+                    .map(|error| (id, error))
+            })
+            .collect();
+        for (id, error) in rejected {
+            let pending = self
+                .pending
+                .by_id
+                .remove(&id)
+                .expect("queued until rejected");
+            self.reject_pending_call(pending, &error);
+        }
+    }
+
+    fn reject_pending_call(&mut self, pending: PendingCall, error: &CallAdmissionError) {
+        if let Some(watch) = pending.cancel_watch {
+            watch.abort();
+        }
+        // A failed remap leaves the queued call holding only its original ID.
+        self.admissions.claimed.remove(&pending.admission.node_id);
+        match pending.call.kind {
+            HostKind::Agent => self.agent_calls -= 1,
+            HostKind::Cmd => self.cmd_calls -= 1,
+            HostKind::Worktree => self.worktree_calls -= 1,
+            HostKind::Merge => {},
+        }
+        reject_duplicate_call(pending.call, error);
     }
 
     async fn settle_queued_cancel(&mut self, cancelled: Result<u64, JoinError>) -> Option<End> {
@@ -866,22 +940,21 @@ impl<'a> Driver<'a> {
         None
     }
 
-    async fn start_call(&mut self, PendingCall { call, cancel_watch }: PendingCall) -> Option<End> {
+    async fn start_call(&mut self, mut pending: PendingCall) -> Option<End> {
+        if let Err(error) =
+            self.admissions
+                .refresh_identity(&self.env, &pending.call, &mut pending.admission)
+        {
+            self.reject_pending_call(pending, &error);
+            return None;
+        }
+        let PendingCall {
+            call,
+            admission,
+            cancel_watch,
+        } = pending;
         if let Some(watch) = &cancel_watch {
             watch.abort();
-        }
-        let mut admission = self.admissions.take(&call);
-        if let Err(error) = self.refresh_admission_identity(&call, &mut admission, false) {
-            // The queued call only held its original identity and has not started.
-            self.admissions.claimed.remove(&admission.node_id);
-            match call.kind {
-                HostKind::Agent => self.agent_calls -= 1,
-                HostKind::Cmd => self.cmd_calls -= 1,
-                HostKind::Worktree => self.worktree_calls -= 1,
-                HostKind::Merge => {},
-            }
-            reject_duplicate_call(call, &error);
-            return None;
         }
         let start = match self.prepare_admitted_call(&call, admission, None) {
             Ok(start) => start,
@@ -956,17 +1029,16 @@ impl<'a> Driver<'a> {
     fn prepare_call(
         &mut self,
         call: &HostCall,
-        ordered_node: Option<&str>,
+        mut admission: CallAdmission,
+        ordered_node: &str,
     ) -> Result<CallStart, ReplayMiss> {
-        let mut admission = self.admissions.take(call);
-        // Ordered replay may map a recorded refusal to a different correlation.
-        let recorded_refusal = ordered_node.is_some_and(|id| self.has_recorded_refusal(id));
-        self.refresh_admission_identity(call, &mut admission, recorded_refusal)
+        self.admissions
+            .refresh_identity(&self.env, call, &mut admission)
             .map_err(|error| ReplayMiss {
                 node_id: call.identity_refusal_id(),
                 reason: error.to_string(),
             })?;
-        self.prepare_admitted_call(call, admission, ordered_node)
+        self.prepare_admitted_call(call, admission, Some(ordered_node))
     }
 
     fn prepare_admitted_call(
@@ -985,15 +1057,11 @@ impl<'a> Driver<'a> {
         } else {
             self.env.prepare_agent_input(call, &policy)
         };
-        let mut request_hash = self.env.request_hash(call, prepared_input.as_ref());
-        if identity_blocked {
-            // A refusal must never match an older recording of a live dispatch.
-            request_hash = blake3::Hasher::new_derive_key("orno host identity refusal v1")
-                .update(request_hash.as_bytes())
-                .finalize()
-                .to_hex()
-                .to_string();
-        }
+        let request_hash = if identity_blocked {
+            self.env.identity_refusal_hash(call)
+        } else {
+            self.env.request_hash(call, prepared_input.as_ref())
+        };
         let (offline, decision) = match self.replay.as_mut() {
             Some(tape) => (
                 tape.is_offline(),
@@ -1036,31 +1104,6 @@ impl<'a> Driver<'a> {
             prepared_input,
             identity_blocked,
         })
-    }
-
-    fn refresh_admission_identity(
-        &mut self,
-        call: &HostCall,
-        admission: &mut CallAdmission,
-        recorded_refusal: bool,
-    ) -> Result<(), CallAdmissionError> {
-        // The shared redactor can gain secrets while a call waits for a slot.
-        if !admission.identity_blocked
-            && (recorded_refusal
-                || self
-                    .env
-                    .identity_blocked(call, &admission.node_id, &admission.policy))
-        {
-            self.admissions
-                .claim_refusal(admission, call.identity_refusal_id())?;
-        }
-        Ok(())
-    }
-
-    fn has_recorded_refusal(&self, node_id: &str) -> bool {
-        self.replay
-            .as_ref()
-            .is_some_and(|tape| tape.has_identity_refusal(node_id))
     }
 
     async fn start_node(&self, running: &Running) {

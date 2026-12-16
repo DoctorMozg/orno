@@ -63,6 +63,8 @@ pub struct ReplayTape {
 }
 
 impl ReplayTape {
+    pub(crate) const REQUEST_DIFFERS: &'static str = "its request differs from the recorded one";
+
     /// Load a recording. A torn last line, left by a killed run, is dropped.
     ///
     /// Errors: `TapeError::Io` for an unreadable or malformed file,
@@ -148,17 +150,20 @@ impl ReplayTape {
         matches!(self.on_miss, OnMiss::Fail)
     }
 
-    /// Offline replay lacks resolved secrets. Recognize a recorded identity
-    /// refusal by its reserved ID so `decide` can verify the refusal hash.
-    pub(crate) fn has_identity_refusal(&self, node_id: &str) -> bool {
-        self.is_offline()
-            && node_id
-                .strip_prefix(HostCall::IDENTITY_REFUSAL_PREFIX)
-                .is_some_and(|ordinal| ordinal.parse::<u32>().is_ok())
-            && self
-                .calls
-                .get(node_id)
-                .is_some_and(|(_, entry)| entry.events.is_empty())
+    /// Read the hash of a recorded identity refusal for offline replay.
+    pub(crate) fn identity_refusal_hash(&self, node_id: &str) -> Option<&str> {
+        if !self.is_offline() {
+            return None;
+        }
+        node_id
+            .strip_prefix(HostCall::IDENTITY_REFUSAL_PREFIX)?
+            .parse::<u32>()
+            .ok()?;
+        let (_, entry) = self.calls.get(node_id)?;
+        entry
+            .events
+            .is_empty()
+            .then_some(entry.request_hash.as_str())
     }
 
     pub(crate) fn take_publications(&mut self) -> VecDeque<Publication> {
@@ -184,7 +189,7 @@ impl ReplayTape {
         let reason = if lacks_reply {
             "the recorded call has no reply"
         } else if own.is_some() {
-            "its request differs from the recorded one"
+            Self::REQUEST_DIFFERS
         } else {
             "the recording has no such call"
         };

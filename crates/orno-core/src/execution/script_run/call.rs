@@ -242,6 +242,15 @@ impl CallEnv {
             .to_string()
     }
 
+    pub(super) fn identity_refusal_hash(&self, call: &HostCall) -> String {
+        // A refusal must never match an older recording of a live dispatch.
+        blake3::Hasher::new_derive_key("orno host identity refusal v1")
+            .update(self.request_hash(call, None).as_bytes())
+            .finalize()
+            .to_hex()
+            .to_string()
+    }
+
     fn subagent_efforts<'a>(&'a self, root: &'a str) -> BTreeMap<&'a str, Effort> {
         let mut seen = BTreeSet::new();
         let mut pending = vec![root];

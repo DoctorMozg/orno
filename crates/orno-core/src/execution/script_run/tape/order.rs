@@ -90,8 +90,9 @@ impl Driver<'_> {
             let next = self.publications.pop_front()?;
             match next.action {
                 Action::Start => {
-                    let call = self.pending.pop_front()?;
-                    let start = match self.prepare_call(&call, Some(&next.node_id)) {
+                    let pending = self.pending.pop_front()?;
+                    let call = pending.call;
+                    let start = match self.prepare_call(&call, pending.admission, &next.node_id) {
                         Ok(start) => start,
                         Err(miss) => return Some(End::ReplayMiss(miss)),
                     };
