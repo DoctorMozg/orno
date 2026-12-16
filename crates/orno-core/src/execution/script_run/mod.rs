@@ -13,7 +13,10 @@ mod call;
 mod tape;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::future::poll_fn;
+use std::pin::pin;
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -521,7 +524,8 @@ struct Running {
 struct CustomTiming {
     started_at: Instant,
     limit: Duration,
-    per_call_deadline: Option<Instant>,
+    deadline_at: Instant,
+    per_call: bool,
 }
 
 impl CustomTiming {
@@ -529,10 +533,49 @@ impl CustomTiming {
         let started_at = Instant::now();
         let remaining = run_deadline.saturating_duration_since(started_at);
         let per_call_limit = timeout.filter(|timeout| *timeout < remaining);
+        let limit = per_call_limit.unwrap_or(remaining);
         Self {
             started_at,
-            limit: per_call_limit.unwrap_or(remaining),
-            per_call_deadline: per_call_limit.map(|limit| started_at + limit),
+            limit,
+            deadline_at: started_at + limit,
+            per_call: per_call_limit.is_some(),
+        }
+    }
+
+    async fn execute(
+        self,
+        execute: impl Future<Output = CallOutput>,
+    ) -> Result<CallOutput, Duration> {
+        let mut execute = pin!(execute);
+        let expired = || {
+            let now = Instant::now();
+            (now >= self.deadline_at).then_some(now - self.started_at)
+        };
+        let completion = poll_fn(|cx| {
+            if let Some(elapsed) = expired() {
+                return Poll::Ready(Err(elapsed));
+            }
+            let response = execute.as_mut().poll(cx);
+            // An executor can cross the deadline within a single poll.
+            if let Some(elapsed) = expired() {
+                return Poll::Ready(Err(elapsed));
+            }
+            response.map(Ok)
+        });
+
+        // The driver aborts still-pending work when the run deadline wins.
+        if self.per_call {
+            let expiry = async {
+                tokio::time::sleep_until(self.deadline_at).await;
+                self.started_at.elapsed()
+            };
+            tokio::select! {
+                biased;
+                elapsed = expiry => Err(elapsed),
+                completion = completion => completion,
+            }
+        } else {
+            completion.await
         }
     }
 
@@ -542,6 +585,12 @@ impl CustomTiming {
             stderr_tail: None,
         }
     }
+}
+
+struct CompletedCall {
+    call: HostCall,
+    output: CallOutput,
+    custom_timeout_elapsed: Option<Duration>,
 }
 
 struct CallStart {
@@ -686,6 +735,7 @@ struct Driver<'a> {
     env: Arc<CallEnv>,
     budget: Arc<BudgetScope>,
     deadline_at: Instant,
+    wall_clock_at: Option<Instant>,
     run_id: String,
     max_agent_calls: u32,
     max_cmd_calls: Option<u32>,
@@ -700,7 +750,7 @@ struct Driver<'a> {
     admissions: CallAdmissions,
     next_call_id: u64,
     queued_cancels: JoinSet<u64>,
-    tasks: JoinSet<(HostCall, CallOutput)>,
+    tasks: JoinSet<CompletedCall>,
     running: HashMap<Id, Running>,
     settlements: Settlements,
     failed: Vec<String>,
@@ -742,6 +792,7 @@ impl<'a> Driver<'a> {
             env,
             budget,
             deadline_at,
+            wall_clock_at: None,
             run_id: inputs.run_id.clone(),
             max_agent_calls: limits.max_agent_calls,
             max_cmd_calls: limits.max_cmd_calls,
@@ -785,6 +836,7 @@ impl<'a> Driver<'a> {
             tokio::select! {
                 biased;
                 () = &mut deadline => {
+                    self.wall_clock_at = Some(Instant::now());
                     script.abort();
                     return End::Breach(BudgetKind::WallClock);
                 },
@@ -1031,8 +1083,8 @@ impl<'a> Driver<'a> {
         while self.tasks.len() + self.settlements.pending.len() < self.max_parallel
             && let Some((_, call)) = self.pending.by_id.pop_first()
         {
-            if call.call.kind == HostKind::Custom && Instant::now() >= self.deadline_at {
-                return Some(End::Breach(BudgetKind::WallClock));
+            if let Some(end) = self.custom_wall_clock(&call.call) {
+                return Some(end);
             }
             if let Some(end) = self.start_call(call).await {
                 return Some(end);
@@ -1088,19 +1140,40 @@ impl<'a> Driver<'a> {
             return self.settle(&start.running, call, output).await;
         }
         if let Decision::Replay(entry) = &start.decision {
-            let Some(output) = CallOutput::from_entry(entry) else {
-                return Some(End::Internal(
-                    "call-block replay has no recorded reply".into(),
-                ));
-            };
-            self.env.replay(entry).await;
-            if self.env.recorder.is_some() && !self.env.records_order() {
-                self.env.record(&start.running, &output);
-            }
-            return self.settle(&start.running, call, output).await;
+            return self.replay_call_block(call, &start, entry).await;
         }
         self.spawn_call(call, start);
         None
+    }
+
+    async fn replay_call_block(
+        &mut self,
+        call: HostCall,
+        start: &CallStart,
+        entry: &CallEntry,
+    ) -> Option<End> {
+        let prepared = if call.kind == HostKind::Custom
+            && !start.identity_blocked
+            && self.replay.as_ref().is_some_and(|tape| !tape.is_offline())
+        {
+            self.env.resume_custom(&call, entry, &start.policy)
+        } else {
+            CallOutput::from_entry(entry).map(|output| (output, true))
+        };
+        let Some((output, replay_events)) = prepared else {
+            return Some(End::Internal(
+                "call-block replay has no recorded reply".into(),
+            ));
+        };
+        if replay_events {
+            self.env.replay(entry).await;
+        } else {
+            self.env.replay_charge(output.usage);
+        }
+        if self.env.recorder.is_some() && !self.env.records_order() {
+            self.env.record(&start.running, &output);
+        }
+        self.settle(&start.running, call, output).await
     }
 
     fn spawn_call(&mut self, call: HostCall, start: CallStart) {
@@ -1118,30 +1191,32 @@ impl<'a> Driver<'a> {
         let timing = (custom && !identity_blocked)
             .then(|| CustomTiming::start(call.custom_timeout(), self.deadline_at));
         running.custom_timing = timing;
-        let run_deadline = self.deadline_at;
         let call_budget = running.call_budget.clone();
         let handle = self.tasks.spawn(async move {
-            let output = if identity_blocked {
-                CallOutput::rejected(NodeFailure::PrivacyBlocked)
-            } else {
-                let execute = env.execute(&call, &policy, prepared_input, call_budget);
-                // The driver owns the run deadline and retires the reply channel on cutoff.
-                match timing {
-                    Some(timing) if Instant::now() >= run_deadline => CallOutput::rejected(timing.failure()),
-                    Some(timing @ CustomTiming { per_call_deadline: Some(deadline), .. }) => {
-                        tokio::select! {
-                            biased;
-                            () = tokio::time::sleep_until(deadline) => CallOutput::rejected(timing.failure()),
-                            output = execute => output,
-                        }
-                    },
-                    _ => execute.await,
+            let execute = async {
+                if identity_blocked {
+                    CallOutput::rejected(NodeFailure::PrivacyBlocked)
+                } else {
+                    env.execute(&call, &policy, prepared_input, call_budget)
+                        .await
                 }
+            };
+            let (output, custom_timeout_elapsed) = if let Some(timing) = timing {
+                match timing.execute(execute).await {
+                    Ok(output) => (output, None),
+                    Err(elapsed) => (CallOutput::rejected(timing.failure()), Some(elapsed)),
+                }
+            } else {
+                (execute.await, None)
             };
             if let Some(recording) = legacy_recording {
                 env.record(&recording, &output);
             }
-            (call, output)
+            CompletedCall {
+                call,
+                output,
+                custom_timeout_elapsed,
+            }
         });
         self.running.insert(handle.id(), running);
     }
@@ -1184,16 +1259,8 @@ impl<'a> Driver<'a> {
         } else {
             self.env.request_hash(call, prepared_input.as_ref())
         };
-        let (offline, decision) = match self.replay.as_mut() {
-            Some(tape) => (
-                tape.is_offline(),
-                tape.decide(&node_id, &request_hash, ordered_node),
-            ),
-            None => (false, Decision::Live),
-        };
-        if let Decision::Miss(reason) = decision {
-            return Err(ReplayMiss { node_id, reason });
-        }
+        let (offline, decision) =
+            self.decide_replay(call, &node_id, &request_hash, ordered_node)?;
         let node_kind = call.node_kind(identity_blocked);
         tracing::debug!(
             node.id = %node_id,
@@ -1230,6 +1297,37 @@ impl<'a> Driver<'a> {
         })
     }
 
+    fn decide_replay(
+        &mut self,
+        call: &HostCall,
+        node_id: &str,
+        request_hash: &str,
+        ordered_node: Option<&str>,
+    ) -> Result<(bool, Decision), ReplayMiss> {
+        let Some(tape) = self.replay.as_mut() else {
+            return Ok((false, Decision::Live));
+        };
+        let offline = tape.is_offline();
+        let decision = tape.decide(node_id, request_hash, ordered_node);
+        if let Decision::Miss(reason) = decision {
+            return Err(ReplayMiss {
+                node_id: node_id.to_owned(),
+                reason,
+            });
+        }
+        if offline
+            && call.kind == HostKind::Custom
+            && let Decision::Replay(entry) = &decision
+            && let Err(failure) = self.env.check_custom_replay_size(call, entry)
+        {
+            return Err(ReplayMiss {
+                node_id: node_id.to_owned(),
+                reason: failure.message(),
+            });
+        }
+        Ok((offline, decision))
+    }
+
     async fn start_node(&self, running: &Running) {
         self.runner
             .sink
@@ -1243,11 +1341,8 @@ impl<'a> Driver<'a> {
     }
 
     /// Publish a finished call and answer the script if the run is within budget.
-    async fn complete(
-        &mut self,
-        joined: Result<(Id, (HostCall, CallOutput)), JoinError>,
-    ) -> Option<End> {
-        let (id, (call, output)) = match joined {
+    async fn complete(&mut self, joined: Result<(Id, CompletedCall), JoinError>) -> Option<End> {
+        let (id, completed) = match joined {
             Ok(done) => done,
             Err(error) => {
                 if let Some(running) = self.running.remove(&error.id()) {
@@ -1259,14 +1354,15 @@ impl<'a> Driver<'a> {
                 return Some(End::Internal(format!("a call task failed: {error}")));
             },
         };
-        let running = self.running.remove(&id)?;
-        self.record_custom_timeout(&running, output.failure.as_ref())
-            .await;
-        if call.kind == HostKind::Custom && self.env.recorder.is_some() && !self.env.records_order()
-        {
-            self.env.record(&running, &output);
+        if let Some(end) = self.custom_wall_clock(&completed.call) {
+            self.finish_task_at_cutoff(Ok((id, completed)), &end.reason())
+                .await;
+            return Some(end);
         }
-        self.settle(&running, call, output).await
+        let running = self.running.remove(&id)?;
+        self.record_completed_custom(&running, &completed).await;
+        self.settle(&running, completed.call, completed.output)
+            .await
     }
 
     async fn settle(
@@ -1279,7 +1375,19 @@ impl<'a> Driver<'a> {
             return self.budget.over_limit().map(End::Breach);
         };
         self.retain_refused_worktree(&call, output.failure.as_ref());
+        let cutoff = self.custom_wall_clock(&call);
         self.finish_node(running, output.failure.as_ref()).await;
+        if let Some(end) = cutoff.or_else(|| self.custom_wall_clock(&call)) {
+            if self.env.records_order() {
+                self.env.record_result(
+                    running,
+                    output.failure.as_ref(),
+                    CallResult::Unsettled,
+                    output.usage,
+                );
+            }
+            return Some(end);
+        }
         if let Some(budget_kind) = self.budget.over_limit() {
             if self.env.records_order() {
                 // In-flight siblings may already have charged the run. Preserve
@@ -1433,31 +1541,30 @@ impl<'a> Driver<'a> {
     /// `node_finished`. A call that finished at the same moment keeps its
     /// own outcome.
     async fn cancel_in_flight(&mut self, end: &End) {
+        if matches!(end, End::Breach(BudgetKind::WallClock)) {
+            self.wall_clock_at.get_or_insert_with(Instant::now);
+        }
         let reason = end.reason();
-        let wall_clock = matches!(end, End::Breach(BudgetKind::WallClock));
         self.settlements.gate.close();
         self.drain_settlements().await;
         self.cancel_ordered(&reason).await;
         self.tasks.abort_all();
         self.queued_cancels.shutdown().await;
         while let Some(joined) = self.tasks.join_next_with_id().await {
-            match joined {
-                Ok((id, (call, output))) => {
-                    self.retain_refused_worktree(&call, output.failure.as_ref());
-                    self.finish_cancelled_task(id, output.failure, false).await;
-                },
-                Err(error) => {
-                    self.finish_cancelled_task(
-                        error.id(),
-                        Some(NodeFailure::Cancelled {
-                            reason: reason.clone(),
-                        }),
-                        wall_clock && error.is_cancelled(),
-                    )
-                    .await;
-                },
-            }
+            self.finish_task_at_cutoff(joined, &reason).await;
         }
+    }
+
+    fn custom_wall_clock(&mut self, call: &HostCall) -> Option<End> {
+        if call.kind != HostKind::Custom {
+            return None;
+        }
+        let observed_at = Instant::now();
+        if observed_at < self.deadline_at {
+            return None;
+        }
+        self.wall_clock_at.get_or_insert(observed_at);
+        Some(End::Breach(BudgetKind::WallClock))
     }
 
     async fn drain_settlements(&mut self) {
@@ -1473,29 +1580,61 @@ impl<'a> Driver<'a> {
         }
     }
 
-    async fn finish_cancelled_task(
+    async fn finish_task_at_cutoff(
         &mut self,
-        id: Id,
-        mut failure: Option<NodeFailure>,
-        wall_clock: bool,
+        joined: Result<(Id, CompletedCall), JoinError>,
+        reason: &str,
     ) {
-        if let Some(running) = self.running.remove(&id) {
-            if let Some(timing) = running.custom_timing.filter(|_| wall_clock) {
-                failure = Some(timing.failure());
-            }
-            self.record_custom_timeout(&running, failure.as_ref()).await;
-            let usage = call::usage_of(running.call_budget.as_deref(), running.pii);
-            self.finish_unsettled(&running, failure.as_ref(), CallResult::Unsettled, usage)
-                .await;
+        let id = match &joined {
+            Ok((id, _)) => *id,
+            Err(error) => error.id(),
+        };
+        let Some(running) = self.running.remove(&id) else {
+            return;
+        };
+        let aborted;
+        let failure = match &joined {
+            Ok((_, completed)) => {
+                self.retain_refused_worktree(&completed.call, completed.output.failure.as_ref());
+                self.record_completed_custom(&running, completed).await;
+                completed.output.failure.as_ref()
+            },
+            Err(error) => {
+                aborted = if let (Some(timing), Some(at)) =
+                    (running.custom_timing, self.wall_clock_at)
+                    && error.is_cancelled()
+                {
+                    let elapsed = at.saturating_duration_since(timing.started_at);
+                    self.record_custom_timeout(&running, Some(elapsed)).await;
+                    timing.failure()
+                } else {
+                    NodeFailure::Cancelled {
+                        reason: reason.to_owned(),
+                    }
+                };
+                Some(&aborted)
+            },
+        };
+        let usage = call::usage_of(running.call_budget.as_deref(), running.pii);
+        self.finish_unsettled(&running, failure, CallResult::Unsettled, usage)
+            .await;
+    }
+
+    async fn record_completed_custom(&self, running: &Running, completed: &CompletedCall) {
+        if completed.call.kind != HostKind::Custom {
+            return;
+        }
+        self.record_custom_timeout(running, completed.custom_timeout_elapsed)
+            .await;
+        if self.env.recorder.is_some() && !self.env.records_order() {
+            self.env.record(running, &completed.output);
         }
     }
 
-    async fn record_custom_timeout(&self, running: &Running, failure: Option<&NodeFailure>) {
-        if let Some(timing) = running.custom_timing
-            && matches!(failure, Some(NodeFailure::TimedOut { .. }))
-        {
+    async fn record_custom_timeout(&self, running: &Running, elapsed: Option<Duration>) {
+        if let (Some(timing), Some(elapsed)) = (running.custom_timing, elapsed) {
             self.env
-                .record_timeout(&running.node_id, timing.limit, timing.started_at.elapsed())
+                .record_timeout(&running.node_id, timing.limit, elapsed)
                 .await;
         }
     }
