@@ -208,7 +208,7 @@ impl ScriptRunner {
         start: impl FnOnce(RunParams) -> Result<ScriptRun, ScriptError>,
     ) -> (ScriptRunOutcome, RunUsage) {
         let end = driver.drive(start, inputs).await;
-        driver.cancel_in_flight(&end.reason()).await;
+        driver.cancel_in_flight(&end).await;
         if let Some(unused) = driver.replay.as_ref().map(ReplayTape::unused)
             && unused > 0
         {
@@ -507,13 +507,41 @@ fn stack_tail(stack: &str) -> String {
 #[derive(Clone)]
 struct Running {
     node_id: String,
-    kind: HostKind,
+    node_kind: String,
     metadata: CallMetadata,
     request_hash: String,
     /// Keep the agent's ledger alive even if joining its task returns no output.
     call_budget: Option<Arc<BudgetScope>>,
     /// The call's policy has `pii`, so its recording keeps no cache counts.
     pii: bool,
+    custom_timing: Option<CustomTiming>,
+}
+
+#[derive(Clone, Copy)]
+struct CustomTiming {
+    started_at: Instant,
+    limit: Duration,
+    per_call_deadline: Option<Instant>,
+}
+
+impl CustomTiming {
+    fn start(timeout: Option<Duration>, run_deadline: Instant) -> Self {
+        let started_at = Instant::now();
+        let remaining = run_deadline.saturating_duration_since(started_at);
+        let per_call_limit = timeout.filter(|timeout| *timeout < remaining);
+        Self {
+            started_at,
+            limit: per_call_limit.unwrap_or(remaining),
+            per_call_deadline: per_call_limit.map(|limit| started_at + limit),
+        }
+    }
+
+    fn failure(self) -> NodeFailure {
+        NodeFailure::TimedOut {
+            limit_secs: self.limit.as_secs(),
+            stderr_tail: None,
+        }
+    }
 }
 
 struct CallStart {
@@ -699,6 +727,7 @@ impl<'a> Driver<'a> {
             redactor: Arc::clone(&runner.redactor),
             budget: Arc::clone(&budget),
             max_output_bytes: runner.config.max_output_bytes,
+            max_node_output_bytes: runner.config.max_node_output_bytes,
             plan_value: inputs.plan_value.clone(),
             recorder: inputs.tape.recorder.clone(),
         });
@@ -798,6 +827,17 @@ impl<'a> Driver<'a> {
 
     /// Count a new call against the run budget and queue it.
     fn admit(&mut self, call: HostCall) -> Option<End> {
+        if let Err(error) = call.validate_ingress() {
+            let mut output = CallOutput::rejected(NodeFailure::ExecutorError {
+                error: error.to_string(),
+            });
+            let Err(detail) = &mut output.js else {
+                unreachable!("invalid calls always reject");
+            };
+            attach_node_id(detail, &call.identity_refusal_id());
+            call.reject(detail);
+            return None;
+        }
         let (rejected, incoming) = if self.env.redactor.is_noop() {
             // Secrets only accumulate, so this observation is a coherent empty view.
             (Vec::new(), self.admit_incoming(&call, None))
@@ -873,6 +913,17 @@ impl<'a> Driver<'a> {
         let admission = self
             .env
             .admission(call, &requested, recorded_refusal, secrets);
+        if call.kind == HostKind::Custom {
+            let kind = call.node_kind(false);
+            // A declared built-in owns every ordinal of this name, including on replay.
+            if self.env.spec.agents.contains_key(&kind)
+                || self.env.spec.commands.contains_key(&kind)
+            {
+                return IncomingAdmission::Duplicate(CallAdmissionError::DuplicateNodeId {
+                    node_id: admission.node_id,
+                });
+            }
+        }
         if ordered_refusal_matches == Some(false)
             && !self.admissions.collides(&requested, &admission.node_id)
         {
@@ -897,7 +948,7 @@ impl<'a> Driver<'a> {
                 Some(self.max_agent_calls),
                 BudgetKind::AgentCalls,
             ),
-            HostKind::Cmd => (
+            HostKind::Cmd | HostKind::Custom => (
                 &mut self.cmd_calls,
                 self.max_cmd_calls,
                 BudgetKind::CmdCalls,
@@ -950,7 +1001,7 @@ impl<'a> Driver<'a> {
         self.admissions.claimed.remove(&pending.admission.node_id);
         match pending.call.kind {
             HostKind::Agent => self.agent_calls -= 1,
-            HostKind::Cmd => self.cmd_calls -= 1,
+            HostKind::Cmd | HostKind::Custom => self.cmd_calls -= 1,
             HostKind::Worktree => self.worktree_calls -= 1,
             HostKind::Merge => {},
         }
@@ -980,6 +1031,9 @@ impl<'a> Driver<'a> {
         while self.tasks.len() + self.settlements.pending.len() < self.max_parallel
             && let Some((_, call)) = self.pending.by_id.pop_first()
         {
+            if call.call.kind == HostKind::Custom && Instant::now() >= self.deadline_at {
+                return Some(End::Breach(BudgetKind::WallClock));
+            }
             if let Some(end) = self.start_call(call).await {
                 return Some(end);
             }
@@ -1051,22 +1105,38 @@ impl<'a> Driver<'a> {
 
     fn spawn_call(&mut self, call: HostCall, start: CallStart) {
         let CallStart {
-            running,
+            mut running,
             policy,
             prepared_input,
             identity_blocked,
             ..
         } = start;
         let env = Arc::clone(&self.env);
+        let custom = call.kind == HostKind::Custom;
         let legacy_recording =
-            (env.recorder.is_some() && !env.records_order()).then(|| running.clone());
+            (env.recorder.is_some() && !env.records_order() && !custom).then(|| running.clone());
+        let timing = (custom && !identity_blocked)
+            .then(|| CustomTiming::start(call.custom_timeout(), self.deadline_at));
+        running.custom_timing = timing;
+        let run_deadline = self.deadline_at;
         let call_budget = running.call_budget.clone();
         let handle = self.tasks.spawn(async move {
             let output = if identity_blocked {
                 CallOutput::rejected(NodeFailure::PrivacyBlocked)
             } else {
-                env.execute(&call, &policy, prepared_input, call_budget)
-                    .await
+                let execute = env.execute(&call, &policy, prepared_input, call_budget);
+                // The driver owns the run deadline and retires the reply channel on cutoff.
+                match timing {
+                    Some(timing) if Instant::now() >= run_deadline => CallOutput::rejected(timing.failure()),
+                    Some(timing @ CustomTiming { per_call_deadline: Some(deadline), .. }) => {
+                        tokio::select! {
+                            biased;
+                            () = tokio::time::sleep_until(deadline) => CallOutput::rejected(timing.failure()),
+                            output = execute => output,
+                        }
+                    },
+                    _ => execute.await,
+                }
             };
             if let Some(recording) = legacy_recording {
                 env.record(&recording, &output);
@@ -1124,9 +1194,10 @@ impl<'a> Driver<'a> {
         if let Decision::Miss(reason) = decision {
             return Err(ReplayMiss { node_id, reason });
         }
+        let node_kind = call.node_kind(identity_blocked);
         tracing::debug!(
             node.id = %node_id,
-            node.kind = call.kind.as_str(),
+            node.kind = %node_kind,
             call.hash = %request_hash,
             replayed = matches!(decision, Decision::Replay(_)),
             "host call starting"
@@ -1143,11 +1214,12 @@ impl<'a> Driver<'a> {
         .then(|| BudgetScope::new(0, None, 0, Some(Arc::clone(&self.budget))));
         let running = Running {
             node_id,
-            kind: call.kind,
+            node_kind,
             metadata,
             request_hash,
             call_budget,
             pii: policy.pii.is_some(),
+            custom_timing: None,
         };
         Ok(CallStart {
             running,
@@ -1164,7 +1236,7 @@ impl<'a> Driver<'a> {
             .record(Event::NodeStarted {
                 run_id: self.run_id.clone(),
                 node_id: running.node_id.clone(),
-                node_kind: running.kind.as_str().to_string(),
+                node_kind: running.node_kind.clone(),
                 metadata: running.metadata.clone(),
             })
             .await;
@@ -1188,6 +1260,12 @@ impl<'a> Driver<'a> {
             },
         };
         let running = self.running.remove(&id)?;
+        self.record_custom_timeout(&running, output.failure.as_ref())
+            .await;
+        if call.kind == HostKind::Custom && self.env.recorder.is_some() && !self.env.records_order()
+        {
+            self.env.record(&running, &output);
+        }
         self.settle(&running, call, output).await
     }
 
@@ -1331,7 +1409,7 @@ impl<'a> Driver<'a> {
         Event::NodeFinished {
             run_id: self.run_id.clone(),
             node_id: running.node_id.clone(),
-            node_kind: running.kind.as_str().to_string(),
+            node_kind: running.node_kind.clone(),
             metadata: running.metadata.clone(),
             ok: failure.is_none(),
             failure: failure.cloned(),
@@ -1354,25 +1432,27 @@ impl<'a> Driver<'a> {
     /// Abort whatever is still running, so every `node_started` gets its
     /// `node_finished`. A call that finished at the same moment keeps its
     /// own outcome.
-    async fn cancel_in_flight(&mut self, reason: &str) {
+    async fn cancel_in_flight(&mut self, end: &End) {
+        let reason = end.reason();
+        let wall_clock = matches!(end, End::Breach(BudgetKind::WallClock));
         self.settlements.gate.close();
         self.drain_settlements().await;
-        self.cancel_ordered(reason).await;
+        self.cancel_ordered(&reason).await;
         self.tasks.abort_all();
         self.queued_cancels.shutdown().await;
         while let Some(joined) = self.tasks.join_next_with_id().await {
             match joined {
                 Ok((id, (call, output))) => {
                     self.retain_refused_worktree(&call, output.failure.as_ref());
-                    self.finish_cancelled_task(id, output.failure.as_ref())
-                        .await;
+                    self.finish_cancelled_task(id, output.failure, false).await;
                 },
                 Err(error) => {
                     self.finish_cancelled_task(
                         error.id(),
-                        Some(&NodeFailure::Cancelled {
-                            reason: reason.to_string(),
+                        Some(NodeFailure::Cancelled {
+                            reason: reason.clone(),
                         }),
+                        wall_clock && error.is_cancelled(),
                     )
                     .await;
                 },
@@ -1393,10 +1473,29 @@ impl<'a> Driver<'a> {
         }
     }
 
-    async fn finish_cancelled_task(&mut self, id: Id, failure: Option<&NodeFailure>) {
+    async fn finish_cancelled_task(
+        &mut self,
+        id: Id,
+        mut failure: Option<NodeFailure>,
+        wall_clock: bool,
+    ) {
         if let Some(running) = self.running.remove(&id) {
+            if let Some(timing) = running.custom_timing.filter(|_| wall_clock) {
+                failure = Some(timing.failure());
+            }
+            self.record_custom_timeout(&running, failure.as_ref()).await;
             let usage = call::usage_of(running.call_budget.as_deref(), running.pii);
-            self.finish_unsettled(&running, failure, CallResult::Unsettled, usage)
+            self.finish_unsettled(&running, failure.as_ref(), CallResult::Unsettled, usage)
+                .await;
+        }
+    }
+
+    async fn record_custom_timeout(&self, running: &Running, failure: Option<&NodeFailure>) {
+        if let Some(timing) = running.custom_timing
+            && matches!(failure, Some(NodeFailure::TimedOut { .. }))
+        {
+            self.env
+                .record_timeout(&running.node_id, timing.limit, timing.started_at.elapsed())
                 .await;
         }
     }

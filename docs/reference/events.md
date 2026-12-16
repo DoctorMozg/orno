@@ -121,7 +121,7 @@ Emitted just before a call runs. For a replayed call, just before its recorded e
 { "type": "node_started", "run_id": "run_...", "node_id": "review#1", "node_kind": "agent" }
 ```
 
-`node_kind` is `"agent"`, `"cmd"`, `"worktree"` or `"merge"`.
+Built-in calls have kind `"agent"`, `"cmd"`, `"worktree"` or `"merge"`. A custom Rust call named `score` with sequence `1` has kind `"custom/score"` and node ID `"custom/score#1"`. If privacy rules refuse the custom name, the kind is `"custom"` and the node ID is `"privacy-refusal:<call-id>"`.
 
 ### `node_finished`
 
@@ -138,15 +138,15 @@ Emitted just before a call runs. For a replayed call, just before its recorded e
 
 | Field       | Type        | Description                                                                          |
 | ----------- | ----------- | ------------------------------------------------------------------------------------ |
-| `node_kind` | string      | `"agent"`, `"cmd"`, `"worktree"` or `"merge"`.                                       |
+| `node_kind` | string      | The same built-in or custom kind as the matching `node_started` event.                |
 | `ok`        | boolean     | `false` for any failure, including a command that exits non-zero. A merge with a `conflict` or `verify_failed` branch is still `ok: true`. |
 | `failure`   | NodeFailure | Populated only when `ok: false`, and `null` otherwise. See [NodeFailure](#nodefailure).  |
 
-Every `node_started` gets a `node_finished`: calls aborted at run end finish with `cancelled`.
+Every `node_started` gets a `node_finished`. An active custom Rust call that reaches the run deadline finishes with `timed_out`. Other calls aborted at run end finish with `cancelled`.
 
 ### `node_timed_out`
 
-Emitted when a call's `timeout_secs` elapses before it returns.
+Emitted when a call reaches its timeout. Custom Rust calls report the applied limit, which is the earlier of their declared timeout and the remaining run time when they started.
 
 ```json
 {

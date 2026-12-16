@@ -20,11 +20,11 @@ use crate::error::ScriptError;
 use crate::events::redactor::RedactionSnapshot;
 use crate::events::{CallMetadata, Event, NodeFailure};
 use crate::middleware::privacy::Boundary;
-use crate::node::CallControls;
+use crate::node::{CallControls, CustomNodeRequest};
 
 use super::Request;
 
-/// What a host call targets. The two share one namespace of node ids.
+/// What a host call targets. All calls share one namespace of node IDs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum HostKind {
@@ -32,10 +32,12 @@ pub enum HostKind {
     Cmd,
     Worktree,
     Merge,
+    /// A trusted Rust executor reached through [`HostCall::external_custom`].
+    Custom,
 }
 
 impl HostKind {
-    /// The `node_kind` string on events.
+    /// The base kind string. Admitted custom nodes publish `custom/<name>`.
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
@@ -43,6 +45,7 @@ impl HostKind {
             Self::Cmd => "cmd",
             Self::Worktree => "worktree",
             Self::Merge => "merge",
+            Self::Custom => "custom",
         }
     }
 }
@@ -52,15 +55,15 @@ impl HostKind {
 #[derive(Debug)]
 pub struct HostCall {
     pub kind: HostKind,
-    /// The declared agent or command name; `worktree` for a worktree call.
+    /// The bare custom name, declared agent or command name, or Git operation name.
     pub name: String,
-    /// 1-based position among the calls made to `name`, in JS call order.
+    /// 1-based position among calls to this target.
     pub seq: u32,
     /// What the script passed: `{ prompt, timeout_secs?, workspace? }` for an
     /// agent, `{ args, stdin?, env?, timeout_secs?, workspace? }` for a
     /// command (`workspace` is `{ name, path }`),
     /// `{ name, base }` for a worktree and `{ into, branches, verify?, message? }`
-    /// for a merge.
+    /// for a merge. A custom call carries opaque JSON.
     pub payload: Value,
     /// Phase and label for events, separate from the request payload.
     pub metadata: CallMetadata,
@@ -95,6 +98,11 @@ enum Replier {
     External {
         id: u32,
         replies: UnboundedSender<ExternalReply>,
+    },
+    Custom {
+        id: u32,
+        replies: UnboundedSender<ExternalReply>,
+        timeout: Option<Duration>,
     },
     Settlement {
         id: u32,
@@ -371,13 +379,85 @@ impl HostCall {
         Self::external_call(request, Replier::Settlement { id, candidates })
     }
 
+    /// Create a Rust-only call with an immediate external reply.
+    ///
+    /// # Errors
+    /// Rejects an invalid or reserved name, a zero sequence, or a zero timeout.
+    #[must_use = "submit the resulting call to the runner"]
+    pub fn external_custom(
+        id: u32,
+        request: CustomNodeRequest,
+        seq: u32,
+        timeout: Option<Duration>,
+        replies: UnboundedSender<ExternalReply>,
+    ) -> Result<Self, ScriptError> {
+        Self::validate_custom(&request.name, seq, timeout)?;
+        Ok(Self::new(
+            CallRequest {
+                kind: HostKind::Custom,
+                name: request.name,
+                seq,
+                payload: request.payload,
+                metadata: CallMetadata::default(),
+            },
+            None,
+            Replier::Custom {
+                id,
+                replies,
+                timeout,
+            },
+        ))
+    }
+
     fn external_call(mut request: CallRequest, reply: Replier) -> Result<Self, ScriptError> {
+        if request.kind == HostKind::Custom {
+            return Err(Self::custom_provenance_error());
+        }
         let agent_input = if request.kind == HostKind::Agent {
             prepare_external_input(&mut request.payload)?
         } else {
             None
         };
         Ok(Self::new(request, agent_input, reply))
+    }
+
+    fn validate_custom(name: &str, seq: u32, timeout: Option<Duration>) -> Result<(), ScriptError> {
+        CustomNodeRequest::validate_name(name)
+            .map_err(|reason| ScriptError::Engine(format!("invalid custom call: {reason}")))?;
+        if seq == 0 {
+            return Err(ScriptError::Engine(
+                "custom call sequence must be positive".into(),
+            ));
+        }
+        if timeout == Some(Duration::ZERO) {
+            return Err(ScriptError::Engine(
+                "custom call timeout must be positive".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn custom_provenance_error() -> ScriptError {
+        ScriptError::Engine("custom calls require HostCall::external_custom".into())
+    }
+
+    pub(crate) fn validate_ingress(&self) -> Result<(), ScriptError> {
+        match (self.kind, &self.reply) {
+            (HostKind::Custom, Replier::Custom { timeout, .. }) => {
+                Self::validate_custom(&self.name, self.seq, *timeout)
+            },
+            (HostKind::Custom, _) | (_, Replier::Custom { .. }) => {
+                Err(Self::custom_provenance_error())
+            },
+            _ => Ok(()),
+        }
+    }
+
+    pub(crate) fn custom_timeout(&self) -> Option<Duration> {
+        match &self.reply {
+            Replier::Custom { timeout, .. } => *timeout,
+            _ => None,
+        }
     }
 
     pub(crate) fn settlement(&self) -> Option<(u32, &UnboundedSender<ExternalSettlement>)> {
@@ -410,10 +490,22 @@ impl HostCall {
 
     pub(crate) const IDENTITY_REFUSAL_PREFIX: &str = "privacy-refusal:";
 
-    /// The node id on events: `<name>#<seq>`.
+    /// The requested node ID, before privacy admission.
     #[must_use]
     pub fn node_id(&self) -> String {
-        format!("{}#{}", self.name, self.seq)
+        if self.kind == HostKind::Custom {
+            format!("custom/{}#{}", self.name, self.seq)
+        } else {
+            format!("{}#{}", self.name, self.seq)
+        }
+    }
+
+    pub(crate) fn node_kind(&self, identity_blocked: bool) -> String {
+        if self.kind == HostKind::Custom && !identity_blocked {
+            format!("custom/{}", self.name)
+        } else {
+            self.kind.as_str().to_owned()
+        }
     }
 
     /// A stable refusal ID outside the namespace of named calls.
@@ -436,7 +528,10 @@ impl HostCall {
 impl Replier {
     const fn id(&self) -> u32 {
         match self {
-            Self::Vm { id, .. } | Self::External { id, .. } | Self::Settlement { id, .. } => *id,
+            Self::Vm { id, .. }
+            | Self::External { id, .. }
+            | Self::Custom { id, .. }
+            | Self::Settlement { id, .. } => *id,
         }
     }
 
@@ -453,7 +548,7 @@ impl Replier {
                     json: value.to_string(),
                 }))
                 .is_ok(),
-            Self::External { replies, .. } => replies
+            Self::External { replies, .. } | Self::Custom { replies, .. } => replies
                 .send(ExternalReply {
                     id,
                     ok,

@@ -774,7 +774,7 @@ async fn drive_tape_race(
             .await
             .expect("released loser must finish before teardown");
     }
-    driver.cancel_in_flight(&end.reason()).await;
+    driver.cancel_in_flight(&end).await;
     let spent = race_spend(&driver.budget);
     let outcome = runner.outcome_of(
         end,

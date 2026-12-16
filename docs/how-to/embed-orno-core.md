@@ -145,6 +145,51 @@ registry.register_workspace_provider(worktrees);
 
 A custom `orno_core::node::WorkspaceProvider` can resolve handles and return the paths kept after a run independently of the node executors. A live call with a workspace and no provider rejects with `executor_error`. Strict replay uses recorded answers and skips both provider hooks.
 
+### Run a custom Rust executor
+
+With the `script` feature enabled, register a trusted in-process `NodeExecutor` under a custom name. It receives a `NodeRequest::Custom` with a bare name and an opaque JSON payload and returns its JSON in `NodeResponse.output`. Use `ScriptRunner::run_with` and an external event channel to submit the call. In this example, `score_executor` implements `NodeExecutor`, and `inputs` contains the admitted `ScriptRunInputs`, including a resolved spec and run budget.
+
+```rust
+use std::sync::Arc;
+use std::time::Duration;
+
+use orno_core::execution::{RunnerConfig, script_run::ScriptRunner};
+use orno_core::node::{CustomNodeRequest, NodeRegistry};
+use orno_core::script::{HostCall, ScriptEvent, ScriptRun};
+use serde_json::json;
+use tokio::sync::mpsc;
+
+let mut registry = NodeRegistry::new();
+registry.register_custom("score", score_executor)?;
+let runner = ScriptRunner::new(sink, Arc::new(registry), redactor, RunnerConfig::default());
+let (events, incoming) = mpsc::unbounded_channel();
+let (reply_tx, mut replies) = mpsc::unbounded_channel();
+
+let call = HostCall::external_custom(
+    1,
+    CustomNodeRequest { name: "score".into(), payload: json!({ "score": 17 }) },
+    1,
+    Some(Duration::from_secs(2)),
+    reply_tx,
+)?;
+events.send(ScriptEvent::Call(call))?;
+
+let (outcome, reply) = tokio::join!(
+    runner.run_with(inputs, |_| Ok(ScriptRun::external(incoming))),
+    async move {
+        let reply = replies.recv().await;
+        if reply.is_some() {
+            let _ = events.send(ScriptEvent::Finished(Ok(None)));
+        }
+        reply
+    },
+);
+```
+
+Names start with an ASCII letter and may contain ASCII letters, digits, `_` and `-`. Each registration must use a unique name outside the built-in names and keys. An agent or command declared as `custom/score` takes priority over the custom executor named `score`. Use a positive sequence per name to give each call a unique node ID, such as `custom/score#1`. JS and SDK callers can use agent, command, worktree and merge operations.
+
+Custom calls share `max_cmd_calls` and `max_parallel_calls` with commands. The effective timeout is the earlier of the call's optional timeout and the remaining run time. A call timeout rejects the reply. A run timeout records the active call's failure and closes the run's event channel. `RunnerConfig.max_node_output_bytes` limits each serialized JSON input and result, including the protected form. The run's privacy middleware and redactor check the name and protect the JSON. A tape stores protected answers, and strict replay can serve them without invoking the executor.
+
 ## Build the transport
 
 `GenAiTransport::from_providers_with_options` builds one client per provider you name. Name every provider your requests use: a request for a provider you did not register fails with `LlmError::ConfigError`, also when it carries a `base_url` override.
