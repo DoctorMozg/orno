@@ -5,8 +5,8 @@ use std::collections::VecDeque;
 use crate::events::{Event, NodeFailure};
 use crate::script::HostCall;
 
-use super::super::{CallOutput, Driver, End, Running};
-use super::{CallEntry, CallResult, Decision};
+use super::super::{CallOutput, Driver, End, Running, TerminalOutcome};
+use super::{CallEntry, CallLine, CallResult, Decision};
 
 #[derive(Debug, Clone, Copy)]
 enum Action {
@@ -78,7 +78,7 @@ pub(crate) struct OrderedCall {
     call: HostCall,
     running: Running,
     events: VecDeque<Event>,
-    entry: Box<CallEntry>,
+    line: Box<CallLine>,
 }
 
 impl Driver<'_> {
@@ -96,7 +96,7 @@ impl Driver<'_> {
                         Ok(start) => start,
                         Err(miss) => return Some(End::ReplayMiss(miss)),
                     };
-                    let Decision::Replay(mut entry) = start.decision else {
+                    let Decision::Replay(mut line) = start.decision else {
                         return Some(End::Internal("ordered replay has no recorded call".into()));
                     };
                     self.start_node(&start.running).await;
@@ -105,8 +105,8 @@ impl Driver<'_> {
                         OrderedCall {
                             call,
                             running: start.running,
-                            events: std::mem::take(&mut entry.events).into(),
-                            entry,
+                            events: std::mem::take(&mut line.entry.events).into(),
+                            line,
                         },
                     );
                 },
@@ -134,11 +134,18 @@ impl Driver<'_> {
     }
 
     async fn replay_finish(&mut self, call: OrderedCall) -> Option<End> {
-        if let Some(output) = CallOutput::from_entry(&call.entry) {
+        if let Some(output) = CallOutput::from_entry(&call.line.entry) {
             self.env.replay_charge(output.usage);
-            return self.settle(&call.running, call.call, output).await;
+            return self
+                .settle(
+                    &call.running,
+                    call.call,
+                    output,
+                    call.line.terminal_succeeded,
+                )
+                .await;
         }
-        let end = match call.entry.result {
+        let end = match call.line.entry.result {
             CallResult::BudgetExceeded { budget_kind } => Some(End::Breach(budget_kind)),
             _ => None,
         };
@@ -152,9 +159,13 @@ impl Driver<'_> {
             failure,
             usage,
             ..
-        } = *call.entry;
+        } = call.line.entry;
         self.env.replay_charge(usage);
-        self.finish_unsettled(&call.running, failure.as_ref(), result, usage)
+        let outcome = TerminalOutcome {
+            failure: failure.as_ref(),
+            succeeded_before_refusal: call.line.terminal_succeeded,
+        };
+        self.finish_unsettled(&call.running, outcome, result, usage)
             .await;
     }
 
@@ -166,7 +177,7 @@ impl Driver<'_> {
             match publication.action {
                 Action::Event => {
                     if let Some(call) = self.ordered_calls.get_mut(&publication.node_id)
-                        && matches!(call.entry.result, CallResult::Unsettled)
+                        && matches!(call.line.entry.result, CallResult::Unsettled)
                         && let Some(event) = call.events.pop_front()
                     {
                         self.runner.sink.record(event).await;
@@ -174,10 +185,10 @@ impl Driver<'_> {
                 },
                 Action::Finish => {
                     if let Some(call) = self.ordered_calls.remove(&publication.node_id) {
-                        if matches!(call.entry.result, CallResult::Unsettled) {
+                        if matches!(call.line.entry.result, CallResult::Unsettled) {
                             self.replay_unsettled(call).await;
                         } else {
-                            self.finish_node(&call.running, Some(&failure)).await;
+                            self.finish_node(&call.running, Some(&failure), false).await;
                         }
                     }
                 },

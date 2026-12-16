@@ -30,8 +30,8 @@ use crate::script::{HostCall, HostKind};
 use crate::tool::callback::{CutOffCause, CutoffPublication};
 use crate::util::canonical_json;
 
-use super::Running;
 use super::tape::{CallEntry, CallResult, CallUsage, FinishedCall, TapeRecorder};
+use super::{Running, TerminalOutcome};
 
 use super::super::{render_error_chain, typed_agent_failure};
 
@@ -375,18 +375,26 @@ impl CallEnv {
     }
 
     /// Append the call to the recording, if one is being written.
-    pub(super) fn record(&self, running: &Running, output: &CallOutput) {
+    pub(super) fn record(&self, running: &Running, output: &CallOutput, terminal_succeeded: bool) {
         let result = match &output.js {
             Ok(value) => CallResult::Resolved(value.clone()),
             Err(detail) => CallResult::Rejected(detail.clone()),
         };
-        self.record_result(running, output.failure.as_ref(), result, output.usage);
+        self.record_result(
+            running,
+            TerminalOutcome {
+                failure: output.failure.as_ref(),
+                succeeded_before_refusal: terminal_succeeded,
+            },
+            result,
+            output.usage,
+        );
     }
 
     pub(super) fn record_result(
         &self,
         running: &Running,
-        failure: Option<&NodeFailure>,
+        outcome: TerminalOutcome<'_>,
         result: CallResult,
         usage: CallUsage,
     ) {
@@ -397,9 +405,10 @@ impl CallEnv {
             node_id: running.node_id.clone(),
             metadata: running.metadata.clone(),
             request_hash: running.request_hash.clone(),
-            failure: failure.cloned(),
+            failure: outcome.failure.cloned(),
             result,
             usage,
+            terminal_succeeded: outcome.succeeded_before_refusal,
         });
     }
 

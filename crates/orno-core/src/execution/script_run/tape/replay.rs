@@ -10,7 +10,7 @@ use crate::script::HostCall;
 use crate::util::read_tape;
 
 use super::order::Publication;
-use super::{CallEntry, TAPE_FORMAT_VERSION, TapeHeader, TapeLine, TapePhase};
+use super::{CallLine, TAPE_FORMAT_VERSION, TapeHeader, TapeLine, TapePhase};
 
 /// What to do with a call the recording cannot answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,7 +26,7 @@ pub enum OnMiss {
 #[derive(Debug)]
 pub(crate) enum Decision {
     /// Answer from this entry.
-    Replay(Box<CallEntry>),
+    Replay(Box<CallLine>),
     /// Run for real.
     Live,
     /// Refuse; the run ends. Carries why.
@@ -55,7 +55,7 @@ pub(crate) enum Decision {
 pub struct ReplayTape {
     header: TapeHeader,
     /// Keyed by node id, with each entry's line order for tie-breaking.
-    calls: HashMap<String, (usize, CallEntry)>,
+    calls: HashMap<String, (usize, CallLine)>,
     run_events: Vec<(TapePhase, Event)>,
     publications: VecDeque<Publication>,
     on_miss: OnMiss,
@@ -84,15 +84,15 @@ impl ReplayTape {
         let mut positions = Vec::new();
         for (order, line) in lines.enumerate() {
             match line {
-                TapeLine::Call(line) => {
-                    let entry = line.entry;
-                    let node_id = entry.node_id.clone();
+                TapeLine::Call(mut line) => {
+                    let node_id = line.entry.node_id.clone();
+                    let order_positions = line.order.take();
                     if capture_order
-                        && !line.order.is_some_and(|call_order| {
+                        && !order_positions.is_some_and(|call_order| {
                             Publication::collect(
                                 &mut positions,
                                 &node_id,
-                                entry.events.len(),
+                                line.entry.events.len(),
                                 call_order,
                             )
                         })
@@ -100,7 +100,7 @@ impl ReplayTape {
                         capture_order = false;
                         positions.clear();
                     }
-                    if calls.insert(node_id.clone(), (order, entry)).is_some() {
+                    if calls.insert(node_id.clone(), (order, line)).is_some() {
                         return Err(TapeError::DuplicateCall {
                             path: shown,
                             node_id,
@@ -164,11 +164,11 @@ impl ReplayTape {
             .strip_prefix(HostCall::IDENTITY_REFUSAL_PREFIX)?
             .parse::<u32>()
             .ok()?;
-        let (_, entry) = self.calls.get(node_id)?;
-        entry
+        let (_, line) = self.calls.get(node_id)?;
+        line.entry
             .events
             .is_empty()
-            .then_some(entry.request_hash.as_str())
+            .then_some(line.entry.request_hash.as_str())
     }
 
     pub(crate) fn take_publications(&mut self) -> VecDeque<Publication> {
@@ -213,7 +213,7 @@ impl ReplayTape {
             return Decision::Live;
         }
         let recorded_id = ordered_node.unwrap_or(node_id);
-        let own = self.calls.get(recorded_id).map(|(_, entry)| entry);
+        let own = self.calls.get(recorded_id).map(|(_, line)| &line.entry);
         let own_matches = own.is_some_and(|entry| matches(&entry.request_hash));
         let lacks_reply = ordered_node.is_none()
             && own_matches
@@ -232,11 +232,14 @@ impl ReplayTape {
         } else {
             self.calls
                 .iter()
-                .filter(|(_, (_, entry))| matches(&entry.request_hash) && entry.result.has_reply())
+                .filter(|(_, (_, line))| {
+                    matches(&line.entry.request_hash) && line.entry.result.has_reply()
+                })
                 .min_by_key(|(_, (order, _))| *order)
                 .map(|(id, _)| id.clone())
         };
-        if let Some((_, mut entry)) = key.and_then(|k| self.calls.remove(&k)) {
+        if let Some((_, mut line)) = key.and_then(|k| self.calls.remove(&k)) {
+            let entry = &mut line.entry;
             if entry.node_id != node_id {
                 tracing::debug!(
                     node.id = %node_id,
@@ -245,7 +248,9 @@ impl ReplayTape {
                 );
                 entry.renumber(node_id);
             }
-            return Decision::Replay(Box::new(entry));
+            // Resume publishes the freshly protected result under current conditions.
+            line.terminal_succeeded &= self.is_offline();
+            return Decision::Replay(Box::new(line));
         }
         self.calls.remove(recorded_id);
         match self.on_miss {
