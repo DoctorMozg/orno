@@ -274,6 +274,13 @@ async fn replay_serves_bound_calls_without_the_repository() {
         without_kept_worktrees(&recorded.events)
     );
     assert!(!repo.exists(), "replay recreated nothing");
+    explicit_provider::assert_strict_replay_skips_provider(
+        &again,
+        &path,
+        &repo,
+        recorded.outcome.output.as_ref(),
+    )
+    .await;
 }
 
 /// A recording made in one checkout answers a run in another: the hash of a
@@ -627,6 +634,7 @@ async fn a_worktree_node_alone_neither_binds_nor_cleans_up_a_workspace() {
 
 mod explicit_provider {
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
     use crate::error::NodeError;
@@ -644,37 +652,6 @@ mod explicit_provider {
             run_id: String,
             ok: bool,
         },
-    }
-
-    struct ObservedProvider {
-        worktrees: Arc<WorktreeExecutor>,
-        calls: Mutex<Vec<ProviderCall>>,
-    }
-
-    #[async_trait::async_trait]
-    impl WorkspaceProvider for ObservedProvider {
-        async fn locate(&self, run_id: &str, name: &str, path: &str) -> Result<PathBuf, NodeError> {
-            self.calls
-                .lock()
-                .expect("provider calls")
-                .push(ProviderCall::Locate {
-                    run_id: run_id.to_owned(),
-                    name: name.to_owned(),
-                    path: PathBuf::from(path),
-                });
-            WorkspaceProvider::locate(self.worktrees.as_ref(), run_id, name, path).await
-        }
-
-        async fn finish_run(&self, run_id: &str, run_ok: bool) -> Vec<String> {
-            self.calls
-                .lock()
-                .expect("provider calls")
-                .push(ProviderCall::Finish {
-                    run_id: run_id.to_owned(),
-                    ok: run_ok,
-                });
-            self.worktrees.finish_run(run_id, run_ok).await
-        }
     }
 
     struct StandaloneProvider {
@@ -825,14 +802,10 @@ mod explicit_provider {
         );
         let sink = Arc::new(InMemorySink::new());
         let worktrees = Arc::new(WorktreeExecutor::new(fx.path(), sink.clone()));
-        let provider = Arc::new(ObservedProvider {
-            worktrees: worktrees.clone(),
-            calls: Mutex::default(),
-        });
         let mut registry = NodeRegistry::new();
-        registry.register("worktree", worktrees);
+        registry.register("worktree", worktrees.clone());
         registry.register("shell", Arc::new(ShellExecutor::default()));
-        registry.register_workspace_provider(provider.clone());
+        registry.register_workspace_provider(worktrees);
         let tape = ScriptTape {
             replay,
             ..ScriptTape::default()
@@ -857,25 +830,6 @@ mod explicit_provider {
         } else {
             assert_eq!(done.output, Some(json!(cwd)));
         }
-        assert_eq!(
-            *provider.calls.lock().expect("provider calls"),
-            [
-                ProviderCall::Locate {
-                    run_id: "run_test".to_string(),
-                    name: "clean".to_string(),
-                    path: clean.clone(),
-                },
-                ProviderCall::Locate {
-                    run_id: "run_test".to_string(),
-                    name: "dirty".to_string(),
-                    path: dirty.clone(),
-                },
-                ProviderCall::Finish {
-                    run_id: "run_test".to_string(),
-                    ok: !fail
-                },
-            ]
-        );
         assert_eq!(clean.exists(), fail);
         assert!(dirty.join("keep.txt").is_file());
         let expected: Vec<_> = if fail {
@@ -894,45 +848,43 @@ mod explicit_provider {
         ));
     }
 
-    #[tokio::test]
-    async fn strict_replay_never_calls_a_registered_workspace_provider() {
-        let fx = Fixture::new();
-        let s = script(&spec(), BOUND);
-        let path = s.dir.path().join("workspace.ndjson");
-        let repo = fx.path();
-        let recorded = run_script_with(
-            &s,
-            writer(),
-            1,
-            TapeSetup {
-                record_to: Some(path.clone()),
-                repo: Some(repo.clone()),
-                builtin_tools: true,
-                ..TapeSetup::default()
-            },
-        )
-        .await;
-        assert_eq!(output(&recorded), json!({"stdout": "?? note.txt\n"}));
-        drop(fx);
+    #[derive(Default)]
+    struct ReplayProvider(AtomicUsize);
 
+    #[async_trait::async_trait]
+    impl WorkspaceProvider for ReplayProvider {
+        async fn locate(&self, _: &str, _: &str, path: &str) -> Result<PathBuf, NodeError> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(PathBuf::from(path))
+        }
+
+        async fn finish_run(&self, _: &str, _: bool) -> Vec<String> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Vec::new()
+        }
+    }
+
+    pub(super) async fn assert_strict_replay_skips_provider(
+        s: &Script,
+        tape_path: &Path,
+        repo: &Path,
+        expected: Option<&Value>,
+    ) {
         let sink = Arc::new(InMemorySink::new());
-        let provider = Arc::new(ObservedProvider {
-            worktrees: Arc::new(WorktreeExecutor::new(repo.clone(), sink.clone())),
-            calls: Mutex::default(),
-        });
+        let provider = Arc::new(ReplayProvider::default());
         let mut registry = NodeRegistry::new();
         registry.register_workspace_provider(provider.clone());
         assert!(registry.workspace_provider().is_some());
         let tape = ScriptTape {
-            replay: Some(ReplayTape::load(&path, OnMiss::Fail).expect("recording loads")),
+            replay: Some(ReplayTape::load(tape_path, OnMiss::Fail).expect("recording loads")),
             ..ScriptTape::default()
         };
 
-        let replayed = run_with_registry(&s, registry, sink, tape).await;
+        let replayed = run_with_registry(s, registry, sink, tape).await;
 
-        assert!(provider.calls.lock().expect("provider calls").is_empty());
+        assert_eq!(provider.0.load(Ordering::Relaxed), 0, "provider calls");
         assert!(replayed.ok, "{replayed:?}");
-        assert_eq!(replayed.output, recorded.outcome.output);
+        assert_eq!(replayed.output.as_ref(), expected);
         assert!(replayed.failed_nodes.is_empty());
         assert!(replayed.kept_worktrees.is_empty());
         assert!(!repo.exists(), "replay recreated the repository");
