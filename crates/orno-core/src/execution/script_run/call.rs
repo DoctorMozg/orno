@@ -2,9 +2,13 @@
 //! the outcome into what the script and the event stream each see.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::future::poll_fn;
 use std::io::{self, Write};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
+use std::pin::pin;
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -696,12 +700,19 @@ impl CallEnv {
                 name: call.name.clone(),
                 payload,
             });
-            let response = exec
-                .execute(&self.run_id, node_id, request)
-                .await
-                .map_err(|error| NodeFailure::ExecutorError {
-                    error: render_error_chain(&error),
-                })?;
+            let mut execute = pin!(async { exec.execute(&self.run_id, node_id, request).await });
+            let response = poll_fn(|cx| {
+                let polled = catch_unwind(AssertUnwindSafe(|| execute.as_mut().poll(cx)));
+                match polled {
+                    Ok(result) => result.map_err(|error| NodeFailure::ExecutorError {
+                        error: render_error_chain(&error),
+                    }),
+                    Err(_) => Poll::Ready(Err(NodeFailure::ExecutorError {
+                        error: "custom executor panicked".into(),
+                    })),
+                }
+            })
+            .await?;
             self.check_custom_size("result", &response.output)?;
             Ok(response.output)
         }
