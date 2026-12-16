@@ -210,6 +210,24 @@ impl EventSink for HoldCommandStart {
     }
 }
 
+#[derive(Default)]
+struct HoldCustomFinish {
+    sink: InMemorySink,
+    held: Notify,
+    release: Notify,
+}
+
+#[async_trait]
+impl EventSink for HoldCustomFinish {
+    async fn record(&self, event: Event) {
+        if matches!(&event, Event::NodeFinished { node_id, .. } if node_id == "custom/ok#1") {
+            self.held.notify_one();
+            self.release.notified().await;
+        }
+        self.sink.record(event).await;
+    }
+}
+
 struct Run {
     runner: ScriptRunner,
     inputs: ScriptRunInputs,
@@ -1995,6 +2013,132 @@ fn recording_plan(quota: u32, ordered: bool) -> Value {
         ] });
     }
     spec
+}
+
+const DEMO_FIELD: &str = "sample-document-label";
+
+#[rstest]
+#[case::live_legacy(false, false, false)]
+#[case::live_ordered(true, false, false)]
+#[case::live_ordered_refusal(true, false, true)]
+#[case::resume_legacy(false, true, false)]
+#[case::resume_ordered(true, true, false)]
+#[case::resume_ordered_refusal(true, true, true)]
+#[tokio::test]
+async fn custom_terminal_publication_uses_current_protection(
+    #[case] ordered: bool,
+    #[case] resume: bool,
+    #[case] refused: bool,
+) {
+    let temp = tempfile::tempdir().expect("recording directory");
+    let path = temp.path().join("terminal.ndjson");
+    let spec = recording_plan(1, ordered);
+    let (payload, marker) = if refused {
+        (
+            json!({"opaque_fixture": true, (DEMO_FIELD): "sample text"}),
+            DEMO_FIELD,
+        )
+    } else {
+        (json!({"emit": true}), RESULT_SECRET)
+    };
+    let redactor = Arc::new(Redactor::default());
+    let hold = Arc::new(HoldCustomFinish::default());
+    let fixture = Arc::new(FixtureExecutor::default());
+    let mut run = Run::new(
+        spec.clone(),
+        NodeRegistry::new(),
+        redactor.clone(),
+        RunnerConfig::default(),
+    );
+    run.sink = Arc::new(hold.sink.clone());
+    let recorder = run.open_tape(&path, hold.clone());
+    run.runner = ScriptRunner::new(
+        recorder.clone(),
+        Arc::new(registry(&fixture, &["ok"])),
+        redactor.clone(),
+        RunnerConfig::default(),
+    );
+    run.inputs.tape.recorder = Some(recorder);
+    if resume {
+        let original = temp.path().join("original.ndjson");
+        run.inputs.tape.replay =
+            Some(record_terminal_resume_source(spec, &original, &payload).await);
+    }
+    let (outcome, reply) = run
+        .drive(async |client| {
+            client.custom(81, ("ok", 1), payload, None);
+            hold.held.notified().await;
+            assert!(matches!(
+                client.received.try_recv(),
+                Err(mpsc::error::TryRecvError::Empty)
+            ));
+            redactor.register(marker);
+            hold.release.notify_one();
+            let reply = client.reply(81).await;
+            client.finish();
+            reply
+        })
+        .await;
+
+    assert!(outcome.ok);
+    assert_eq!(fixture.seen().len(), usize::from(!resume));
+    run.sync_tape();
+    assert_protected(&run, &path, &reply.value, &[marker]);
+    let entries = tape_entries(&path);
+    let [entry] = entries.as_slice() else {
+        panic!("expected one terminal tape entry");
+    };
+    assert_eq!(entry["node_id"], "custom/ok#1");
+    assert_eq!(entry["order"].is_array(), ordered);
+    assert!(ReplayTape::load(&path, OnMiss::Fail).is_ok());
+    if refused {
+        typed_rejection(&reply, "custom/ok#1", "privacy_blocked");
+        let failure = serde_json::from_value::<NodeFailure>(entry["failure"].clone())
+            .expect("typed recorded failure");
+        assert!(matches!(failure, NodeFailure::PrivacyBlocked));
+        let mut detail = reply.value;
+        detail
+            .as_object_mut()
+            .expect("typed rejection")
+            .remove("node_id");
+        assert_eq!(entry["result"]["rejected"], detail);
+        assert_eq!(run.node_frames().len(), 2, "one lifecycle pair");
+    } else {
+        assert!(outcome.failed_nodes.is_empty());
+        assert_successful_terminal_publication(&run, entry, &reply);
+    }
+}
+
+async fn record_terminal_resume_source(spec: Value, path: &Path, payload: &Value) -> ReplayTape {
+    let fixture = Arc::new(FixtureExecutor::default());
+    let run = Run::record(spec, registry(&fixture, &["ok"]), Arc::default(), path);
+    let (outcome, reply) = run
+        .drive(async |client| custom_reply(client, payload).await)
+        .await;
+    assert!(outcome.ok && reply.ok);
+    assert_eq!(fixture.seen().len(), 1);
+    run.sync_tape();
+    ReplayTape::load(path, OnMiss::GoLive).expect("resumable tape")
+}
+
+fn assert_successful_terminal_publication(run: &Run, entry: &Value, reply: &ExternalReply) {
+    let frames = run.node_frames();
+    let [started, finished] = frames.as_slice() else {
+        panic!("expected one lifecycle pair for the custom node");
+    };
+    assert_eq!(started["type"], "node_started");
+    assert_eq!(started["node_id"], "custom/ok#1");
+    assert_eq!(finished["type"], "node_finished");
+    assert_eq!(finished["node_id"], "custom/ok#1");
+    assert_eq!(finished["ok"], true);
+    assert!(finished["failure"].is_null());
+    assert_eq!(entry["failure"], finished["failure"]);
+    assert!(reply.ok);
+    assert_eq!(
+        reply.value,
+        json!({"email": RESULT_EMAIL, "text": "***", "visible": 17})
+    );
+    assert_eq!(entry["result"]["resolved"], reply.value);
 }
 
 const RESUME_EMAIL: &str = "resume-fixture@example.invalid";
