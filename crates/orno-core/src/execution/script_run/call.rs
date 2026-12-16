@@ -1374,15 +1374,18 @@ fn rejection_shape_is_clear(detail: &Value, snapshot: &RedactionSnapshot<'_>) ->
     })
 }
 
-fn redact_failure_text(failure: &mut NodeFailure, snapshot: &RedactionSnapshot<'_>) {
-    let redact = |text: &mut String| {
-        let mut value = Value::String(std::mem::take(text));
-        snapshot.protect_json(&mut value, Boundary::Content);
-        let Value::String(clean) = value else {
-            unreachable!("redacting text preserves its JSON type");
-        };
-        *text = clean;
+/// Redact one string as content under the run's secret snapshot.
+pub(super) fn protect_text(snapshot: &RedactionSnapshot<'_>, text: String) -> String {
+    let mut value = Value::String(text);
+    snapshot.protect_json(&mut value, Boundary::Content);
+    let Value::String(clean) = value else {
+        unreachable!("redacting text preserves its JSON type");
     };
+    clean
+}
+
+fn redact_failure_text(failure: &mut NodeFailure, snapshot: &RedactionSnapshot<'_>) {
+    let redact = |text: &mut String| *text = protect_text(snapshot, std::mem::take(text));
     match failure {
         NodeFailure::NoExecutorRegistered { node_kind } => redact(node_kind),
         NodeFailure::ExecutorError { error } => redact(error),

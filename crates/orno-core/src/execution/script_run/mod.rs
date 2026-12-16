@@ -44,7 +44,7 @@ use crate::script::{
 use crate::tool::callback::CutoffPublication;
 use call::{
     AdmittedInput, AgentDispatch, CallAdmission, CallEnv, CallOutput, catch_custom_unwind,
-    custom_panic_failure,
+    custom_panic_failure, protect_text,
 };
 pub use tape::{
     CallEntry, CallResult, CallUsage, OnMiss, ReplayTape, ScriptRef, ScriptTape,
@@ -303,14 +303,7 @@ impl ScriptRunner {
                 }
                 paths
                     .into_iter()
-                    .map(|path| {
-                        let mut value = Value::String(path);
-                        snapshot.protect_json(&mut value, Boundary::Content);
-                        let Value::String(path) = value else {
-                            unreachable!("redacting text preserves its JSON type");
-                        };
-                        path
-                    })
+                    .map(|path| protect_text(snapshot, path))
                     .collect()
             });
         }

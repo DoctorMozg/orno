@@ -163,7 +163,6 @@ async fn replay_reproduces_a_serial_fan_out_and_a_caught_failure() {
     same_stream(&original, &again);
 }
 
-// U6-TEST-LEGACY-ORDERLESS-BEGIN
 #[tokio::test]
 async fn legacy_replay_answers_calls_numbered_in_a_different_completion_order() {
     // The fast `wait` finishes first, so live it takes `lens#1`; a replay
@@ -234,7 +233,6 @@ fn write_tape_entries(lines: &[Value], path: &Path) {
     }
     std::fs::write(path, contents).expect("write tape fixture");
 }
-// U6-TEST-LEGACY-ORDERLESS-END
 
 #[derive(Default)]
 struct OverlappingTapeSink {
@@ -475,22 +473,20 @@ fn assert_recorded_agent_overlap(recorded: &Finished) {
     assert!(second_finish < first_final_iteration && first_final_iteration < first_finish);
 }
 
-// U6-TEST-LEGACY-CONFIGURED-BEGIN
-async fn assert_orderless_replay(mut entries: Vec<Value>, legacy: &Path) {
+async fn assert_orderless_replay(
+    script: &Script,
+    mut entries: Vec<Value>,
+    legacy: &Path,
+    expected: Value,
+) {
     for entry in &mut entries {
         entry.as_object_mut().expect("tape entry").remove("order");
     }
     write_tape_entries(&entries, legacy);
-    let legacy_script = overlapping_tape_script(28, 0.028);
-    let offline = run_overlapping_tape(&legacy_script, None, Some(legacy)).await;
+    let offline = run_overlapping_tape(script, None, Some(legacy)).await;
     assert!(offline.outcome.ok, "{:?}", offline.outcome);
-    assert_eq!(
-        offline.outcome.output,
-        Some(json!({ "settled": ["first", "second"], "display": [0, 0] }))
-    );
+    assert_eq!(offline.outcome.output, Some(expected));
 }
-
-// U6-TEST-LEGACY-CONFIGURED-END
 
 #[tokio::test]
 async fn configured_replay_preserves_interleaved_events_settlements_and_spend() {
@@ -554,7 +550,9 @@ async fn configured_replay_preserves_interleaved_events_settlements_and_spend() 
         );
     }
 
-    assert_orderless_replay(entries, &dir.path().join("without-order.ndjson")).await;
+    let orderless = dir.path().join("without-order.ndjson");
+    let settled = json!({ "settled": ["first", "second"], "display": [0, 0] });
+    assert_orderless_replay(&replay_script, entries, &orderless, settled).await;
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2025,7 +2023,6 @@ async fn a_protected_git_ref_is_refused_before_worktree_creation() {
     assert_eq!(repo.git(&list_run_refs), refs);
 }
 
-// U6-TEST-RETAINED-WORKTREE-REDACTION-BEGIN
 #[rstest::rstest]
 #[case::registered_secret(false, "retained/***")]
 #[case::json_pointer(true, "[REDACTED:FIELD]")]
@@ -2116,7 +2113,6 @@ async fn retained_workspace_paths_are_redacted_in_outcome_and_terminal_event(
     };
     assert_eq!(kept_worktrees, &expected);
 }
-// U6-TEST-RETAINED-WORKTREE-REDACTION-END
 
 #[derive(Debug, thiserror::Error)]
 #[error("spawn context {context}")]
@@ -3522,7 +3518,6 @@ fn directly_rejected_settlement_exposes_an_eventless_reply() {
 }
 // U5d settlement accessor probe end
 
-// U6-TEST-BASELINE-BEGIN
 #[tokio::test]
 async fn unconfigured_tape_preserves_promise_race_and_all_publication() {
     let repo = WorktreeFixture::new();
@@ -3550,7 +3545,7 @@ async fn unconfigured_tape_preserves_promise_race_and_all_publication() {
         Some(json!({ "winner": "second", "all": ["first", "second"] }))
     );
 
-    let mut tape_lines = entries(&tape);
+    let tape_lines = entries(&tape);
     assert!(tape_lines[0].get("policy_digest").is_none());
     let order = |id: &str| {
         tape_lines
@@ -3570,17 +3565,13 @@ async fn unconfigured_tape_preserves_promise_race_and_all_publication() {
     let offline = run_overlapping_tape(&fixture, None, Some(&tape)).await;
     same_stream(&recorded, &offline);
     assert_partial_order_fallback(&fixture, dir.path(), &tape_lines).await;
-
-    for entry in &mut tape_lines {
-        entry.as_object_mut().expect("tape line").remove("order");
-    }
-    let legacy = dir.path().join("orderless-overlap.ndjson");
-    write_tape_entries(&tape_lines, &legacy);
-    let offline = run_overlapping_tape(&fixture, None, Some(&legacy)).await;
-    assert_eq!(
-        offline.outcome.output,
-        Some(json!({ "winner": "first", "all": ["first", "second"] }))
-    );
+    assert_orderless_replay(
+        &fixture,
+        tape_lines,
+        &dir.path().join("orderless-overlap.ndjson"),
+        json!({ "winner": "first", "all": ["first", "second"] }),
+    )
+    .await;
 }
 
 async fn assert_partial_order_fallback(fixture: &Script, dir: &Path, tape_lines: &[Value]) {
@@ -3704,7 +3695,6 @@ async fn replay_keys_follow_transitive_declarations(
     }
 }
 
-// U6-TEST-CYCLE-BEGIN
 #[test]
 fn replay_keys_follow_cyclic_embedder_declarations() {
     let (finished, done) = std::sync::mpsc::channel();
@@ -3767,7 +3757,6 @@ async fn assert_cyclic_embedder_replay() {
         changed.outcome
     );
 }
-// U6-TEST-CYCLE-END
 
 #[test]
 fn tape_entry_digests_enforce_the_regular_file_size_limit() {
@@ -3846,9 +3835,7 @@ fn tape_entry_digests_refuse_a_writerless_fifo_within_a_deadline() {
         );
     }
 }
-// U6-TEST-BASELINE-END
 
-// U6-TEST-ASYNC-APIS-BEGIN
 use crate::execution::TapeIoHooks;
 #[tokio::test]
 async fn recording_header_uses_the_loaded_entry_after_disk_replacement() {
@@ -3884,7 +3871,6 @@ async fn recording_header_uses_the_loaded_entry_after_disk_replacement() {
     );
 }
 
-// U6-TEST-DECODE-BEGIN
 #[cfg(unix)]
 #[tokio::test(flavor = "current_thread")]
 async fn async_replay_tape_load_keeps_the_scheduler_ticking() {
@@ -4141,7 +4127,6 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for ReplayLoadProbe {
         }
     }
 }
-// U6-TEST-DECODE-END
 
 async fn recorder_with_hooks(
     path: &Path,
@@ -4250,9 +4235,7 @@ async fn recorder_finish_waits_for_slow_append_and_durable_sync() {
         .expect("durable recording");
     ReplayTape::load(&path, OnMiss::Fail).expect("finished file immediately parses");
 }
-// U6-TEST-ASYNC-APIS-END
 
-// U6-TEST-RECORDER-FAULTS-BEGIN
 #[rstest::rstest]
 #[case::open("open")]
 #[case::append("append")]
@@ -4306,4 +4289,3 @@ async fn recorder_reports_the_first_io_failure(#[case] stage: &'static str) {
         "{error:?}"
     );
 }
-// U6-TEST-RECORDER-FAULTS-END

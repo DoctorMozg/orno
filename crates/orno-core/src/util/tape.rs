@@ -276,7 +276,6 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
     }
 
-    // U6-TEST-TAPE-READ-BEGIN
     #[test]
     fn valid_final_record_without_a_newline_is_kept() {
         let dir = TempDir::new().unwrap();
@@ -294,9 +293,7 @@ mod tests {
         assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
         assert!(error.to_string().contains(&path.display().to_string()));
     }
-    // U6-TEST-TAPE-READ-END
 
-    // U6-TEST-TAPE-WRITE-BEGIN
     #[test]
     fn flush_waits_for_durable_sync_and_latches_the_failure() {
         use std::sync::{Arc, Mutex, mpsc};
@@ -391,5 +388,4 @@ mod tests {
             vec![entry("written", 1)]
         );
     }
-    // U6-TEST-TAPE-WRITE-END
 }
