@@ -30,7 +30,8 @@ use crate::events::{BudgetKind, CallMetadata, Event, NodeFailure};
 use crate::middleware::ResolvedMiddleware;
 use crate::middleware::privacy;
 use crate::pipeline::PipelineSpec;
-use crate::util::canonical_json;
+use crate::script::read_bounded_regular_file;
+use crate::util::{canonical_json, is_zero_u64};
 
 pub(super) use order::{OrderedCall, Publication};
 pub(crate) use recorder::FinishedCall;
@@ -67,6 +68,17 @@ impl ScriptRef {
     /// Errors: `TapeError::Io` when the script or the recording's directory
     /// cannot be resolved.
     pub fn for_recording(script: &Path, recording: &Path) -> Result<Self, TapeError> {
+        Self::for_recording_with_digest(script, recording, digest_of(script)?)
+    }
+
+    /// Identify an already loaded entry using the BLAKE3 digest of its evaluated bytes.
+    ///
+    /// Errors: `TapeError::Io` when either path cannot be resolved.
+    pub fn for_recording_with_digest(
+        script: &Path,
+        recording: &Path,
+        entry_blake3: impl Into<String>,
+    ) -> Result<Self, TapeError> {
         let io = |path: &Path| {
             let path = path.display().to_string();
             move |source| TapeError::Io { path, source }
@@ -77,7 +89,7 @@ impl ScriptRef {
         let shown = relative_to(&script_abs, &dir_abs).unwrap_or(script_abs);
         Ok(Self {
             path: shown.display().to_string(),
-            blake3: digest_of(script)?,
+            blake3: entry_blake3.into(),
         })
     }
 
@@ -90,9 +102,9 @@ impl ScriptRef {
 
 /// Hex BLAKE3 of the file at `path`, as `ScriptRef::blake3` holds it.
 ///
-/// Errors: `TapeError::Io` when it cannot be read.
+/// Errors: `TapeError::Io` when the bounded regular-file read fails.
 pub fn digest_of(path: &Path) -> Result<String, TapeError> {
-    let bytes = std::fs::read(path).map_err(|source| TapeError::Io {
+    let bytes = read_bounded_regular_file(path).map_err(|source| TapeError::Io {
         path: path.display().to_string(),
         source,
     })?;
@@ -210,20 +222,12 @@ pub struct CallUsage {
     pub total_tokens: u64,
     pub input_tokens: u64,
     pub output_tokens: u64,
-    #[serde(default, skip_serializing_if = "is_zero")]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub cache_read_tokens: u64,
-    #[serde(default, skip_serializing_if = "is_zero")]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub cache_write_tokens: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_usd: Option<f64>,
-}
-
-#[expect(
-    clippy::trivially_copy_pass_by_ref,
-    reason = "serde's skip_serializing_if passes a reference"
-)]
-fn is_zero(count: &u64) -> bool {
-    *count == 0
 }
 
 /// One finished host call.

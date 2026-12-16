@@ -195,11 +195,11 @@ pub struct AgentOutput {
     pub output_tokens: u64,
     /// Prompt tokens served from a provider cache across this run and its subagents;
     /// `pii` calls add none, and a `pii` agent reports zero.
-    #[serde(default, skip_serializing_if = "is_zero")]
+    #[serde(default, skip_serializing_if = "crate::util::is_zero_u64")]
     pub cache_read_tokens: u64,
     /// Prompt tokens written to a provider cache across this run and its subagents;
     /// `pii` calls add none, and a `pii` agent reports zero.
-    #[serde(default, skip_serializing_if = "is_zero")]
+    #[serde(default, skip_serializing_if = "crate::util::is_zero_u64")]
     pub cache_write_tokens: u64,
     /// Spend in USD across this run and its subagents. `None` when the
     /// agent has no `price`.
@@ -218,14 +218,6 @@ pub struct AgentOutput {
     /// `output_schema`; `content` is then this value serialized compactly.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub json: Option<serde_json::Value>,
-}
-
-#[expect(
-    clippy::trivially_copy_pass_by_ref,
-    reason = "serde's skip_serializing_if passes a reference"
-)]
-fn is_zero(count: &u64) -> bool {
-    *count == 0
 }
 
 /// What an [`Agent`] call returns, on success and on failure. A call that

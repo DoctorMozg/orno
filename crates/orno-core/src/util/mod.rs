@@ -12,6 +12,14 @@ pub(crate) mod trace_capture;
 
 pub use tape::{TapeFile, read_tape};
 
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's skip_serializing_if passes a reference"
+)]
+pub(crate) const fn is_zero_u64(count: &u64) -> bool {
+    *count == 0
+}
+
 /// Serialize a `serde_json::Value` with object keys sorted at every level.
 /// Tape keys hash this form, so a `schemars` bump that reorders tool-schema
 /// keys cannot invalidate recorded tapes.

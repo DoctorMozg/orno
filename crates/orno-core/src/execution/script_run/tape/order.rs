@@ -1,4 +1,4 @@
-//! Global publication order for configured strict replay.
+//! Global publication order for strict replay.
 
 use std::collections::VecDeque;
 

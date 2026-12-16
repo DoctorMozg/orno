@@ -91,7 +91,7 @@ jq -c '[.type, .node_id]' rec.ndjson
 ["call","summarizer#1"]
 ```
 
-The recording is one NDJSON line per finished call, written as each call ends, so a killed run still leaves a usable file. The header holds the format version, the script's path (relative to the recording, so the two can move together) and BLAKE3 hash, the run id, the clock the script saw, and the declared `env`. Each `call` line holds the node id, a hash of the request, how the call settled, the tokens and cost charged, and every event the call emitted.
+The tape writer appends one NDJSON line per terminal call. A killed run can leave a usable prefix. A successful `orno run --record` waits for the tape to be synced to disk. The header holds the format version, the script's path (relative to the recording, so the two can move together), the BLAKE3 hash of the entry bytes the VM loaded, the run id, the clock the script saw, and the declared `env`. Each `call` line records the request hash, its outcome and usage, and the positions of its events in the published stream.
 
 `orno run` creates the file with mode `0600` and refuses to overwrite one:
 
@@ -174,7 +174,7 @@ orno run record-demo.js --resume rec-trunc.ndjson --record rec-full.ndjson \
 
 `stamp#1` was answered from the file: the stamp is the old one. `summarizer#1` was not in the file, so it ran live. `rec-full.ndjson` holds the replayed call followed by the live one, so the combined run can be replayed or resumed again.
 
-Resume answers calls from the recording while each call's id and request hash match, then goes live from the first miss, and **every call after the first miss runs live as well**, even one that still matches. A later call may read what the live call changed, such as a test command that runs after a rewritten fix. A change to a prompt, model, system prompt or `argv` changes the request hash, so editing the script is also a way to force a call to run live:
+Resume answers calls from the recording while each call's id and request hash match, then goes live from the first miss, and **every call after the first miss runs live as well**, even one that still matches. A later call may read what the live call changed, such as a test command that runs after a rewritten fix. The request hash changes when the prompt or a declaration the call depends on changes, including declarations used through subagents. Editing the script can therefore force a call to run live:
 
 ```bash
 orno run record-demo2.js --resume rec.ndjson --record rec-edit.ndjson \

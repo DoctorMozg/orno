@@ -32,7 +32,7 @@ pub(crate) fn typed_agent_failure(
             name,
             source: ToolError::Denied { code, reason },
         } => Some(NodeFailure::ToolDenied {
-            tool_name: name.clone(),
+            tool_name: redactor.redact_bounded(name, max, Keep::Head),
             // Head, unlike the error chain's tail: a denial names the
             // offending path or cwd up front.
             reason: redactor.redact_bounded(reason, max, Keep::Head),

@@ -13,7 +13,7 @@ use orno_core::agent::loop_agent::LoopHooks;
 use orno_core::events::{EventSink, GitEventSink, Redactor, StreamingSink};
 use orno_core::execution::{
     RunnerConfig, ScriptRunInputs, ScriptRunOutcome, ScriptRunner, ScriptTape, TapeHeader,
-    new_run_id,
+    TapeRecorder, new_run_id,
 };
 use orno_core::node::{MergeDeps, MergeExecutor, ShellExecutor, WorktreeExecutor};
 use orno_core::pipeline::checks::check_endpoint;
@@ -93,21 +93,43 @@ pub async fn run_script(path: &Path, flags: RunFlags) -> Result<()> {
         spec,
         env: loaded.env,
         secrets: loaded.secrets,
-        redactor,
+        redactor: Arc::clone(&redactor),
         callbacks: None,
         hooks: None,
     };
-    run_prepared(
+    let mut recorder = None;
+    let result = run_prepared(
         signals,
         Runtime::File {
             path,
             vm: &loaded.vm,
             entry_blake3: &loaded.entry_blake3,
+            recording: &mut recorder,
         },
         prepared,
         flags,
     )
-    .await
+    .await;
+    let finished = finish_recording(recorder.as_deref(), &redactor).await;
+    if result.is_err()
+        && let Err(error) = &finished
+    {
+        tracing::error!(%error, "recording finalization failed");
+    }
+    result.and(finished)
+}
+
+async fn finish_recording(recorder: Option<&TapeRecorder>, redactor: &Redactor) -> Result<()> {
+    if let Some(recorder) = recorder {
+        recorder
+            .finish()
+            .await
+            .context("finishing the recording")
+            .map_err(|error| {
+                anyhow::Error::msg(redactor.redact(&format!("{error:#}")).into_owned())
+            })?;
+    }
+    Ok(())
 }
 
 pub async fn run_sdk() -> Result<()> {
@@ -173,6 +195,7 @@ enum Runtime<'a> {
         path: &'a Path,
         vm: &'a ScriptVm,
         entry_blake3: &'a str,
+        recording: &'a mut Option<Arc<TapeRecorder>>,
     },
     Sdk(sdk::Session),
 }
@@ -201,6 +224,7 @@ async fn run_prepared(
             path,
             vm,
             entry_blake3,
+            ..
         } => {
             debug_assert_eq!(*entry_blake3, vm.entry_blake3());
             (Some(*path), Some(*vm))
@@ -209,7 +233,7 @@ async fn run_prepared(
     };
     let runner_config = runner_config(&flags);
     let body_excerpt_max_bytes = runner_config.max_output_bytes;
-    let resume = open_resume(&flags)?;
+    let resume = open_resume(&flags).await?;
     let policy_digest = if flags.record.is_some() || resume.is_some() {
         TapeHeader::policy_digest(&plan)
     } else {
@@ -261,18 +285,29 @@ async fn run_prepared(
         None => sdk_sink.clone().expect("SDK runtime has an event sink"),
     };
     let event_sink = with_progress(sink, flags.progress);
-    let recorder = if let Some(path) = path {
-        start_recording(
+    let recorder = if let Runtime::File {
+        path,
+        entry_blake3,
+        recording,
+        ..
+    } = &mut runtime
+    {
+        let recorder = start_recording(
             &flags,
             &HeaderInputs {
                 script: path,
+                entry_blake3,
                 run_id: &run_id,
                 clock_ms,
                 env: &env,
                 policy_digest,
             },
             event_sink.clone(),
-        )?
+        )
+        .await
+        .map_err(|error| anyhow::Error::msg(redactor.redact(&format!("{error:#}")).into_owned()))?;
+        (**recording).clone_from(&recorder);
+        recorder
     } else {
         None
     };
@@ -489,9 +524,6 @@ async fn run_prepared(
         biased;
         sig = signals.recv(), if streaming_sink.is_none() => return Err(Interrupted(sig).into()),
         () = drain_mcp_servers(&sink, &run_id, &mcp_clients) => {},
-    }
-    if let Some(recorder) = &recorder {
-        recorder.finish().context("finishing the recording")?;
     }
     if let Some(streaming_sink) = streaming_sink {
         return finish_script_run(&streaming_sink, &outcome);
@@ -989,4 +1021,120 @@ mod tests {
             summary
         );
     }
+
+    // U6-TEST-CLI-FINALIZE-BEGIN
+    #[tokio::test(flavor = "current_thread")]
+    async fn cli_recording_finalization_waits_for_durable_sync() {
+        assert_cli_recording_finalization(false).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn cli_recording_finalization_reports_a_redacted_sync_failure() {
+        assert_cli_recording_finalization(true).await;
+    }
+
+    use orno_core::execution::TapeRecorder;
+
+    const SYNC_FIXTURE_CANARY: &str = "private-sync-fixture-value";
+
+    async fn recorder_at_sync_gate(
+        path: &Path,
+        fail_sync: bool,
+        entered: tokio::sync::mpsc::UnboundedSender<()>,
+        blocked: mpsc::Receiver<()>,
+    ) -> Arc<TapeRecorder> {
+        use orno_core::events::InMemorySink;
+        use orno_core::execution::{ScriptRef, TAPE_FORMAT_VERSION, TapeIoHooks};
+
+        let blocked = std::sync::Mutex::new(blocked);
+        let recorder = TapeRecorder::create_with_hooks(
+            path,
+            TapeHeader {
+                format_version: TAPE_FORMAT_VERSION,
+                script: ScriptRef {
+                    path: "pipeline.js".to_string(),
+                    blake3: "0".repeat(64),
+                },
+                run_id: "run_fixture".to_string(),
+                clock_ms: 0.0,
+                env: BTreeMap::new(),
+                policy_digest: None,
+            },
+            Arc::new(InMemorySink::new()),
+            TapeIoHooks {
+                before_sync: Some(Arc::new(move || {
+                    entered.send(()).expect("report sync has started");
+                    blocked
+                        .lock()
+                        .expect("sync gate")
+                        .recv_timeout(STEP_BOUND)
+                        .map_err(io::Error::other)?;
+                    if fail_sync {
+                        return Err(io::Error::other(format!(
+                            "sync failed for {SYNC_FIXTURE_CANARY}"
+                        )));
+                    }
+                    Ok(())
+                })),
+                ..TapeIoHooks::default()
+            },
+        )
+        .await
+        .expect("open recording");
+        recorder
+            .record(orno_core::events::Event::McpServerHandshaked {
+                run_id: "run_fixture".to_string(),
+                server: "fixture".to_string(),
+                tool_count: 0,
+            })
+            .await;
+
+        recorder
+    }
+
+    async fn assert_cli_recording_finalization(fail_sync: bool) {
+        use orno_core::execution::{OnMiss, ReplayTape};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("terminal.ndjson");
+        let (entered, mut sync_started) = tokio::sync::mpsc::unbounded_channel();
+        let (release, blocked) = mpsc::channel();
+        let recorder = recorder_at_sync_gate(&path, fail_sync, entered, blocked).await;
+        let redactor = Redactor::default();
+        redactor.register(SYNC_FIXTURE_CANARY);
+        let mut finishing = std::pin::pin!(finish_recording(Some(&recorder), &redactor));
+        tokio::select! {
+            result = &mut finishing => panic!("finished before the durable sync acknowledgment: {result:?}"),
+            started = timeout(STEP_BOUND, sync_started.recv()) => {
+                assert_eq!(started.expect("sync entered"), Some(()));
+            },
+        }
+        let readable = std::fs::read_to_string(&path).expect("lines are already in the page cache");
+        let lines: Vec<Value> = readable
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("complete line"))
+            .collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[1]["event"]["type"], "mcp_server_handshaked");
+        assert!(
+            poll_fn(|cx| Poll::Ready(finishing.as_mut().poll(cx)))
+                .await
+                .is_pending()
+        );
+
+        release.send(()).expect("release durable sync");
+        let result = timeout(STEP_BOUND, finishing)
+            .await
+            .expect("adapter returns");
+        if fail_sync {
+            let rendered = format!("{:#}", result.expect_err("sync failure must fail the run"));
+            assert!(rendered.contains("finishing the recording"), "{rendered}");
+            assert!(rendered.contains("sync failed for"), "{rendered}");
+            assert!(!rendered.contains(SYNC_FIXTURE_CANARY), "{rendered}");
+        } else {
+            result.expect("durably finished recording");
+            ReplayTape::load(&path, OnMiss::Fail).expect("finished tape is immediately readable");
+        }
+    }
+    // U6-TEST-CLI-FINALIZE-END
 }

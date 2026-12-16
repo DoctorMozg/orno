@@ -163,8 +163,9 @@ async fn replay_reproduces_a_serial_fan_out_and_a_caught_failure() {
     same_stream(&original, &again);
 }
 
+// U6-TEST-LEGACY-ORDERLESS-BEGIN
 #[tokio::test]
-async fn replay_answers_calls_numbered_in_a_different_completion_order() {
+async fn legacy_replay_answers_calls_numbered_in_a_different_completion_order() {
     // The fast `wait` finishes first, so live it takes `lens#1`; a replay
     // settles both waits at once in start order and numbers them the other way.
     let make = || {
@@ -195,8 +196,14 @@ async fn replay_answers_calls_numbered_in_a_different_completion_order() {
         Some(json!(["echo: 0.4", "echo: 0.01"]))
     );
 
+    let mut legacy_lines = entries(&rec);
+    for line in &mut legacy_lines {
+        line.as_object_mut().expect("tape line").remove("order");
+    }
+    let legacy = dir.path().join("orderless.ndjson");
+    write_tape_entries(&legacy_lines, &legacy);
     let setup = TapeSetup {
-        replay: Some(ReplayTape::load(&rec, OnMiss::Fail).expect("recording loads")),
+        replay: Some(ReplayTape::load(&legacy, OnMiss::Fail).expect("legacy recording loads")),
         ..TapeSetup::default()
     };
     let silent = FakeTransport::new(|_| panic!("replay reached the model"));
@@ -217,6 +224,17 @@ async fn replay_answers_calls_numbered_in_a_different_completion_order() {
         }
     }
 }
+
+fn write_tape_entries(lines: &[Value], path: &Path) {
+    use std::fmt::Write as _;
+
+    let mut contents = String::new();
+    for line in lines {
+        writeln!(contents, "{line}").expect("encode tape line");
+    }
+    std::fs::write(path, contents).expect("write tape fixture");
+}
+// U6-TEST-LEGACY-ORDERLESS-END
 
 #[derive(Default)]
 struct OverlappingTapeSink {
@@ -306,7 +324,7 @@ impl NodeExecutor for OverlappingAgent {
 const OVERLAP_RUN_ID: &str = "run_test";
 const OVERLAP_CLOCK_MS: f64 = 1_700_000_000_000.0;
 
-fn overlapping_tape_recorder(
+async fn overlapping_tape_recorder(
     script: &Script,
     (path, repo): (&Path, &WorktreeFixture),
     published: &Arc<OverlappingTapeSink>,
@@ -321,7 +339,9 @@ fn overlapping_tape_recorder(
         env: BTreeMap::new(),
         policy_digest: TapeHeader::policy_digest(&script.spec),
     };
-    let recorder = TapeRecorder::create(path, header, published.clone()).expect("recorder");
+    let recorder = TapeRecorder::create(path, header, published.clone())
+        .await
+        .expect("recorder");
     let worktrees = Arc::new(WorktreeExecutor::new(repo.path(), recorder.clone()));
     registry.register("worktree", worktrees.clone());
     registry.register_workspace_provider(worktrees);
@@ -344,8 +364,12 @@ async fn run_overlapping_tape(
 ) -> Finished {
     let published = Arc::new(OverlappingTapeSink::default());
     let mut registry = NodeRegistry::new();
-    let recorder = record
-        .map(|recording| overlapping_tape_recorder(script, recording, &published, &mut registry));
+    let recorder = match record {
+        Some(recording) => {
+            Some(overlapping_tape_recorder(script, recording, &published, &mut registry).await)
+        },
+        None => None,
+    };
     let sink: Arc<dyn EventSink> = match &recorder {
         Some(recorder) => recorder.clone(),
         None => published.clone(),
@@ -379,7 +403,7 @@ async fn run_overlapping_tape(
         )
         .await;
     if let Some(recorder) = recorder {
-        recorder.finish().expect("write tape");
+        recorder.finish().await.expect("write tape");
     }
     let events = published
         .events
@@ -451,17 +475,12 @@ fn assert_recorded_agent_overlap(recorded: &Finished) {
     assert!(second_finish < first_final_iteration && first_final_iteration < first_finish);
 }
 
+// U6-TEST-LEGACY-CONFIGURED-BEGIN
 async fn assert_orderless_replay(mut entries: Vec<Value>, legacy: &Path) {
     for entry in &mut entries {
         entry.as_object_mut().expect("tape entry").remove("order");
     }
-    let mut contents = entries
-        .iter()
-        .map(ToString::to_string)
-        .collect::<Vec<_>>()
-        .join("\n");
-    contents.push('\n');
-    std::fs::write(legacy, contents).expect("tape without ordering data");
+    write_tape_entries(&entries, legacy);
     let legacy_script = overlapping_tape_script(28, 0.028);
     let offline = run_overlapping_tape(&legacy_script, None, Some(legacy)).await;
     assert!(offline.outcome.ok, "{:?}", offline.outcome);
@@ -470,6 +489,8 @@ async fn assert_orderless_replay(mut entries: Vec<Value>, legacy: &Path) {
         Some(json!({ "settled": ["first", "second"], "display": [0, 0] }))
     );
 }
+
+// U6-TEST-LEGACY-CONFIGURED-END
 
 #[tokio::test]
 async fn configured_replay_preserves_interleaved_events_settlements_and_spend() {
@@ -638,13 +659,13 @@ fn tape_race_script(tokens: u64, cost: f64, mode: RaceMode) -> Script {
     )
 }
 
-fn tape_race_recording(
+async fn tape_race_recording(
     path: &Path,
     script: &Script,
     published: &Arc<InMemorySink>,
     replay_mode: Option<OnMiss>,
 ) -> ScriptTape {
-    let recorder = replay_mode.is_none().then(|| {
+    let recorder = if replay_mode.is_none() {
         let header = TapeHeader {
             format_version: TAPE_FORMAT_VERSION,
             script: ScriptRef::for_recording(&script.dir.path().join("pipeline.js"), path)
@@ -654,8 +675,14 @@ fn tape_race_recording(
             env: BTreeMap::new(),
             policy_digest: TapeHeader::policy_digest(&script.spec),
         };
-        TapeRecorder::create(path, header, published.clone()).expect("recorder")
-    });
+        Some(
+            TapeRecorder::create(path, header, published.clone())
+                .await
+                .expect("recorder"),
+        )
+    } else {
+        None
+    };
     ScriptTape {
         recorder,
         replay: replay_mode.map(|mode| ReplayTape::load(path, mode).expect("recording loads")),
@@ -670,7 +697,7 @@ async fn run_tape_race(
 ) -> (Finished, CallUsage, usize) {
     let script = tape_race_script(limits.0, limits.1, mode);
     let published = Arc::new(InMemorySink::new());
-    let tape = tape_race_recording(path, &script, &published, replay_mode);
+    let tape = tape_race_recording(path, &script, &published, replay_mode).await;
     let sink: Arc<dyn EventSink> = match &tape.recorder {
         Some(recorder) => recorder.clone(),
         None => published.clone(),
@@ -705,7 +732,7 @@ async fn run_tape_race(
     };
     let (outcome, spent) = drive_tape_race(&runner, &script.vm, &inputs, &agent, &published).await;
     if let Some(recorder) = &inputs.tape.recorder {
-        recorder.finish().expect("write tape");
+        recorder.finish().await.expect("write tape");
     }
     let events = published
         .snapshot()
@@ -1998,6 +2025,99 @@ async fn a_protected_git_ref_is_refused_before_worktree_creation() {
     assert_eq!(repo.git(&list_run_refs), refs);
 }
 
+// U6-TEST-RETAINED-WORKTREE-REDACTION-BEGIN
+#[rstest::rstest]
+#[case::registered_secret(false, "retained/***")]
+#[case::json_pointer(true, "[REDACTED:FIELD]")]
+#[tokio::test]
+async fn retained_workspace_paths_are_redacted_in_outcome_and_terminal_event(
+    #[case] use_pointer: bool,
+    #[case] expected_path: &str,
+) {
+    struct RetainedPaths(Vec<String>);
+
+    #[async_trait::async_trait]
+    impl crate::node::WorkspaceProvider for RetainedPaths {
+        async fn locate(&self, _: &str, _: &str, _: &str) -> Result<PathBuf, NodeError> {
+            panic!("the script does not bind a workspace")
+        }
+
+        async fn finish_run(&self, run_id: &str, run_ok: bool) -> Vec<String> {
+            assert_eq!(run_id, "run_test");
+            assert!(
+                !run_ok,
+                "the fixture leaves its worktrees after a failed run"
+            );
+            self.0.clone()
+        }
+    }
+
+    let checkout_root = tmp();
+    let root = checkout_root.path().display();
+    let paths = [
+        "retained/control".to_string(),
+        format!("retained/{FIELD_CANARY}"),
+    ];
+    for path in &paths {
+        std::fs::create_dir_all(checkout_root.path().join(path)).expect("retained checkout");
+    }
+    let retained = paths.iter().map(|path| format!("{root}/{path}")).collect();
+    let mut registry = NodeRegistry::new();
+    registry.register_workspace_provider(Arc::new(RetainedPaths(retained)));
+
+    let mut spec = spec_json(&budget(1, 10));
+    let redactor = Arc::new(Redactor::default());
+    if use_pointer {
+        spec["middleware"]["pii"]["fields"] = json!([
+            { "id": "retained-checkout", "pointer": "/kept_worktrees/1", "action": "redact" }
+        ]);
+    } else {
+        redactor.register(FIELD_CANARY);
+    }
+    let fixture = script(&spec, "throw new Error('keep the fixture checkouts');");
+    let sink = Arc::new(InMemorySink::new());
+    let runner = ScriptRunner::new(
+        sink.clone(),
+        Arc::new(registry),
+        redactor,
+        RunnerConfig::default(),
+    );
+    let outcome = runner
+        .run(
+            &fixture.vm,
+            ScriptRunInputs {
+                run_id: "run_test".to_string(),
+                spec: Arc::new(fixture.spec.clone()),
+                env: BTreeMap::new(),
+                clock_ms: 1_700_000_000_000.0,
+                plan_value: fixture.spec.to_plan_value().expect("fixture plan"),
+                tape: ScriptTape::default(),
+                started_at: Instant::now(),
+            },
+        )
+        .await;
+
+    let protected = if use_pointer {
+        expected_path.to_string()
+    } else {
+        format!("{root}/{expected_path}")
+    };
+    let expected = [format!("{root}/retained/control"), protected];
+    assert!(!outcome.ok, "{outcome:?}");
+    assert_eq!(outcome.kept_worktrees, expected);
+    let terminal = sink.snapshot();
+    let Event::RunFinished {
+        kept_worktrees,
+        ok: false,
+        ..
+    } = &terminal.last().expect("terminal event").event
+    else {
+        panic!("expected a failed run_finished event: {terminal:?}");
+    };
+    assert_eq!(kept_worktrees, &expected);
+}
+// U6-TEST-RETAINED-WORKTREE-REDACTION-END
+
 #[derive(Debug, thiserror::Error)]
 #[error("spawn context {context}")]
 struct SpawnErrorFixture {
@@ -2504,6 +2624,7 @@ async fn duplicate_admission_leaves_unused_identity_and_budget_for_strict_replay
         },
         memory.clone(),
     )
+    .await
     .expect("open ordered recording");
     let fixture = Arc::new(AdmissionExecutor::default());
     let recording = ScriptTape {
@@ -2514,7 +2635,7 @@ async fn duplicate_admission_leaves_unused_identity_and_budget_for_strict_replay
     let (outcome, recorded) =
         drive_admission_requests(recorder.clone(), recording, &with_collision, &fixture).await;
     assert!(outcome.ok, "{outcome:?}");
-    recorder.finish().expect("sync recording");
+    recorder.finish().await.expect("sync recording");
 
     let accepted = [first, follow_up];
     let calls: Vec<_> = entries(&path)
@@ -2588,6 +2709,7 @@ async fn ordered_replay_rejects_a_renumbered_refusal_collision() {
         },
         memory,
     )
+    .await
     .expect("record refusals");
     let original_calls = [
         (
@@ -2607,7 +2729,7 @@ async fn ordered_replay_rejects_a_renumbered_refusal_collision() {
     let (original, _) =
         drive_admission_requests(recorder.clone(), recording, &original_calls, &executor).await;
     assert!(original.ok, "{original:?}");
-    recorder.finish().expect("finish tape");
+    recorder.finish().await.expect("finish tape");
 
     let tape = ScriptTape {
         recorder: None,
@@ -2632,7 +2754,7 @@ async fn ordered_replay_rejects_a_renumbered_refusal_collision() {
     assert_admission_events(&offline, [first, retry]);
 }
 
-fn new_admission_recorder(path: &Path, sink: Arc<InMemorySink>) -> Arc<TapeRecorder> {
+async fn new_admission_recorder(path: &Path, sink: Arc<InMemorySink>) -> Arc<TapeRecorder> {
     TapeRecorder::create(
         path,
         TapeHeader {
@@ -2648,11 +2770,12 @@ fn new_admission_recorder(path: &Path, sink: Arc<InMemorySink>) -> Arc<TapeRecor
         },
         sink,
     )
+    .await
     .expect("ordered admission recorder")
 }
 
 async fn ordered_admission_tape(path: &Path, calls: [AdmissionRequest; 2]) -> ScriptTape {
-    let recorder = new_admission_recorder(path, Arc::new(InMemorySink::new()));
+    let recorder = new_admission_recorder(path, Arc::new(InMemorySink::new())).await;
     let recording = ScriptTape {
         recorder: Some(recorder.clone()),
         replay: None,
@@ -2665,7 +2788,7 @@ async fn ordered_admission_tape(path: &Path, calls: [AdmissionRequest; 2]) -> Sc
     )
     .await;
     assert!(outcome.ok, "{outcome:?}");
-    recorder.finish().expect("finish tape");
+    recorder.finish().await.expect("finish tape");
     ScriptTape {
         recorder: None,
         replay: Some(ReplayTape::load(path, OnMiss::Fail).expect("strict replay tape")),
@@ -2684,7 +2807,7 @@ async fn review_repair_queued_duplicate_releases_quota_while_slot_is_held(
     let dir = tmp();
     let path = dir.path().join("queued-duplicate.ndjson");
     let memory = Arc::new(InMemorySink::new());
-    let recorder = new_admission_recorder(&path, memory.clone());
+    let recorder = new_admission_recorder(&path, memory.clone()).await;
     let executor = Arc::new(AdmissionExecutor {
         shell_hold: Some(ShellHold::default()),
         ..AdmissionExecutor::default()
@@ -2785,7 +2908,7 @@ async fn review_repair_queued_duplicate_releases_quota_while_slot_is_held(
     assert_eq!(executor.shell_calls.load(Ordering::SeqCst), 1);
     assert_admission_events(&memory, [first, shell, follow_up]);
 
-    recorder.finish().expect("sync tape");
+    recorder.finish().await.expect("sync tape");
     assert_queued_admission_tape(&path, &memory, [first, shell, follow_up]).await;
 }
 
@@ -3398,3 +3521,789 @@ fn directly_rejected_settlement_exposes_an_eventless_reply() {
     ));
 }
 // U5d settlement accessor probe end
+
+// U6-TEST-BASELINE-BEGIN
+#[tokio::test]
+async fn unconfigured_tape_preserves_promise_race_and_all_publication() {
+    let repo = WorktreeFixture::new();
+    let dir = tmp();
+    let tape = dir.path().join("unconfigured-overlap.ndjson");
+    let mut spec = spec_json(&budget(2, 15));
+    spec["git"] = json!({ "repo": ".", "max_worktrees": 1 });
+    let fixture = script(
+        &spec,
+        "const workspace = await ctx.worktree.create({ name: 'overlap' });
+         const first = ctx.agent.lens('first', { workspace });
+         const second = ctx.agent.lens('second', { workspace });
+         const winner = (await Promise.race([first, second])).text;
+         const all = (await Promise.all([first, second])).map(result => result.text);
+         return { winner, all };",
+    );
+    let recorded = tokio::time::timeout(
+        Duration::from_secs(5),
+        run_overlapping_tape(&fixture, Some((&tape, &repo)), None),
+    )
+    .await
+    .expect("gated agents finish");
+    assert_eq!(
+        recorded.outcome.output,
+        Some(json!({ "winner": "second", "all": ["first", "second"] }))
+    );
+
+    let mut tape_lines = entries(&tape);
+    assert!(tape_lines[0].get("policy_digest").is_none());
+    let order = |id: &str| {
+        tape_lines
+            .iter()
+            .find(|line| line["node_id"] == id)
+            .expect("call line")["order"]
+            .as_array()
+            .expect("every new call has publication order")
+            .iter()
+            .map(|position| position.as_u64().expect("numeric position"))
+            .collect::<Vec<_>>()
+    };
+    let first = order("lens#1");
+    let second = order("lens#2");
+    assert!(first.first() < second.first());
+    assert!(second.last() < first.last());
+    let offline = run_overlapping_tape(&fixture, None, Some(&tape)).await;
+    same_stream(&recorded, &offline);
+    assert_partial_order_fallback(&fixture, dir.path(), &tape_lines).await;
+
+    for entry in &mut tape_lines {
+        entry.as_object_mut().expect("tape line").remove("order");
+    }
+    let legacy = dir.path().join("orderless-overlap.ndjson");
+    write_tape_entries(&tape_lines, &legacy);
+    let offline = run_overlapping_tape(&fixture, None, Some(&legacy)).await;
+    assert_eq!(
+        offline.outcome.output,
+        Some(json!({ "winner": "first", "all": ["first", "second"] }))
+    );
+}
+
+async fn assert_partial_order_fallback(fixture: &Script, dir: &Path, tape_lines: &[Value]) {
+    use std::io::Write as _;
+
+    let interrupted = dir.join("partial-order.ndjson");
+    let complete_prefix: Vec<_> = tape_lines
+        .iter()
+        .filter(|line| line["node_id"] != "lens#1")
+        .cloned()
+        .collect();
+    write_tape_entries(&complete_prefix, &interrupted);
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&interrupted)
+        .expect("open interrupted tape")
+        .write_all(b"{\"type\":\"call\",")
+        .expect("write torn final record");
+
+    let mut tape = ReplayTape::load(&interrupted, OnMiss::Fail).expect("gapped tape is readable");
+    assert_eq!(
+        tape.unused(),
+        2,
+        "worktree and finished lens#2 are complete"
+    );
+    assert!(
+        tape.take_publications().is_empty(),
+        "gap requires call-block replay"
+    );
+    let replay = run_overlapping_tape(fixture, None, Some(&interrupted)).await;
+    assert!(
+        matches!(
+            replay.outcome.error,
+            Some(RunFailure::ReplayMiss { ref node_id, .. }) if node_id == "lens#1"
+        ),
+        "{:?}",
+        replay.outcome
+    );
+}
+
+#[rstest::rstest]
+#[case::child_system("/agents/child/system", json!("changed child system"), true)]
+#[case::grandchild_system("/agents/grandchild/system", json!("changed grandchild system"), true)]
+#[case::command("/commands/echo/argv/0", json!("printf"), true)]
+#[case::concrete_mcp("/mcp_servers/exact/command/0", json!("second-program"), true)]
+#[case::wildcard_mcp("/mcp_servers/wild/command/0", json!("second-program"), true)]
+#[case::callback("/callback_tools/lookup/description", json!("updated description"), true)]
+#[case::inherited_retry("/retry/max_attempts", json!(4), true)]
+#[case::mcp_defaults("/mcp_defaults/call_timeout_secs", json!(42), true)]
+#[case::unrelated_agent("/agents/unused/system", json!("changed unused system"), false)]
+#[case::unrelated_command("/commands/fail/argv/0", json!("unrelated-program"), false)]
+#[case::unrelated_mcp("/mcp_servers/unused/command/0", json!("unrelated-program"), false)]
+#[case::unrelated_callback("/callback_tools/unused/description", json!("updated description"), false)]
+#[tokio::test]
+async fn replay_keys_follow_transitive_declarations(
+    #[case] field: &str,
+    #[case] replacement: Value,
+    #[case] miss: bool,
+) {
+    let dir = tmp();
+    let tape = dir.path().join("dependencies.ndjson");
+    let mut spec = spec_json(&budget(4, 15));
+    for name in ["child", "grandchild", "unused"] {
+        spec["agents"][name] = spec["agents"]["lens"].clone();
+    }
+    for (name, tools, depth) in [
+        ("lens", json!(["subagent.child"]), 3),
+        ("child", json!(["subagent.grandchild"]), 2),
+        (
+            "grandchild",
+            json!([
+                "cmd.echo",
+                "mcp.exact.lookup",
+                "mcp.wild.*",
+                "callback.lookup"
+            ]),
+            1,
+        ),
+    ] {
+        spec["agents"][name]["allowed_tools"] = tools;
+        spec["agents"][name]["policy"]["max_subagent_depth"] = json!(depth);
+        spec["agents"][name]["policy"]["max_tool_calls"] = json!(1);
+        spec["agents"][name]["policy"]["allow_mutations"] = json!(true);
+    }
+    spec["commands"]["echo"]["tool"] = json!({ "description": "Echo text", "effect": "mutations" });
+    for name in ["exact", "wild", "unused"] {
+        spec["mcp_servers"][name] =
+            json!({ "transport": "stdio", "command": ["first-program"], "effect": "read_only" });
+    }
+    for name in ["lookup", "unused"] {
+        spec["callback_tools"][name] = json!({
+            "description": "Look up a value", "input_schema": { "type": "object" },
+            "effect": "read_only",
+        });
+    }
+    spec["retry"] = json!({ "max_attempts": 3, "base_delay_ms": 100, "max_delay_ms": 1000 });
+    spec["mcp_defaults"] = json!({ "call_timeout_secs": 30 });
+
+    let body = "return (await ctx.agent.lens('hello')).text;";
+    let original = record(&script(&spec, body), FakeTransport::echo(), &tape).await;
+    assert_eq!(original.outcome.output, Some(json!("echo: hello")));
+    let unchanged = FakeTransport::new(|_| panic!("unchanged declaration must replay"));
+    let done = replay(&script(&spec, body), unchanged, &tape, OnMiss::Fail).await;
+    same_stream(&original, &done);
+
+    *spec.pointer_mut(field).expect("fixture field") = replacement;
+    let offline = FakeTransport::new(|_| panic!("strict replay must stay offline"));
+    let done = replay(&script(&spec, body), offline, &tape, OnMiss::Fail).await;
+    if miss {
+        assert!(
+            matches!(done.outcome.error, Some(RunFailure::ReplayMiss { ref node_id, .. }) if node_id == "lens#1"),
+            "{field} should invalidate lens#1: {:?}",
+            done.outcome
+        );
+        let live = FakeTransport::new(|_| Ok(text_reply("went live")));
+        let done = replay(&script(&spec, body), live.clone(), &tape, OnMiss::GoLive).await;
+        assert_eq!(done.outcome.output, Some(json!("went live")));
+        assert_eq!(live.prompts(), ["hello"]);
+    } else {
+        same_stream(&original, &done);
+    }
+}
+
+// U6-TEST-CYCLE-BEGIN
+#[test]
+fn replay_keys_follow_cyclic_embedder_declarations() {
+    let (finished, done) = std::sync::mpsc::channel();
+    // Keep the deadline outside the runtime in case hashing loops synchronously.
+    let worker = std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build test runtime")
+            .block_on(assert_cyclic_embedder_replay());
+        finished.send(()).expect("report cycle test completion");
+    });
+    assert_ne!(
+        done.recv_timeout(Duration::from_secs(15)),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout),
+        "cyclic recording and replay must finish within the deadline"
+    );
+    worker.join().expect("cycle test worker");
+}
+
+async fn assert_cyclic_embedder_replay() {
+    let mut spec = spec_json(&budget(1, 10));
+    spec["agents"]["child"] = spec["agents"]["lens"].clone();
+    spec["agents"]["child"]["policy"]["max_tool_calls"] = json!(1);
+    spec["agents"]["lens"]["allowed_tools"] = json!(["subagent.child"]);
+    spec["agents"]["lens"]["policy"]["max_tool_calls"] = json!(1);
+    spec["agents"]["lens"]["policy"]["max_subagent_depth"] = json!(1);
+    let mut fixture = script(&spec, "return (await ctx.agent.lens('hello')).text;");
+
+    // Plan validation rejects cycles, but embedders can supply ScriptRunInputs.spec directly.
+    fixture
+        .spec
+        .agents
+        .get_mut("child")
+        .expect("declared child")
+        .allowed_tools
+        .push("subagent.lens".to_string());
+    let tape = fixture.dir.path().join("cyclic.ndjson");
+    let transport = FakeTransport::echo();
+    let original = record(&fixture, transport.clone(), &tape).await;
+    assert!(original.outcome.ok, "{:?}", original.outcome);
+    assert_eq!(original.outcome.output, Some(json!("echo: hello")));
+    assert_eq!(transport.prompts(), ["hello"]);
+
+    let offline = FakeTransport::new(|_| panic!("strict replay must stay offline"));
+    let unchanged = replay(&fixture, offline.clone(), &tape, OnMiss::Fail).await;
+    assert!(unchanged.outcome.ok, "{:?}", unchanged.outcome);
+    same_stream(&original, &unchanged);
+
+    fixture
+        .spec
+        .agents
+        .get_mut("child")
+        .expect("declared child")
+        .system = Some("changed child system".to_string());
+    let changed = replay(&fixture, offline, &tape, OnMiss::Fail).await;
+    assert!(
+        matches!(changed.outcome.error, Some(RunFailure::ReplayMiss { ref node_id, .. }) if node_id == "lens#1"),
+        "{:?}",
+        changed.outcome
+    );
+}
+// U6-TEST-CYCLE-END
+
+#[test]
+fn tape_entry_digests_enforce_the_regular_file_size_limit() {
+    let dir = tmp();
+    let source = dir.path().join("pipeline.js");
+    let tape = dir.path().join("run.ndjson");
+    let loaded = b"export function run() { return 'loaded'; }";
+    std::fs::write(&source, loaded).expect("write regular entry");
+    let expected = blake3::hash(loaded).to_hex().to_string();
+    assert_eq!(digest_of(&source).expect("regular digest"), expected);
+    assert_eq!(
+        ScriptRef::for_recording(&source, &tape)
+            .expect("regular script reference")
+            .blake3,
+        expected
+    );
+
+    std::fs::File::create(&source)
+        .expect("open oversized regular entry")
+        .set_len(4 * 1024 * 1024 + 1)
+        .expect("set entry size");
+    for result in [
+        digest_of(&source).map(|_| ()),
+        ScriptRef::for_recording(&source, &tape).map(|_| ()),
+    ] {
+        assert!(
+            matches!(result, Err(TapeError::Io { ref source, .. }) if source.kind() == std::io::ErrorKind::InvalidData),
+            "{result:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn tape_entry_digests_refuse_a_writerless_fifo_within_a_deadline() {
+    let dir = tmp();
+    let source = dir.path().join("pipeline.js");
+    let tape = dir.path().join("run.ndjson");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&source)
+            .status()
+            .expect("create FIFO")
+            .success()
+    );
+    let readers = [
+        std::thread::spawn({
+            let source = source.clone();
+            move || digest_of(&source).map(|_| ())
+        }),
+        std::thread::spawn({
+            let source = source.clone();
+            move || ScriptRef::for_recording(&source, &tape).map(|_| ())
+        }),
+    ];
+    for reader in readers {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !reader.is_finished() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if !reader.is_finished() {
+            // Release any blocked baseline readers so the failed test can exit.
+            drop(
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&source)
+                    .expect("release FIFO readers"),
+            );
+            panic!("entry digest blocked on a writerless FIFO");
+        }
+        let result = reader.join().expect("digest thread");
+        assert!(
+            matches!(result, Err(TapeError::Io { ref source, .. }) if source.kind() == std::io::ErrorKind::InvalidInput),
+            "{result:?}"
+        );
+    }
+}
+// U6-TEST-BASELINE-END
+
+// U6-TEST-ASYNC-APIS-BEGIN
+use crate::execution::TapeIoHooks;
+#[tokio::test]
+async fn recording_header_uses_the_loaded_entry_after_disk_replacement() {
+    let fixture = script(&spec_json(&budget(1, 10)), "return 'loaded entry';");
+    let entry = fixture.dir.path().join("pipeline.js");
+    let path = fixture.dir.path().join("run.ndjson");
+    let original = std::fs::read(&entry).expect("original entry bytes");
+    let replacement = b"export function run() { return 'replacement'; }";
+    std::fs::write(&entry, replacement).expect("replace evaluated entry");
+
+    let script = ScriptRef::for_recording_with_digest(&entry, &path, fixture.vm.entry_blake3())
+        .expect("recording script reference");
+    let header = TapeHeader {
+        format_version: TAPE_FORMAT_VERSION,
+        script,
+        run_id: OVERLAP_RUN_ID.to_string(),
+        clock_ms: OVERLAP_CLOCK_MS,
+        env: BTreeMap::new(),
+        policy_digest: None,
+    };
+    let recorder = TapeRecorder::create(&path, header, Arc::new(InMemorySink::new()))
+        .await
+        .expect("create tape");
+    recorder.finish().await.expect("finish recording");
+    let replay = ReplayTape::load(&path, OnMiss::Fail).expect("read finished recording");
+    assert_eq!(
+        replay.header().script.blake3,
+        blake3::hash(&original).to_hex().as_str()
+    );
+    assert_ne!(
+        replay.header().script.blake3,
+        blake3::hash(replacement).to_hex().as_str()
+    );
+}
+
+// U6-TEST-DECODE-BEGIN
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn async_replay_tape_load_keeps_the_scheduler_ticking() {
+    use tracing::instrument::WithSubscriber as _;
+
+    let fixture = script(
+        &spec_json(&budget(1, 10)),
+        "return (await ctx.agent.lens('hello')).text;",
+    );
+    let (mut reference, bytes, truncated_line) = crash_tail_fixture(&fixture).await;
+    let fifo = make_fifo(&fixture.dir.path().join("slow.ndjson"));
+    let (opened_rx, release, writer) = spawn_held_fifo_writer(fifo.clone(), bytes);
+
+    let scheduler_thread = std::thread::current().id();
+    let (probe, mut decode, release_decoder, schedule) = replay_load_probe();
+    let mut load =
+        std::pin::pin!(ReplayTape::load_async(&fifo, OnMiss::Fail).with_subscriber(probe.clone()));
+    let opened = tokio::time::timeout(Duration::from_secs(5), opened_rx);
+    ahead_of_load(&mut load, opened, "a complete tape was available")
+        .await
+        .expect("reader started")
+        .expect("writer started");
+    let mut ticks = tokio::time::interval(Duration::from_millis(10));
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    tick_while_load_pending(&mut load, &mut ticks, "writer").await;
+    release_writer(&probe, &release);
+    let tail_seen = tokio::time::timeout(Duration::from_secs(5), decode.recv());
+    let (decoder, line) = ahead_of_load(&mut load, tail_seen, "the decoder checkpoint")
+        .await
+        .expect("decoder reached the crash tail")
+        .expect("decode observation");
+    assert_ne!(
+        decoder, scheduler_thread,
+        "tape decoded on the scheduler thread"
+    );
+    assert_eq!(
+        usize::try_from(line).expect("tape line number"),
+        truncated_line
+    );
+    ticks.reset();
+    tick_while_load_pending(&mut load, &mut ticks, "decoder").await;
+    release_decoder
+        .send(())
+        .expect("scheduler released decoder before its deadline");
+    let mut replay = tokio::time::timeout(Duration::from_secs(5), load)
+        .await
+        .expect("load completes")
+        .expect("complete tape records survive the crash tail");
+    assert!(writer.join().expect("join writer"));
+    assert_eq!(replay.header().run_id, reference.header().run_id);
+    assert_eq!(
+        replay.header().script.blake3,
+        reference.header().script.blake3
+    );
+    assert_eq!(replay.unused(), 1);
+
+    let count = off_scheduler_schedule_length(&schedule, scheduler_thread);
+    assert_eq!(reference.take_publications().len(), count);
+    assert_eq!(replay.take_publications().len(), count);
+}
+
+#[cfg(unix)]
+fn make_fifo(fifo: &Path) -> PathBuf {
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(fifo)
+            .status()
+            .expect("create FIFO")
+            .success()
+    );
+    fifo.to_path_buf()
+}
+
+/// Returns the logged publication schedule length after checking it was built off `scheduler`.
+#[cfg(unix)]
+fn off_scheduler_schedule_length(
+    schedule: &std::sync::mpsc::Receiver<ThreadObservation>,
+    scheduler: std::thread::ThreadId,
+) -> usize {
+    let (worker, count) = schedule
+        .try_recv()
+        .expect("load logged its publication schedule");
+    assert_ne!(
+        worker, scheduler,
+        "publication scheduled on the scheduler thread"
+    );
+    assert!(count > 0, "fixture must build a publication schedule");
+    usize::try_from(count).expect("schedule length")
+}
+
+/// Records a regular tape and returns its replay, its bytes plus a crash tail, and the tail's line.
+#[cfg(unix)]
+async fn crash_tail_fixture(fixture: &Script) -> (ReplayTape, Vec<u8>, usize) {
+    let valid = fixture.dir.path().join("regular.ndjson");
+    let initial = record(fixture, FakeTransport::echo(), &valid).await;
+    assert!(initial.outcome.ok);
+    let mut bytes = std::fs::read(&valid).expect("read completed fixture");
+    assert!(bytes.ends_with(b"\n"));
+    let truncated_line = bytes.split_inclusive(|byte| *byte == b'\n').count() + 1;
+    bytes.extend_from_slice(br#"{"type":"call""#);
+    let reference = ReplayTape::load(&valid, OnMiss::Fail).expect("load regular control");
+    // Register the load's callsites before the probe exists; `release_writer` covers a parallel
+    // thread that was still registering them when the probe was built.
+    let torn = fixture.dir.path().join("torn.ndjson");
+    std::fs::write(&torn, &bytes).expect("write torn fixture");
+    ReplayTape::load(&torn, OnMiss::Fail).expect("complete records survive the crash tail");
+    (reference, bytes, truncated_line)
+}
+
+/// Opens the FIFO for writing and holds `bytes` back until released or three seconds pass.
+#[cfg(unix)]
+fn spawn_held_fifo_writer(
+    fifo: PathBuf,
+    bytes: Vec<u8>,
+) -> (
+    tokio::sync::oneshot::Receiver<()>,
+    std::sync::mpsc::Sender<()>,
+    std::thread::JoinHandle<bool>,
+) {
+    use std::io::Write;
+
+    let (opened, opened_rx) = tokio::sync::oneshot::channel();
+    let (release, release_rx) = std::sync::mpsc::channel();
+    let writer = std::thread::spawn(move || {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(fifo)
+            .expect("tape reader opened the pipe");
+        opened.send(()).expect("writer opened");
+        let released = release_rx.recv_timeout(Duration::from_secs(3)).is_ok();
+        file.write_all(&bytes)
+            .expect("write fixture and crash tail");
+        released
+    });
+    (opened_rx, release, writer)
+}
+
+/// Rebuilds callsite interest under `probe`, then lets the held FIFO writer send the tape.
+#[cfg(unix)]
+fn release_writer(probe: &tracing::Dispatch, release: &std::sync::mpsc::Sender<()>) {
+    // A concurrent first registration may cache `never` after the probe's own rebuild; when the
+    // probe is the only live dispatcher, the rebuild consults just this thread's default.
+    tracing::dispatcher::with_default(probe, tracing::callsite::rebuild_interest_cache);
+    release
+        .send(())
+        .expect("scheduler released writer before its deadline");
+}
+
+#[cfg(unix)]
+type ThreadObservation = (std::thread::ThreadId, u64);
+
+#[cfg(unix)]
+fn replay_load_probe() -> (
+    tracing::Dispatch,
+    tokio::sync::mpsc::Receiver<ThreadObservation>,
+    std::sync::mpsc::SyncSender<()>,
+    std::sync::mpsc::Receiver<ThreadObservation>,
+) {
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    let (decoded_tail, decode) = tokio::sync::mpsc::channel(1);
+    let (release_decoder, decoder_release) = std::sync::mpsc::sync_channel(1);
+    let (scheduled, schedule) = std::sync::mpsc::channel();
+    let subscriber = tracing_subscriber::registry().with(ReplayLoadProbe {
+        decoded_tail,
+        decoder_release: std::sync::Mutex::new(decoder_release),
+        scheduled,
+    });
+    (
+        tracing::Dispatch::new(subscriber),
+        decode,
+        release_decoder,
+        schedule,
+    )
+}
+
+/// Drives `step` to completion, failing if `load` finishes first.
+#[cfg(unix)]
+async fn ahead_of_load<L, T>(load: &mut L, step: T, pending: &str) -> T::Output
+where
+    L: Future + Unpin,
+    L::Output: std::fmt::Debug,
+    T: Future,
+{
+    tokio::select! {
+        result = load => panic!("load completed before {pending}: {result:?}"),
+        output = step => output,
+    }
+}
+
+/// Lets four ticks fire while `load` stays pending behind the `held` gate.
+#[cfg(unix)]
+async fn tick_while_load_pending<L>(load: &mut L, ticks: &mut tokio::time::Interval, held: &str)
+where
+    L: Future + Unpin,
+    L::Output: std::fmt::Debug,
+{
+    for _ in 0..4 {
+        tokio::select! {
+            result = &mut *load => panic!("load completed while {held} was held: {result:?}"),
+            _ = ticks.tick() => {},
+        }
+    }
+}
+
+#[cfg(unix)]
+struct ReplayLoadProbe {
+    decoded_tail: tokio::sync::mpsc::Sender<(std::thread::ThreadId, u64)>,
+    decoder_release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    scheduled: std::sync::mpsc::Sender<(std::thread::ThreadId, u64)>,
+}
+
+#[cfg(unix)]
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for ReplayLoadProbe {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        #[derive(Default)]
+        struct LoadFields {
+            line: Option<u64>,
+            ordered_publications: Option<u64>,
+        }
+
+        impl tracing::field::Visit for LoadFields {
+            fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+                match field.name() {
+                    "line" => self.line = Some(value),
+                    "ordered_publications" => self.ordered_publications = Some(value),
+                    _ => {},
+                }
+            }
+
+            fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {}
+        }
+
+        let mut fields = LoadFields::default();
+        event.record(&mut fields);
+        let thread = std::thread::current().id();
+        if let Some(line) = fields.line
+            && *event.metadata().level() == tracing::Level::WARN
+        {
+            // The reader warns immediately after serde_json rejects the crash tail.
+            self.decoded_tail
+                .try_send((thread, line))
+                .expect("capture the decoder's crash-tail warning");
+            self.decoder_release
+                .lock()
+                .expect("decoder gate")
+                .recv_timeout(Duration::from_secs(3))
+                .expect("scheduler released the waiting decoder");
+        }
+        if let Some(count) = fields.ordered_publications {
+            self.scheduled
+                .send((thread, count))
+                .expect("capture the load's publication schedule");
+        }
+    }
+}
+// U6-TEST-DECODE-END
+
+async fn recorder_with_hooks(
+    path: &Path,
+    hooks: TapeIoHooks,
+) -> Result<Arc<TapeRecorder>, TapeError> {
+    TapeRecorder::create_with_hooks(
+        path,
+        TapeHeader {
+            format_version: TAPE_FORMAT_VERSION,
+            script: ScriptRef {
+                path: "pipeline.js".to_string(),
+                blake3: "0".repeat(64),
+            },
+            run_id: OVERLAP_RUN_ID.to_string(),
+            clock_ms: OVERLAP_CLOCK_MS,
+            env: BTreeMap::new(),
+            policy_digest: None,
+        },
+        Arc::new(InMemorySink::new()),
+        hooks,
+    )
+    .await
+}
+
+fn hold_tape_append_and_sync(
+    seen: tokio::sync::mpsc::UnboundedSender<&'static str>,
+    await_append: std::sync::mpsc::Receiver<()>,
+    await_sync: std::sync::mpsc::Receiver<()>,
+) -> TapeIoHooks {
+    let await_append = std::sync::Mutex::new(await_append);
+    let await_sync = std::sync::Mutex::new(await_sync);
+    let count = AtomicUsize::new(0);
+    let append_seen = seen.clone();
+    TapeIoHooks {
+        before_append: Some(Arc::new(move || {
+            if count.fetch_add(1, Ordering::SeqCst) == 1 {
+                append_seen.send("append").expect("report append");
+                await_append
+                    .lock()
+                    .expect("append gate")
+                    .recv_timeout(Duration::from_secs(3))
+                    .map_err(std::io::Error::other)?;
+            }
+            Ok(())
+        })),
+        before_sync: Some(Arc::new(move || {
+            seen.send("sync").expect("report sync");
+            await_sync
+                .lock()
+                .expect("sync gate")
+                .recv_timeout(Duration::from_secs(3))
+                .map_err(std::io::Error::other)
+        })),
+        ..TapeIoHooks::default()
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn recorder_finish_waits_for_slow_append_and_durable_sync() {
+    let dir = tmp();
+    let path = dir.path().join("slow-write.ndjson");
+    let (seen, mut entered) = tokio::sync::mpsc::unbounded_channel();
+    let (release_append, await_append) = std::sync::mpsc::channel();
+    let (release_sync, await_sync) = std::sync::mpsc::channel();
+    let recorder = recorder_with_hooks(
+        &path,
+        hold_tape_append_and_sync(seen, await_append, await_sync),
+    )
+    .await
+    .expect("open recorder");
+    let recording = tokio::spawn(async move {
+        recorder
+            .record(Event::McpServerHandshaked {
+                run_id: OVERLAP_RUN_ID.to_string(),
+                server: "fixture".to_string(),
+                tool_count: 0,
+            })
+            .await;
+        recorder.finish().await
+    });
+    let mut recording = std::pin::pin!(recording);
+
+    for (stage, published_lines, release) in
+        [("append", 1, release_append), ("sync", 2, release_sync)]
+    {
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), entered.recv())
+                .await
+                .expect("I/O stage entered"),
+            Some(stage)
+        );
+        let mut ticks = tokio::time::interval(Duration::from_millis(10));
+        for _ in 0..4 {
+            tokio::select! {
+                result = &mut recording => panic!("completed while {stage} was held: {result:?}"),
+                _ = ticks.tick() => {},
+            }
+        }
+        assert_eq!(entries(&path).len(), published_lines);
+        release.send(()).expect("release timely");
+    }
+    tokio::time::timeout(Duration::from_secs(5), recording)
+        .await
+        .expect("finish returns")
+        .expect("recording task")
+        .expect("durable recording");
+    ReplayTape::load(&path, OnMiss::Fail).expect("finished file immediately parses");
+}
+// U6-TEST-ASYNC-APIS-END
+
+// U6-TEST-RECORDER-FAULTS-BEGIN
+#[rstest::rstest]
+#[case::open("open")]
+#[case::append("append")]
+#[case::sync("sync")]
+#[tokio::test]
+async fn recorder_reports_the_first_io_failure(#[case] stage: &'static str) {
+    let dir = tmp();
+    let path = dir.path().join("fault.ndjson");
+    let writes = Arc::new(AtomicUsize::new(0));
+    let hooks = TapeIoHooks {
+        before_open: (stage == "open")
+            .then(|| Arc::new(|| Err(std::io::Error::other("open fault"))) as _),
+        before_append: Some(Arc::new({
+            let writes = writes.clone();
+            move || {
+                if writes.fetch_add(1, Ordering::SeqCst) == 1 && stage == "append" {
+                    return Err(std::io::Error::other("append fault"));
+                }
+                Ok(())
+            }
+        })),
+        before_sync: Some(Arc::new(|| Err(std::io::Error::other("sync fault")))),
+    };
+
+    let opened = recorder_with_hooks(&path, hooks).await;
+    let error = if stage == "open" {
+        assert!(!path.exists());
+        opened.expect_err("injected open failure")
+    } else {
+        let recorder = opened.expect("header written before append or sync fault");
+        for server in ["first", "second"] {
+            recorder
+                .record(Event::McpServerHandshaked {
+                    run_id: OVERLAP_RUN_ID.to_string(),
+                    server: server.to_string(),
+                    tool_count: 0,
+                })
+                .await;
+        }
+        let err = recorder.finish().await.expect_err("terminal I/O failure");
+        if stage == "append" {
+            assert_eq!(writes.load(Ordering::SeqCst), 2);
+            assert_eq!(entries(&path).len(), 1, "later lines never written");
+        } else {
+            assert_eq!(entries(&path).len(), 3, "sync follows all appends");
+        }
+        err
+    };
+    assert!(
+        matches!(error, TapeError::Io { ref path, ref source } if path.ends_with("fault.ndjson") && source.to_string().contains(&format!("{stage} fault"))),
+        "{error:?}"
+    );
+}
+// U6-TEST-RECORDER-FAULTS-END

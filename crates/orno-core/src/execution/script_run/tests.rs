@@ -213,7 +213,7 @@ pub(super) struct TapeSetup {
     pub(super) started_at: Option<Instant>,
 }
 
-fn test_recorder(path: &std::path::Path, inner: Arc<InMemorySink>) -> Arc<TapeRecorder> {
+async fn test_recorder(path: &std::path::Path, inner: Arc<InMemorySink>) -> Arc<TapeRecorder> {
     let header = TapeHeader {
         format_version: TAPE_FORMAT_VERSION,
         script: ScriptRef {
@@ -225,7 +225,9 @@ fn test_recorder(path: &std::path::Path, inner: Arc<InMemorySink>) -> Arc<TapeRe
         env: BTreeMap::new(),
         policy_digest: None,
     };
-    TapeRecorder::create(path, header, inner).expect("recording is created")
+    TapeRecorder::create(path, header, inner)
+        .await
+        .expect("recording is created")
 }
 
 fn test_registry(
@@ -330,9 +332,9 @@ pub(super) async fn run_script_with(
         max_parallel_calls: max_parallel,
         ..RunnerConfig::default()
     };
-    let (run, inputs) = TestRun::new(script, transport, config, setup);
+    let (run, inputs) = TestRun::new(script, transport, config, setup).await;
     let outcome = run.runner.run(&script.vm, inputs).await;
-    run.finish(script, outcome)
+    run.finish(script, outcome).await
 }
 
 /// One run's sink, recorder and runner built from a `TapeSetup`; the VM and SDK-bridge
@@ -344,17 +346,17 @@ struct TestRun {
 }
 
 impl TestRun {
-    fn new(
+    async fn new(
         script: &Script,
         transport: Arc<FakeTransport>,
         config: RunnerConfig,
         setup: TapeSetup,
     ) -> (Self, ScriptRunInputs) {
         let memory = Arc::new(InMemorySink::new());
-        let recorder = setup
-            .record_to
-            .as_deref()
-            .map(|path| test_recorder(path, memory.clone()));
+        let recorder = match setup.record_to.as_deref() {
+            Some(path) => Some(test_recorder(path, memory.clone()).await),
+            None => None,
+        };
         let sink: Arc<dyn EventSink> = match &recorder {
             Some(recorder) => recorder.clone(),
             None => memory.clone(),
@@ -382,9 +384,9 @@ impl TestRun {
         (run, inputs)
     }
 
-    fn finish(&self, script: &Script, outcome: ScriptRunOutcome) -> Finished {
+    async fn finish(&self, script: &Script, outcome: ScriptRunOutcome) -> Finished {
         if let Some(recorder) = &self.recorder {
-            recorder.finish().expect("recording is written");
+            recorder.finish().await.expect("recording is written");
         }
         let events = normalized(&self.memory, script);
         Finished { outcome, events }
@@ -1320,7 +1322,8 @@ async fn sdk_agent_call(
         agent_executor: Some(agent),
         ..setup
     };
-    let (run, inputs) = TestRun::new(s, FakeTransport::echo(), RunnerConfig::default(), setup);
+    let (run, inputs) =
+        TestRun::new(s, FakeTransport::echo(), RunnerConfig::default(), setup).await;
     let (receiver, caller) = queue_sdk_call(payload);
 
     let outcome = run
@@ -1328,7 +1331,7 @@ async fn sdk_agent_call(
         .run_with(inputs, |_| Ok(ScriptRun::external(receiver)))
         .await;
     assert!(outcome.ok, "{outcome:?}");
-    let finished = run.finish(s, outcome);
+    let finished = run.finish(s, outcome).await;
     let reply = caller.await.expect("caller task");
     (reply, finished)
 }
@@ -1344,7 +1347,8 @@ async fn sdk_external_settlement_accounts_for_the_admitted_outcome_once() {
         FakeTransport::echo(),
         RunnerConfig::default(),
         TapeSetup::default(),
-    );
+    )
+    .await;
     let (events, receiver) = tokio::sync::mpsc::unbounded_channel();
     let (settlements, mut candidates) = tokio::sync::mpsc::unbounded_channel();
     let call = sdk_lens_settlement_call(settlements);
@@ -1375,7 +1379,7 @@ async fn sdk_external_settlement_accounts_for_the_admitted_outcome_once() {
     let outcome = executing.await;
     assert!(outcome.ok, "{outcome:?}");
     assert_eq!(outcome.failed_nodes, ["lens#1"]);
-    assert_sdk_privacy_refusal_events(run.finish(&s, outcome));
+    assert_sdk_privacy_refusal_events(run.finish(&s, outcome).await);
 }
 
 fn sdk_lens_settlement_call(
@@ -1512,7 +1516,8 @@ async fn cancelled_sdk_call(max_agent_calls: u32, second_call: bool) -> (Externa
         agent_executor: Some(Arc::new(AgentExecutor::from_agent(agent.clone()))),
         ..TapeSetup::default()
     };
-    let (run, inputs) = TestRun::new(&s, FakeTransport::echo(), RunnerConfig::default(), setup);
+    let (run, inputs) =
+        TestRun::new(&s, FakeTransport::echo(), RunnerConfig::default(), setup).await;
     let (events, receiver) = tokio::sync::mpsc::unbounded_channel();
     let (replies, mut reply) = tokio::sync::mpsc::unbounded_channel::<ExternalReply>();
     let (handle, signal) = crate::agent::cancel_pair();
@@ -1539,7 +1544,7 @@ async fn cancelled_sdk_call(max_agent_calls: u32, second_call: bool) -> (Externa
         .runner
         .run_with(inputs, |_| Ok(ScriptRun::external(receiver)))
         .await;
-    let finished = run.finish(&s, outcome);
+    let finished = run.finish(&s, outcome).await;
     (host.await.expect("host task"), finished)
 }
 
@@ -1628,7 +1633,7 @@ async fn sdk_cancel_settles_behind_a_live_queued_call(#[case] over_budget: bool)
         max_parallel_calls: 1,
         ..RunnerConfig::default()
     };
-    let (run, inputs) = TestRun::new(&s, FakeTransport::echo(), config, setup);
+    let (run, inputs) = TestRun::new(&s, FakeTransport::echo(), config, setup).await;
     let (events, receiver) = tokio::sync::mpsc::unbounded_channel();
     let (replies, mut reply) = tokio::sync::mpsc::unbounded_channel::<ExternalReply>();
     let (handle, signal) = crate::agent::cancel_pair();
@@ -3175,3 +3180,386 @@ async fn runner_preserves_shell_timeout_reply_and_terminal_failure() {
     assert_eq!(finished["failure"]["limit_secs"], 1);
     assert_eq!(finished["failure"]["stderr_tail"], "partial-err\n");
 }
+
+// U6-TEST-RECORDED-EXTERNAL-BEGIN
+#[tokio::test]
+async fn recorded_external_call_uses_immediate_settlement() {
+    let mut spec = spec_json(&budget(1, 15));
+    spec["agents"]["lens"]["policy"]["max_tool_calls"] = json!(1);
+    let fixture = script(&spec, "return null;");
+    let tape = fixture.dir.path().join("recorded-external.ndjson");
+    let transport = FakeTransport::new(|_| {
+        let mut reply = text_reply("");
+        reply.finish_reason = Some("tool_calls".to_string());
+        reply.tool_calls = vec![crate::llm::OrnoChatToolCall {
+            call_id: "denied".to_string(),
+            fn_name: "NotAllowed".to_string(),
+            fn_arguments: json!({}),
+        }];
+        Ok(reply)
+    });
+
+    let (recorded, live_reply) = run_recorded_external(
+        &fixture,
+        transport,
+        TapeSetup {
+            record_to: Some(tape.clone()),
+            ..TapeSetup::default()
+        },
+    )
+    .await;
+    let failure = json!({
+        "kind": "tool_denied", "tool_name": "NotAllowed",
+        "reason_code": "not_listed",
+        "reason": crate::events::failure::NOT_LISTED_REASON,
+    });
+    assert_eq!(live_reply.id, 41);
+    assert!(!live_reply.ok);
+    assert_eq!(live_reply.value["kind"], failure["kind"]);
+    assert_eq!(live_reply.value["tool_name"], failure["tool_name"]);
+    assert_eq!(live_reply.value["reason_code"], failure["reason_code"]);
+
+    let lines: Vec<Value> = read_tape(&tape).expect("finished tape");
+    let [header, call] = lines.as_slice() else {
+        panic!("expected header and call: {lines:?}");
+    };
+    assert!(header.get("policy_digest").is_none());
+    assert_eq!(call["node_id"], "lens#1");
+    assert_eq!(call["failure"], failure);
+    let event_count = call["events"].as_array().expect("captured events").len();
+    assert_eq!(
+        call["order"],
+        json!((0..event_count + 2).collect::<Vec<_>>())
+    );
+
+    let (replayed, replay_reply) = run_recorded_external(
+        &fixture,
+        FakeTransport::new(|_| panic!("strict replay reached the model")),
+        TapeSetup {
+            replay: Some(ReplayTape::load(&tape, OnMiss::Fail).expect("load finished tape")),
+            ..TapeSetup::default()
+        },
+    )
+    .await;
+    assert_eq!(replayed.events, recorded.events);
+    assert_eq!(replayed.outcome.failed_nodes, ["lens#1"]);
+    assert_eq!(replay_reply.id, live_reply.id);
+    assert_eq!(replay_reply.ok, live_reply.ok);
+    assert_eq!(replay_reply.value, live_reply.value);
+}
+
+async fn run_recorded_external(
+    fixture: &Script,
+    transport: Arc<FakeTransport>,
+    tape: TapeSetup,
+) -> (Finished, ExternalReply) {
+    let (run, inputs) = TestRun::new(fixture, transport, RunnerConfig::default(), tape).await;
+    let (events, receiver) = tokio::sync::mpsc::unbounded_channel();
+    let (settlements, mut candidates) = tokio::sync::mpsc::unbounded_channel();
+    let (replies, mut reply_rx) = tokio::sync::mpsc::unbounded_channel();
+    let call = sdk_lens_settlement_call(settlements.clone()).with_immediate_replies(replies);
+    events
+        .send(ScriptEvent::Call(call))
+        .expect("send recorded call");
+
+    let mut executing = std::pin::pin!(
+        run.runner
+            .run_with(inputs, |_| Ok(ScriptRun::external(receiver)))
+    );
+    let reply = tokio::select! {
+        outcome = &mut executing => panic!("runner ended before reply: {outcome:?}"),
+        candidate = candidates.recv() => panic!("recorded call attempted FIFO admission: {}", candidate.is_some()),
+        result = tokio::time::timeout(Duration::from_secs(5), reply_rx.recv()) => {
+            result.expect("reply promptly").expect("immediate reply")
+        },
+    };
+    let terminal: Vec<_> = run
+        .memory
+        .snapshot()
+        .into_iter()
+        .filter_map(|envelope| match envelope.event {
+            Event::NodeFinished {
+                node_id,
+                failure,
+                ok,
+                ..
+            } => Some((node_id, failure, ok)),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        matches!(
+            terminal.as_slice(),
+            [(node_id, Some(NodeFailure::ToolDenied { reason_code: crate::events::ToolDenialCode::NotListed, .. }), false)]
+                if node_id == "lens#1"
+        ),
+        "{terminal:?}"
+    );
+    events
+        .send(ScriptEvent::Finished(Ok(None)))
+        .expect("finish external run");
+    let outcome = tokio::time::timeout(Duration::from_secs(5), executing)
+        .await
+        .expect("external run finishes");
+    assert!(outcome.ok, "{outcome:?}");
+    assert_eq!(outcome.failed_nodes, ["lens#1"]);
+    assert!(reply_rx.try_recv().is_err(), "one immediate reply");
+    assert!(
+        candidates.try_recv().is_err(),
+        "zero provisional candidates"
+    );
+    drop(settlements);
+    (run.finish(fixture, outcome).await, reply)
+}
+// U6-TEST-RECORDED-EXTERNAL-END
+
+// U6-TEST-REAL-AGENT-DENIAL-BEGIN
+const FIXTURE_DENIAL_CAP_BYTES: usize = 64;
+const FIXTURE_DENIAL_REASON: &str = "fixture path is outside its roots";
+
+struct LongNamedDenyingTool(String);
+
+#[async_trait::async_trait]
+impl crate::tool::ToolHandler for LongNamedDenyingTool {
+    fn name(&self) -> &str {
+        &self.0
+    }
+
+    fn description(&self) -> &str {
+        "Refuses a fixture request."
+    }
+
+    fn schema(&self) -> Value {
+        json!({ "type": "object" })
+    }
+
+    fn effect(&self) -> crate::tool::ToolEffect {
+        crate::tool::ToolEffect::ReadOnly
+    }
+
+    async fn invoke(
+        &self,
+        _: crate::tool::ToolInvocation<'_>,
+        _: Value,
+    ) -> Result<String, crate::error::ToolError> {
+        Err(crate::error::ToolError::Denied {
+            code: crate::events::ToolDenialCode::OutsideRoots,
+            reason: FIXTURE_DENIAL_REASON.to_string(),
+        })
+    }
+}
+
+fn real_agent_denial_script(tool_name: &str) -> Script {
+    let mut spec = spec_json(&budget(1, 10));
+    spec["agents"]["lens"]["policy"]["max_tool_calls"] = json!(1);
+    let mut fixture = script(
+        &spec,
+        "try { await ctx.agent.lens('x'); }
+         catch (e) { return { kind: e.kind, tool_name: e.tool_name, reason: e.reason,
+                              reason_code: e.reason_code }; }",
+    );
+    // The embedded executor contributes a tool outside the script's builtin list.
+    fixture
+        .spec
+        .agents
+        .get_mut("lens")
+        .expect("fixture agent")
+        .allowed_tools = vec![tool_name.to_string()];
+    fixture
+}
+
+fn real_agent_denial_transport() -> Arc<FakeTransport> {
+    FakeTransport::new(|req| {
+        let mut reply = text_reply("");
+        reply.finish_reason = Some("tool_calls".to_string());
+        reply.tool_calls = vec![crate::llm::OrnoChatToolCall {
+            call_id: "fixture-denial".to_string(),
+            fn_name: req.tools[0].name.clone(),
+            fn_arguments: json!({}),
+        }];
+        Ok(reply)
+    })
+}
+
+async fn run_real_agent_denial(
+    fixture: &Script,
+    transport: Arc<FakeTransport>,
+    setup: TapeSetup,
+) -> Finished {
+    let config = RunnerConfig {
+        max_output_bytes: FIXTURE_DENIAL_CAP_BYTES,
+        ..RunnerConfig::default()
+    };
+    let (run, inputs) = TestRun::new(fixture, transport, config, setup).await;
+    let outcome = run.runner.run(&fixture.vm, inputs).await;
+    run.finish(fixture, outcome).await
+}
+
+fn assert_real_agent_denial_events(live: &Finished, loop_events: &InMemorySink, tool_name: &str) {
+    use crate::events::ToolDenialCode;
+
+    assert!(loop_events.snapshot().iter().any(|event| matches!(
+        &event.event,
+        Event::ToolDenied { tool_name: denied, reason_code: ToolDenialCode::OutsideRoots, terminal: true, .. }
+            if denied == tool_name
+    )));
+    assert_eq!(live.outcome.failed_nodes, ["lens#1"]);
+}
+
+fn assert_real_agent_denial_recording(live: &Finished, tape: &std::path::Path) {
+    let live_reply = live.outcome.output.as_ref().expect("caught typed denial");
+    assert_eq!(live_reply["kind"], "tool_denied");
+    assert_eq!(live_reply["reason_code"], "outside_roots");
+    assert_eq!(live_reply["reason"], FIXTURE_DENIAL_REASON);
+    let excerpt = live_reply["tool_name"]
+        .as_str()
+        .expect("UTF-8 name excerpt");
+    assert!(
+        excerpt.len() <= FIXTURE_DENIAL_CAP_BYTES,
+        "tool name exceeded {FIXTURE_DENIAL_CAP_BYTES} bytes"
+    );
+    assert!(
+        excerpt.starts_with("tool-***-界"),
+        "redacted UTF-8 prefix: {excerpt:?}"
+    );
+    assert!(!excerpt.contains(FAILURE_CANARY));
+    assert!(!excerpt.contains('\u{fffd}'));
+
+    let terminal = live
+        .events
+        .iter()
+        .map(|envelope| &envelope["event"])
+        .find(|event| event["type"] == "node_finished")
+        .expect("live terminal event");
+    assert_eq!(terminal["node_id"], "lens#1");
+    assert_eq!(terminal["ok"], false);
+    assert_eq!(&terminal["failure"], live_reply);
+
+    let tape_lines: Vec<Value> = read_tape(tape).expect("finished recording");
+    let [_, call] = tape_lines.as_slice() else {
+        panic!("expected one finished call in the recording");
+    };
+    assert_eq!(call["node_id"], "lens#1");
+    assert_eq!(&call["failure"], live_reply);
+    for key in ["kind", "tool_name", "reason", "reason_code"] {
+        assert_eq!(call["result"]["rejected"][key], live_reply[key]);
+    }
+}
+
+#[tokio::test]
+async fn a_real_agent_denial_stays_redacted_and_bounded_through_strict_replay() {
+    let tool_name = format!("tool-{FAILURE_CANARY}-{}", "界".repeat(28));
+    let fixture = real_agent_denial_script(&tool_name);
+    let model = real_agent_denial_transport();
+    let loop_events = Arc::new(InMemorySink::new());
+    let agent = LoopAgent::new(LoopAgentConfig {
+        transport: model.clone(),
+        sink: loop_events.clone(),
+        redactor: Arc::default(),
+        body_excerpt_max_bytes: FIXTURE_DENIAL_CAP_BYTES,
+        tools: vec![Arc::new(LongNamedDenyingTool(tool_name.clone()))],
+    });
+    let redactor = Arc::new(Redactor::default());
+    redactor.register(FAILURE_CANARY);
+    let tape = fixture.dir.path().join("denial.ndjson");
+
+    let live = run_real_agent_denial(
+        &fixture,
+        model.clone(),
+        TapeSetup {
+            record_to: Some(tape.clone()),
+            redactor: Some(redactor.clone()),
+            agent_executor: Some(Arc::new(AgentExecutor::from_agent(Arc::new(agent)))),
+            ..TapeSetup::default()
+        },
+    )
+    .await;
+    assert!(live.outcome.ok, "{:?}", live.outcome.error);
+    assert_eq!(model.prompts(), ["x"]);
+    assert_real_agent_denial_events(&live, &loop_events, &tool_name);
+    assert_real_agent_denial_recording(&live, &tape);
+
+    let offline = run_real_agent_denial(
+        &fixture,
+        FakeTransport::new(|_| panic!("strict replay reached the model")),
+        TapeSetup {
+            replay: Some(ReplayTape::load(&tape, OnMiss::Fail).expect("load finished recording")),
+            redactor: Some(redactor),
+            ..TapeSetup::default()
+        },
+    )
+    .await;
+    assert!(offline.outcome.ok, "{:?}", offline.outcome.error);
+    assert_eq!(offline.outcome.output, live.outcome.output);
+    assert_eq!(offline.outcome.failed_nodes, live.outcome.failed_nodes);
+    assert_eq!(offline.events, live.events);
+}
+// U6-TEST-REAL-AGENT-DENIAL-END
+
+// U6-TEST-FAILURE-EXCERPT-BEGIN
+#[tokio::test]
+async fn a_typed_denial_preserves_its_reason_code_and_bounds_both_utf8_excerpts() {
+    struct RefusingAgent;
+
+    #[async_trait::async_trait]
+    impl NodeExecutor for RefusingAgent {
+        async fn execute(
+            &self,
+            _run_id: &str,
+            node_id: &str,
+            _: NodeRequest,
+        ) -> Result<NodeResponse, NodeError> {
+            Err(NodeError::Execution {
+                id: node_id.to_string(),
+                source: Box::new(AgentError::Tool {
+                    name: format!("tool-{FAILURE_CANARY}-{}", "界".repeat(50)),
+                    source: crate::error::ToolError::Denied {
+                        code: crate::events::ToolDenialCode::OutsideRoots,
+                        reason: format!("reason-{FAILURE_CANARY}-{}", "界".repeat(50)),
+                    },
+                }),
+            })
+        }
+    }
+
+    let s = script(
+        &spec_json(&budget(1, 10)),
+        "try { await ctx.agent.lens('x'); }
+         catch (e) { return { tool_name: e.tool_name, reason: e.reason, reason_code: e.reason_code }; }",
+    );
+    let redactor = Arc::new(Redactor::default());
+    redactor.register(FAILURE_CANARY);
+    let (run, inputs) = TestRun::new(
+        &s,
+        FakeTransport::new(|_| panic!("custom denial dispatched a model call")),
+        RunnerConfig {
+            max_output_bytes: 31,
+            ..RunnerConfig::default()
+        },
+        TapeSetup {
+            redactor: Some(redactor),
+            agent_executor: Some(Arc::new(RefusingAgent)),
+            ..TapeSetup::default()
+        },
+    )
+    .await;
+    let outcome = run.runner.run(&s.vm, inputs).await;
+    let value = outcome.output.expect("caught typed denial");
+    assert_eq!(value["reason_code"], "outside_roots");
+    for key in ["tool_name", "reason"] {
+        let excerpt = value[key].as_str().expect("denial excerpt");
+        assert!(
+            excerpt.len() <= 31,
+            "{key} exceeds the byte cap: {excerpt:?}"
+        );
+        assert!(
+            excerpt.contains("界"),
+            "{key} split or discarded the UTF-8 prefix"
+        );
+        assert!(
+            !excerpt.contains(FAILURE_CANARY),
+            "registered value was exposed"
+        );
+    }
+}
+// U6-TEST-FAILURE-EXCERPT-END

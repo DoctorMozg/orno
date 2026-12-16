@@ -74,7 +74,8 @@ async fn prepare(tape: ReplayTape, recording: &Path, script: Option<&Path>) -> R
 
 pub async fn run(recording: &Path, script: Option<&Path>, progress: bool) -> Result<()> {
     let mut signals = super::ShutdownSignals::install();
-    let tape = ReplayTape::load(recording, OnMiss::Fail)
+    let tape = ReplayTape::load_async(recording, OnMiss::Fail)
+        .await
         .with_context(|| format!("loading recording `{}`", recording.display()))?;
     let run_id = tape.header().run_id.clone();
     let streaming_sink = Arc::new(StreamingSink::stdout());

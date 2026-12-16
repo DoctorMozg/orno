@@ -18,7 +18,7 @@ use crate::events::redactor::RedactionSnapshot;
 use crate::events::{
     CallMetadata, Event, EventSink, NodeFailure, Redactor, truncate_excerpt, truncate_tail,
 };
-use crate::llm::{Effort, OrnoChatMessage};
+use crate::llm::OrnoChatMessage;
 use crate::middleware::ResolvedMiddleware;
 use crate::middleware::privacy::{self, Boundary, Disposition, FieldRule, Payload};
 use crate::node::worktree::{CreateError, with_worktree_privacy};
@@ -27,6 +27,7 @@ use crate::node::{
     NodeRequest, NodeResponse, ShellNodeRequest, ShellOutput, WorktreeNodeRequest,
 };
 use crate::pipeline::PipelineSpec;
+use crate::pipeline::checks::mcp_tool_parts;
 use crate::script::{HostCall, HostKind};
 use crate::tool::callback::{CutOffCause, CutoffPublication};
 use crate::util::canonical_json;
@@ -117,9 +118,7 @@ pub(super) struct CallEnv {
     pub(super) budget: Arc<BudgetScope>,
     pub(super) max_output_bytes: usize,
     pub(super) max_node_output_bytes: usize,
-    /// The spec as `plan()` returned it, secrets still handles. A call's
-    /// request hash covers its agent or command entry and any effort set
-    /// on reachable subagents, so a changed model or argv is a different request.
+    /// Unresolved declarations. Request hashes include the call's reachable specs.
     pub(super) plan_value: Value,
     pub(super) recorder: Option<Arc<TapeRecorder>>,
 }
@@ -238,7 +237,7 @@ impl CallEnv {
         prepared_input: Option<&Result<AdmittedInput, NodeFailure>>,
     ) -> String {
         if call.kind == HostKind::Custom {
-            // Workspace- and usage-shaped JSON belongs to the embedder's payload.
+            // The custom domain and kind name keep embedder payloads out of built-in normalization.
             let mut payload = call.payload.clone();
             payload.sort_all_objects();
             let mut hasher = blake3::Hasher::new_derive_key("orno Rust custom request v1");
@@ -249,16 +248,7 @@ impl CallEnv {
         // A worktree call is bound to the repository, not to a budget the
         // user may raise to resume a run that ran out of worktrees.
         let config = match call.kind {
-            HostKind::Agent => {
-                let config = &self.plan_value["agents"][&call.name];
-                let subagent_efforts = self.subagent_efforts(&call.name);
-                // Keep the old hash when no child sets effort so existing tapes match.
-                if subagent_efforts.is_empty() {
-                    config.clone()
-                } else {
-                    json!([config, subagent_efforts])
-                }
-            },
+            HostKind::Agent => self.agent_request_config(&call.name),
             HostKind::Cmd => self.plan_value["commands"][&call.name].clone(),
             HostKind::Worktree => self.plan_value["git"]["repo"].clone(),
             // What may move, where, and under which check.
@@ -293,30 +283,48 @@ impl CallEnv {
             .to_string()
     }
 
-    fn subagent_efforts<'a>(&'a self, root: &'a str) -> BTreeMap<&'a str, Effort> {
+    fn agent_request_config(&self, root: &str) -> Value {
+        let plan = &self.plan_value;
+        let root_config = &plan["agents"][root];
+        let mut dependencies = BTreeMap::new();
         let mut seen = BTreeSet::new();
         let mut pending = vec![root];
-        let mut efforts = BTreeMap::new();
         while let Some(name) = pending.pop() {
-            let Some(config) = self.spec.agents.get(name) else {
-                continue;
-            };
             if !seen.insert(name) {
                 continue;
             }
-            if name != root
-                && let Some(effort) = config.effort
-            {
-                efforts.insert(name, effort);
+            let Some(config) = plan["agents"].get(name) else {
+                continue;
+            };
+            if name != root {
+                dependencies.insert(format!("subagent.{name}"), config);
             }
-            pending.extend(
-                config
-                    .allowed_tools
-                    .iter()
-                    .filter_map(|tool| tool.strip_prefix("subagent.")),
-            );
+            if config["retry"].is_null() && !plan["retry"].is_null() {
+                dependencies.insert("retry".to_owned(), &plan["retry"]);
+            }
+            let tools = config["allowed_tools"].as_array().into_iter().flatten();
+            for tool in tools.filter_map(Value::as_str) {
+                if let Some(child) = tool.strip_prefix("subagent.") {
+                    pending.push(child);
+                } else if let Some(command) = tool.strip_prefix("cmd.") {
+                    dependencies.insert(tool.to_owned(), &plan["commands"][command]);
+                } else if let Some(callback) = tool.strip_prefix("callback.") {
+                    dependencies.insert(tool.to_owned(), &plan["callback_tools"][callback]);
+                } else if let Some((server, _)) = mcp_tool_parts(tool) {
+                    let mcp = &plan["mcp_servers"][server];
+                    dependencies.insert(format!("mcp.{server}"), mcp);
+                    if mcp["call_timeout_secs"].is_null() && !plan["mcp_defaults"].is_null() {
+                        dependencies.insert("mcp_defaults".to_owned(), &plan["mcp_defaults"]);
+                    }
+                }
+            }
         }
-        efforts
+        // Calls without external declarations retain their existing tape keys.
+        if dependencies.is_empty() {
+            root_config.clone()
+        } else {
+            json!([root_config, dependencies])
+        }
     }
 
     /// Re-emit what a recorded call emitted and spend what it spent.
@@ -373,29 +381,6 @@ impl CallEnv {
             _ => false,
         };
         Some((output, unchanged))
-    }
-
-    pub(super) fn records_order(&self) -> bool {
-        self.recorder
-            .as_ref()
-            .is_some_and(|recorder| recorder.records_order())
-    }
-
-    /// Append the call to the recording, if one is being written.
-    pub(super) fn record(&self, running: &Running, output: &CallOutput, terminal_succeeded: bool) {
-        let result = match &output.js {
-            Ok(value) => CallResult::Resolved(value.clone()),
-            Err(detail) => CallResult::Rejected(detail.clone()),
-        };
-        self.record_result(
-            running,
-            TerminalOutcome {
-                failure: output.failure.as_ref(),
-                succeeded_before_refusal: terminal_succeeded,
-            },
-            result,
-            output.usage,
-        );
     }
 
     pub(super) fn record_result(
@@ -531,12 +516,34 @@ impl CallEnv {
             protected: &["/kind"],
             is_valid: &|value| value["message"].is_string(),
         };
-        if !self.redactor.protect_json(detail, policy, boundary) {
-            return output.privacy_blocked();
-        }
-        let Ok(mut failure) = serde_json::from_value::<NodeFailure>(detail.clone()) else {
+        let Some(mut failure) = output
+            .failure
+            .take()
+            .or_else(|| serde_json::from_value(detail.clone()).ok())
+        else {
             return output.privacy_blocked();
         };
+        let protected = if policy.pii.is_none() && self.redactor.is_noop() {
+            true
+        } else if policy.pii.is_none() {
+            self.redactor.with_snapshot(|snapshot| {
+                if rejection_shape_is_clear(detail, snapshot) {
+                    redact_failure_text(&mut failure, snapshot);
+                    snapshot.protect_json(&mut detail["message"], Boundary::Content);
+                    true
+                } else {
+                    snapshot.protect_json(detail, boundary)
+                        && update_protected_failure(detail, &mut failure)
+                }
+            })
+        } else {
+            // Keep one aggregate privacy evaluation for recognizers and pointer rules.
+            self.redactor.protect_json(detail, policy, boundary)
+                && update_protected_failure(detail, &mut failure)
+        };
+        if !protected {
+            return output.privacy_blocked();
+        }
         let message = (detail["message"] != failure.message()).then(|| {
             truncate_excerpt(
                 detail["message"].as_str().unwrap_or_default(),
@@ -673,9 +680,13 @@ impl CallEnv {
         let max = self.max_output_bytes;
         match failure {
             NodeFailure::ExecutorError { error } => *error = truncate_tail(error, max),
-            NodeFailure::ToolDenied { reason, .. } | NodeFailure::ContextOverflow { reason } => {
+            NodeFailure::ToolDenied {
+                tool_name, reason, ..
+            } => {
+                *tool_name = truncate_excerpt(tool_name, max);
                 *reason = truncate_excerpt(reason, max);
             },
+            NodeFailure::ContextOverflow { reason } => *reason = truncate_excerpt(reason, max),
             NodeFailure::OutputSchemaViolation { errors } => {
                 for error in errors {
                     *error = truncate_excerpt(error, max);
@@ -1350,6 +1361,59 @@ pub(super) fn usage_of(scope: Option<&BudgetScope>, pii: bool) -> CallUsage {
         cache_read_tokens: cache(scope.cache_read_tokens_used()),
         cache_write_tokens: cache(scope.cache_write_tokens_used()),
         cost_usd: (cost > 0.0).then_some(cost),
+    }
+}
+
+fn rejection_shape_is_clear(detail: &Value, snapshot: &RedactionSnapshot<'_>) -> bool {
+    detail.as_object().is_some_and(|fields| {
+        fields.iter().all(|(key, value)| {
+            snapshot.protect_json(&mut json!(key), Boundary::Identity)
+                && (!matches!(key.as_str(), "kind" | "reason_code" | "budget_kind")
+                    || snapshot.protect_json(&mut value.clone(), Boundary::Identity))
+        })
+    })
+}
+
+fn redact_failure_text(failure: &mut NodeFailure, snapshot: &RedactionSnapshot<'_>) {
+    let redact = |text: &mut String| {
+        let mut value = Value::String(std::mem::take(text));
+        snapshot.protect_json(&mut value, Boundary::Content);
+        let Value::String(clean) = value else {
+            unreachable!("redacting text preserves its JSON type");
+        };
+        *text = clean;
+    };
+    match failure {
+        NodeFailure::NoExecutorRegistered { node_kind } => redact(node_kind),
+        NodeFailure::ExecutorError { error } => redact(error),
+        NodeFailure::ToolDenied {
+            tool_name, reason, ..
+        } => {
+            redact(tool_name);
+            redact(reason);
+        },
+        NodeFailure::ContextOverflow { reason } | NodeFailure::Cancelled { reason } => {
+            redact(reason);
+        },
+        NodeFailure::OutputSchemaViolation { errors } => errors.iter_mut().for_each(redact),
+        NodeFailure::NodePayloadFailure { stderr_tail, .. }
+        | NodeFailure::TimedOut { stderr_tail, .. } => {
+            if let Some(tail) = stderr_tail {
+                redact(tail);
+            }
+        },
+        NodeFailure::IterationLimitExceeded { .. }
+        | NodeFailure::BudgetExceeded { .. }
+        | NodeFailure::PrivacyBlocked => {},
+    }
+}
+
+fn update_protected_failure(detail: &Value, failure: &mut NodeFailure) -> bool {
+    if let Ok(protected) = serde_json::from_value::<NodeFailure>(detail.clone()) {
+        *failure = protected;
+        true
+    } else {
+        false
     }
 }
 

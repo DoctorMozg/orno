@@ -286,11 +286,16 @@ impl Run {
         }
     }
 
-    fn record(plan: Value, registry: NodeRegistry, redactor: Arc<Redactor>, path: &Path) -> Self {
-        Self::record_with_config(plan, registry, redactor, path, RunnerConfig::default())
+    async fn record(
+        plan: Value,
+        registry: NodeRegistry,
+        redactor: Arc<Redactor>,
+        path: &Path,
+    ) -> Self {
+        Self::record_with_config(plan, registry, redactor, path, RunnerConfig::default()).await
     }
 
-    fn record_with_config(
+    async fn record_with_config(
         plan: Value,
         registry: NodeRegistry,
         redactor: Arc<Redactor>,
@@ -309,9 +314,10 @@ impl Run {
                 config,
             },
         )
+        .await
     }
 
-    fn record_with_sink(
+    async fn record_with_sink(
         plan: Value,
         registry: NodeRegistry,
         redactor: Arc<Redactor>,
@@ -334,7 +340,9 @@ impl Run {
             env: BTreeMap::new(),
             policy_digest: TapeHeader::policy_digest(&inputs.spec),
         };
-        let recorder = TapeRecorder::create(path, header, sink).expect("new tape");
+        let recorder = TapeRecorder::create(path, header, sink)
+            .await
+            .expect("new tape");
         let runner = ScriptRunner::new(recorder.clone(), Arc::new(registry), redactor, config);
         inputs.tape.recorder = Some(recorder);
         Self {
@@ -344,7 +352,7 @@ impl Run {
         }
     }
 
-    fn record_with_held_command(
+    async fn record_with_held_command(
         spec: Value,
         registry: NodeRegistry,
         path: &Path,
@@ -361,7 +369,8 @@ impl Run {
                 sink: held.clone(),
                 config: RunnerConfig::default(),
             },
-        );
+        )
+        .await;
         (run, held, redactor)
     }
 
@@ -397,13 +406,14 @@ impl Run {
         (outcome, result)
     }
 
-    fn sync_tape(&self) {
+    async fn sync_tape(&self) {
         self.inputs
             .tape
             .recorder
             .as_ref()
             .expect("recorder")
             .finish()
+            .await
             .expect("sync tape");
     }
 
@@ -582,7 +592,8 @@ async fn built_in_priority_and_unique_custom_ids_preserve_quota_tape_and_strict_
         registry(&fixture, &["overlap", "ok"]),
         Arc::default(),
         &path,
-    );
+    )
+    .await;
     let (recorded_outcome, recorded_replies) = live
         .drive(async |client| {
             let replies = accepted_calls(client).await;
@@ -600,7 +611,7 @@ async fn built_in_priority_and_unique_custom_ids_preserve_quota_tape_and_strict_
             ("ok".into(), json!(["second"])),
         ]
     );
-    live.sync_tape();
+    live.sync_tape().await;
     let frames = assert_recorded_built_in_and_custom_calls(&live, &path, &recorded_replies);
 
     let no_live_calls = Arc::new(FixtureExecutor::default());
@@ -1024,7 +1035,8 @@ async fn custom_name_privacy_blocks_dispatch_and_custom_content_is_protected_bef
         registry(&fixture, &[PRIVATE_NAME, PRIVATE_OVERLAP, "visible"]),
         redactor,
         &path,
-    );
+    )
+    .await;
     let (outcome, refusal) = run
         .drive(async |client| drive_name_privacy_calls(&run, client).await)
         .await;
@@ -1039,7 +1051,7 @@ async fn custom_name_privacy_blocks_dispatch_and_custom_content_is_protected_bef
             })
         )]
     );
-    run.sync_tape();
+    run.sync_tape().await;
     let entries = tape_entries(&path);
     let [blocked, redacted] = entries.as_slice() else {
         panic!("the eventless collision must have no tape entry: {entries:?}");
@@ -1159,7 +1171,7 @@ async fn custom_content_block_settles_privately(
     let redactor = Arc::new(Redactor::default());
     redactor.register(INPUT_SECRET);
     redactor.register(RESULT_SECRET);
-    let run = Run::record(spec, registry(&fixture, &["ok"]), redactor, &path);
+    let run = Run::record(spec, registry(&fixture, &["ok"]), redactor, &path).await;
 
     let (outcome, refusal) = run
         .drive(async |client| {
@@ -1180,6 +1192,7 @@ async fn custom_content_block_settles_privately(
         .as_ref()
         .expect("recorder")
         .finish()
+        .await
         .expect("sync tape");
     let entries = tape_entries(&path);
     let [entry] = entries.as_slice() else {
@@ -1202,7 +1215,7 @@ async fn a_registered_custom_executor_error_is_protected_and_settles_before_a_su
     let fixture = Arc::new(FixtureExecutor::default());
     let redactor = Arc::new(Redactor::default());
     redactor.register(DIAGNOSTIC_MARKER);
-    let run = Run::record(plan(2), registry(&fixture, &["ok"]), redactor, &path);
+    let run = Run::record(plan(2), registry(&fixture, &["ok"]), redactor, &path).await;
 
     let (outcome, rejection) = run
         .drive(async |client| {
@@ -1250,11 +1263,11 @@ async fn a_registered_custom_executor_error_is_protected_and_settles_before_a_su
     assert_eq!(sibling_finished["node_id"], "custom/ok#2");
     assert_eq!(sibling_finished["ok"], true);
 
-    assert_recorded_executor_error(&run, &path, &rejection, failed);
+    assert_recorded_executor_error(&run, &path, &rejection, failed).await;
 }
 
-fn assert_recorded_executor_error(run: &Run, path: &Path, rejection: &Value, failed: &Value) {
-    run.sync_tape();
+async fn assert_recorded_executor_error(run: &Run, path: &Path, rejection: &Value, failed: &Value) {
+    run.sync_tape().await;
     let entries = tape_entries(path);
     let [failed_call, sibling_call] = entries.as_slice() else {
         panic!("one tape entry per executor call: {entries:?}");
@@ -1288,13 +1301,13 @@ fn assert_recorded_executor_error(run: &Run, path: &Path, rejection: &Value, fai
 }
 
 #[rstest]
-#[case::legacy(false, false)]
-#[case::ordered(true, false)]
-#[case::legacy_drop(false, true)]
-#[case::ordered_drop(true, true)]
+#[case::without_middleware(false, false)]
+#[case::with_middleware(true, false)]
+#[case::drop_without_middleware(false, true)]
+#[case::drop_with_middleware(true, true)]
 #[tokio::test(start_paused = true)]
 async fn custom_executor_panic_settles_with_a_generic_diagnostic(
-    #[case] ordered: bool,
+    #[case] middleware: bool,
     #[case] panic_on_drop: bool,
 ) {
     const NODE_ID: &str = "custom/panic#1";
@@ -1306,11 +1319,12 @@ async fn custom_executor_panic_settles_with_a_generic_diagnostic(
     let redactor = Arc::new(Redactor::default());
     redactor.register(PANIC_MARKER);
     let run = Run::record(
-        recording_plan(1, ordered),
+        recording_plan(1, middleware),
         registry(&fixture, &["panic"]),
         redactor,
         &path,
-    );
+    )
+    .await;
     let (outcome, (reply, mut replies)) = run
         .drive(async |client| {
             if panic_on_drop {
@@ -1371,13 +1385,13 @@ async fn custom_executor_panic_settles_with_a_generic_diagnostic(
             if message == DIAGNOSTIC
     ));
 
-    run.sync_tape();
+    run.sync_tape().await;
     let entries = tape_entries(&path);
     let [entry] = entries.as_slice() else {
         panic!("expected one recorded executor panic: {entries:?}");
     };
     assert_eq!(entry["node_id"], NODE_ID);
-    assert_eq!(entry["order"].is_array(), ordered);
+    assert_eq!(entry["order"], json!([0, 1]));
     assert_eq!(entry["failure"], failure);
     let mut rejection = failure;
     rejection["message"] = json!(DIAGNOSTIC);
@@ -1675,7 +1689,8 @@ async fn run_ready_custom(
     });
     let mut spec = recording_plan(2, true);
     spec["budget"]["timeout_secs"] = json!(run_limit.as_secs());
-    let (run, hold, _) = Run::record_with_held_command(spec, registry(&fixture, &["ok"]), path);
+    let (run, hold, _) =
+        Run::record_with_held_command(spec, registry(&fixture, &["ok"]), path).await;
     let (outcome, reply) = run
         .drive(async |client| {
             client.custom(61, ("ok", 1), json!("ready"), Some(call_limit));
@@ -1716,7 +1731,7 @@ async fn run_ready_custom(
         },
     };
     assert_eq!(fixture.seen().first(), Some(&("ok".into(), json!("ready"))));
-    run.sync_tape();
+    run.sync_tape().await;
     (run, outcome, reply)
 }
 
@@ -1763,14 +1778,14 @@ fn assert_wall_clock_cutoff(outcome: &ScriptRunOutcome) {
 }
 
 #[rstest]
-#[case::live_legacy(false, false)]
-#[case::live_ordered(false, true)]
-#[case::cutoff_legacy(true, false)]
-#[case::cutoff_ordered(true, true)]
+#[case::live_without_middleware(false, false)]
+#[case::live_with_middleware(false, true)]
+#[case::cutoff_without_middleware(true, false)]
+#[case::cutoff_with_middleware(true, true)]
 #[tokio::test(start_paused = true)]
 async fn custom_executor_error_is_protected_at_terminal_event_handoff(
     #[case] cutoff: bool,
-    #[case] ordered: bool,
+    #[case] middleware: bool,
 ) {
     let temp = tempfile::tempdir().expect("recording directory");
     let path = temp.path().join("late-diagnostic.ndjson");
@@ -1778,10 +1793,10 @@ async fn custom_executor_error_is_protected_at_terminal_event_handoff(
         ready_after_release: Some(Duration::ZERO),
         ..FixtureExecutor::default()
     });
-    let mut spec = recording_plan(2, ordered);
+    let mut spec = recording_plan(2, middleware);
     spec["budget"]["timeout_secs"] = json!(4);
     let (run, hold, redactor) =
-        Run::record_with_held_command(spec, registry(&fixture, &["ok"]), &path);
+        Run::record_with_held_command(spec, registry(&fixture, &["ok"]), &path).await;
 
     let (outcome, settlement) = run
         .drive(async |client| {
@@ -1822,8 +1837,8 @@ async fn custom_executor_error_is_protected_at_terminal_event_handoff(
             Value::Null
         },
     };
-    run.sync_tape();
-    assert_late_executor_error(&run, &path, &reply, cutoff && ordered);
+    run.sync_tape().await;
+    assert_late_executor_error(&run, &path, &reply, cutoff);
 }
 
 fn assert_late_executor_error(run: &Run, path: &Path, reply: &Value, withheld: bool) {
@@ -1851,12 +1866,11 @@ fn assert_late_executor_error(run: &Run, path: &Path, reply: &Value, withheld: b
                 .unwrap()
                 .contains(DIAGNOSTIC_MARKER)
         );
-        if !reply.is_null() {
-            let mut expected_reply = detail.clone();
-            expected_reply["node_id"] = json!("custom/ok#1");
-            assert_eq!(*reply, expected_reply);
-        }
+        let mut expected_reply = detail.clone();
+        expected_reply["node_id"] = json!("custom/ok#1");
+        assert_eq!(*reply, expected_reply);
     }
+    assert!(entry["order"].is_array());
     let frames = run.node_frames();
     let terminals: Vec<_> = frames
         .iter()
@@ -1874,10 +1888,10 @@ fn assert_late_executor_error(run: &Run, path: &Path, reply: &Value, withheld: b
 }
 
 #[rstest]
-#[case::legacy(false)]
-#[case::ordered(true)]
+#[case::without_middleware(false)]
+#[case::with_middleware(true)]
 #[tokio::test(start_paused = true)]
-async fn cutoff_tape_distinguishes_completed_and_aborted_custom_calls(#[case] ordered: bool) {
+async fn cutoff_tape_distinguishes_completed_and_aborted_custom_calls(#[case] middleware: bool) {
     let temp = tempfile::tempdir().expect("recording directory");
     let path = temp.path().join("cutoff.ndjson");
     let completed = Arc::new(FixtureExecutor {
@@ -1893,9 +1907,9 @@ async fn cutoff_tape_distinguishes_completed_and_aborted_custom_calls(#[case] or
     registry
         .register_custom("aborted", aborted.clone())
         .expect("register aborted control");
-    let mut spec = recording_plan(4, ordered);
+    let mut spec = recording_plan(4, middleware);
     spec["budget"]["timeout_secs"] = json!(4);
-    let (run, hold, _) = Run::record_with_held_command(spec, registry, &path);
+    let (run, hold, _) = Run::record_with_held_command(spec, registry, &path).await;
 
     let (outcome, mut replies) = run
         .drive(async |client| {
@@ -1932,10 +1946,10 @@ async fn cutoff_tape_distinguishes_completed_and_aborted_custom_calls(#[case] or
         replies.try_recv().is_err(),
         "cutoff sent a reply for a custom call"
     );
-    assert_custom_cutoff_tape(&run, &path, ordered);
+    assert_custom_cutoff_tape(&run, &path).await;
 }
 
-fn assert_custom_cutoff_tape(run: &Run, path: &Path, ordered: bool) {
+async fn assert_custom_cutoff_tape(run: &Run, path: &Path) {
     let frames = run.node_frames();
     for (id, ok) in [
         ("custom/ok#1", true),
@@ -1959,7 +1973,7 @@ fn assert_custom_cutoff_tape(run: &Run, path: &Path, ordered: bool) {
             );
         }
     }
-    run.sync_tape();
+    run.sync_tape().await;
     let entries = tape_entries(path);
     assert!(
         ReplayTape::load(path, OnMiss::Fail).is_ok(),
@@ -1968,9 +1982,10 @@ fn assert_custom_cutoff_tape(run: &Run, path: &Path, ordered: bool) {
     let entry = |id: &str| entries.iter().find(|entry| entry["node_id"] == id);
     let completed = entry("custom/ok#1").expect("cutoff retained its completed custom result");
     let expired = entry("custom/expired#1").expect("cutoff retained the completed custom timeout");
-    let aborted = entry("custom/aborted#1");
+    let aborted = entry("custom/aborted#1").expect("cutoff retained the aborted custom call");
     assert_eq!(completed["failure"], Value::Null);
     assert_eq!(expired["failure"]["kind"], "timed_out");
+    assert_eq!(aborted["failure"]["kind"], "timed_out");
     assert_eq!(
         expired["events"]
             .as_array()
@@ -1980,20 +1995,17 @@ fn assert_custom_cutoff_tape(run: &Run, path: &Path, ordered: bool) {
     );
     assert_eq!(expired["events"][0]["type"], "node_timed_out");
     assert_eq!(expired["events"][0]["limit_secs"], 2);
-    if ordered {
-        let aborted = aborted.expect("ordered tape captures the aborted call");
-        for entry in [completed, expired, aborted] {
-            assert!(entry["order"].is_array());
-            assert_eq!(entry["result"], "unsettled");
-        }
-    } else {
-        assert_eq!(entries.len(), 2, "{entries:?}");
-        assert_eq!(completed["result"]["resolved"], json!({"echo": "saved"}));
-        assert_eq!(expired["result"]["rejected"]["kind"], "timed_out");
-        assert!(
-            aborted.is_none(),
-            "legacy tape fabricated a reply for an aborted call"
-        );
+    let events = run.sink.snapshot();
+    for entry in [completed, expired, aborted] {
+        assert_eq!(entry["result"], "unsettled");
+        let id = entry["node_id"].as_str().expect("custom node ID");
+        let positions: Vec<_> = events
+            .iter()
+            .filter_map(|envelope| envelope.event.node_id())
+            .enumerate()
+            .filter_map(|(position, node_id)| (node_id == id).then_some(position))
+            .collect();
+        assert_eq!(entry["order"], json!(positions));
     }
 }
 
@@ -2002,7 +2014,7 @@ async fn strict_replay_refuses_a_changed_custom_payload_under_the_same_node_id()
     let temp = tempfile::tempdir().expect("recording directory");
     let path = temp.path().join("payload.ndjson");
     let fixture = Arc::new(FixtureExecutor::default());
-    let record = Run::record(plan(1), registry(&fixture, &["ok"]), Arc::default(), &path);
+    let record = Run::record(plan(1), registry(&fixture, &["ok"]), Arc::default(), &path).await;
     let (outcome, ()) = record
         .drive(async |client| {
             client.custom(71, ("ok", 1), json!({"label": "original"}), None);
@@ -2021,6 +2033,7 @@ async fn strict_replay_refuses_a_changed_custom_payload_under_the_same_node_id()
         .as_ref()
         .expect("recorder")
         .finish()
+        .await
         .expect("sync tape");
 
     let offline = Arc::new(FixtureExecutor::default());
@@ -2057,14 +2070,14 @@ async fn strict_replay_refuses_a_changed_custom_payload_under_the_same_node_id()
 }
 
 #[rstest]
-#[case::legacy(false)]
-#[case::ordered(true)]
+#[case::without_middleware(false)]
+#[case::with_middleware(true)]
 #[tokio::test]
-async fn strict_custom_replay_respects_the_current_serialized_result_cap(#[case] ordered: bool) {
+async fn strict_custom_replay_respects_the_current_serialized_result_cap(#[case] middleware: bool) {
     let temp = tempfile::tempdir().expect("recording directory");
     let path = temp.path().join("replay-size.ndjson");
     let fixture = Arc::new(FixtureExecutor::default());
-    let spec = recording_plan(1, ordered);
+    let spec = recording_plan(1, middleware);
     let config = RunnerConfig {
         max_node_output_bytes: BYTE_CAP,
         ..RunnerConfig::default()
@@ -2075,7 +2088,8 @@ async fn strict_custom_replay_respects_the_current_serialized_result_cap(#[case]
         Arc::default(),
         &path,
         config.clone(),
-    );
+    )
+    .await;
     let payload = json!({"unicode_result_suffix": ""});
     let expected = unicode_result("");
     assert_eq!(expected.to_string().len(), BYTE_CAP);
@@ -2087,11 +2101,11 @@ async fn strict_custom_replay_respects_the_current_serialized_result_cap(#[case]
     assert!(outcome.ok && reply.ok, "{outcome:?}, {reply:?}");
     assert_eq!(reply.value, expected);
     assert_eq!(fixture.seen(), [("ok".into(), payload.clone())]);
-    recorded.sync_tape();
+    recorded.sync_tape().await;
     let entries = tape_entries(&path);
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0]["result"]["resolved"], expected);
-    assert_eq!(entries[0]["order"].is_array(), ordered);
+    assert_eq!(entries[0]["order"], json!([0, 1]));
 
     let offline = Arc::new(FixtureExecutor::default());
     let mut same_cap = Run::new(
@@ -2174,9 +2188,9 @@ async fn custom_reply(client: &mut Client, payload: &Value) -> ExternalReply {
     reply
 }
 
-fn recording_plan(quota: u32, ordered: bool) -> Value {
+fn recording_plan(quota: u32, middleware: bool) -> Value {
     let mut spec = plan(quota);
-    if ordered {
+    if middleware {
         spec["middleware"]["pii"] = json!({ "recognizers": [
             { "kind": "regex", "id": "control", "pattern": "^unused-fixture-value$", "action": "block" },
         ] });
@@ -2187,21 +2201,21 @@ fn recording_plan(quota: u32, ordered: bool) -> Value {
 const DEMO_FIELD: &str = "sample-document-label";
 
 #[rstest]
-#[case::live_legacy(false, false, false)]
-#[case::live_ordered(true, false, false)]
+#[case::live_without_middleware(false, false, false)]
+#[case::live_with_middleware(true, false, false)]
 #[case::live_refusal(true, false, true)]
-#[case::resume_legacy(false, true, false)]
-#[case::resume_ordered(true, true, false)]
+#[case::resume_without_middleware(false, true, false)]
+#[case::resume_with_middleware(true, true, false)]
 #[case::resume_refusal(true, true, true)]
 #[tokio::test]
 async fn custom_terminal_publication_uses_current_protection(
-    #[case] ordered: bool,
+    #[case] middleware: bool,
     #[case] resume: bool,
     #[case] refusal: bool,
 ) {
     let temp = tempfile::tempdir().expect("recording directory");
     let path = temp.path().join("terminal.ndjson");
-    let spec = recording_plan(1, ordered);
+    let spec = recording_plan(1, middleware);
     let (payload, marker) = if refusal {
         (
             json!({"opaque_fixture": true, (DEMO_FIELD): "sample text"}),
@@ -2223,7 +2237,8 @@ async fn custom_terminal_publication_uses_current_protection(
             sink: hold.clone(),
             config: RunnerConfig::default(),
         },
-    );
+    )
+    .await;
     if resume {
         let original = temp.path().join("original.ndjson");
         run.inputs.tape.replay =
@@ -2247,17 +2262,17 @@ async fn custom_terminal_publication_uses_current_protection(
 
     assert!(outcome.ok);
     assert_eq!(fixture.seen().len(), usize::from(!resume));
-    run.sync_tape();
+    run.sync_tape().await;
     assert_protected(&run, &path, &reply.value, &[marker]);
     let entries = tape_entries(&path);
     let [entry] = entries.as_slice() else {
         panic!("expected one terminal tape entry");
     };
     assert_eq!(entry["node_id"], "custom/ok#1");
-    assert_eq!(entry["order"].is_array(), ordered);
+    assert_eq!(entry["order"], json!([0, 1]));
     assert!(ReplayTape::load(&path, OnMiss::Fail).is_ok());
     if refusal {
-        assert_eq!(entry["order"], json!([0, 1]));
+        assert_eq!(entry["terminal_succeeded"], true);
         typed_rejection(&reply, "custom/ok#1", "privacy_blocked");
         let failure = serde_json::from_value::<NodeFailure>(entry["failure"].clone())
             .expect("typed recorded failure");
@@ -2272,18 +2287,16 @@ async fn custom_terminal_publication_uses_current_protection(
     } else {
         assert!(outcome.failed_nodes.is_empty());
         assert_successful_terminal_publication(&run, entry, &reply);
-        let mut expected = json!({
+        let expected = json!({
             "type": "call",
             "node_id": "custom/ok#1",
             "request_hash": entry["request_hash"],
             "failure": null,
             "result": {"resolved": reply.value},
             "usage": {"total_tokens": 0, "input_tokens": 0, "output_tokens": 0},
-            "events": []
+            "events": [],
+            "order": [0, 1]
         });
-        if ordered {
-            expected["order"] = json!([0, 1]);
-        }
         assert_eq!(*entry, expected, "ordinary v1 call wire shape");
     }
 }
@@ -2348,13 +2361,13 @@ fn write_call_block_tape(path: &Path, block_path: &Path) {
 
 async fn record_terminal_resume_source(spec: Value, path: &Path, payload: &Value) -> ReplayTape {
     let fixture = Arc::new(FixtureExecutor::default());
-    let run = Run::record(spec, registry(&fixture, &["ok"]), Arc::default(), path);
+    let run = Run::record(spec, registry(&fixture, &["ok"]), Arc::default(), path).await;
     let (outcome, reply) = run
         .drive(async |client| custom_reply(client, payload).await)
         .await;
     assert!(outcome.ok && reply.ok);
     assert_eq!(fixture.seen().len(), 1);
-    run.sync_tape();
+    run.sync_tape().await;
     ReplayTape::load(path, OnMiss::GoLive).expect("resumable tape")
 }
 
@@ -2416,7 +2429,8 @@ async fn custom_resume_reuses_a_reply_only_for_equivalent_admitted_input(
         registry(&recorded_executor, &["ok"]),
         Arc::default(),
         &original,
-    );
+    )
+    .await;
     let (outcome, saved) = record
         .drive(async |client| custom_reply(client, &raw).await)
         .await;
@@ -2429,7 +2443,7 @@ async fn custom_resume_reuses_a_reply_only_for_equivalent_admitted_input(
         saved.value,
         json!({ "executor": "recorded", "echo": previously_admitted })
     );
-    record.sync_tape();
+    record.sync_tape().await;
     let entries = tape_entries(&original);
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0]["result"]["resolved"], saved.value);
@@ -2447,7 +2461,8 @@ async fn custom_resume_reuses_a_reply_only_for_equivalent_admitted_input(
         registry(&current_executor, &["ok"]),
         Arc::default(),
         &resumed,
-    );
+    )
+    .await;
     resume.inputs.tape.replay =
         Some(ReplayTape::load(&original, OnMiss::GoLive).expect("resumable tape"));
     let (outcome, reply) = resume
@@ -2464,7 +2479,7 @@ async fn custom_resume_reuses_a_reply_only_for_equivalent_admitted_input(
         );
         assert_eq!(current_executor.seen(), [("ok".into(), admitted_now)]);
     }
-    resume.sync_tape();
+    resume.sync_tape().await;
     let entries = tape_entries(&resumed);
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0]["result"]["resolved"], reply.value);
@@ -2532,7 +2547,8 @@ async fn custom_resume_applies_current_content_policy_before_publication(
         registry(&fixture, &["ok"]),
         Arc::default(),
         &original,
-    );
+    )
+    .await;
     let (outcome, original_reply) = record
         .drive(async |client| custom_reply(client, &payload).await)
         .await;
@@ -2542,7 +2558,7 @@ async fn custom_resume_applies_current_content_policy_before_publication(
     );
     assert_eq!(original_reply.value, fixture.custom_output(payload.clone()));
     assert_eq!(fixture.seen(), [("ok".into(), payload.clone())]);
-    record.sync_tape();
+    record.sync_tape().await;
     let entries = tape_entries(&original);
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0]["result"]["resolved"], original_reply.value);
@@ -2585,7 +2601,7 @@ async fn assert_current_content_refusal(
 ) {
     spec["middleware"]["pii"]["recognizers"][0]["pattern"] = json!(format!("^{blocked_marker}$"));
     let fixture = Arc::new(FixtureExecutor::default());
-    let mut run = Run::record(spec, registry(&fixture, &["ok"]), Arc::default(), resumed);
+    let mut run = Run::record(spec, registry(&fixture, &["ok"]), Arc::default(), resumed).await;
     run.inputs.tape.replay =
         Some(ReplayTape::load(original, OnMiss::GoLive).expect("resumable tape"));
     let (outcome, reply) = run
@@ -2603,7 +2619,7 @@ async fn assert_current_content_refusal(
             "blocked input reached the executor: {seen:?}"
         );
     }
-    run.sync_tape();
+    run.sync_tape().await;
     let entries = tape_entries(resumed);
     let [entry] = entries.as_slice() else {
         panic!("expected one recorded resume refusal: {entries:?}");
@@ -2699,7 +2715,8 @@ async fn custom_serialization_caps_count_utf8_bytes_and_accept_values_at_the_lim
             max_node_output_bytes: BYTE_CAP,
             ..RunnerConfig::default()
         },
-    );
+    )
+    .await;
     let input_at_cap = json!({"item": format!("{}x", "é".repeat(26))});
     let input_over_cap = json!({"item": "ö".repeat(27)});
     let output_at_cap = unicode_result("");
@@ -2744,11 +2761,11 @@ async fn custom_serialization_caps_count_utf8_bytes_and_accept_values_at_the_lim
         ]
     );
     assert_eq!(outcome.failed_nodes, ["custom/ok#1", "custom/ok#3"]);
-    assert_recorded_size_boundaries(&run, &path, replies);
+    assert_recorded_size_boundaries(&run, &path, replies).await;
 }
 
-fn assert_recorded_size_boundaries(run: &Run, path: &Path, replies: [ExternalReply; 4]) {
-    run.sync_tape();
+async fn assert_recorded_size_boundaries(run: &Run, path: &Path, replies: [ExternalReply; 4]) {
+    run.sync_tape().await;
     let entries = tape_entries(path);
     assert_eq!(entries.len(), 4);
     let markers = [OVERSIZED_INPUT_MARKER, OVERSIZED_RESULT_MARKER];
