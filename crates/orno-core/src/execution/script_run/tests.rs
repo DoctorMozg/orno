@@ -259,6 +259,7 @@ fn test_registry(
         ));
         let worktrees = Arc::new(WorktreeExecutor::new(repo, git_sink.clone()));
         registry.register("worktree", worktrees.clone());
+        registry.register_workspace_provider(worktrees.clone());
         if let Some(git) = &spec.git {
             let merge = MergeExecutor::new(MergeDeps {
                 worktrees,

@@ -519,7 +519,7 @@ impl CallEnv {
             let path = entry["path"].as_str().unwrap_or_default();
             branches.push(MergeBranch {
                 name: name.to_string(),
-                dir: self.locate_workspace(name, path).await?,
+                dir: self.locate_workspace(call, name, path).await?,
                 base_sha: entry["base_sha"].as_str().unwrap_or_default().to_string(),
             });
         }
@@ -916,19 +916,33 @@ impl CallEnv {
         }
         let name = workspace["name"].as_str().unwrap_or_default();
         let path = workspace["path"].as_str().unwrap_or_default();
-        self.locate_workspace(name, path).await.map(Some)
+        self.locate_workspace(call, name, path).await.map(Some)
     }
 
-    /// The directory of worktree `name`, if `path` is where this run made it.
-    async fn locate_workspace(&self, name: &str, path: &str) -> Result<PathBuf, NodeFailure> {
-        let Some(exec) = self.registry.get("worktree") else {
+    #[tracing::instrument(level = "debug", skip_all, fields(pipeline.run_id = %self.run_id))]
+    async fn locate_workspace(
+        &self,
+        call: &HostCall,
+        name: &str,
+        path: &str,
+    ) -> Result<PathBuf, NodeFailure> {
+        let Some(provider) = self.registry.workspace_provider() else {
+            let error = if self.spec.git.is_some() {
+                "`workspace` needs a registered workspace provider"
+            } else {
+                "`workspace` needs a `git` block in the spec and a registered workspace provider"
+            };
             return Err(NodeFailure::ExecutorError {
-                error: "`workspace` needs a `git` block in the spec".to_string(),
+                error: error.to_string(),
             });
         };
-        exec.workspace(&self.run_id, name, path)
-            .await
-            .map_err(|err| Self::executor_failure(&err))
+        let lookup = provider.locate(&self.run_id, name, path);
+        let result = if self.policy(call).pii.is_some() || !self.redactor.is_noop() {
+            lookup.with_subscriber(tracing::Dispatch::none()).await
+        } else {
+            lookup.await
+        };
+        result.map_err(|err| Self::executor_failure(&err))
     }
 
     /// Shape the executor's payload as the script's `AgentResult`.
