@@ -27,7 +27,7 @@ ignore = [
     { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained; only reachable via oauth2 in rmcp auth, behind orno-core's mcp-auth feature" },
 ]
 
-# --- License policy (AGPL-3.0 project; only permissive deps allowed) ---
+# --- License policy (MIT project; only permissive deps allowed) ---
 [licenses]
 version = 2
 allow = [
@@ -41,7 +41,6 @@ allow = [
     "Unicode-3.0",
     "Zlib",
     "CC0-1.0",
-    "AGPL-3.0-only",    # workspace crates themselves
 ]
 confidence-threshold = 0.8
 

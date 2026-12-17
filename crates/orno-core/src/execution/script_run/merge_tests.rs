@@ -291,6 +291,87 @@ async fn a_failed_verify_undoes_that_merge_and_later_branches_still_merge() {
     assert_eq!(res["head_sha"], published);
 }
 
+#[tokio::test]
+async fn a_symbolic_base_still_undoes_a_failed_verify_before_the_target_exists() {
+    let fx = Fixture::new();
+    let original_base = fx.git(&["rev-parse", "HEAD"]);
+    let s = merge_script(
+        r#"const a = await mk("a"); const b = await mk("b");
+           await put(a, "BAD", "A"); await put(b, "fb.txt", "B");
+           const res = await ctx.merge({
+             into, verify: "check",
+             branches: [{ ...a, base_sha: "HEAD" }, { ...b, base_sha: "HEAD" }],
+           });
+           return { base: a.base_sha, res };"#,
+    );
+
+    let done = run(&fx, &s).await;
+
+    let out = output(&done);
+    assert_eq!(out["base"], original_base);
+    let res = &out["res"];
+    assert_eq!(
+        statuses(res),
+        pairs(&[("a", "verify_failed"), ("b", "merged")])
+    );
+    let files = files_in(&fx, "refs/heads/orno/integrate");
+    assert!(
+        !files.contains(&"BAD".to_string()),
+        "the unverified merge was published: {files:?}"
+    );
+    assert!(files.contains(&"fb.txt".to_string()), "{files:?}");
+    assert_eq!(
+        fx.git(&["rev-parse", "refs/heads/orno/integrate^1"]),
+        original_base,
+        "b's merge sits on the original base, as if a never happened"
+    );
+    let published = fx.git(&["rev-parse", "refs/heads/orno/integrate"]);
+    assert_eq!(res["head_sha"], published);
+    assert_eq!(res["results"][1]["sha"], published);
+    let events = steps(&done);
+    let [_, second] = events.as_slice() else {
+        panic!("expected two merge steps: {events:?}");
+    };
+    assert_eq!(second["branch"], "b");
+    assert_eq!(second["sha"], published);
+    // A symbolic base must be resolved once, not echoed back where a commit id belongs.
+    assert_ne!(res["head_sha"], "HEAD");
+}
+
+#[rstest]
+#[case::first_branch(r#"{ ...a, base_sha: "no-such-rev" }, b"#, "first", "no-such-rev")]
+#[case::second_branch(r#"a, { ...b, base_sha: "no-such-rev" }"#, "second", "no-such-rev")]
+#[case::tree_object(r#"{ ...a, base_sha: "HEAD^{tree}" }, b"#, "first", "HEAD^{tree}")]
+#[tokio::test]
+async fn a_base_that_names_no_commit_is_refused_and_the_target_is_not_created(
+    #[case] branches: &str,
+    #[case] culprit: &str,
+    #[case] base: &str,
+) {
+    let fx = Fixture::new();
+    let s = merge_script(&format!(
+        r#"const a = await mk("first"); const b = await mk("second");
+           await put(a, "fa.txt", "A"); await put(b, "fb.txt", "B");
+           try {{ await ctx.merge({{ into, branches: [{branches}] }}); }}
+           catch (e) {{ return {{ kind: e.kind, message: e.message }}; }}
+           return {{ kind: "unexpected-success" }};"#
+    ));
+
+    let done = run(&fx, &s).await;
+
+    let out = output(&done);
+    assert_eq!(out["kind"], "executor_error", "{out}");
+    let message = out["message"].as_str().expect("message");
+    // Names that occur nowhere else in the message, so a match pins the culprit.
+    assert!(
+        message.contains(base) && message.contains(culprit),
+        "{message}"
+    );
+    assert!(steps(&done).is_empty(), "{:?}", steps(&done));
+    assert_eq!(fx.git(&["branch", "--list", "orno/integrate"]), "");
+    assert!(staging_dirs(&fx).is_empty(), "{:?}", staging_dirs(&fx));
+}
+
 #[cfg(all(feature = "sandbox", target_os = "linux"))]
 #[rstest]
 #[case::read_only(false)]

@@ -13,7 +13,9 @@
 
 use std::path::{Component, Path, PathBuf};
 
-use crate::error::ToolError;
+use tracing::debug;
+
+use crate::error::{RecoverableKind, ToolError};
 use crate::events::ToolDenialCode;
 use crate::pipeline::{Root, RootMode};
 use crate::sandbox::root_write_modes;
@@ -362,11 +364,18 @@ pub(super) fn resolve_in_roots(
     }
 }
 
-/// Reject an existing target that is not a regular file (FIFO, device,
-/// directory). Opening a FIFO blocks forever, so this must run before any
-/// open. A missing target is fine.
-fn ensure_regular_file(path: &Path) -> Result<(), ToolError> {
+/// Reject a non-regular target before any open, since opening a FIFO blocks forever.
+/// A directory given to `Read` is the model's mistake, so it stays recoverable.
+fn ensure_regular_file(path: &Path, access: Access) -> Result<(), ToolError> {
     match std::fs::metadata(path) {
+        Ok(meta) if meta.is_dir() && access == Access::Read => {
+            debug!(file.path = %path.display(), "read target is a directory");
+            Err(ToolError::Recoverable {
+                name: "Read".to_string(),
+                kind: RecoverableKind::InvalidData,
+                message: format!("`{}` is a directory, not a file", path.display()),
+            })
+        },
         Ok(meta) if !meta.is_file() => Err(denied(
             ToolDenialCode::InvalidPath,
             format!("path `{}` is not a regular file", path.display()),
@@ -399,7 +408,7 @@ pub(super) async fn jail_file(
     let (roots, requested) = (roots.to_vec(), requested.to_string());
     run_blocking("path_guard", move || {
         let resolved = resolve_in_roots(&roots, &requested, access)?;
-        ensure_regular_file(&resolved)?;
+        ensure_regular_file(&resolved, access)?;
         Ok(resolved)
     })
     .await
@@ -600,7 +609,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn jail_file_rejects_fifo_and_directory() {
+    async fn jail_file_denies_fifo_and_directory_writes() {
         let root = tempfile::TempDir::new().expect("create root");
         let fifo = root.path().join("pipe");
         let status = std::process::Command::new("mkfifo")
@@ -610,13 +619,32 @@ mod tests {
         assert!(status.success());
         fs::create_dir(root.path().join("dir")).expect("mkdir");
 
-        for name in ["pipe", "dir"] {
-            let err = jail_file(&[Root::rw(root.path())], name, Access::Read)
+        for (name, access) in [("pipe", Access::Read), ("dir", Access::Write)] {
+            let err = jail_file(&[Root::rw(root.path())], name, access)
                 .await
                 .expect_err("non-regular file must be rejected");
             match err {
                 ToolError::Denied { reason, .. } => assert!(reason.contains("regular"), "{reason}"),
                 other => panic!("expected Denied, got {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn jail_file_reports_a_directory_read_as_recoverable() {
+        let root = tempfile::TempDir::new().expect("create root");
+        fs::create_dir(root.path().join("dir")).expect("mkdir");
+
+        for requested in [root.path().to_str().unwrap(), "dir"] {
+            let err = jail_file(&[Root::rw(root.path())], requested, Access::Read)
+                .await
+                .expect_err("a directory must be rejected");
+            match err {
+                ToolError::Recoverable { kind, message, .. } => {
+                    assert_eq!(kind, RecoverableKind::InvalidData);
+                    assert!(message.contains("is a directory"), "{message}");
+                },
+                other => panic!("expected Recoverable for {requested}, got {other:?}"),
             }
         }
     }
