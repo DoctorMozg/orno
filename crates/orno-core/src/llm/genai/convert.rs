@@ -718,7 +718,7 @@ pub(super) fn convert_usage_snapshot(adapter: AdapterKind, body: &Value) -> Opti
     })
 }
 
-/// Reasoning a tool-call reply carries, in the order the provider sent it.
+/// Reasoning a reply carries, final answer or tool call, in the order the provider sent it.
 pub(super) fn reasoning_from_genai(response: &ChatResponse) -> Vec<ReasoningPart> {
     let parts = response.content.parts();
     let mut reasoning = Vec::new();
@@ -736,7 +736,7 @@ pub(super) fn reasoning_from_genai(response: &ChatResponse) -> Vec<ReasoningPart
                     signature: signature.clone(),
                 });
             },
-            ContentPart::Custom(custom) if is_reasoning_block(&custom.data) => {
+            ContentPart::Custom(custom) if reasoning_format(&custom.data).is_some() => {
                 reasoning.push(ReasoningPart::Block {
                     data: custom.data.clone(),
                 });
@@ -770,22 +770,35 @@ pub(super) fn raw_from_genai(
         .parts()
         .iter()
         .filter_map(|part| match part {
-            ContentPart::Custom(custom) if !is_reasoning_block(&custom.data) => Some(RawBlock {
-                provider: provider.to_string(),
-                model: model.to_string(),
-                data: custom.data.clone(),
-            }),
+            ContentPart::Custom(custom) if reasoning_format(&custom.data).is_none() => {
+                Some(RawBlock {
+                    provider: provider.to_string(),
+                    model: model.to_string(),
+                    data: custom.data.clone(),
+                })
+            },
             _ => None,
         })
         .collect()
 }
 
-/// `reasoning_details` entries and `thinking` or `redacted_thinking`
-/// blocks, as genai keeps them in custom parts.
-fn is_reasoning_block(data: &Value) -> bool {
-    data.get("type").and_then(Value::as_str).is_some_and(|typ| {
-        typ.starts_with("reasoning.") || matches!(typ, "thinking" | "redacted_thinking")
-    })
+/// Whose format a piece of opaque reasoning is in. Declared in precedence order:
+/// a turn holding both is judged as Anthropic's.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ReasoningFormat {
+    /// `reasoning_details` entries, which `OpenRouter` and gateways like it return.
+    Details,
+    /// Signatures and `thinking` or `redacted_thinking` blocks.
+    Anthropic,
+}
+
+/// The reasoning format of a block genai keeps in a custom part; `None` for any other block.
+fn reasoning_format(data: &Value) -> Option<ReasoningFormat> {
+    match data.get("type").and_then(Value::as_str)? {
+        "thinking" | "redacted_thinking" => Some(ReasoningFormat::Anthropic),
+        typ if typ.starts_with("reasoning.") => Some(ReasoningFormat::Details),
+        _ => None,
+    }
 }
 
 fn reasoning_to_genai(part: &ReasoningPart) -> ContentPart {
@@ -802,8 +815,9 @@ fn reasoning_and_raw_to_genai(
     reasoning: &[ReasoningPart],
     raw: &[RawBlock],
     target_provider: &str,
+    custom_endpoint: bool,
 ) -> Vec<ContentPart> {
-    let reasoning = if reasoning_goes_to(reasoning, target_provider) {
+    let reasoning = if reasoning_goes_to(reasoning, raw, target_provider, custom_endpoint) {
         reasoning
     } else {
         tracing::debug!(
@@ -820,30 +834,37 @@ fn reasoning_and_raw_to_genai(
         .collect()
 }
 
-/// Whether a turn's reasoning may go to `target_provider`, judged by its opaque parts:
-/// signatures and thinking blocks are Anthropic's, `reasoning.*` details `OpenRouter`'s.
-fn reasoning_goes_to(reasoning: &[ReasoningPart], target_provider: &str) -> bool {
-    let from_anthropic = reasoning.iter().any(|part| match part {
-        ReasoningPart::Signature { .. } => true,
-        ReasoningPart::Block { data } => {
-            block_type(data).is_some_and(|typ| matches!(typ, "thinking" | "redacted_thinking"))
+/// Whether a turn's reasoning may go to `target_provider`. Anthropic's format goes to
+/// any Anthropic-protocol target. Details go back to the provider the turn's raw blocks
+/// name; without raw blocks, to `OpenRouter` or to an `OpenAI`-protocol target with its
+/// own base URL, since a gateway there returns them too.
+fn reasoning_goes_to(
+    reasoning: &[ReasoningPart],
+    raw: &[RawBlock],
+    target_provider: &str,
+    custom_endpoint: bool,
+) -> bool {
+    let format = reasoning
+        .iter()
+        .filter_map(|part| match part {
+            ReasoningPart::Signature { .. } => Some(ReasoningFormat::Anthropic),
+            ReasoningPart::Block { data } => reasoning_format(data),
+            ReasoningPart::Text { .. } => None,
+        })
+        .max();
+    let protocol = protocol_of(target_provider);
+    match format {
+        // Plain text alone names no provider, so it goes along as it always has.
+        None => true,
+        Some(ReasoningFormat::Anthropic) => protocol == Some(ProviderProtocol::Anthropic),
+        Some(ReasoningFormat::Details) if !raw.is_empty() => {
+            raw.iter().any(|block| block.provider == target_provider)
         },
-        ReasoningPart::Text { .. } => false,
-    });
-    if from_anthropic {
-        return ProviderDescriptor::builtin(target_provider).and_then(ProviderDescriptor::protocol)
-            == Some(ProviderProtocol::Anthropic);
+        Some(ReasoningFormat::Details) => {
+            target_provider == "openrouter"
+                || (custom_endpoint && protocol == Some(ProviderProtocol::OpenAi))
+        },
     }
-    let from_openrouter = reasoning.iter().any(|part| {
-        matches!(part, ReasoningPart::Block { data }
-            if block_type(data).is_some_and(|typ| typ.starts_with("reasoning.")))
-    });
-    // Plain text alone names no provider, so it goes along as it always has.
-    !from_openrouter || target_provider == "openrouter"
-}
-
-fn block_type(data: &Value) -> Option<&str> {
-    data.get("type").and_then(Value::as_str)
 }
 
 /// Anthropic rejects an empty text block inside a content array, so empty text adds no part.
@@ -926,13 +947,17 @@ fn anthropic_tool_result(call_id: &str, content: &str, images: &[ImagePart]) -> 
 }
 
 /// Translate an orno-owned message variant into the genai counterpart for
-/// a request to `target_provider`. Kept private so `genai::ChatMessage` never
-/// appears in a public signature. An assistant turn carries its reasoning, raw
+/// a request to `target_provider`, which `custom_endpoint` says has its own base URL.
+/// Kept private so `genai::ChatMessage` never appears in a public signature. An assistant turn carries its reasoning, raw
 /// blocks, text, then any calls, in that order; `ToolResult` becomes a
 /// `Tool`-role message carrying a `ToolResponse`, or for Anthropic with images
 /// the raw `tool_result` block. Other providers' tool-result images are left
 /// out here; [`check_tool_result_images`] refuses such a request first.
-pub(super) fn orno_msg_to_genai(msg: &OrnoChatMessage, target_provider: &str) -> ChatMessage {
+pub(super) fn orno_msg_to_genai(
+    msg: &OrnoChatMessage,
+    target_provider: &str,
+    custom_endpoint: bool,
+) -> ChatMessage {
     match msg {
         OrnoChatMessage::User { content, images } => {
             if images.is_empty() {
@@ -951,7 +976,8 @@ pub(super) fn orno_msg_to_genai(msg: &OrnoChatMessage, target_provider: &str) ->
             reasoning,
             raw,
         } => {
-            let mut parts = reasoning_and_raw_to_genai(reasoning, raw, target_provider);
+            let mut parts =
+                reasoning_and_raw_to_genai(reasoning, raw, target_provider, custom_endpoint);
             if parts.is_empty() {
                 return ChatMessage::assistant(content.clone());
             }
@@ -972,7 +998,8 @@ pub(super) fn orno_msg_to_genai(msg: &OrnoChatMessage, target_provider: &str) ->
                     thought_signatures: None,
                 })
             });
-            let mut parts = reasoning_and_raw_to_genai(reasoning, raw, target_provider);
+            let mut parts =
+                reasoning_and_raw_to_genai(reasoning, raw, target_provider, custom_endpoint);
             parts.extend(text_to_genai(content));
             parts.extend(genai_calls);
             ChatMessage::assistant(MessageContent::from_parts(parts))
@@ -1498,8 +1525,30 @@ mod tests {
     #[test]
     fn test_orno_msg_user_converts_to_genai() {
         let msg = OrnoChatMessage::user("hi there");
-        let genai_msg = orno_msg_to_genai(&msg, "openai");
+        let genai_msg = orno_msg_to_genai(&msg, "openai", false);
         assert_eq!(genai_msg.role, genai::chat::ChatRole::User);
+    }
+
+    // Stock OpenAI never returns `reasoning_details`; a gateway behind its own base URL does.
+    #[rstest::rstest]
+    #[case::stock_openai(false, 0)]
+    #[case::openai_behind_its_own_base_url(true, 1)]
+    fn stock_openai_gets_no_reasoning_details(#[case] custom_endpoint: bool, #[case] sent: usize) {
+        let msg = OrnoChatMessage::Assistant {
+            content: "plain".into(),
+            reasoning: vec![ReasoningPart::Block {
+                data: json!({"type": "reasoning.encrypted", "data": "gAAAAB", "index": 0}),
+            }],
+            raw: Vec::new(),
+        };
+
+        let genai_msg = orno_msg_to_genai(&msg, "openai", custom_endpoint);
+
+        let parts = genai_msg.content.parts();
+        let details = parts
+            .iter()
+            .filter(|part| matches!(part, ContentPart::Custom(_)));
+        assert_eq!(details.count(), sent);
     }
 
     #[test]

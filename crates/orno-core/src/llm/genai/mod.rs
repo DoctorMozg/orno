@@ -557,8 +557,12 @@ fn build_chat(req: &LlmRequest) -> ChatRequest {
     {
         chat = chat.with_system(&**system);
     }
+    let custom_endpoint = req
+        .endpoint
+        .as_ref()
+        .is_some_and(|endpoint| endpoint.base_url.is_some());
     for msg in req.messages.iter() {
-        chat = chat.append_message(orno_msg_to_genai(msg, &req.provider));
+        chat = chat.append_message(orno_msg_to_genai(msg, &req.provider, custom_endpoint));
     }
     if !req.tools.is_empty() {
         let mut tools: Vec<Tool> = req.tools.iter().map(orno_tool_to_genai).collect();
@@ -2671,13 +2675,15 @@ mod reasoning_tests {
 
     // Conversation content echo tests begin.
     const PROSE: &str = "Let me read the notes.";
-    const ANSWER: &str = "Friday.";
+    const ANSWER: &str = "Checking. Friday.";
 
+    // Each turn's text sits on both sides of a native block; it comes back joined in wire order.
     fn tool_turn_content() -> Value {
         json!([
             {"type": "thinking", "thinking": "read the notes first", "signature": "sig-tool"},
+            {"type": "text", "text": "Let me "},
             server_tool_use(),
-            {"type": "text", "text": PROSE},
+            {"type": "text", "text": "read the notes."},
             read_call_block(),
         ])
     }
@@ -2685,8 +2691,9 @@ mod reasoning_tests {
     fn final_turn_content() -> Value {
         json!([
             {"type": "thinking", "thinking": "the notes say Friday", "signature": "sig-final"},
+            {"type": "text", "text": "Checking. "},
             search_result(),
-            {"type": "text", "text": ANSWER},
+            {"type": "text", "text": "Friday."},
         ])
     }
 
@@ -2760,6 +2767,8 @@ mod reasoning_tests {
         let answer = anthropic_reply_via(streamed, &final_turn_content(), "end_turn").await;
         assert_eq!(tool.content, PROSE, "streamed={streamed}");
         assert_eq!(answer.content, ANSWER, "streamed={streamed}");
+        assert_eq!(tool.tool_calls.len(), 1, "streamed={streamed}");
+        assert_eq!(answer.tool_calls.len(), 0, "streamed={streamed}");
         vec![
             OrnoChatMessage::user("When do we ship?"),
             OrnoChatMessage::ToolCalls {
@@ -2925,74 +2934,60 @@ mod reasoning_tests {
         }
     }
 
+    // Every request here goes to the mock through a base URL override; a stock
+    // endpoint is covered by `stock_openai_gets_no_reasoning_details` in `convert`.
     #[rstest]
-    #[case::another_provider("openai", "gpt-5", None)]
-    #[case::same_provider_other_model("openrouter", "openai/gpt-5", Some(openrouter_details()))]
+    #[case::openai_gateway_same_endpoint(("openai", "gpt-5"), None, ("openai", "gpt-5"), true)]
+    #[case::openrouter_other_model(
+        ("openrouter", "deepseek/deepseek-v4.1-flash"),
+        None,
+        ("openrouter", "openai/gpt-5"),
+        true,
+    )]
+    #[case::openrouter_turn_to_an_openai_gateway(
+        ("openrouter", "deepseek/deepseek-v4.1-flash"),
+        Some(tagged("openrouter", "deepseek/deepseek-v4.1-flash", server_tool_use())),
+        ("openai", "gpt-5"),
+        false,
+    )]
     #[tokio::test]
-    async fn openrouter_final_reasoning_goes_back_only_to_openrouter(
-        #[case] provider: &str,
-        #[case] model: &str,
-        #[case] details: Option<Value>,
+    async fn reasoning_details_go_back_to_the_provider_that_returned_them(
+        #[case] source: (&str, &str),
+        #[case] tag: Option<RawBlock>,
+        #[case] target: (&str, &str),
+        #[case] kept: bool,
     ) {
         let reply = json!({"role": "assistant", "content": "plain", "reasoning_details": openrouter_details()});
         let server = server_answering(openai_call(&reply)).await;
-        let (transport, req) =
-            transport_and_request(&server, "openrouter", "deepseek/deepseek-v4.1-flash");
+        let (transport, req) = transport_and_request(&server, source.0, source.1);
         let answer = transport.complete(req).await.expect("mock answers");
         let history = vec![
             OrnoChatMessage::user("q"),
             OrnoChatMessage::Assistant {
                 content: answer.content,
                 reasoning: answer.reasoning,
-                raw: answer.raw_blocks,
+                raw: answer.raw_blocks.into_iter().chain(tag).collect(),
             },
             OrnoChatMessage::user("next"),
         ];
 
-        let assistant = sent_assistant(provider, model, history).await;
+        let (transport, mut req) = transport_and_request(&server, target.0, target.1);
+        req.messages = Arc::new(history);
+        transport.complete(req).await.expect("mock answers");
+        let assistant = assistant_in_request(&server, 1).await;
 
         assert_eq!(assistant["content"], "plain", "{assistant}");
+        let details = kept.then(openrouter_details);
         assert_eq!(
             assistant.get("reasoning_details"),
             details.as_ref(),
             "{assistant}"
         );
-        if details.is_none() {
+        if !kept {
             assert!(assistant.get("reasoning_content").is_none(), "{assistant}");
         }
     }
 
-    // genai keeps each Anthropic text block as its own part; the streamer joins their deltas.
-    #[rstest]
-    #[case::completed_final(false, "end_turn")]
-    #[case::streamed_final(true, "end_turn")]
-    #[case::completed_tool_turn(false, "tool_use")]
-    #[case::streamed_tool_turn(true, "tool_use")]
-    #[tokio::test]
-    async fn text_split_by_a_native_block_comes_back_whole(
-        #[case] streamed: bool,
-        #[case] stop_reason: &str,
-    ) {
-        let mut content = vec![
-            json!({"type": "text", "text": "Checking. "}),
-            server_tool_use(),
-            search_result(),
-            json!({"type": "text", "text": "Friday."}),
-        ];
-        let tool_turn = stop_reason == "tool_use";
-        if tool_turn {
-            content.push(read_call_block());
-        }
-
-        let reply = anthropic_reply_via(streamed, &Value::Array(content), stop_reason).await;
-
-        assert_eq!(reply.content, "Checking. Friday.");
-        assert_eq!(reply.tool_calls.len(), usize::from(tool_turn));
-        assert_eq!(
-            reply.raw_blocks,
-            [raw(server_tool_use()), raw(search_result())]
-        );
-    }
     // Conversation content echo tests end.
 }
 
