@@ -227,7 +227,7 @@ impl LoopAgent {
         }
         for message in unit {
             // `write_turns` leaves reasoning out of the prompt, so it needs no check.
-            let protected = self.protected_message(middleware, message, false)?;
+            let protected = self.protected_message(middleware, message)?;
             write_turns(
                 &mut text,
                 slice::from_ref(protected.as_ref().unwrap_or(message)),

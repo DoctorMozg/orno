@@ -10,6 +10,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 
 use crate::agent::LlmCallKind;
+use crate::error::AgentError;
 use crate::llm::{LlmRequest, LlmResponse, OrnoChatMessage};
 
 /// A stage an embedder adds to every model call of a `LoopAgent`, summaries included.
@@ -82,6 +83,10 @@ impl MiddlewarePipeline {
         self.stages.is_empty()
     }
 
+    pub(crate) fn names(&self) -> impl Iterator<Item = &str> {
+        self.stages.iter().map(|stage| stage.name())
+    }
+
     /// Runs every stage on `request`.
     pub(crate) async fn on_request(
         &self,
@@ -119,58 +124,79 @@ impl MiddlewarePipeline {
     }
 }
 
-/// Where the stages moved the messages they were given, read as one inserted or removed run
-/// starting at `at`; edits in place keep every index.
+/// The changed history window between an equal prefix and suffix.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct HistoryShift {
-    at: usize,
-    delta: isize,
+    start: usize,
+    input_end: usize,
+    staged_end: usize,
 }
 
 impl HistoryShift {
     pub(crate) fn between(before: &[OrnoChatMessage], after: &[OrnoChatMessage]) -> Self {
-        let at = before.iter().zip(after).take_while(|(a, b)| a == b).count();
-        let signed = |len: usize| isize::try_from(len).unwrap_or(isize::MAX);
+        let start = before.iter().zip(after).take_while(|(a, b)| a == b).count();
+        let suffix = before[start..]
+            .iter()
+            .rev()
+            .zip(after[start..].iter().rev())
+            .take_while(|(a, b)| a == b)
+            .count();
         Self {
-            at,
-            delta: signed(after.len()) - signed(before.len()),
+            start,
+            input_end: before.len() - suffix,
+            staged_end: after.len() - suffix,
         }
     }
 
-    /// Where message `index` of the stages' input sits now; `None` when they removed it.
+    pub(crate) fn is_simple(self) -> bool {
+        self.start == self.input_end
+            || self.start == self.staged_end
+            || (self.input_end == self.start + 1 && self.staged_end == self.start + 1)
+    }
+
+    pub(crate) fn unmappable() -> AgentError {
+        AgentError::HookAborted {
+            hook: "middleware.request".into(),
+            reason: "stage history edits prevent safe context fitting".into(),
+        }
+    }
+
+    fn inverse(self) -> Self {
+        Self {
+            start: self.start,
+            input_end: self.staged_end,
+            staged_end: self.input_end,
+        }
+    }
+
     pub(crate) fn staged_index(self, index: usize) -> Option<usize> {
-        if index < self.at {
-            return Some(index);
+        if index < self.start {
+            Some(index)
+        } else {
+            index
+                .checked_sub(self.input_end)
+                .map(|offset| self.staged_end + offset)
         }
-        index
-            .checked_add_signed(self.delta)
-            .filter(|&i| i >= self.at)
     }
 
-    /// The input message now at staged `index`; `None` when a stage inserted it.
+    pub(crate) fn staged_cut(self, cut: usize) -> Option<usize> {
+        if cut <= self.start {
+            Some(cut)
+        } else {
+            self.staged_index(cut)
+        }
+    }
+
+    pub(crate) fn input_cut(self, cut: usize) -> Option<usize> {
+        self.inverse().staged_cut(cut)
+    }
+
     pub(crate) fn input_index(self, index: usize) -> Option<usize> {
-        if index < self.at {
-            return Some(index);
-        }
-        index
-            .checked_add_signed(-self.delta)
-            .filter(|&i| i >= self.at)
+        self.inverse().staged_index(index)
     }
 
-    /// The staged boundary after the first `cut` input messages.
-    pub(crate) fn staged_cut(self, cut: usize) -> usize {
-        if cut <= self.at {
-            return cut;
-        }
-        cut.saturating_add_signed(self.delta).max(self.at)
-    }
-
-    /// The input boundary for a cut after the first `cut` staged messages.
-    pub(crate) fn input_cut(self, cut: usize) -> usize {
-        if cut <= self.at {
-            return cut;
-        }
-        cut.saturating_add_signed(-self.delta).max(self.at)
+    pub(crate) fn changed_input(self, input: &[OrnoChatMessage]) -> &[OrnoChatMessage] {
+        &input[self.start..self.input_end]
     }
 }
 
@@ -237,10 +263,13 @@ mod tests {
             [0, 1, 2, 3].map(|i| shift.input_index(i)),
             [Some(0), None, Some(1), Some(2)]
         );
-        assert_eq!([0, 1, 2, 3].map(|cut| shift.staged_cut(cut)), [0, 1, 3, 4]);
+        assert_eq!(
+            [0, 1, 2, 3].map(|cut| shift.staged_cut(cut)),
+            [Some(0), Some(1), Some(3), Some(4)]
+        );
         assert_eq!(
             [0, 1, 2, 3, 4].map(|cut| shift.input_cut(cut)),
-            [0, 1, 1, 2, 3]
+            [Some(0), Some(1), Some(1), Some(2), Some(3)]
         );
     }
 }

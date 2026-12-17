@@ -207,35 +207,6 @@ impl LoopAgent {
         middleware: &ResolvedMiddleware,
         request: &mut LlmRequest,
     ) -> Result<(), AgentError> {
-        self.protect_request(middleware, request, &|_, _| true)
-    }
-
-    /// [`Self::protect_provider_request`] for what the stages handed back: reasoning they
-    /// added or changed is checked like other input; the provider's own still goes back verbatim.
-    pub(super) fn protect_staged_request(
-        &self,
-        middleware: &ResolvedMiddleware,
-        request: &mut LlmRequest,
-        before: &[OrnoChatMessage],
-        shift: HistoryShift,
-    ) -> Result<(), AgentError> {
-        let from_provider = |index: usize, staged: &[ReasoningPart]| {
-            shift
-                .input_index(index)
-                .and_then(|index| before.get(index))
-                .and_then(reasoning_of)
-                .is_some_and(|original| original == staged)
-        };
-        self.protect_request(middleware, request, &from_provider)
-    }
-
-    /// `from_provider` tells whether a message's reasoning is the provider's, left as it wrote it.
-    fn protect_request(
-        &self,
-        middleware: &ResolvedMiddleware,
-        request: &mut LlmRequest,
-        from_provider: &dyn Fn(usize, &[ReasoningPart]) -> bool,
-    ) -> Result<(), AgentError> {
         if middleware.pii.is_none() {
             return Ok(());
         }
@@ -246,7 +217,7 @@ impl LoopAgent {
         if let Some(system) = &mut request.system {
             self.protect_request_string(middleware, system, Boundary::Content)?;
         }
-        self.protect_messages(middleware, &mut request.messages, from_provider)?;
+        self.protect_messages(middleware, &mut request.messages)?;
         // Declarations are identities: a match blocks, so the list is never rewritten.
         for tool in request.tools.iter() {
             for text in [&tool.name, &tool.description] {
@@ -257,19 +228,57 @@ impl LoopAgent {
         Ok(())
     }
 
+    /// Protect stage-written reasoning before the provider copy goes through the ordinary gate.
+    pub(super) fn protect_staged_reasoning(
+        &self,
+        middleware: &ResolvedMiddleware,
+        messages: &mut Arc<Vec<OrnoChatMessage>>,
+        before: &[OrnoChatMessage],
+        shift: HistoryShift,
+    ) -> Result<(), AgentError> {
+        let changed = shift.changed_input(before);
+        for index in 0..messages.len() {
+            if shift.input_index(index).is_some() {
+                continue;
+            }
+            let message = &messages[index];
+            let Some(staged) = reasoning_of(message) else {
+                continue;
+            };
+            let original = changed
+                .iter()
+                .find(|original| *original == message)
+                .or_else(|| {
+                    if let [original] = changed {
+                        return (std::mem::discriminant(original)
+                            == std::mem::discriminant(message))
+                        .then_some(original);
+                    }
+                    changed
+                        .iter()
+                        .find(|original| same_reasoning_turn(original, message))
+                });
+            let original = original.and_then(reasoning_of).unwrap_or_default();
+            if let Some(protected) = self.protected_reasoning(middleware, original, staged)? {
+                match &mut Arc::make_mut(messages)[index] {
+                    OrnoChatMessage::Assistant { reasoning, .. }
+                    | OrnoChatMessage::ToolCalls { reasoning, .. } => *reasoning = protected,
+                    _ => unreachable!("only assistant messages carry reasoning"),
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Rewrites only the messages a rule changes, copying a shared list once, on the first one.
     fn protect_messages(
         &self,
         middleware: &ResolvedMiddleware,
         messages: &mut Arc<Vec<OrnoChatMessage>>,
-        from_provider: &dyn Fn(usize, &[ReasoningPart]) -> bool,
     ) -> Result<(), AgentError> {
         for index in 0..messages.len() {
             let message = &messages[index];
-            let check_reasoning = reasoning_of(message)
-                .is_some_and(|parts| !parts.is_empty() && !from_provider(index, parts));
-            let Some(protected) = self.protected_message(middleware, message, check_reasoning)?
-            else {
+            let Some(protected) = self.protected_message(middleware, message)? else {
                 continue;
             };
             #[cfg(test)]
@@ -394,13 +403,10 @@ impl LoopAgent {
     }
 
     /// The protected form of `message`, or `None` when the policy leaves it unchanged.
-    /// Reasoning is checked only with `check_reasoning`: provider reasoning goes back verbatim,
-    /// since the provider wrote it and may have signed it.
     fn protected_message(
         &self,
         middleware: &ResolvedMiddleware,
         message: &OrnoChatMessage,
-        check_reasoning: bool,
     ) -> Result<Option<OrnoChatMessage>, AgentError> {
         let content = |text: &str| self.protected_text(middleware, text, Boundary::Content);
         Ok(match message {
@@ -419,7 +425,7 @@ impl LoopAgent {
                 reasoning,
                 raw,
             } => self
-                .protected_turn(middleware, (text, reasoning, raw), check_reasoning)?
+                .protected_turn(middleware, (text, reasoning, raw))?
                 .map(|(content, reasoning, raw)| OrnoChatMessage::Assistant {
                     content,
                     reasoning,
@@ -444,8 +450,7 @@ impl LoopAgent {
                 reasoning,
                 raw,
             } => {
-                let turn =
-                    self.protected_turn(middleware, (text, reasoning, raw), check_reasoning)?;
+                let turn = self.protected_turn(middleware, (text, reasoning, raw))?;
                 let calls_out = self.protected_calls(middleware, calls)?;
                 (turn.is_some() || calls_out.is_some()).then(|| {
                     let (content, reasoning, raw) =
@@ -461,53 +466,82 @@ impl LoopAgent {
         })
     }
 
-    /// An assistant turn's text, reasoning and raw blocks protected, or `None` when none changes.
+    /// Protects assistant text and raw blocks, keeping its reasoning verbatim.
     fn protected_turn(
         &self,
         middleware: &ResolvedMiddleware,
         (text, reasoning, raw): (&String, &Vec<ReasoningPart>, &Vec<RawBlock>),
-        check_reasoning: bool,
     ) -> Result<Option<AssistantParts>, AgentError> {
         let text_out = self.protected_text(middleware, text, Boundary::Content)?;
         let raw_out = self.protected_raw_blocks(middleware, raw)?;
-        let reasoning_out = if check_reasoning {
-            self.protected_reasoning(middleware, reasoning)?
-        } else {
-            None
-        };
-        let changed = text_out.is_some() || raw_out.is_some() || reasoning_out.is_some();
-        Ok(changed.then(|| {
+        Ok((text_out.is_some() || raw_out.is_some()).then(|| {
             (
                 text_out.unwrap_or_else(|| text.clone()),
-                reasoning_out.unwrap_or_else(|| reasoning.clone()),
+                reasoning.clone(),
                 raw_out.unwrap_or_else(|| raw.clone()),
             )
         }))
     }
 
-    /// Text and blocks are checked as content; a signature is an identity, so a match blocks.
-    fn protected_reasoning(
+    /// Checks only stage-written parts. A signed group must still be exactly as received.
+    pub(super) fn protected_reasoning(
         &self,
         middleware: &ResolvedMiddleware,
+        before: &[ReasoningPart],
         parts: &[ReasoningPart],
     ) -> Result<Option<Vec<ReasoningPart>>, AgentError> {
+        if before == parts {
+            return Ok(None);
+        }
+        let abort = || AgentError::HookAborted {
+            hook: "middleware.reasoning".into(),
+            reason: "stage edited a signed reasoning group".into(),
+        };
+        let signature_leads = leading_reasoning_signature(before);
+        let mut signed_before =
+            reasoning_groups(before, signature_leads).filter(|parts| signed_reasoning_group(parts));
+        let mut unsigned_before = reasoning_groups(before, signature_leads)
+            .filter(|parts| !signed_reasoning_group(parts))
+            .map(Some)
+            .collect::<Vec<_>>();
         let mut rewritten: Option<Vec<ReasoningPart>> = None;
-        for (index, part) in parts.iter().enumerate() {
-            let protected = match part {
+        let mut index = 0;
+        for staged in reasoning_groups(parts, signature_leads) {
+            let start = index;
+            index += staged.len();
+            if signed_reasoning_group(staged) {
+                if signed_before.next() != Some(staged) {
+                    return Err(abort());
+                }
+                continue;
+            }
+            if let Some(original) = unsigned_before
+                .iter_mut()
+                .find(|part| **part == Some(staged))
+            {
+                *original = None;
+                continue;
+            }
+            if middleware.pii.is_none() {
+                continue;
+            }
+            let protected = match &staged[0] {
                 ReasoningPart::Text { text } => self
                     .protected_text(middleware, text, Boundary::Content)?
                     .map(|text| ReasoningPart::Text { text }),
-                ReasoningPart::Signature { signature } => {
-                    self.protected_text(middleware, signature, Boundary::Identity)?;
-                    None
-                },
                 ReasoningPart::Block { data } => self
                     .protected_json(middleware, data, Boundary::Content)?
                     .map(|data| ReasoningPart::Block { data }),
+                ReasoningPart::Signature { .. } => {
+                    unreachable!("signatures belong to signed groups")
+                },
             };
             if let Some(protected) = protected {
-                rewritten.get_or_insert_with(|| parts.to_vec())[index] = protected;
+                rewritten.get_or_insert_with(|| parts.to_vec())[start] = protected;
             }
+        }
+        if signed_before.next().is_some() {
+            return Err(abort());
         }
         Ok(rewritten)
     }
@@ -638,6 +672,75 @@ fn reasoning_of(message: &OrnoChatMessage) -> Option<&[ReasoningPart]> {
         OrnoChatMessage::Assistant { reasoning, .. }
         | OrnoChatMessage::ToolCalls { reasoning, .. } => Some(reasoning),
         OrnoChatMessage::User { .. } | OrnoChatMessage::ToolResult { .. } => None,
+    }
+}
+
+// Genai returns signatures first; embedders can also supply a trailing signature.
+fn leading_reasoning_signature(parts: &[ReasoningPart]) -> bool {
+    let Some(index) = parts
+        .iter()
+        .position(|part| matches!(part, ReasoningPart::Signature { .. }))
+    else {
+        return true;
+    };
+    matches!(parts.get(index + 1), Some(ReasoningPart::Text { .. }))
+        || !matches!(
+            index.checked_sub(1).and_then(|index| parts.get(index)),
+            Some(ReasoningPart::Text { .. })
+        )
+}
+
+fn reasoning_groups(
+    parts: &[ReasoningPart],
+    signature_leads: bool,
+) -> impl Iterator<Item = &[ReasoningPart]> {
+    parts.chunk_by(move |left, right| {
+        let (signature, text) = if signature_leads {
+            (left, right)
+        } else {
+            (right, left)
+        };
+        matches!(signature, ReasoningPart::Signature { .. })
+            && matches!(text, ReasoningPart::Text { .. })
+    })
+}
+
+fn signed_reasoning_group(parts: &[ReasoningPart]) -> bool {
+    parts.iter().any(|part| match part {
+        ReasoningPart::Signature { .. } => true,
+        ReasoningPart::Block { data } => {
+            data.get("signature").is_some()
+                || matches!(
+                    data["type"].as_str(),
+                    Some("redacted_thinking" | "reasoning.encrypted")
+                )
+        },
+        ReasoningPart::Text { .. } => false,
+    })
+}
+
+fn same_reasoning_turn(a: &OrnoChatMessage, b: &OrnoChatMessage) -> bool {
+    match (a, b) {
+        (
+            OrnoChatMessage::Assistant {
+                content: a,
+                raw: a_raw,
+                ..
+            },
+            OrnoChatMessage::Assistant {
+                content: b,
+                raw: b_raw,
+                ..
+            },
+        ) => a == b && a_raw == b_raw,
+        (
+            OrnoChatMessage::ToolCalls { calls: a, .. },
+            OrnoChatMessage::ToolCalls { calls: b, .. },
+        ) => a
+            .iter()
+            .map(|call| &call.call_id)
+            .eq(b.iter().map(|call| &call.call_id)),
+        _ => false,
     }
 }
 

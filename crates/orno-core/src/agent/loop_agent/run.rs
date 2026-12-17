@@ -4,7 +4,6 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Instant;
 
 use async_trait::async_trait;
 use serde_json::{Map, Value};
@@ -31,7 +30,7 @@ use crate::middleware::cache::CacheTtl;
 use crate::middleware::pipeline::{HistoryShift, StageAbort};
 use crate::middleware::privacy::{BlockReason, Boundary, Decision, Disposition, Payload};
 use crate::middleware::{ResolvedMiddleware, compress};
-use crate::pipeline::{DEFAULT_OUTPUT_CORRECTIONS, DenialRecovery, OnIterationLimit, RetryPolicy};
+use crate::pipeline::{DEFAULT_OUTPUT_CORRECTIONS, DenialRecovery, OnIterationLimit};
 use crate::tool::callback::CallbackFailure;
 use crate::tool::mcp_handler::{check_json_cap, check_rendered_json};
 use crate::tool::net_guard::DomainRules;
@@ -188,42 +187,6 @@ fn hook_outcome(
             reason: abort.reason,
         }
     })
-}
-
-/// Limits the loop sets on a request: a stage may tighten them, never loosen them.
-struct LoopLimits {
-    max_tokens: Option<u32>,
-    retry: RetryPolicy,
-    deadline: Option<Instant>,
-}
-
-impl LoopLimits {
-    fn of(request: &LlmRequest) -> Self {
-        Self {
-            max_tokens: request.max_tokens,
-            retry: request.retry,
-            deadline: request.deadline,
-        }
-    }
-
-    fn restore(&self, request: &mut LlmRequest) {
-        if let Some(cap) = self.max_tokens {
-            request.max_tokens = Some(request.max_tokens.map_or(cap, |staged| staged.min(cap)));
-        }
-        let staged = request.retry;
-        request.retry = RetryPolicy {
-            max_attempts: staged.max_attempts.clamp(1, self.retry.max_attempts.max(1)),
-            base_delay_ms: staged.base_delay_ms.min(self.retry.base_delay_ms),
-            max_delay_ms: staged.max_delay_ms.min(self.retry.max_delay_ms),
-        };
-        if let Some(deadline) = self.deadline {
-            request.deadline = Some(
-                request
-                    .deadline
-                    .map_or(deadline, |staged| staged.min(deadline)),
-            );
-        }
-    }
 }
 
 /// Turns a middleware stage's refusal into the run's terminal error.
@@ -866,15 +829,14 @@ impl LoopAgent {
                 settings,
                 allowed,
                 require_respond,
-                (st.history.pinned(), shift),
+                (st.history.messages(), st.history.pinned(), shift),
                 &input_bytes,
             ),
-            RequestKind::Summary => {
-                st.context
-                    .fit_once(&llm_req, settings, allowed, require_respond, &input_bytes)
-            },
-        }
-        .map_err(AgentError::ContextOverflow)?;
+            RequestKind::Summary => st
+                .context
+                .fit_once(&llm_req, settings, allowed, require_respond, &input_bytes)
+                .map_err(AgentError::ContextOverflow),
+        }?;
         // Fitting only drops whole messages and schemas from the protected copy, so it stays protected.
         let estimated_input_tokens = st.context.estimate(&llm_req, &input_bytes);
         let available_input_tokens = settings.window_tokens - settings.completion_reserve;
@@ -905,21 +867,90 @@ impl LoopAgent {
             return Ok(HistoryShift::default());
         }
         let before = Arc::clone(&llm_req.messages);
-        let limits = LoopLimits::of(llm_req);
+        let cap = llm_req.max_tokens;
         let staged = self.stages.on_request(kind.call_kind(), llm_req);
         let Some(outcome) = unless_cancelled(st.req.cancel.as_ref(), staged).await else {
             return Err(st.cancelled());
         };
         stage_outcome(st, outcome)?;
-        limits.restore(llm_req);
+        self.restore_request_fields(st, llm_req, cap);
+        let middleware = &st.req.middleware;
         let shift = if Arc::ptr_eq(&before, &llm_req.messages) {
             HistoryShift::default()
         } else {
-            HistoryShift::between(&before, &llm_req.messages)
+            let shift = HistoryShift::between(&before, &llm_req.messages);
+            if middleware.context_budget.is_some()
+                && matches!(kind, RequestKind::Turn { .. })
+                && !check_seeded_history(&llm_req.messages).is_ok_and(|open| open.is_empty())
+            {
+                return Err(HistoryShift::unmappable());
+            }
+            self.protect_staged_reasoning(middleware, &mut llm_req.messages, &before, shift)?;
+            shift
         };
-        // Stages may edit anything in place, so whatever they hand back is checked again.
-        self.protect_staged_request(&st.req.middleware, llm_req, &before, shift)?;
+        drop(before);
+        self.protect_provider_request(middleware, llm_req)?;
         Ok(shift)
+    }
+
+    fn restore_request_fields(
+        &self,
+        st: &RunState<'_>,
+        request: &mut LlmRequest,
+        cap: Option<u32>,
+    ) {
+        let original = st.req;
+        let cache_telemetry = original.middleware.cache_telemetry.is_some();
+        let max_tokens = cap.map_or(request.max_tokens, |cap| {
+            Some(request.max_tokens.map_or(cap, |staged| staged.min(cap)))
+        });
+        let deadline = original.deadline.map_or(request.deadline, |limit| {
+            Some(request.deadline.map_or(limit, |staged| staged.min(limit)))
+        });
+        let retry = request.retry;
+        request.retry.max_attempts = retry
+            .max_attempts
+            .clamp(1, original.retry.max_attempts.max(1));
+        request.retry.base_delay_ms = retry.base_delay_ms.max(original.retry.base_delay_ms);
+        request.retry.max_delay_ms = retry
+            .max_delay_ms
+            .max(original.retry.max_delay_ms)
+            .max(request.retry.base_delay_ms);
+
+        let fields = [
+            ("provider", request.provider != original.provider),
+            ("model", request.model != original.model),
+            (
+                "cache_telemetry",
+                request.cache_telemetry != cache_telemetry,
+            ),
+            ("max_tokens", request.max_tokens != max_tokens),
+            ("deadline", request.deadline != deadline),
+            (
+                "retry.max_attempts",
+                retry.max_attempts != request.retry.max_attempts,
+            ),
+            (
+                "retry.base_delay_ms",
+                retry.base_delay_ms != request.retry.base_delay_ms,
+            ),
+            (
+                "retry.max_delay_ms",
+                retry.max_delay_ms != request.retry.max_delay_ms,
+            ),
+        ];
+        if fields.iter().any(|(_, changed)| *changed) {
+            warn!(
+                middleware.stages = ?self.stages.names().collect::<Vec<_>>(),
+                request.fields = ?fields.iter().filter_map(|(name, changed)| changed.then_some(name)).collect::<Vec<_>>(),
+                "restored loop-owned middleware request fields",
+            );
+        }
+        request.provider = Arc::clone(&original.provider);
+        request.model = Arc::clone(&original.model);
+        request.cache_telemetry = cache_telemetry;
+        request.max_tokens = max_tokens;
+        request.deadline = deadline;
     }
 
     /// Runs registered stages on a protected reply, then final egress on what they hand back.
@@ -932,12 +963,19 @@ impl LoopAgent {
         if self.stages.is_empty() {
             return Ok(());
         }
+        let reasoning = response.reasoning.clone();
         let staged = self.stages.on_response(kind.call_kind(), response);
         let Some(outcome) = unless_cancelled(st.req.cancel.as_ref(), staged).await else {
             return Err(st.cancelled());
         };
         stage_outcome(st, outcome)?;
-        self.protect_llm_response(&st.req.middleware, response)
+        let middleware = &st.req.middleware;
+        if let Some(protected) =
+            self.protected_reasoning(middleware, &reasoning, &response.reasoning)?
+        {
+            response.reasoning = protected;
+        }
+        self.protect_llm_response(middleware, response)
     }
 
     fn protect_llm_response(

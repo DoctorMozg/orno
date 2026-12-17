@@ -171,7 +171,10 @@ async fn stream_once(
     observer: &dyn StreamObserver,
     forwarded: &mut bool,
 ) -> Result<Result<StreamedAttempt, genai::Error>, LlmError> {
-    let frames = Arc::new(AttemptFrames::default());
+    let frames = Arc::new(AttemptFrames {
+        usage: UsageFrames::new(req.cache_telemetry),
+        blocks: Mutex::default(),
+    });
     let options = options
         .clone()
         .with_raw_frame_sink_arc(Arc::clone(&frames) as Arc<dyn ChatFrameSink>);
@@ -198,11 +201,7 @@ async fn stream_once(
     };
     let end = read_stream(&mut stream, remaining, observer, forwarded, &model_iden).await?;
     Ok(end.map(|end| StreamedAttempt {
-        // The merged usage also feeds the per-poll charge snapshots; only the report is optional.
-        raw_usage: req
-            .cache_telemetry
-            .then(|| frames.usage.take_body())
-            .flatten(),
+        raw_usage: frames.usage.take_body(),
         blocks: frames.take_blocks(&model_iden),
         model_iden,
         end,
@@ -322,7 +321,6 @@ fn stream_end_to_llm_response(
 }
 
 /// The frame sink of one streamed attempt: its usage, and the native blocks it rebuilds.
-#[derive(Default)]
 struct AttemptFrames {
     usage: UsageFrames,
     blocks: Mutex<NativeBlocks>,
@@ -511,44 +509,64 @@ fn is_modeled_block(block: &Value) -> bool {
     )
 }
 
-/// Wire usage from a stream's frames, merged into the body shape
-/// `convert_reported_usage` reads from a non-stream reply.
-#[derive(Default)]
+/// Merges usage independently of native blocks. Only telemetry keeps the raw values.
 struct UsageFrames {
-    body: Mutex<Map<String, Value>>,
-    /// Set when a frame changed the merged usage since the last snapshot.
+    state: Mutex<UsageFrameState>,
     fresh: AtomicBool,
 }
 
+enum UsageFrameState {
+    Counts(UsageCounts),
+    Raw(Value),
+}
+
 impl UsageFrames {
-    fn record(&self, frame: &Value) {
+    fn new(telemetry: bool) -> Self {
+        Self {
+            state: Mutex::new(if telemetry {
+                UsageFrameState::Raw(Value::Object(Map::new()))
+            } else {
+                UsageFrameState::Counts(UsageCounts::default())
+            }),
+            fresh: AtomicBool::new(false),
+        }
+    }
+
+    fn record(&self, adapter: AdapterKind, frame: &Value) {
         let usage = frame
             .pointer("/message/usage")
             .or_else(|| frame.get("usage"))
             .and_then(Value::as_object);
-        let mut body = self
-            .body
+        let mut state = self
+            .state
             .lock()
             .expect("usage sink lock is never held across a panic");
-        let mut changed = false;
-        // Gateways send `null` for fields they did not count; a null must not erase a count.
-        if let Some(usage) = usage {
-            let merged = body
-                .entry("usage")
-                .or_insert_with(|| Value::Object(Map::new()));
-            if let Value::Object(merged) = merged {
-                for (key, value) in usage.iter().filter(|(_, value)| !value.is_null()) {
-                    merged.insert(key.clone(), value.clone());
-                    changed = true;
+        let changed = match &mut *state {
+            UsageFrameState::Counts(counts) => counts.record(adapter, usage, frame),
+            UsageFrameState::Raw(Value::Object(body)) => {
+                let mut changed = false;
+                // Gateways send null for fields they did not count.
+                if let Some(usage) = usage {
+                    let merged = body
+                        .entry("usage")
+                        .or_insert_with(|| Value::Object(Map::new()));
+                    if let Value::Object(merged) = merged {
+                        for (key, value) in usage.iter().filter(|(_, value)| !value.is_null()) {
+                            merged.insert(key.clone(), value.clone());
+                            changed = true;
+                        }
+                    }
                 }
-            }
-        }
-        for key in OLLAMA_USAGE_KEYS {
-            if let Some(value) = frame.get(key).filter(|value| !value.is_null()) {
-                body.insert(key.to_string(), value.clone());
-                changed = true;
-            }
-        }
+                for key in OLLAMA_USAGE_KEYS {
+                    if let Some(value) = frame.get(key).filter(|value| !value.is_null()) {
+                        body.insert(key.to_string(), value.clone());
+                        changed = true;
+                    }
+                }
+                changed
+            },
+            UsageFrameState::Raw(_) => unreachable!("raw usage is a JSON object"),
+        };
         if changed {
             self.fresh.store(true, Ordering::Release);
         }
@@ -559,28 +577,125 @@ impl UsageFrames {
         if !self.fresh.swap(false, Ordering::AcqRel) {
             return None;
         }
-        let body = Value::Object(
-            self.body
-                .lock()
-                .expect("usage sink lock is never held across a panic")
-                .clone(),
-        );
-        convert_usage_snapshot(adapter, &body)
+        let state = self
+            .state
+            .lock()
+            .expect("usage sink lock is never held across a panic");
+        match &*state {
+            UsageFrameState::Counts(counts) => counts.snapshot(adapter),
+            UsageFrameState::Raw(body) => convert_usage_snapshot(adapter, body),
+        }
     }
 
     fn take_body(&self) -> Option<Value> {
-        let body = std::mem::take(
-            &mut *self
-                .body
-                .lock()
-                .expect("usage sink lock is never held across a panic"),
-        );
-        (!body.is_empty()).then_some(Value::Object(body))
+        let mut state = self
+            .state
+            .lock()
+            .expect("usage sink lock is never held across a panic");
+        match &mut *state {
+            UsageFrameState::Raw(Value::Object(body)) if !body.is_empty() => {
+                Some(Value::Object(std::mem::take(body)))
+            },
+            _ => None,
+        }
+    }
+}
+
+/// Numeric fields used by the charging snapshot. Some invalid wire values must remain
+/// distinguishable from absent counts, since Anthropic totals sum input and cache fields.
+#[derive(Default)]
+struct UsageCounts {
+    input: Option<u32>,
+    output: Option<u32>,
+    total: Option<u32>,
+    read: Option<Result<u32, ()>>,
+    write: Option<Result<u32, ()>>,
+}
+
+impl UsageCounts {
+    fn record(
+        &mut self,
+        adapter: AdapterKind,
+        usage: Option<&Map<String, Value>>,
+        frame: &Value,
+    ) -> bool {
+        let count = |value: &Value| value.as_u64().and_then(|n| u32::try_from(n).ok()).ok_or(());
+        let wire = |key| usage.and_then(|u| u.get(key)).filter(|v| !v.is_null());
+        let updated = |value: Option<&Value>| value.map(count);
+        if let Some(total) = updated(wire("total_tokens")) {
+            self.total = total.ok();
+        }
+        let (input, output) = match adapter {
+            AdapterKind::OpenAI => {
+                if let Some(details) = wire("prompt_tokens_details") {
+                    self.read = details.get("cached_tokens").map(count);
+                    self.write = details
+                        .get("cache_creation_tokens")
+                        .or_else(|| details.get("cache_write_tokens"))
+                        .map(count);
+                }
+                (wire("prompt_tokens"), wire("completion_tokens"))
+            },
+            AdapterKind::Anthropic => {
+                self.read = updated(wire("cache_read_input_tokens")).or(self.read);
+                self.write = updated(wire("cache_creation_input_tokens")).or(self.write);
+                (wire("input_tokens"), wire("output_tokens"))
+            },
+            AdapterKind::Ollama => {
+                let top = |key| frame.get(key).filter(|v| !v.is_null());
+                self.read = updated(top("prompt_eval_cached_count")).or(self.read);
+                (top("prompt_eval_count"), top("eval_count"))
+            },
+            _ => return false,
+        };
+        if let Some(input) = updated(input) {
+            self.input = input.ok();
+        }
+        if let Some(output) = updated(output) {
+            self.output = output.ok();
+        }
+        usage.is_some_and(|fields| fields.values().any(|value| !value.is_null()))
+            || OLLAMA_USAGE_KEYS
+                .iter()
+                .any(|key| frame.get(key).is_some_and(|value| !value.is_null()))
+    }
+
+    fn snapshot(&self, adapter: AdapterKind) -> Option<Usage> {
+        let read = self.read.and_then(Result::ok);
+        let write = self.write.and_then(Result::ok);
+        let input = if adapter == AdapterKind::Anthropic {
+            self.input.and_then(|uncached| {
+                uncached
+                    .checked_add(self.read.unwrap_or(Ok(0)).ok()?)?
+                    .checked_add(self.write.unwrap_or(Ok(0)).ok()?)
+            })
+        } else {
+            self.input
+        };
+        if [input, self.output, read, write]
+            .iter()
+            .all(Option::is_none)
+        {
+            return None;
+        }
+        let input_tokens = input.unwrap_or(0);
+        let output_tokens = self.output.unwrap_or(0);
+        Some(Usage {
+            input_tokens,
+            output_tokens,
+            total_tokens: self
+                .total
+                .unwrap_or(0)
+                .max(input_tokens.saturating_add(output_tokens)),
+            cache_read_tokens: read.filter(|&n| n > 0),
+            cache_write_tokens: write.filter(|&n| n > 0),
+            cache_write_1h_tokens: None,
+        })
     }
 }
 
 impl ChatFrameSink for UsageFrames {
-    fn on_frame(&self, _ctx: &FrameCtx, frame: RawFrameRef<'_>) {
+    fn on_frame(&self, ctx: &FrameCtx, frame: RawFrameRef<'_>) {
         // Frames without a usage key skip the JSON parse; OpenAI chunks that carry
         // `"usage": null` still pass the check and are parsed.
         if !(frame.data.contains("usage") || frame.data.contains("eval_count")) {
@@ -588,7 +703,7 @@ impl ChatFrameSink for UsageFrames {
         }
         // A frame that is not JSON surfaces as a stream error on genai's side.
         if let Some(value) = frame.json() {
-            self.record(&value);
+            self.record(ctx.model_iden.adapter_kind, &value);
         }
     }
 }
@@ -1982,7 +2097,8 @@ mod tests {
         use serde_json::{Value, json};
 
         use super::super::{
-            UsageFrames, error_event_status, is_transient, is_transient_status, map_stream_error,
+            UsageFrameState, UsageFrames, error_event_status, is_transient, is_transient_status,
+            map_stream_error,
         };
         use super::{MODEL, OPENAI_MODEL, ReportedCounts, error_frame, reported_counts};
         use crate::error::LlmError;
@@ -2158,10 +2274,21 @@ mod tests {
             #[case] frames: Vec<Value>,
             #[case] expected: Option<ReportedCounts>,
         ) {
-            let sink = UsageFrames::default();
+            let sink = UsageFrames::new(true);
+            let counts = UsageFrames::new(false);
             for frame in &frames {
-                sink.record(frame);
+                sink.record(adapter, frame);
+                counts.record(adapter, frame);
+                assert_eq!(
+                    serde_json::to_value(counts.take_snapshot(adapter)).unwrap(),
+                    serde_json::to_value(sink.take_snapshot(adapter)).unwrap(),
+                );
             }
+            assert!(matches!(
+                *counts.state.lock().unwrap(),
+                UsageFrameState::Counts(_)
+            ));
+            assert!(counts.take_body().is_none());
 
             let reported = sink
                 .take_body()
@@ -2173,8 +2300,11 @@ mod tests {
 
         #[test]
         fn usage_frames_take_body_leaves_the_sink_empty() {
-            let sink = UsageFrames::default();
-            sink.record(&json!({"usage": {"prompt_tokens": 20, "completion_tokens": 7}}));
+            let sink = UsageFrames::new(true);
+            sink.record(
+                AdapterKind::OpenAI,
+                &json!({"usage": {"prompt_tokens": 20, "completion_tokens": 7}}),
+            );
 
             assert!(sink.take_body().is_some());
             assert!(sink.take_body().is_none());

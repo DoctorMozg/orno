@@ -368,11 +368,9 @@ async fn clean_requests_share_the_loop_arcs_with_or_without_a_no_op_stage() {
 
 const BLOCKED_REF: &str = "ref:ABC123";
 
-/// From the second turn, puts a benign note first; with `edit_reasoning`, it also appends
-/// reasoning holding a blocked reference to the provider's tool-call message.
 struct ReasoningStage {
-    edit_reasoning: bool,
-    turns: Mutex<u32>,
+    edit: bool,
+    reply: bool,
 }
 
 #[async_trait]
@@ -382,20 +380,119 @@ impl MiddlewareStage for ReasoningStage {
     }
 
     async fn on_request(&self, stage: StageRequest<'_>) -> StageOutcome {
-        let mut turns = self.turns.lock().expect("ReasoningStage mutex poisoned");
-        *turns += 1;
-        if *turns >= 2 {
+        if !self.reply
+            && stage
+                .request
+                .messages
+                .iter()
+                .any(|m| matches!(m, OrnoChatMessage::ToolCalls { .. }))
+        {
             let messages = Arc::make_mut(&mut stage.request.messages);
             messages.insert(0, OrnoChatMessage::user("workflow note"));
-            let provider_reasoning = messages.iter_mut().find_map(|message| match message {
-                OrnoChatMessage::ToolCalls { reasoning, .. } => Some(reasoning),
-                _ => None,
-            });
-            if self.edit_reasoning
-                && let Some(reasoning) = provider_reasoning
+            if self.edit
+                && let Some(OrnoChatMessage::ToolCalls { reasoning, .. }) = messages
+                    .iter_mut()
+                    .find(|m| matches!(m, OrnoChatMessage::ToolCalls { .. }))
             {
                 reasoning.push(ReasoningPart::Text {
-                    text: format!("workflow says {BLOCKED_REF}"),
+                    text: BLOCKED_REF.into(),
+                });
+            }
+        }
+        StageOutcome::Continue
+    }
+
+    async fn on_response(&self, stage: StageResponse<'_>) -> StageOutcome {
+        if self.reply && self.edit && !stage.response.tool_calls.is_empty() {
+            stage.response.reasoning.push(ReasoningPart::Text {
+                text: BLOCKED_REF.into(),
+            });
+        }
+        StageOutcome::Continue
+    }
+}
+
+#[rstest::rstest]
+#[case::provider_reasoning_moved(false, false)]
+#[case::stage_reasoning(true, false)]
+#[case::provider_reply_unchanged(false, true)]
+#[case::stage_reply_reasoning(true, true)]
+#[tokio::test]
+async fn reasoning_a_stage_writes_is_checked_before_dispatch(
+    #[case] edit: bool,
+    #[case] reply: bool,
+) {
+    let mut first = tool_calls_response(&[("c1", "EchoTool", serde_json::json!({}))]);
+    first.reasoning = vec![ReasoningPart::Text {
+        text: format!("provider thought about {BLOCKED_REF}"),
+    }];
+    let reasoning = first.reasoning.clone();
+    let transport = Arc::new(SharingProbe::new(vec![first, text_response("done")]));
+    let middleware = resolved_pii(&[Recognizer::Regex {
+        id: "blocked_ref".into(),
+        action: PrivacyAction::Block,
+        pattern: r"ref:[A-Z]{3}[0-9]{3}".into(),
+    }]);
+
+    let run = echo_agent(transport.clone())
+        .with_middleware_stage(Arc::new(ReasoningStage { edit, reply }))
+        .run("run_test", "n", echo_request(Some(middleware)))
+        .await;
+
+    let probes = transport.take();
+    if edit {
+        let err = run
+            .result
+            .expect_err("a stage cannot write a blocked match into reasoning");
+        assert!(
+            matches!(&err, AgentError::PrivacyBlocked { decision }
+                if decision.disposition == Disposition::Blocked(BlockReason::Rule)),
+            "got {err:?}"
+        );
+        assert_eq!(
+            probes.len(),
+            1,
+            "the edited reasoning never reaches the transport"
+        );
+    } else {
+        assert_eq!(
+            run.result
+                .expect("provider reasoning goes back as it came")
+                .content,
+            "done"
+        );
+        assert_eq!(probes.len(), 2);
+        let messages = &probes[1].messages;
+        assert!(messages.iter().any(|m| matches!(m,
+            OrnoChatMessage::ToolCalls { reasoning: sent, .. } if *sent == reasoning
+        )));
+        if !reply {
+            assert_eq!(messages[0], OrnoChatMessage::user("workflow note"));
+        }
+    }
+}
+
+struct SignedReasoningStage {
+    edit_signed: bool,
+}
+
+#[async_trait]
+impl MiddlewareStage for SignedReasoningStage {
+    fn name(&self) -> &'static str {
+        "signed_reasoning_editor"
+    }
+
+    async fn on_request(&self, stage: StageRequest<'_>) -> StageOutcome {
+        if let Some(OrnoChatMessage::ToolCalls { reasoning, .. }) =
+            Arc::make_mut(&mut stage.request.messages).first_mut()
+        {
+            if self.edit_signed {
+                reasoning[1] = ReasoningPart::Text {
+                    text: "edited signed text".into(),
+                };
+            } else {
+                reasoning.push(ReasoningPart::Text {
+                    text: format!("unsigned {SYNTHETIC_EMAIL}"),
                 });
             }
         }
@@ -403,61 +500,50 @@ impl MiddlewareStage for ReasoningStage {
     }
 }
 
-/// Provider reasoning goes back verbatim even when a stage moves it; reasoning a stage
-/// writes is checked like any input, so a block-rule match never reaches the transport.
 #[rstest::rstest]
-#[case::provider_reasoning_moved(false)]
-#[case::stage_reasoning(true)]
+#[case::append_unsigned(false)]
+#[case::edit_signed(true)]
 #[tokio::test]
-async fn reasoning_a_stage_writes_is_checked_before_dispatch(#[case] edit_reasoning: bool) {
+async fn request_stages_preserve_signed_reasoning_groups(#[case] edit_signed: bool) {
     let mut first = tool_calls_response(&[("c1", "EchoTool", serde_json::json!({}))]);
-    first.reasoning = vec![ReasoningPart::Text {
-        text: format!("provider thought about {BLOCKED_REF}"),
-    }];
-    let call = tool_calls_response(&[("c2", "EchoTool", serde_json::json!({}))]);
-    let transport = Arc::new(SharingProbe::new(vec![first, call, text_response("done")]));
-    let mut middleware = ResolvedMiddleware::clone(&regex_policy(&PATTERNS));
-    if let Some(pii) = &mut middleware.pii {
-        pii.recognizers.push(Recognizer::Regex {
-            id: "blocked_ref".into(),
-            action: PrivacyAction::Block,
-            pattern: r"ref:[A-Z]{3}[0-9]{3}".into(),
-        });
-    }
-    let stage = Arc::new(ReasoningStage {
-        edit_reasoning,
-        turns: Mutex::new(0),
-    });
-
+    first.reasoning = vec![
+        ReasoningPart::Signature {
+            signature: "provider-signature".into(),
+        },
+        ReasoningPart::Text {
+            text: format!("signed {SYNTHETIC_EMAIL}"),
+        },
+    ];
+    let signed = serde_json::to_vec(&first.reasoning).unwrap();
+    let transport = Arc::new(SharingProbe::new(vec![first, text_response("done")]));
     let run = echo_agent(transport.clone())
-        .with_middleware_stage(stage)
-        .run("run_test", "n", echo_request(Some(Arc::new(middleware))))
+        .with_middleware_stage(Arc::new(SignedReasoningStage { edit_signed }))
+        .run(
+            "run_test",
+            "n",
+            echo_request(Some(resolved_pii(&[email_rule()]))),
+        )
         .await;
 
     let probes = transport.take();
-    if edit_reasoning {
-        let err = run
-            .result
-            .expect_err("stage reasoning with a blocked match must not be sent");
+    if edit_signed {
         assert!(
-            matches!(&err, AgentError::PrivacyBlocked { decision }
-                if decision.disposition == Disposition::Blocked(BlockReason::Rule)),
-            "got {err:?}"
+            matches!(&run.result, Err(AgentError::HookAborted { hook, .. })
+            if hook == "middleware.reasoning"),
+            "{:?}",
+            run.result
         );
-        assert_eq!(probes.len(), 1, "only the untouched first turn is sent");
+        assert_eq!(probes.len(), 1);
     } else {
-        run.result.expect("provider reasoning goes back as it came");
-        assert_eq!(probes.len(), 3);
-        let second = serde_json::to_string(&probes[1].messages).expect("serializes");
-        assert!(second.contains("workflow note"), "{second}");
-        assert!(
-            second.contains("provider thought about ref:ABC123"),
-            "{second}"
-        );
+        run.result
+            .expect("the original signature and text are retained");
+        let OrnoChatMessage::ToolCalls { reasoning, .. } = &probes[1].messages[0] else {
+            panic!("expected the original call batch");
+        };
+        assert_eq!(serde_json::to_vec(&reasoning[..2]).unwrap(), signed);
+        assert!(matches!(&reasoning[2], ReasoningPart::Text { text }
+            if text.starts_with("unsigned ") && !text.contains(SYNTHETIC_EMAIL)));
     }
-    let sent = serde_json::to_string(&probes.iter().map(|p| &p.messages).collect::<Vec<_>>())
-        .expect("serializes");
-    assert!(!sent.contains("workflow says"), "{sent}");
 }
 
 /// Adds a synthetic address to the offered tool's description and schema from the second turn.
