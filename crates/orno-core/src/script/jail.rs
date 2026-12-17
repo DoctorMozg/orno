@@ -197,6 +197,37 @@ fn extract_parent_and_name(file: &Path) -> io::Result<(&Path, &OsStr)> {
     Ok((raw_parent, entry_basename))
 }
 
+/// Follow a final-component entry symlink chain to the real file's path. The
+/// result is only a hint: the caller still opens it with `O_NOFOLLOW` and pins it.
+#[cfg(unix)]
+fn resolve_entry_link(file: &Path) -> io::Result<PathBuf> {
+    let mut path = file.to_path_buf();
+    let mut hops = 0;
+    while FileType::from_raw_mode(rustix::fs::lstat(&path)?.st_mode) == FileType::Symlink {
+        hops += 1;
+        if hops > MAX_SYMLINK_HOPS {
+            return Err(Errno::LOOP.into());
+        }
+        let target = PathBuf::from(OsString::from_vec(
+            rustix::fs::readlink(&path, Vec::new())?.into_bytes(),
+        ));
+        // Not normalized lexically: the kernel must walk `..` from the link's real directory.
+        path = match path.parent() {
+            Some(link_dir) if target.is_relative() => link_dir.join(target),
+            _ => target,
+        };
+    }
+    if hops > 0 {
+        tracing::debug!(
+            script.entry = %file.display(),
+            script.resolved = %path.display(),
+            symlink.hops = hops,
+            "followed symlinked pipeline entry"
+        );
+    }
+    Ok(path)
+}
+
 #[cfg(unix)]
 fn verify_parent_identity(raw_parent: &Path, expected_root: &Stat) -> io::Result<()> {
     let parent_st = rustix::fs::stat(raw_parent).map_err(io::Error::from)?;
@@ -631,7 +662,8 @@ impl PipelineDir {
         Ok((Self { root }, canonical))
     }
 
-    /// Inspect the entry parent directory first, run `open_entry` while keeping
+    /// Follow a final entry symlink to the real file, whose directory becomes the
+    /// jail. Inspect that parent directory first, run `open_entry` while keeping
     /// the opened descriptor alive, re-verify the parent directory identity, and
     /// open and verify the jail root directory descriptor.
     #[cfg(unix)]
@@ -645,10 +677,11 @@ impl PipelineDir {
             path: file.display().to_string(),
             source,
         };
-        let (raw_parent, entry_basename) = extract_parent_and_name(file).map_err(io_err)?;
+        let real = resolve_entry_link(file).map_err(io_err)?;
+        let (raw_parent, entry_basename) = extract_parent_and_name(&real).map_err(io_err)?;
         let (root, expected_root) = inspect_expected_root(raw_parent).map_err(io_err)?;
         after_parent_inspect();
-        let (entry_data, entry_stat, entry_file) = open_entry(file).map_err(io_err)?;
+        let (entry_data, entry_stat, entry_file) = open_entry(&real).map_err(io_err)?;
         verify_parent_identity(raw_parent, &expected_root).map_err(io_err)?;
         before_root_open();
         let root_fd = open_verified_root(&root, entry_basename, &expected_root, &entry_stat)

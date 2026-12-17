@@ -129,9 +129,9 @@ impl MergeExecutor {
             verify,
             message,
         } = req;
-        let Some(first) = branches.first() else {
+        if branches.is_empty() {
             return Err(MergeError::NoBranches);
-        };
+        }
         for (i, branch) in branches.iter().enumerate() {
             if branches[..i].iter().any(|seen| seen.name == branch.name) {
                 return Err(MergeError::DuplicateBranch {
@@ -147,6 +147,7 @@ impl MergeExecutor {
         for branch in &branches {
             sources.push(Source::validate(&self.deps.worktrees, branch).await?);
         }
+        let base = sources[0].base.clone();
         self.require_identity().await?;
         let mut prepared = Vec::with_capacity(sources.len());
         for source in &mut sources {
@@ -154,11 +155,8 @@ impl MergeExecutor {
             prepared.push((source, guard));
         }
         // A refused target must leave the source worktrees as they were.
-        let (staging, mut published_tip) = self
-            .deps
-            .worktrees
-            .staging(run_id, &into, &first.base_sha)
-            .await?;
+        let (staging, mut published_tip) =
+            self.deps.worktrees.staging(run_id, &into, &base).await?;
         debug!(merge.into = %into, staging = %staging.work.display(), "staging ready");
         for (source, guard) in prepared {
             source.commit_pending(guard).await?;
@@ -175,12 +173,12 @@ impl MergeExecutor {
         };
         let mut results = Vec::with_capacity(sources.len());
         for source in &sources {
-            let before = published_tip.as_deref().unwrap_or(&first.base_sha);
+            let before = published_tip.as_deref().unwrap_or(&base);
             let step = pass.branch(source, before).await?;
             pass.publish(source.name, &step, &mut published_tip).await?;
             results.push(step.to_json(source.name));
         }
-        let head_sha = published_tip.as_deref().unwrap_or(&first.base_sha);
+        let head_sha = published_tip.as_deref().unwrap_or(&base);
         Ok(json!({ "into": into, "head_sha": head_sha, "results": results }))
     }
 
@@ -196,6 +194,9 @@ struct Source<'a> {
     name: &'a str,
     tree: Tree,
     head: CheckoutHead,
+    /// The recorded base as a full commit id: a symbolic base such as `HEAD`
+    /// would name the merge just made once staging moves, so it is resolved here.
+    base: String,
 }
 
 impl<'a> Source<'a> {
@@ -212,9 +213,26 @@ impl<'a> Source<'a> {
             return Err(invalid());
         }
         let tree = worktrees.tree(&branch.dir).await?;
+        let commit = format!("{base}^{{commit}}");
+        let resolved = git::attempt(&tree, &["rev-parse", "--verify", "--quiet", &commit]).await?;
+        if !resolved.success {
+            return Err(invalid());
+        }
+        let base_commit = resolved.stdout.trim().to_string();
+        if base_commit != *base {
+            debug!(
+                worktree.name = %branch.name,
+                merge.base = %base,
+                merge.base_commit = %base_commit,
+                "resolved recorded base"
+            );
+        }
         let head = CheckoutHead::read(&tree).await?;
-        let ancestor =
-            git::attempt(&tree, &["merge-base", "--is-ancestor", base, &head.sha]).await?;
+        let ancestor = git::attempt(
+            &tree,
+            &["merge-base", "--is-ancestor", &base_commit, &head.sha],
+        )
+        .await?;
         if !ancestor.success {
             return Err(invalid());
         }
@@ -222,6 +240,7 @@ impl<'a> Source<'a> {
             name: &branch.name,
             tree,
             head,
+            base: base_commit,
         })
     }
 
