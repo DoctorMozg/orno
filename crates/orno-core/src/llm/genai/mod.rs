@@ -1237,7 +1237,7 @@ mod cache_usage_tests {
 
     #[rstest]
     #[case::partial(Some(json!({"completion_tokens": 7, "total_tokens": 7})), Some((None, Some(7), None, None)), Some((0, 7, 7)))]
-    #[case::omitted_total(Some(json!({"prompt_tokens": 50, "completion_tokens": 7})), Some((Some(50), Some(7), None, None)), Some((50, 7, 0)))]
+    #[case::omitted_total(Some(json!({"prompt_tokens": 50, "completion_tokens": 7})), Some((Some(50), Some(7), None, None)), Some((50, 7, 57)))]
     #[case::zero(Some(json!({"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0})), Some((Some(0), Some(0), None, None)), None)]
     #[case::invalid_input(Some(json!({"prompt_tokens": "50", "completion_tokens": 7, "total_tokens": 57, "prompt_tokens_details": {"cached_tokens": 30}})), Some((None, Some(7), Some(30), None)), None)]
     #[case::invalid_output(Some(json!({"prompt_tokens": 50, "completion_tokens": 0.5, "total_tokens": 57, "prompt_tokens_details": {"cached_tokens": 30}})), Some((Some(50), None, Some(30), None)), None)]

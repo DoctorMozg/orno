@@ -91,7 +91,7 @@ jq -c '[.type, .node_id]' rec.ndjson
 ["call","summarizer#1"]
 ```
 
-The tape writer appends one NDJSON line per terminal call. A killed run can leave a usable prefix. A successful `orno run --record` waits for the tape to be synced to disk. The header holds the format version, the script's path (relative to the recording, so the two can move together), the BLAKE3 hash of the entry bytes the VM loaded, the run id, the clock the script saw, and the declared `env`. Each `call` line records the request hash, its outcome and usage, and the positions of its events in the published stream.
+The tape writer appends one NDJSON line per terminal call. A killed run can leave a usable prefix. A successful `orno run --record` waits for the tape to be synced to disk. The header holds the format version, the script's path (relative to the recording, so the two can move together), the BLAKE3 hash of the entry bytes the VM loaded, the run id, the clock the script saw, and the declared `env`. Each `call` line records the request hash, its outcome and usage, and the positions of its events in the published stream. The usage `total_tokens` is what the call charged to the token budget, with cache reads at the agent's cache price, and replay charges the same amount. A `raw_total_tokens` field appears only when the provider's raw total is larger than both that charge and the input plus output split.
 
 `orno run` creates the file with mode `0600` and refuses to overwrite one:
 

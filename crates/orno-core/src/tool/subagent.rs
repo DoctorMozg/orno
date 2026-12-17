@@ -562,7 +562,8 @@ impl ToolHandler for SubagentHandler {
                         child_agent: self.child_agent_name.clone(),
                         depth: child_depth,
                         iterations: output.iterations,
-                        total_tokens: output.total_tokens,
+                        // The child's budget spend, cache reads weighted at its cache price.
+                        total_tokens: output.budget_tokens,
                     })
                     .await;
                 self.parent_feedback(&inv, output, model_cap)

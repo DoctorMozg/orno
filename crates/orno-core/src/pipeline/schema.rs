@@ -203,12 +203,11 @@ impl Price {
             / 1_000_000.0
     }
 
-    /// Tokens one call charges against `max_total_tokens`: a cached prompt
-    /// token counts at the ratio of the cache-read price to the input price,
-    /// a cache write counts 1:1.
+    /// Tokens one call charges against `max_total_tokens`: the raw total, with
+    /// cache reads at the cache-read to input price ratio and writes at 1:1.
     #[must_use]
     pub fn budget_tokens(self, usage: &Usage) -> u64 {
-        let total = u64::from(usage.total_tokens);
+        let total = usage.raw_total_tokens();
         let cached = self.discounted_cache_reads(usage);
         let Some(cache_price) = self.cache_read_usd_per_mtok else {
             return total;
@@ -223,7 +222,7 @@ impl Price {
             reason = "ratio is in [0, 1], so the product stays within the u32 cache count"
         )]
         let weighted = (f64::from(cached) * ratio).ceil() as u64;
-        total - u64::from(cached) + weighted
+        total.saturating_sub(u64::from(cached)) + weighted
     }
 
     /// Cache reads that get the cache price, never more than the prompt.
@@ -1057,6 +1056,42 @@ mod price_tests {
     #[case::reads_and_writes(WRITE_PRICED, usage(Some(30_000), Some(20_000), Some(5_000)), 83_000)]
     #[case::unset_write_prices(CACHED, usage(Some(30_000), Some(20_000), None), 83_000)]
     fn cache_write_tokens_count_one_to_one_against_the_token_budget(
+        #[case] price: Price,
+        #[case] usage: Usage,
+        #[case] tokens: u64,
+    ) {
+        assert_eq!(price.budget_tokens(&usage), tokens);
+    }
+
+    fn split(input: u32, output: u32, total: u32, reads: Option<u32>) -> Usage {
+        Usage {
+            input_tokens: input,
+            output_tokens: output,
+            total_tokens: total,
+            cache_read_tokens: reads,
+            cache_write_tokens: None,
+            cache_write_1h_tokens: None,
+        }
+    }
+
+    const BIG: u64 = 4_294_967_295;
+
+    #[rstest]
+    // 15k raw minus 9k reads plus 9k / 10.
+    #[case::discounted_fixture(CACHED, split(12_000, 3_000, 15_000, Some(9_000)), 6_900)]
+    // The reads exceed the reported total: raw is widened to the 100-token split first.
+    #[case::reads_above_the_total(CACHED, split(100, 0, 50, Some(100)), 10)]
+    #[case::reads_with_a_zero_total(CACHED, split(100, 10, 0, Some(100)), 20)]
+    #[case::total_below_the_split_cached(CACHED, split(100, 25, 50, None), 125)]
+    #[case::total_below_the_split_uncached(UNCACHED, split(100, 25, 50, Some(80)), 125)]
+    #[case::split_beyond_u32(UNCACHED, split(u32::MAX, u32::MAX, u32::MAX, None), 2 * BIG)]
+    // 2 * BIG raw minus BIG reads plus ceil(BIG / 10).
+    #[case::split_beyond_u32_cached(
+        CACHED,
+        split(u32::MAX, u32::MAX, u32::MAX, Some(u32::MAX)),
+        BIG + 429_496_730
+    )]
+    fn budget_tokens_start_from_the_widened_raw_total(
         #[case] price: Price,
         #[case] usage: Usage,
         #[case] tokens: u64,

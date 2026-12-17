@@ -3,10 +3,13 @@
 
 use std::borrow::Cow;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use futures_core::Stream;
+use genai::adapter::AdapterKind;
 use genai::chat::{
     ChatFrameSink, ChatOptions, ChatResponse, ChatStreamEvent, FrameCtx, RawFrameRef, StreamEnd,
 };
@@ -17,7 +20,8 @@ use tracing::Dispatch;
 use tracing::instrument::WithSubscriber;
 
 use super::convert::{
-    is_spend_limit, is_transient_genai_error, is_transient_status, map_genai_error_redacted,
+    convert_usage_snapshot, is_spend_limit, is_transient_genai_error, is_transient_status,
+    map_genai_error_redacted,
 };
 use super::retry::{LLM_REQUEST_TIMEOUT, backoff, within};
 use super::routes::query_route;
@@ -25,7 +29,7 @@ use super::{build_chat, chat_model, chat_response_to_llm_response};
 use crate::error::LlmError;
 use crate::events::Redactor;
 use crate::events::redactor::Keep;
-use crate::llm::{LlmRequest, LlmResponse, StreamDelta, StreamObserver};
+use crate::llm::{LlmRequest, LlmResponse, StreamDelta, StreamObserver, Usage};
 
 /// Ollama reports usage as top-level fields of its final `done` line.
 const OLLAMA_USAGE_KEYS: [&str; 3] = [
@@ -104,6 +108,7 @@ async fn exec_chat_stream_with_timeouts(
     let mut attempt: u32 = 1;
     loop {
         let mut forwarded = false;
+        observer.on_attempt();
         let call = stream_once(
             client,
             req,
@@ -170,7 +175,12 @@ async fn stream_once(
         ..timeouts
     };
     let model_iden = response.model_iden;
-    let mut stream = response.stream;
+    let mut stream = UsageReporting {
+        inner: response.stream,
+        frames: &usage,
+        adapter: model_iden.adapter_kind,
+        observer,
+    };
     let end = read_stream(&mut stream, remaining, observer, forwarded, &model_iden).await?;
     Ok(end.map(|end| (model_iden, end, usage.take_body())))
 }
@@ -275,6 +285,8 @@ fn stream_end_to_llm_response(
 #[derive(Default)]
 struct UsageFrames {
     body: Mutex<Map<String, Value>>,
+    /// Set when a frame changed the merged usage since the last snapshot.
+    fresh: AtomicBool,
 }
 
 impl UsageFrames {
@@ -287,6 +299,7 @@ impl UsageFrames {
             .body
             .lock()
             .expect("usage sink lock is never held across a panic");
+        let mut changed = false;
         // Gateways send `null` for fields they did not count; a null must not erase a count.
         if let Some(usage) = usage {
             let merged = body
@@ -295,14 +308,33 @@ impl UsageFrames {
             if let Value::Object(merged) = merged {
                 for (key, value) in usage.iter().filter(|(_, value)| !value.is_null()) {
                     merged.insert(key.clone(), value.clone());
+                    changed = true;
                 }
             }
         }
         for key in OLLAMA_USAGE_KEYS {
             if let Some(value) = frame.get(key).filter(|value| !value.is_null()) {
                 body.insert(key.to_string(), value.clone());
+                changed = true;
             }
         }
+        if changed {
+            self.fresh.store(true, Ordering::Release);
+        }
+    }
+
+    /// The usage merged so far, when a frame changed it since the last call.
+    fn take_snapshot(&self, adapter: AdapterKind) -> Option<Usage> {
+        if !self.fresh.swap(false, Ordering::AcqRel) {
+            return None;
+        }
+        let body = Value::Object(
+            self.body
+                .lock()
+                .expect("usage sink lock is never held across a panic")
+                .clone(),
+        );
+        convert_usage_snapshot(adapter, &body)
     }
 
     fn take_body(&self) -> Option<Value> {
@@ -327,6 +359,32 @@ impl ChatFrameSink for UsageFrames {
         if let Some(value) = frame.json() {
             self.record(&value);
         }
+    }
+}
+
+/// Hands the observer the attempt's usage after each polled event whose frames changed it,
+/// so a failed, timed-out or dropped attempt has still reported what it spent.
+struct UsageReporting<'a, S> {
+    inner: S,
+    frames: &'a UsageFrames,
+    adapter: AdapterKind,
+    observer: &'a dyn StreamObserver,
+}
+
+impl<S> Stream for UsageReporting<'_, S>
+where
+    S: Stream + Unpin,
+{
+    type Item = S::Item;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let polled = Pin::new(&mut self.inner).poll_next(cx);
+        if polled.is_ready()
+            && let Some(usage) = self.frames.take_snapshot(self.adapter)
+        {
+            self.observer.on_usage(&usage);
+        }
+        polled
     }
 }
 
@@ -471,7 +529,7 @@ mod tests {
     use crate::llm::stream::tests::RecordingObserver;
     use crate::llm::{
         Effort, EndpointOverride, GenAiTransport, LlmRequest, LlmResponse, LlmTransport,
-        OrnoChatTool, ReasoningPart,
+        OrnoChatTool, ReasoningPart, StreamDelta, StreamObserver, Usage,
     };
     use crate::middleware::cache::{PromptCacheSettings, ReportedUsage};
 
@@ -1690,6 +1748,156 @@ mod tests {
         }
     }
 
+    /// One observer callback, in arrival order.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum Seen {
+        Attempt,
+        /// Input, output and total of a usage snapshot.
+        Usage(u32, u32, u32),
+        Text(String),
+    }
+
+    /// Logs attempts, usage snapshots and text deltas in the order they arrive.
+    #[derive(Default)]
+    struct MeteringObserver {
+        seen: std::sync::Mutex<Vec<Seen>>,
+    }
+
+    impl MeteringObserver {
+        fn seen(&self) -> Vec<Seen> {
+            self.seen.lock().unwrap().clone()
+        }
+
+        /// The last usage snapshot of each attempt, `None` for an attempt that reported none.
+        fn last_usage_per_attempt(&self) -> Vec<Option<(u32, u32, u32)>> {
+            let seen = self.seen();
+            assert_eq!(
+                seen.first(),
+                Some(&Seen::Attempt),
+                "an attempt is announced before anything it reports: {seen:?}"
+            );
+            let mut attempts = Vec::new();
+            for event in seen {
+                match event {
+                    Seen::Attempt => attempts.push(None),
+                    Seen::Usage(input, output, total) => {
+                        *attempts.last_mut().unwrap() = Some((input, output, total));
+                    },
+                    Seen::Text(_) => {},
+                }
+            }
+            attempts
+        }
+
+        fn texts(&self) -> Vec<String> {
+            self.seen()
+                .into_iter()
+                .filter_map(|event| match event {
+                    Seen::Text(text) => Some(text),
+                    _ => None,
+                })
+                .collect()
+        }
+    }
+
+    impl StreamObserver for MeteringObserver {
+        fn on_delta(&self, delta: &StreamDelta) {
+            let StreamDelta::Text { text, .. } = delta;
+            self.seen.lock().unwrap().push(Seen::Text(text.clone()));
+        }
+
+        fn on_attempt(&self) {
+            self.seen.lock().unwrap().push(Seen::Attempt);
+        }
+
+        fn on_usage(&self, usage: &Usage) {
+            self.seen.lock().unwrap().push(Seen::Usage(
+                usage.input_tokens,
+                usage.output_tokens,
+                usage.total_tokens,
+            ));
+        }
+    }
+
+    async fn metered_stream(
+        server: &MockServer,
+        provider: &str,
+        model: &str,
+    ) -> (Result<LlmResponse, LlmError>, MeteringObserver) {
+        let observer = MeteringObserver::default();
+        let mut req = provider_request(server, provider, model);
+        req.retry = retry_policy::FAST;
+        let result = provider_transport(provider).stream(req, &observer).await;
+        (result, observer)
+    }
+
+    #[tokio::test]
+    async fn a_failed_attempt_reports_its_usage_before_the_retry_starts() {
+        let server = MockServer::start().await;
+        let broken = sse(&[
+            message_start(json!({"input_tokens": 7, "output_tokens": 3})),
+            error_frame("overloaded_error", "Overloaded"),
+        ]);
+        mount_stream_at(&server, ANTHROPIC_ROUTE, broken, Some(1), 1).await;
+        mount_stream(&server, hello_stream(), 1).await;
+
+        let (result, observer) = metered_stream(&server, "anthropic", MODEL).await;
+
+        let reply = result.expect("the retry reaches the good stream");
+        assert_eq!(
+            observer.last_usage_per_attempt(),
+            [Some((7, 3, 10)), Some((4, 2, 6))],
+            "{:?}",
+            observer.seen()
+        );
+        let usage = reply.usage.expect("the reply reports usage");
+        assert_eq!(
+            (usage.input_tokens, usage.output_tokens, usage.total_tokens),
+            (4, 2, 6),
+            "the winning attempt's last snapshot is the reply's usage"
+        );
+        assert_eq!(observer.texts(), ["Good", "bye"]);
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn an_attempt_failing_after_a_delta_still_reports_its_usage() {
+        let server = MockServer::start().await;
+        mount_stream(&server, partial_then_error_stream("overloaded_error"), 1).await;
+
+        let (result, observer) = metered_stream(&server, "anthropic", MODEL).await;
+
+        result.expect_err("the stream broke after a delta");
+        assert_eq!(
+            observer.last_usage_per_attempt(),
+            [Some((4, 1, 5))],
+            "{:?}",
+            observer.seen()
+        );
+        assert_eq!(observer.texts(), ["partial "]);
+    }
+
+    #[tokio::test]
+    async fn a_usage_snapshot_without_a_total_synthesizes_it_from_the_split() {
+        let server = MockServer::start().await;
+        let body = openai_text_stream(
+            &["good", "bye"],
+            Some(json!({"prompt_tokens": 100, "completion_tokens": 25})),
+        );
+        mount_stream_at(&server, OPENAI_ROUTE, body, None, 1).await;
+
+        let (result, observer) = metered_stream(&server, "openai", OPENAI_MODEL).await;
+
+        result.expect("the mock streams a full reply");
+        assert_eq!(
+            observer.last_usage_per_attempt(),
+            [Some((100, 25, 125))],
+            "{:?}",
+            observer.seen()
+        );
+        assert_eq!(observer.texts(), ["good", "bye"]);
+    }
+
     mod retry_policy {
         use super::*;
         use crate::pipeline::RetryPolicy;
@@ -2465,6 +2673,36 @@ mod tests {
             assert_idle_timeout(&result.expect_err("the stall outlasts the idle bound"));
             assert_eq!(texts, delivered);
             assert_eq!(server.connections(), 1);
+        }
+
+        #[tokio::test]
+        async fn stream_idle_stall_after_a_usage_frame_reports_that_usage() {
+            let server = PacedServer::start(paced_reply(&[(GAP, "one"), (STALL, "two")]));
+            let mut req = server.request();
+            req.retry = FAST;
+            let t = transport();
+            let client = t.client_for(&req).expect("anthropic is registered");
+            let options = t.chat_options(&client, &req, None).await;
+            let observer = MeteringObserver::default();
+
+            let result = exec_chat_stream_with_timeouts(
+                &client,
+                &req,
+                options,
+                &observer,
+                &t.redactor,
+                TIMEOUTS,
+            )
+            .await;
+
+            assert_idle_timeout(&result.expect_err("the stall outlasts the idle bound"));
+            assert_eq!(
+                observer.last_usage_per_attempt(),
+                [Some((4, 1, 5))],
+                "{:?}",
+                observer.seen()
+            );
+            assert_eq!(observer.texts(), ["one"]);
         }
     }
 

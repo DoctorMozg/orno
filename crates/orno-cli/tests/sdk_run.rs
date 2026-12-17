@@ -648,6 +648,37 @@ fn sdk_stream_plain_text_is_opt_in() {
 }
 
 #[test]
+fn sdk_worker_reports_weighted_cache_hit_usage() {
+    // 15k raw tokens under a 10k run budget; the 9k cache reads at a tenth of the
+    // input price weigh 900, so the call spends 6.9k and is admitted.
+    let mut plan = stream_plan();
+    plan["budget"]["max_total_tokens"] = json!(10_000);
+    plan["agents"]["helper"]["price"] = json!({
+        "input_usd_per_mtok": 10.0, "output_usd_per_mtok": 20.0, "cache_read_usd_per_mtok": 1.0,
+    });
+    let response = json!({"content": "A cached reply", "finish_reason": "stop", "usage": {
+        "input_tokens": 12_000, "output_tokens": 3_000, "total_tokens": 15_000,
+        "cache_read_tokens": 9_000,
+    }});
+
+    let timeline = sdk_stream_call(&plan, &response, &json!({}), false);
+
+    let reply = timeline
+        .iter()
+        .find(|frame| frame["type"] == "reply")
+        .expect("the call is answered");
+    assert_eq!(reply["ok"], true, "the call is admitted: {reply}");
+    assert_eq!(reply["value"]["usage"]["total_tokens"], 6_900, "{reply}");
+    let finished = timeline
+        .iter()
+        .map(|frame| &frame["event"]["event"])
+        .find(|event| event["type"] == "run_finished")
+        .expect("run_finished frame");
+    assert_eq!(finished["ok"], true, "{finished}");
+    assert_eq!(finished["usage"]["total_tokens"], 6_900, "{finished}");
+}
+
+#[test]
 fn sdk_stream_does_not_open_a_gate_for_a_nonstreaming_call() {
     let dir = tempfile::tempdir().expect("fixture directory");
     let response = json!({"content": "No stream", "finish_reason": "stop"});

@@ -637,7 +637,8 @@ pub(super) fn convert_usage(u: &genai::chat::Usage) -> Option<Usage> {
     Some(Usage {
         input_tokens: prompt,
         output_tokens: completion,
-        total_tokens: total,
+        // A missing or short provider total must not under-charge the budget.
+        total_tokens: total.max(prompt.saturating_add(completion)),
         cache_read_tokens: cache_read,
         cache_write_tokens: cache_write,
         cache_write_1h_tokens: cache_write_1h,
@@ -693,6 +694,28 @@ pub(super) fn convert_reported_usage(adapter: AdapterKind, body: &Value) -> Opti
         _ => return None,
     };
     (usage != ReportedUsage::default()).then_some(usage)
+}
+
+/// Usage a stream has reported so far, read like `convert_reported_usage`
+/// with the total synthesized like `convert_usage`.
+pub(super) fn convert_usage_snapshot(adapter: AdapterKind, body: &Value) -> Option<Usage> {
+    let reported = convert_reported_usage(adapter, body)?;
+    let input = reported.input_tokens.unwrap_or(0);
+    let output = reported.output_tokens.unwrap_or(0);
+    let upstream = body
+        .pointer("/usage/total_tokens")
+        .and_then(Value::as_u64)
+        .and_then(|total| u32::try_from(total).ok())
+        .unwrap_or(0);
+    let positive = |n: Option<u32>| n.filter(|n| *n > 0);
+    Some(Usage {
+        input_tokens: input,
+        output_tokens: output,
+        total_tokens: upstream.max(input.saturating_add(output)),
+        cache_read_tokens: positive(reported.cache_read_tokens),
+        cache_write_tokens: positive(reported.cache_write_tokens),
+        cache_write_1h_tokens: None,
+    })
 }
 
 /// Reasoning a tool-call reply carries, in the order the provider sent it.
@@ -1316,7 +1339,31 @@ mod tests {
         let out = convert_usage(&u).expect("non-zero prompt_tokens must yield Some");
         assert_eq!(out.input_tokens, 10);
         assert_eq!(out.output_tokens, 0);
-        assert_eq!(out.total_tokens, 0);
+        assert_eq!(
+            out.total_tokens, 10,
+            "a negative total falls back to the split"
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::missing_total(Some(100), Some(25), None, 125)]
+    #[case::total_below_split(Some(100), Some(25), Some(50), 125)]
+    #[case::total_above_split(Some(100), Some(25), Some(130), 130)]
+    #[case::split_near_u32_max(Some(i32::MAX), Some(i32::MAX), None, u32::MAX - 1)]
+    fn convert_usage_total_is_at_least_the_split(
+        #[case] prompt: Option<i32>,
+        #[case] completion: Option<i32>,
+        #[case] total: Option<i32>,
+        #[case] expected: u32,
+    ) {
+        let u = genai::chat::Usage {
+            prompt_tokens: prompt,
+            completion_tokens: completion,
+            total_tokens: total,
+            prompt_tokens_details: None,
+            completion_tokens_details: None,
+        };
+        assert_eq!(convert_usage(&u).unwrap().total_tokens, expected);
     }
 
     #[test]

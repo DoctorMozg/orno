@@ -986,6 +986,7 @@ const RACE_WINNER_SPEND: CallUsage = CallUsage {
     output_tokens: 4,
     cache_read_tokens: 0,
     cache_write_tokens: 0,
+    raw_total_tokens: None,
     cost_usd: Some(0.017),
 };
 
@@ -995,6 +996,7 @@ const RACE_SPEND: CallUsage = CallUsage {
     output_tokens: 8,
     cache_read_tokens: 0,
     cache_write_tokens: 0,
+    raw_total_tokens: None,
     cost_usd: Some(0.028),
 };
 
@@ -1254,6 +1256,7 @@ fn call_usage_carries_cache_counts_only_when_nonzero() {
         output_tokens: 5,
         cache_read_tokens: 4,
         cache_write_tokens: 2,
+        raw_total_tokens: None,
         cost_usd: None,
     };
 
@@ -1270,6 +1273,199 @@ fn call_usage_carries_cache_counts_only_when_nonzero() {
     .expect("serializes");
     assert!(plain.get("cache_read_tokens").is_none(), "{plain}");
     assert!(plain.get("cache_write_tokens").is_none(), "{plain}");
+}
+
+#[test]
+fn call_usage_writes_a_raw_total_only_when_set() {
+    let usage = CallUsage {
+        total_tokens: 7_900,
+        input_tokens: 12_000,
+        output_tokens: 3_000,
+        raw_total_tokens: Some(16_000),
+        ..CallUsage::default()
+    };
+
+    let wire = serde_json::to_value(usage).expect("serializes");
+    assert_eq!(wire["raw_total_tokens"], 16_000, "{wire}");
+    assert_eq!(serde_json::from_value::<CallUsage>(wire).unwrap(), usage);
+    let plain = serde_json::to_value(CallUsage {
+        raw_total_tokens: None,
+        ..usage
+    })
+    .expect("serializes");
+    assert!(plain.get("raw_total_tokens").is_none(), "{plain}");
+    let legacy: CallUsage = serde_json::from_value(
+        json!({ "total_tokens": 7_900, "input_tokens": 12_000, "output_tokens": 3_000 }),
+    )
+    .expect("a tape line without a raw total still reads");
+    assert_eq!(legacy.raw_total_tokens, None);
+}
+
+/// One `lens` call priced with cache reads at a tenth of the input price,
+/// under a 10k run and agent token budget; `run()` returns the call's usage.
+fn cache_priced_script() -> Script {
+    cache_priced_script_capped(10_000)
+}
+
+/// `cache_priced_script` with the run token budget set to `run_tokens`.
+fn cache_priced_script_capped(run_tokens: u64) -> Script {
+    let mut spec = spec_json(&json!({
+        "max_agent_calls": 1, "max_total_tokens": run_tokens, "timeout_secs": 30,
+    }));
+    let lens = &mut spec["agents"]["lens"];
+    lens["policy"]["max_total_tokens"] = json!(10_000);
+    lens["price"] = json!({
+        "input_usd_per_mtok": 10.0,
+        "output_usd_per_mtok": 20.0,
+        "cache_read_usd_per_mtok": 1.0,
+    });
+    script(
+        &spec,
+        "const r = await ctx.agent.lens('one'); return r.usage;",
+    )
+}
+
+/// 12k prompt tokens, 9k of them cache reads, 3k completion tokens and the given total.
+fn cache_hit_transport(total_tokens: u32) -> Arc<FakeTransport> {
+    FakeTransport::new(move |_| {
+        let mut reply = text_reply("cached");
+        reply.usage = Some(crate::llm::Usage {
+            input_tokens: 12_000,
+            output_tokens: 3_000,
+            total_tokens,
+            cache_read_tokens: Some(9_000),
+            ..Default::default()
+        });
+        Ok(reply)
+    })
+}
+
+fn run_finished_total(done: &Finished) -> Value {
+    let last = &done.events.last().expect("events")["event"];
+    assert_eq!(last["type"], "run_finished");
+    last["usage"]["total_tokens"].clone()
+}
+
+#[tokio::test]
+async fn weighted_cache_hit_spend_is_recorded_and_replayed() {
+    let dir = tmp();
+    let rec = dir.path().join("cache-hit.ndjson");
+
+    let original = record(&cache_priced_script(), cache_hit_transport(15_000), &rec).await;
+
+    assert!(original.outcome.ok, "{:?}", original.outcome);
+    let live_usage = original
+        .outcome
+        .output
+        .clone()
+        .expect("run() returns the usage");
+    assert_eq!(
+        live_usage["total_tokens"], 6_900,
+        "AgentResult.usage, live: {live_usage}"
+    );
+    assert_eq!(
+        run_finished_total(&original),
+        6_900,
+        "RunFinished.usage, live"
+    );
+    let (_, entry) = recorded_lens_call(&rec);
+    assert_eq!(entry["usage"]["total_tokens"], 6_900, "tape usage: {entry}");
+    assert!(
+        entry["usage"].get("raw_total_tokens").is_none(),
+        "15k raw is the 12k + 3k split, so the tape omits it: {entry}"
+    );
+
+    let silent = FakeTransport::new(|_| panic!("replay reached the model"));
+    let again = replay(&cache_priced_script(), silent, &rec, OnMiss::Fail).await;
+
+    // Charging the raw 15k on replay would breach the 10k run budget.
+    assert!(again.outcome.ok, "{:?}", again.outcome);
+    let replayed_usage = again
+        .outcome
+        .output
+        .clone()
+        .expect("run() returns the usage");
+    assert_eq!(
+        replayed_usage["total_tokens"], 6_900,
+        "AgentResult.usage, replay"
+    );
+    assert_eq!(
+        run_finished_total(&again),
+        6_900,
+        "RunFinished.usage, replay"
+    );
+    same_stream(&original, &again);
+}
+
+#[tokio::test]
+async fn a_raw_total_beyond_the_split_is_recorded_and_a_legacy_line_replays_unchanged() {
+    // The provider reports 16k for a 12k + 3k split; the cache price charges 16k - 9k + 900.
+    let dir = tmp();
+    let rec = dir.path().join("raw-total.ndjson");
+
+    let original = record(&cache_priced_script(), cache_hit_transport(16_000), &rec).await;
+
+    assert!(original.outcome.ok, "{:?}", original.outcome);
+    assert_eq!(run_finished_total(&original), 7_900);
+    let (_, entry) = recorded_lens_call(&rec);
+    assert_eq!(entry["usage"]["total_tokens"], 7_900, "{entry}");
+    assert_eq!(entry["usage"]["raw_total_tokens"], 16_000, "{entry}");
+
+    let legacy = dir.path().join("legacy.ndjson");
+    write_without_raw_totals(&rec, &legacy);
+
+    for tape in [&rec, &legacy] {
+        let silent = FakeTransport::new(|_| panic!("replay reached the model"));
+        let again = replay(&cache_priced_script(), silent, tape, OnMiss::Fail).await;
+
+        assert!(again.outcome.ok, "{}: {:?}", tape.display(), again.outcome);
+        assert_eq!(run_finished_total(&again), 7_900, "{}", tape.display());
+        same_stream(&original, &again);
+    }
+}
+
+/// Copy of the tape at `from` as a pre-`raw_total_tokens` recording would have written it.
+fn write_without_raw_totals(from: &Path, into: &Path) {
+    let lines: Vec<String> = entries(from)
+        .into_iter()
+        .map(|mut entry| {
+            if let Some(usage) = entry.get_mut("usage").and_then(Value::as_object_mut) {
+                usage.remove("raw_total_tokens");
+            }
+            entry.to_string()
+        })
+        .collect();
+    std::fs::write(into, lines.join("\n") + "\n").expect("write legacy tape");
+}
+
+#[tokio::test]
+async fn a_legacy_line_replays_its_weighted_spend_against_the_run_cap() {
+    let dir = tmp();
+    let rec = dir.path().join("raw-total.ndjson");
+    let original = record(&cache_priced_script(), cache_hit_transport(16_000), &rec).await;
+    assert!(original.outcome.ok, "{:?}", original.outcome);
+    let legacy = dir.path().join("legacy.ndjson");
+    write_without_raw_totals(&rec, &legacy);
+
+    // Replay charges the line's weighted 7,900, so a run cap one below it breaches.
+    let silent = FakeTransport::new(|_| panic!("replay reached the model"));
+    let capped = replay(
+        &cache_priced_script_capped(7_899),
+        silent,
+        &legacy,
+        OnMiss::Fail,
+    )
+    .await;
+    assert!(
+        matches!(
+            capped.outcome.error,
+            Some(RunFailure::BudgetExceeded {
+                budget_kind: BudgetKind::Tokens
+            })
+        ),
+        "{:?}",
+        capped.outcome
+    );
 }
 
 #[tokio::test]

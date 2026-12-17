@@ -340,6 +340,11 @@ impl CallEnv {
             .record_split(usage.input_tokens, usage.output_tokens);
         self.budget
             .record_cache(usage.cache_read_tokens, usage.cache_write_tokens);
+        self.budget.record_raw_tokens(
+            usage
+                .raw_total_tokens
+                .unwrap_or_else(|| usage.implied_raw_total()),
+        );
         // A breach shows through `over_limit` once the call settles.
         let _ = self.budget.charge_tokens(usage.total_tokens);
         if let Some(cost) = usage.cost_usd {
@@ -1354,14 +1359,19 @@ pub(super) fn usage_of(scope: Option<&BudgetScope>, pii: bool) -> CallUsage {
     };
     let cache = |count: u64| if pii { 0 } else { count };
     let cost = scope.cost_used_usd();
-    CallUsage {
+    let mut usage = CallUsage {
         total_tokens: scope.tokens_used(),
         input_tokens: scope.input_tokens_used(),
         output_tokens: scope.output_tokens_used(),
         cache_read_tokens: cache(scope.cache_read_tokens_used()),
         cache_write_tokens: cache(scope.cache_write_tokens_used()),
         cost_usd: (cost > 0.0).then_some(cost),
-    }
+        raw_total_tokens: None,
+    };
+    // A scope charged without a raw record (a custom executor) has nothing to add.
+    let raw = scope.raw_tokens_used();
+    usage.raw_total_tokens = (raw > usage.implied_raw_total()).then_some(raw);
+    usage
 }
 
 fn rejection_shape_is_clear(detail: &Value, snapshot: &RedactionSnapshot<'_>) -> bool {
