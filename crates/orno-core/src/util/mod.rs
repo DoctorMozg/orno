@@ -4,6 +4,7 @@
 pub(crate) mod child_env;
 pub(crate) mod child_guard;
 pub(crate) mod git;
+pub(crate) mod json_bytes;
 #[cfg(unix)]
 pub(crate) mod process_group;
 pub mod tape;

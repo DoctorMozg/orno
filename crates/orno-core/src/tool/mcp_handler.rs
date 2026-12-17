@@ -91,7 +91,11 @@ impl McpToolHandler {
             Some(&self.config.redactor),
         );
         if matches!(decision.disposition, Disposition::Blocked(_)) {
-            tracing::warn!(?decision, "MCP payload blocked by privacy policy");
+            tracing::warn!(
+                privacy.disposition = ?decision.disposition,
+                privacy.rule_count = decision.rules.len(),
+                "MCP payload blocked by privacy policy"
+            );
             return Err(ToolError::PrivacyBlocked { decision });
         }
         Ok(())

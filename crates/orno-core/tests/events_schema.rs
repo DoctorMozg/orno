@@ -1072,6 +1072,7 @@ fn email_redact_defaults() -> ResolvedMiddleware {
                 id: s("redact_email"),
                 action: PrivacyAction::Redact,
             }],
+            ..PiiSettings::default()
         }),
         ..ResolvedMiddleware::default()
     }
@@ -1141,6 +1142,7 @@ async fn git_event_sink_applies_pointer_field_redact_rules() {
                 },
             ],
             recognizers: vec![],
+            ..PiiSettings::default()
         }),
         ..ResolvedMiddleware::default()
     };
@@ -1200,6 +1202,7 @@ async fn git_event_sink_applies_pointer_field_block_rules() {
                 },
             ],
             recognizers: vec![],
+            ..PiiSettings::default()
         }),
         ..ResolvedMiddleware::default()
     };
@@ -1250,6 +1253,7 @@ async fn git_event_sink_redacts_secrets_without_field_rules() {
             pii: Some(PiiSettings {
                 fields: vec![],
                 recognizers: vec![],
+                ..PiiSettings::default()
             }),
             ..ResolvedMiddleware::default()
         },
@@ -1349,6 +1353,7 @@ async fn git_event_sink_blocks_pii_recognizers_without_field_rules() {
                 id: s("block_email"),
                 action: PrivacyAction::Block,
             }],
+            ..PiiSettings::default()
         }),
         ..ResolvedMiddleware::default()
     };
@@ -1447,6 +1452,7 @@ async fn git_event_sink_blocks_when_secret_overlaps_block_recognizer() {
                 id: s("block_email"),
                 action: PrivacyAction::Block,
             }],
+            ..PiiSettings::default()
         }),
         ..ResolvedMiddleware::default()
     };

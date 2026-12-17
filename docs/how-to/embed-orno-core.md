@@ -502,6 +502,61 @@ name.
 
 Make hook side effects idempotent or atomic. Put waits for human input in a tool.
 
+## Add a middleware stage
+
+A hook can only allow or abort a call. A `MiddlewareStage` can also rewrite it.
+Register stages with `LoopAgent::with_middleware_stage`. Each stage sees
+the provider copy of every model request, including the compaction summary, and
+every reply. Stages run in the order you register them. Subagent loops driven by
+the agent run them too.
+
+```rust
+use async_trait::async_trait;
+use orno_core::middleware::{MiddlewareStage, StageOutcome, StageRequest, StageResponse};
+
+struct HouseStyle;
+
+#[async_trait]
+impl MiddlewareStage for HouseStyle {
+    fn name(&self) -> &str {
+        "house_style"
+    }
+
+    async fn on_request(&self, stage: StageRequest<'_>) -> StageOutcome {
+        let system = stage.request.system.as_deref().unwrap_or_default();
+        stage.request.system = Some(format!("{system}\nAnswer in British English.").into());
+        StageOutcome::Continue
+    }
+
+    async fn on_response(&self, stage: StageResponse<'_>) -> StageOutcome {
+        if stage.response.content.contains("DRAFT") {
+            return StageOutcome::Abort { reason: "draft reply".into() };
+        }
+        StageOutcome::Continue
+    }
+}
+
+let agent = LoopAgent::new(config).with_middleware_stage(Arc::new(HouseStyle));
+```
+
+Built-in middleware still applies around every stage:
+
+- Requests pass the identity and input privacy checks before a stage sees them,
+  so a stage never sees raw data that `pii` removes. Whatever a stage changes
+  in the prompt, system prompt, messages, tools, provider, model, or endpoint
+  is checked again before `context_budget` and dispatch. A stage that adds
+  a match under a `block` rule, or writes one into a tool declaration, ends the
+  call with `AgentError::PrivacyBlocked` before anything is sent.
+- Replies pass the response privacy check before a stage sees them. Final
+  egress checks the stage's result again before the reply reaches
+  `AgentOutput.content`, the transcript, or the next request.
+- A stage edits the request copy only. The loop's own history is unchanged.
+- `StageOutcome::Abort { reason }` ends the call with
+  `AgentError::HookAborted { hook, reason }`, where `hook` is the stage's
+  `name()`. Later stages do not run. An abort on a request sends nothing. An
+  abort on a reply releases none of it. Keep personal data out of `reason`;
+  only its length is logged.
+
 ## Cancel and resume
 
 `cancel_pair()` returns a `CancelHandle` you keep and a `CancelSignal` you put on the request:

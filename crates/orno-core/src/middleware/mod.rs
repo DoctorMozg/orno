@@ -4,7 +4,10 @@ pub mod budget;
 pub mod cache;
 pub mod command;
 pub mod compress;
+pub(crate) mod pipeline;
 pub mod privacy;
+
+pub use pipeline::{MiddlewareStage, StageOutcome, StageRequest, StageResponse};
 
 use std::borrow::Cow;
 
@@ -18,7 +21,8 @@ use command::CommandFilterSettings;
 use compress::CompressionSettings;
 use privacy::PiiSettings;
 
-/// Processing order across tool handling, model requests and responses.
+/// Processing order across tool handling, model requests and responses. Registered
+/// [`MiddlewareStage`]s run after `request_privacy`, and on replies before final egress.
 pub const STAGE_ORDER: [&str; 9] = [
     "tool_privacy",
     "command_filter",
@@ -156,7 +160,7 @@ impl MiddlewareConfig {
             }
         }
 
-        ResolvedMiddleware {
+        let resolved = ResolvedMiddleware {
             command_filter: resolve_plugin(
                 self.command_filter.as_ref(),
                 agent.and_then(|a| a.command_filter.as_ref()),
@@ -178,7 +182,11 @@ impl MiddlewareConfig {
                 self.prompt_cache.as_ref(),
                 agent.and_then(|a| a.prompt_cache.as_ref()),
             ),
+        };
+        if let Some(pii) = &resolved.pii {
+            pii.precompile();
         }
+        resolved
     }
 
     pub(crate) fn validate<'a>(

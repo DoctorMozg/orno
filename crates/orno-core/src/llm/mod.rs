@@ -252,7 +252,7 @@ impl ReasoningPart {
         match self {
             Self::Text { text } => text.len(),
             Self::Signature { signature } => signature.len(),
-            Self::Block { data } => data.to_string().len(),
+            Self::Block { data } => crate::util::json_bytes::byte_len(data),
         }
     }
 }
@@ -277,7 +277,7 @@ impl RawBlock {
     /// Bytes this block adds to a request, for context budgeting.
     #[must_use]
     pub fn byte_len(&self) -> usize {
-        self.data.to_string().len()
+        crate::util::json_bytes::byte_len(&self.data)
     }
 }
 
@@ -658,7 +658,7 @@ impl DestinationPolicy {
     ) -> Result<(), AgentError> {
         let decision = privacy::apply(payload, Boundary::Identity, &self.middleware, secrets);
         if let Disposition::Blocked(reason) = decision.disposition {
-            tracing::warn!(privacy.reason = ?reason, privacy.rules = ?decision.rules, "privacy policy blocked provider destination");
+            tracing::warn!(privacy.reason = ?reason, privacy.rule_count = decision.rules.len(), "privacy policy blocked provider destination");
             return Err(AgentError::PrivacyBlocked { decision });
         }
         Ok(())

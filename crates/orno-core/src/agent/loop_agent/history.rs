@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use crate::llm::{ImagePart, OrnoChatMessage, RawBlock, ReasoningPart};
 use crate::middleware::budget::evictable_history_units;
+use crate::util::json_bytes::byte_len;
 
 /// Approximate byte cost of one message. Content strings dominate; the
 /// fixed per-variant overhead is ignored to keep the estimate cheap.
@@ -28,7 +29,7 @@ fn estimated_message_bytes(msg: &OrnoChatMessage) -> usize {
             content.len()
                 + calls
                     .iter()
-                    .map(|c| c.fn_name.len() + c.fn_arguments.to_string().len())
+                    .map(|c| c.fn_name.len() + byte_len(&c.fn_arguments))
                     .sum::<usize>()
                 + reasoning.iter().map(ReasoningPart::byte_len).sum::<usize>()
                 + raw.iter().map(RawBlock::byte_len).sum::<usize>()

@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::llm::{LlmRequest, OrnoChatMessage};
+use crate::util::json_bytes::byte_len;
 
 /// Opt in to deterministic compression of eligible tool results.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -88,9 +89,7 @@ fn compress_payload(content: &str) -> Option<String> {
     if candidate.len() >= content.len() || candidate.chars().count() > content.chars().count() {
         return None;
     }
-    let before = serde_json::to_vec(content).ok()?.len();
-    let after = serde_json::to_vec(&candidate).ok()?.len();
-    (after < before).then_some(candidate)
+    (byte_len(candidate.as_str()) < byte_len(content)).then_some(candidate)
 }
 
 fn compress_json(content: &str) -> Option<String> {
@@ -114,7 +113,7 @@ fn compress_json(content: &str) -> Option<String> {
         compressed.push(Cow::Borrowed(*item));
         if omitted > 0 && !has_diagnostic(first) && !has_failure_field(item) {
             let marker = json!({JSON_OMISSION_KEY: omitted});
-            if marker.to_string().len() + 1 < omitted * (first.len() + 1) {
+            if byte_len(&marker) + 1 < omitted * (first.len() + 1) {
                 compressed.push(Cow::Owned(marker));
                 changed = true;
                 continue;

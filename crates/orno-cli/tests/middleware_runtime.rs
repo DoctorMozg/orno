@@ -9,8 +9,7 @@ use std::thread;
 use std::time::Duration;
 
 use assert_cmd::Command;
-use orno_core::llm::{EndpointOverride, GenAiTransport, LlmRequest, LlmTransport as _};
-use orno_core::middleware::budget::{ContextBudgetSettings, fit, wire_input_bytes};
+use orno_core::llm::LlmRequest;
 use serde_json::{Value, json};
 
 const MODEL: &str = "gpt-5-mini";
@@ -428,80 +427,10 @@ fn assert_provider_cap(request: &Value, expected: u64, window: u64) {
     assert!(model_input_tokens(request) + cap <= window);
 }
 
-fn absent_cap_control() {
-    let upstream = Upstream::start();
-    let url = upstream.url.clone();
-    let (stop, done) = std::sync::mpsc::channel();
-    let server = thread::spawn(move || upstream.serve(vec![text("ok", 4, 2)], &done));
-    let child = Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--ignored",
-            "--exact",
-            "send_fitted_request_without_preexisting_cap",
-        ])
-        .env("ORNO_U8_TEST_ABSENT_CAP_LOOPBACK", url)
-        .env("NO_PROXY", "127.0.0.1")
-        .env("no_proxy", "127.0.0.1")
-        .env_remove("OPENAI_API_KEY")
-        .timeout(SHORT_TIMEOUT)
-        .output();
-    drop(stop);
-    let seen = server.join().unwrap();
-    let child = child.unwrap();
-    assert!(
-        child.status.success(),
-        "absent-cap child stdout: {}; stderr: {}",
-        String::from_utf8_lossy(&child.stdout),
-        String::from_utf8_lossy(&child.stderr),
-    );
-    assert_eq!(seen.len(), 1);
-    let request = serde_json::from_str(&seen[0].body).expect("provider request is JSON");
-    assert_provider_cap(&request, 31, 100);
-}
-
-#[test]
-#[ignore = "spawned by absent_cap_control with isolated proxy settings"]
-fn send_fitted_request_without_preexisting_cap() {
-    let Ok(loopback) = std::env::var("ORNO_U8_TEST_ABSENT_CAP_LOOPBACK") else {
-        absent_cap_control();
-        return;
-    };
-    let port: u16 = loopback
-        .strip_prefix("http://127.0.0.1:")
-        .and_then(|url| url.strip_suffix("/v1"))
-        .expect("fixture endpoint is loopback")
-        .parse()
-        .unwrap();
-    let mut req = LlmRequest::from_prompt("openai", MODEL, "no initial cap");
-    req.endpoint = Some(Arc::new(EndpointOverride {
-        base_url: Some(format!("http://127.0.0.1:{port}/v1")),
-        headers: BTreeMap::from([("authorization".into(), format!("Bearer {PROVIDER_KEY}"))]),
-    }));
-    assert!(req.max_tokens.is_none());
-    let settings = ContextBudgetSettings {
-        window_tokens: 100,
-        completion_reserve: 31,
-        tools: None,
-    };
-    let fitted = fit(&req, &settings, &[], false, &wire_input_bytes)
-        .expect("request fits with no pre-fit cap");
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let transport = GenAiTransport::from_providers(["openai"], &BTreeMap::new()).unwrap();
-    let response = runtime
-        .block_on(async {
-            tokio::time::timeout(Duration::from_secs(5), transport.complete(fitted)).await
-        })
-        .expect("loopback transport responds within fixture timeout");
-    assert_eq!(response.unwrap().content, "ok");
-}
-
 #[test]
 fn runtime_applies_reserved_completion_and_keeps_any_tighter_spend_cap() {
-    absent_cap_control();
-    for (spend, expected) in [(23, 23), (8192, 41)] {
+    // A budget above the spend-derived ceiling leaves no cap before fitting; the reserve sets it.
+    for (spend, expected) in [(23, 23), (8192, 41), (100_000, 41)] {
         let dir = tempfile::tempdir().unwrap();
         let upstream = Upstream::start();
         let mut plan = spec(&upstream.url, &[]);

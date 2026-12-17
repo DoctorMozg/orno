@@ -420,7 +420,7 @@ impl NativeBlocks {
         if is_modeled_block(block) {
             return;
         }
-        let size = block.to_string().len();
+        let size = crate::util::json_bytes::byte_len(block);
         if self.open.len() + self.done.len() >= MAX_STREAMED_BLOCKS
             || self.closed.len() >= MAX_STREAMED_BLOCKS
             || self.bytes + size > MAX_STREAMED_BLOCK_BYTES

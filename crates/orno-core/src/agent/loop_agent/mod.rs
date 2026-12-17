@@ -34,10 +34,12 @@ use crate::error::{AgentError, LlmError};
 use crate::events::redactor::Keep;
 use crate::events::{EventSink, Redactor};
 use crate::llm::{
-    ImagePart, LlmRequest, LlmTransport, OrnoChatMessage, RawBlock, is_credential_header,
+    ImagePart, LlmRequest, LlmTransport, OrnoChatMessage, OrnoChatToolCall, RawBlock,
+    is_credential_header,
 };
-use crate::middleware::ResolvedMiddleware;
+use crate::middleware::pipeline::MiddlewarePipeline;
 use crate::middleware::privacy::{self, BlockReason, Boundary, Decision, Disposition, Payload};
+use crate::middleware::{MiddlewareStage, ResolvedMiddleware};
 use crate::tool::ToolHandler;
 use crate::tool::net_guard::{HostResolver, SystemResolver};
 
@@ -82,6 +84,7 @@ pub struct LoopAgent {
     config: LoopAgentConfig,
     resolver: Arc<dyn HostResolver>,
     hooks: Arc<dyn LoopHooks>,
+    stages: MiddlewarePipeline,
 }
 
 impl LoopAgent {
@@ -91,6 +94,7 @@ impl LoopAgent {
             config,
             resolver: Arc::new(SystemResolver),
             hooks: Arc::new(NoopHooks),
+            stages: MiddlewarePipeline::default(),
         }
     }
 
@@ -98,6 +102,14 @@ impl LoopAgent {
     #[must_use]
     pub fn with_hooks(mut self, hooks: Arc<dyn LoopHooks>) -> Self {
         self.hooks = hooks;
+        self
+    }
+
+    /// Add a middleware stage after those already added; subagent loops driven by this agent
+    /// run it too. Built-in privacy checks what it adds to requests and replies.
+    #[must_use]
+    pub fn with_middleware_stage(mut self, stage: Arc<dyn MiddlewareStage>) -> Self {
+        self.stages.push(stage);
         self
     }
 
@@ -151,13 +163,16 @@ impl LoopAgent {
             Disposition::Blocked(reason) => {
                 tracing::warn!(
                     privacy.reason = ?reason,
-                    privacy.rules = ?decision.rules,
+                    privacy.rule_count = decision.rules.len(),
                     "privacy policy blocked payload",
                 );
                 Err(AgentError::PrivacyBlocked { decision })
             },
             Disposition::Redacted => {
-                tracing::debug!(privacy.rules = ?decision.rules, "privacy policy redacted payload");
+                tracing::debug!(
+                    privacy.rule_count = decision.rules.len(),
+                    "privacy policy redacted payload"
+                );
                 Ok(decision)
             },
             Disposition::Unchanged => Ok(decision),
@@ -184,6 +199,7 @@ impl LoopAgent {
     }
 
     /// Protect the request copy, keeping transport credentials and local history intact.
+    /// Shared history and tool lists stay shared until a message actually needs rewriting.
     pub(super) fn protect_provider_request(
         &self,
         middleware: &ResolvedMiddleware,
@@ -199,18 +215,32 @@ impl LoopAgent {
         if let Some(system) = &mut request.system {
             self.protect_request_string(middleware, system, Boundary::Content)?;
         }
-        for message in Arc::make_mut(&mut request.messages) {
-            self.protect_request_message(middleware, message)?;
-        }
-        for tool in Arc::make_mut(&mut request.tools) {
-            for text in [&mut tool.name, &mut tool.description] {
-                self.apply_privacy(middleware, Payload::Text(text), Boundary::Identity)?;
+        self.protect_messages(middleware, &mut request.messages)?;
+        // Declarations are identities: a match blocks, so the list is never rewritten.
+        for tool in request.tools.iter() {
+            for text in [&tool.name, &tool.description] {
+                self.protected_text(middleware, text, Boundary::Identity)?;
             }
-            self.apply_privacy(
-                middleware,
-                Payload::Json(&mut tool.schema),
-                Boundary::Identity,
-            )?;
+            self.protected_json(middleware, &tool.schema, Boundary::Identity)?;
+        }
+        Ok(())
+    }
+
+    /// Rewrites only the messages a rule changes, copying a shared list once, on the first one.
+    fn protect_messages(
+        &self,
+        middleware: &ResolvedMiddleware,
+        messages: &mut Arc<Vec<OrnoChatMessage>>,
+    ) -> Result<(), AgentError> {
+        for index in 0..messages.len() {
+            let Some(protected) = self.protected_message(middleware, &messages[index])? else {
+                continue;
+            };
+            #[cfg(test)]
+            if Arc::strong_count(messages) > 1 || Arc::weak_count(messages) > 0 {
+                crate::middleware::pipeline::counters::record(|c| c.message_clones += 1);
+            }
+            Arc::make_mut(messages)[index] = protected;
         }
         Ok(())
     }
@@ -295,59 +325,122 @@ impl LoopAgent {
         text: &mut Arc<str>,
         boundary: Boundary<'_>,
     ) -> Result<(), AgentError> {
-        let mut candidate = text.to_string();
-        let decision = self.apply_privacy(middleware, Payload::Text(&mut candidate), boundary)?;
-        if decision.disposition == Disposition::Redacted {
-            *text = Arc::from(candidate);
+        if let Some(protected) = self.protected_text(middleware, text, boundary)? {
+            *text = Arc::from(protected);
         }
         Ok(())
     }
 
-    fn protect_request_message(
+    /// The redacted form of `text`, or `None` when the policy leaves it unchanged.
+    fn protected_text(
         &self,
         middleware: &ResolvedMiddleware,
-        message: &mut OrnoChatMessage,
-    ) -> Result<(), AgentError> {
-        match message {
-            OrnoChatMessage::User { content, images } => {
-                Self::refuse_images(images)?;
-                self.protect_text(middleware, content)?;
-            },
-            // Reasoning goes back verbatim: the provider wrote it and may have signed it.
-            OrnoChatMessage::Assistant { content, raw, .. } => {
-                self.protect_text(middleware, content)?;
-                self.protect_raw_blocks(middleware, raw)?;
-            },
-            OrnoChatMessage::ToolResult {
-                call_id,
-                content,
+        text: &str,
+        boundary: Boundary<'_>,
+    ) -> Result<Option<String>, AgentError> {
+        let (decision, protected) =
+            privacy::evaluate_text(text, boundary, middleware, Some(&self.config.redactor));
+        Self::check_privacy_decision(decision)?;
+        Ok(protected)
+    }
+
+    /// The redacted form of `value`, or `None` when the policy leaves it unchanged.
+    fn protected_json(
+        &self,
+        middleware: &ResolvedMiddleware,
+        value: &Value,
+        boundary: Boundary<'_>,
+    ) -> Result<Option<Value>, AgentError> {
+        let (decision, protected) =
+            privacy::evaluate_json(value, boundary, middleware, Some(&self.config.redactor));
+        Self::check_privacy_decision(decision)?;
+        Ok(protected)
+    }
+
+    /// The protected form of `message`, or `None` when the policy leaves it unchanged.
+    fn protected_message(
+        &self,
+        middleware: &ResolvedMiddleware,
+        message: &OrnoChatMessage,
+    ) -> Result<Option<OrnoChatMessage>, AgentError> {
+        let content = |text: &str| self.protected_text(middleware, text, Boundary::Content);
+        Ok(match message {
+            OrnoChatMessage::User {
+                content: text,
                 images,
             } => {
                 Self::refuse_images(images)?;
-                self.apply_privacy(middleware, Payload::Text(call_id), Boundary::Identity)?;
-                self.protect_text(middleware, content)?;
+                content(text)?.map(|content| OrnoChatMessage::User {
+                    content,
+                    images: images.clone(),
+                })
+            },
+            // Reasoning goes back verbatim: the provider wrote it and may have signed it.
+            OrnoChatMessage::Assistant {
+                content: text,
+                reasoning,
+                raw,
+            } => {
+                let (text_out, raw_out) =
+                    (content(text)?, self.protected_raw_blocks(middleware, raw)?);
+                (text_out.is_some() || raw_out.is_some()).then(|| OrnoChatMessage::Assistant {
+                    content: text_out.unwrap_or_else(|| text.clone()),
+                    reasoning: reasoning.clone(),
+                    raw: raw_out.unwrap_or_else(|| raw.clone()),
+                })
+            },
+            OrnoChatMessage::ToolResult {
+                call_id,
+                content: text,
+                images,
+            } => {
+                Self::refuse_images(images)?;
+                self.protected_text(middleware, call_id, Boundary::Identity)?;
+                content(text)?.map(|content| OrnoChatMessage::ToolResult {
+                    call_id: call_id.clone(),
+                    content,
+                    images: images.clone(),
+                })
             },
             OrnoChatMessage::ToolCalls {
                 calls,
-                content,
+                content: text,
+                reasoning,
                 raw,
-                ..
             } => {
-                self.protect_text(middleware, content)?;
-                self.protect_raw_blocks(middleware, raw)?;
-                for call in calls {
-                    for text in [&mut call.call_id, &mut call.fn_name] {
-                        self.apply_privacy(middleware, Payload::Text(text), Boundary::Identity)?;
+                let text_out = content(text)?;
+                let raw_out = self.protected_raw_blocks(middleware, raw)?;
+                let calls_out = self.protected_calls(middleware, calls)?;
+                (text_out.is_some() || raw_out.is_some() || calls_out.is_some()).then(|| {
+                    OrnoChatMessage::ToolCalls {
+                        calls: calls_out.unwrap_or_else(|| calls.clone()),
+                        content: text_out.unwrap_or_else(|| text.clone()),
+                        reasoning: reasoning.clone(),
+                        raw: raw_out.unwrap_or_else(|| raw.clone()),
                     }
-                    self.apply_privacy(
-                        middleware,
-                        Payload::Json(&mut call.fn_arguments),
-                        Boundary::Content,
-                    )?;
-                }
+                })
             },
+        })
+    }
+
+    /// Call names and ids are identities; only arguments can be rewritten.
+    fn protected_calls(
+        &self,
+        middleware: &ResolvedMiddleware,
+        calls: &[OrnoChatToolCall],
+    ) -> Result<Option<Vec<OrnoChatToolCall>>, AgentError> {
+        let mut rewritten: Option<Vec<OrnoChatToolCall>> = None;
+        for (index, call) in calls.iter().enumerate() {
+            for text in [&call.call_id, &call.fn_name] {
+                self.protected_text(middleware, text, Boundary::Identity)?;
+            }
+            if let Some(arguments) =
+                self.protected_json(middleware, &call.fn_arguments, Boundary::Content)?
+            {
+                rewritten.get_or_insert_with(|| calls.to_vec())[index].fn_arguments = arguments;
+            }
         }
-        Ok(())
+        Ok(rewritten)
     }
 
     /// Images cannot be scanned for PII, so a request carrying any is blocked
@@ -368,22 +461,33 @@ impl LoopAgent {
     fn protect_raw_blocks(
         &self,
         middleware: &ResolvedMiddleware,
-        raw: &mut [RawBlock],
+        raw: &mut Vec<RawBlock>,
     ) -> Result<(), AgentError> {
-        for block in raw {
-            let Some(mut projection) = turns::raw_block_text(&block.data) else {
-                continue;
-            };
-            let decision = self.apply_privacy(
-                middleware,
-                Payload::Json(&mut projection),
-                Boundary::Content,
-            )?;
-            if decision.disposition == Disposition::Redacted {
-                turns::write_raw_block_text(&mut block.data, projection);
-            }
+        if let Some(protected) = self.protected_raw_blocks(middleware, raw)? {
+            *raw = protected;
         }
         Ok(())
+    }
+
+    /// The blocks with redactions written in, or `None` when no block changed.
+    fn protected_raw_blocks(
+        &self,
+        middleware: &ResolvedMiddleware,
+        raw: &[RawBlock],
+    ) -> Result<Option<Vec<RawBlock>>, AgentError> {
+        let mut rewritten: Option<Vec<RawBlock>> = None;
+        for (index, block) in raw.iter().enumerate() {
+            let Some(projection) = turns::raw_block_text(&block.data) else {
+                continue;
+            };
+            if let Some(projection) =
+                self.protected_json(middleware, &projection, Boundary::Content)?
+            {
+                let blocks = rewritten.get_or_insert_with(|| raw.to_vec());
+                turns::write_raw_block_text(&mut blocks[index].data, projection);
+            }
+        }
+        Ok(rewritten)
     }
 
     /// Keep the provider failure classification while protecting its diagnostics.

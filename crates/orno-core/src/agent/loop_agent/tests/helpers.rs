@@ -1,10 +1,14 @@
 use crate::agent::AgentRequest;
-use crate::agent::loop_agent::{LoopAgent, LoopAgentConfig};
+use crate::agent::loop_agent::{
+    HookAbort, HookContext, LlmCallKind, LoopAgent, LoopAgentConfig, LoopHooks,
+};
 use crate::error::LlmError;
 use crate::error::ToolError;
 use crate::events::{EventSink, Redactor};
 use crate::llm::LlmTransport;
 use crate::llm::{Effort, LlmRequest, LlmResponse, OrnoChatMessage};
+use crate::middleware::privacy::{PiiSettings, PrivacyAction, Recognizer};
+use crate::middleware::{MiddlewareConfig, ResolvedMiddleware};
 use crate::pipeline::{AgentPolicy, OnHistoryOverflow, RetryPolicy};
 use crate::tool::ToolHandler;
 use crate::tool::net_guard::HostResolver;
@@ -392,6 +396,191 @@ impl ToolHandler for LongOutputTool {
     ) -> Result<String, ToolError> {
         Ok("a".repeat(self.len))
     }
+}
+
+/// Returns its scripted outputs in call order, so each turn's result can differ.
+pub(super) struct QueuedOutputTool {
+    outputs: Mutex<VecDeque<String>>,
+}
+
+impl QueuedOutputTool {
+    pub(super) const NAME: &'static str = "QueuedOutputTool";
+
+    pub(super) fn new(outputs: Vec<String>) -> Self {
+        Self {
+            outputs: Mutex::new(outputs.into()),
+        }
+    }
+}
+
+#[async_trait]
+impl ToolHandler for QueuedOutputTool {
+    fn name(&self) -> &str {
+        Self::NAME
+    }
+    fn description(&self) -> &str {
+        "Returns the next scripted output."
+    }
+    fn schema(&self) -> serde_json::Value {
+        serde_json::json!({})
+    }
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::ReadOnly
+    }
+    async fn invoke(
+        &self,
+        _inv: ToolInvocation<'_>,
+        _args: serde_json::Value,
+    ) -> Result<String, ToolError> {
+        Ok(self
+            .outputs
+            .lock()
+            .expect("QueuedOutputTool mutex poisoned")
+            .pop_front()
+            .expect("QueuedOutputTool ran out of scripted outputs"))
+    }
+}
+
+/// Synthetic address used wherever a test needs personal data.
+pub(super) const SYNTHETIC_EMAIL: &str = "jane.doe@example.test";
+
+/// The summary's shape before it is sent: no tools and no structured history.
+/// The agents using `CapturingTransport` always offer a tool, so their turns never match.
+fn looks_like_summary(req: &LlmRequest) -> bool {
+    req.tools.is_empty() && req.messages.is_empty()
+}
+
+/// Keeps every request whole, tagged with the `LlmCallKind` the loop announced for it.
+/// Install it as the agent's hooks too; `summary_overhead_bytes` inflates only the summary's estimate.
+pub(super) struct CapturingTransport {
+    responses: Mutex<VecDeque<LlmResponse>>,
+    requests: Mutex<Vec<(LlmCallKind, LlmRequest)>>,
+    announced: Mutex<Option<LlmCallKind>>,
+    summary_overhead_bytes: usize,
+}
+
+impl CapturingTransport {
+    pub(super) fn new(responses: Vec<LlmResponse>) -> Self {
+        Self {
+            responses: Mutex::new(responses.into()),
+            requests: Mutex::new(Vec::new()),
+            announced: Mutex::new(None),
+            summary_overhead_bytes: 0,
+        }
+    }
+
+    pub(super) fn with_summary_overhead(mut self, bytes: usize) -> Self {
+        self.summary_overhead_bytes = bytes;
+        self
+    }
+
+    pub(super) fn requests(&self) -> Vec<LlmRequest> {
+        self.calls().into_iter().map(|(_, req)| req).collect()
+    }
+
+    pub(super) fn kinds(&self) -> Vec<LlmCallKind> {
+        self.calls().into_iter().map(|(kind, _)| kind).collect()
+    }
+
+    fn calls(&self) -> Vec<(LlmCallKind, LlmRequest)> {
+        self.requests
+            .lock()
+            .expect("CapturingTransport mutex poisoned")
+            .clone()
+    }
+
+    pub(super) fn summary_request(&self) -> LlmRequest {
+        let summaries: Vec<_> = self
+            .calls()
+            .into_iter()
+            .filter(|(kind, _)| *kind == LlmCallKind::Summary)
+            .collect();
+        assert_eq!(summaries.len(), 1, "expected exactly one summary request");
+        summaries.into_iter().next().expect("one summary").1
+    }
+
+    pub(super) fn summary_prompt(&self) -> String {
+        self.summary_request().prompt.to_string()
+    }
+}
+
+#[async_trait]
+impl LlmTransport for CapturingTransport {
+    async fn complete(&self, req: LlmRequest) -> Result<LlmResponse, LlmError> {
+        let kind = self
+            .announced
+            .lock()
+            .expect("CapturingTransport mutex poisoned")
+            .take()
+            .expect("install CapturingTransport as the agent's hooks too");
+        self.requests
+            .lock()
+            .expect("CapturingTransport mutex poisoned")
+            .push((kind, req));
+        self.responses
+            .lock()
+            .expect("CapturingTransport mutex poisoned")
+            .pop_front()
+            .ok_or_else(|| LlmError::Rejected("no more scripted responses".to_string()))
+    }
+
+    fn estimate_input_bytes(&self, req: &LlmRequest) -> usize {
+        let overhead = if looks_like_summary(req) {
+            self.summary_overhead_bytes
+        } else {
+            0
+        };
+        crate::middleware::budget::wire_input_bytes(req) + overhead
+    }
+}
+
+#[async_trait]
+impl LoopHooks for CapturingTransport {
+    async fn before_llm_call(
+        &self,
+        _ctx: &HookContext<'_>,
+        kind: LlmCallKind,
+    ) -> Result<(), HookAbort> {
+        *self
+            .announced
+            .lock()
+            .expect("CapturingTransport mutex poisoned") = Some(kind);
+        Ok(())
+    }
+}
+
+pub(super) fn email_rule() -> Recognizer {
+    Recognizer::Email {
+        id: "synthetic_email".into(),
+        action: PrivacyAction::Redact,
+    }
+}
+
+pub(super) fn regex_rule(id: &str, pattern: &str) -> Recognizer {
+    Recognizer::Regex {
+        id: id.into(),
+        action: PrivacyAction::Redact,
+        pattern: pattern.into(),
+    }
+}
+
+/// Built as a struct literal, the way an embedder can, without going through resolution.
+pub(super) fn literal_pii(recognizers: Vec<Recognizer>) -> Arc<ResolvedMiddleware> {
+    Arc::new(ResolvedMiddleware {
+        pii: Some(PiiSettings {
+            recognizers,
+            ..PiiSettings::default()
+        }),
+        ..ResolvedMiddleware::default()
+    })
+}
+
+/// Resolved through the declaration path a pipeline uses, so compilation happens where it would.
+pub(super) fn resolved_pii(recognizers: &[Recognizer]) -> Arc<ResolvedMiddleware> {
+    let config: MiddlewareConfig =
+        serde_json::from_value(serde_json::json!({"pii": {"recognizers": recognizers}}))
+            .expect("valid pii declaration");
+    Arc::new(config.resolve(None))
 }
 
 /// Resolver that answers every hostname with one fixed public address,
