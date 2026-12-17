@@ -635,7 +635,6 @@ fn legacy_effort<'a>(provider: &str, model: &'a str) -> (&'a str, Option<Reasoni
     result.map_or((model, None), |(base, effort)| (base, Some(effort)))
 }
 
-// U7-TEST-REGION-START
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3969,4 +3968,3 @@ mod protocol_estimate_tests {
         );
     }
 }
-// U7-TEST-REGION-END

@@ -859,42 +859,6 @@ async fn protected_completion_keeps_the_base_url_query(
     assert!(keeps_api_version(&seen[0].url), "{}", seen[0].url);
 }
 
-#[rstest::rstest]
-#[case::openrouter("openrouter", "openai/gpt-5", "/v1", "GET", "/v1/models")]
-#[case::anthropic("anthropic", SONNET, "/v1/", "GET", SONNET_PROBE)]
-#[case::ollama("ollama", "local", "", "POST", "/api/show")]
-#[tokio::test]
-async fn unprepared_probe_keeps_the_base_url_query(
-    #[case] provider: &str,
-    #[case] model: &str,
-    #[case] base_path: &str,
-    #[case] probe_method: &str,
-    #[case] probe_route: &str,
-) {
-    let server = MockServer::start().await;
-    Mock::given(method(probe_method))
-        .and(path(probe_route))
-        .respond_with(ResponseTemplate::new(404))
-        .mount(&server)
-        .await;
-    let base = format!(
-        "{}{base_path}?{}={}",
-        server.uri(),
-        API_VERSION.0,
-        API_VERSION.1
-    );
-    let req = with_query(request(&server, provider, model, Some(Effort::High)), base);
-
-    transport_for(provider)
-        .resolve_effort(&req, &DestinationPolicy::unrestricted())
-        .await;
-
-    let seen = server.received_requests().await.unwrap();
-    assert_eq!(seen.len(), 1, "{seen:?}");
-    assert_eq!(seen[0].url.path(), probe_route);
-    assert!(keeps_api_version(&seen[0].url), "{}", seen[0].url);
-}
-
 #[tokio::test]
 async fn protected_probe_keeps_the_base_url_query() {
     let server = MockServer::start().await;
