@@ -10,7 +10,13 @@ use reqwest::{RequestBuilder, Url};
 use serde_json::{Value, json};
 use tokio::sync::OnceCell;
 
-use crate::llm::{Effort, EffortResolution, EndpointOverride, LlmRequest};
+use crate::error::LlmError;
+use crate::llm::providers::{AuthHeader, MetadataRoute};
+use crate::llm::{
+    Effort, EffortResolution, EndpointOverride, LlmRequest, ProviderDescriptor, ProviderProtocol,
+};
+
+use super::convert::is_transient_status;
 
 const ISSUE_URL: &str = "https://github.com/DoctorMozg/orno/issues/new";
 const METADATA_TIMEOUT: Duration = Duration::from_secs(3);
@@ -67,6 +73,7 @@ enum RequestFormat {
     OllamaSwitch,
 }
 
+#[derive(Clone)]
 pub(super) struct Capabilities {
     levels: Vec<Level>,
     format: RequestFormat,
@@ -167,12 +174,37 @@ fn cache_key(req: &LlmRequest) -> CacheKey {
     )
 }
 
-#[derive(Default)]
+/// What one discovery attempt established about a model's effort controls.
+pub(super) enum Discovery {
+    /// The endpoint advertised these capabilities.
+    Found(Capabilities),
+    /// A definitive answer without usable capabilities: the documented ones apply from now on.
+    Miss,
+    /// Nothing established this time (no probe allowed, or a transient failure);
+    /// the documented capabilities apply to this call only and the next one probes again.
+    Unknown,
+}
+
 pub(super) struct EffortResolver {
     cache: Mutex<HashMap<CacheKey, CachedCapabilities>>,
+    /// Every probe goes through this client: bounded in time and never following a
+    /// redirect, so a checked probe cannot be moved to an unchecked host.
+    http: reqwest::Client,
 }
 
 impl EffortResolver {
+    pub(super) fn new() -> Result<Self, LlmError> {
+        let http = reqwest::Client::builder()
+            .timeout(METADATA_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|_| LlmError::ConfigError("could not build metadata probe client".into()))?;
+        Ok(Self {
+            cache: Mutex::new(HashMap::new()),
+            http,
+        })
+    }
+
     pub(super) fn plan_probe(
         &self,
         req: &LlmRequest,
@@ -190,28 +222,57 @@ impl EffortResolver {
         MetadataProbe::plan(req, target)
     }
 
-    /// Capabilities for `req`'s model, discovered once per cache key; `discover`
-    /// only runs on a miss.
+    /// Discover capabilities through `client`'s endpoint, for a call nobody prepared.
+    pub(super) async fn discover(&self, client: &Client, req: &LlmRequest) -> Discovery {
+        if !MetadataProbe::supported(req) {
+            return Discovery::Miss;
+        }
+        let Ok(target) = client.resolve_service_target(req.model.as_ref()).await else {
+            return Discovery::Unknown;
+        };
+        match MetadataProbe::plan(req, &target) {
+            Ok(Some(probe)) => self.probe(&probe, req).await,
+            Ok(None) => Discovery::Miss,
+            Err(()) => Discovery::Unknown,
+        }
+    }
+
+    /// Run a planned probe.
+    pub(super) async fn probe(&self, probe: &MetadataProbe, req: &LlmRequest) -> Discovery {
+        probe.discover(&self.http, req).await
+    }
+
+    /// Capabilities for `req`'s model. Discovery runs once per cache key, and
+    /// concurrent callers share it; only a definitive outcome is cached.
     async fn capabilities(
         &self,
         req: &LlmRequest,
-        discover: impl Future<Output = Option<Capabilities>>,
-    ) -> CachedCapabilities {
-        let cached = self
+        discover: impl Future<Output = Discovery>,
+    ) -> Option<Capabilities> {
+        let cell = self
             .cache
             .lock()
             .expect("effort capability cache lock poisoned")
             .entry(cache_key(req))
             .or_default()
             .clone();
-        cached
-            .get_or_init(|| async {
-                discover
-                    .await
-                    .or_else(|| documented(&req.provider, &req.model))
+        let cached = cell
+            .get_or_try_init(|| async {
+                match discover.await {
+                    Discovery::Found(capabilities) => Ok(Some(capabilities)),
+                    Discovery::Miss => Ok(documented(&req.provider, &req.model)),
+                    Discovery::Unknown => Err(()),
+                }
             })
             .await;
-        cached
+        if let Ok(capabilities) = cached {
+            return capabilities.clone();
+        }
+        tracing::debug!(
+            llm.provider = %req.provider,
+            "effort capabilities unknown for now; using the documented ones for this call",
+        );
+        documented(&req.provider, &req.model)
     }
 
     /// The effort `req` asks for and the provider keyword [`Self::apply`] sends
@@ -219,13 +280,12 @@ impl EffortResolver {
     pub(super) async fn resolve(
         &self,
         req: &LlmRequest,
-        discover: impl Future<Output = Option<Capabilities>>,
+        discover: impl Future<Output = Discovery>,
     ) -> Option<EffortResolution> {
         let requested = req.effort?;
-        let cached = self.capabilities(req, discover).await;
-        let level = cached
-            .get()
-            .and_then(Option::as_ref)
+        let level = self
+            .capabilities(req, discover)
+            .await
             .and_then(|capabilities| capabilities.resolve(requested, req.max_tokens));
         Some(EffortResolution {
             requested,
@@ -237,13 +297,12 @@ impl EffortResolver {
         &self,
         req: &LlmRequest,
         options: ChatOptions,
-        discover: impl Future<Output = Option<Capabilities>>,
+        discover: impl Future<Output = Discovery>,
     ) -> ChatOptions {
         let Some(requested) = req.effort else {
             return options;
         };
-        let cached = self.capabilities(req, discover).await;
-        if let Some(capabilities) = cached.get().and_then(Option::as_ref)
+        if let Some(capabilities) = self.capabilities(req, discover).await
             && let Some(level) = capabilities.select(requested)
         {
             tracing::debug!(?requested, ?level, "resolved model reasoning effort");
@@ -261,108 +320,123 @@ impl EffortResolver {
     }
 }
 
-pub(super) async fn discover(client: &Client, req: &LlmRequest) -> Option<Capabilities> {
-    if !MetadataProbe::supported(req) {
-        return None;
-    }
-    let target = client
-        .resolve_service_target(req.model.as_ref())
-        .await
-        .ok()?;
-    MetadataProbe::plan(req, &target).ok()??.discover(req).await
-}
-
 pub(super) struct MetadataProbe {
     pub(super) url: Url,
+    route: MetadataRoute,
     model: String,
     auth: AuthData,
 }
 
 impl MetadataProbe {
+    fn route(req: &LlmRequest) -> Option<MetadataRoute> {
+        ProviderDescriptor::builtin(&req.provider).and_then(ProviderDescriptor::metadata_route)
+    }
+
     fn supported(req: &LlmRequest) -> bool {
-        matches!(req.provider.as_ref(), "anthropic" | "openrouter" | "ollama")
+        Self::route(req).is_some()
     }
 
     pub(super) fn plan(req: &LlmRequest, target: &ServiceTarget) -> Result<Option<Self>, ()> {
-        if req.effort.is_none() || !Self::supported(req) {
+        let Some(route) = Self::route(req).filter(|_| req.effort.is_some()) else {
             return Ok(None);
-        }
+        };
         let (_, model) = target.model.model_name.namespace_and_name();
         let base = Url::parse(target.endpoint.base_url()).map_err(|_| ())?;
-        let url = match req.provider.as_ref() {
-            "anthropic" => {
+        let mut url = match route {
+            MetadataRoute::Model => {
                 let mut url = base.join("models/").map_err(|_| ())?;
                 url.path_segments_mut()?.pop_if_empty().push(model);
                 url
             },
-            "openrouter" => base.join("models").map_err(|_| ())?,
-            "ollama" => base.join("api/show").map_err(|_| ())?,
-            _ => return Ok(None),
+            MetadataRoute::Catalog => base.join("models").map_err(|_| ())?,
+            MetadataRoute::Show => base.join("api/show").map_err(|_| ())?,
         };
+        // A gateway can need its query (an API version, a tenant) on every route.
+        url.set_query(base.query());
         Ok(Some(Self {
             url,
+            route,
             model: model.to_owned(),
             auth: target.auth.clone(),
         }))
     }
 
-    pub(super) async fn discover(&self, req: &LlmRequest) -> Option<Capabilities> {
-        let http = reqwest::Client::builder()
-            .timeout(METADATA_TIMEOUT)
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .ok()?;
-
-        let request = if req.provider.as_ref() == "ollama" {
-            http.post(self.url.clone())
-                .json(&json!({"model": self.model}))
-        } else {
-            http.get(self.url.clone())
+    async fn discover(&self, http: &reqwest::Client, req: &LlmRequest) -> Discovery {
+        let request = match self.route {
+            MetadataRoute::Show => http
+                .post(self.url.clone())
+                .json(&json!({"model": self.model})),
+            MetadataRoute::Model | MetadataRoute::Catalog => http.get(self.url.clone()),
         };
-        let mut response = metadata_auth(request, &self.auth, req)
-            .send()
-            .await
-            .ok()?
-            .error_for_status()
-            .ok()?;
-        // Providers may return a catalog, but bound the body even for custom
-        // gateways that omit Content-Length.
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.ok()? {
-            if bytes.len() + chunk.len() > MAX_METADATA_BYTES {
-                return None;
-            }
-            bytes.extend_from_slice(&chunk);
+        let response = match metadata_auth(request, &self.auth, req).send().await {
+            Ok(response) => response,
+            Err(err) if err.is_builder() => return Discovery::Miss,
+            Err(_) => {
+                tracing::debug!(llm.provider = %req.provider, "metadata probe failed to connect");
+                return Discovery::Unknown;
+            },
+        };
+        let status = response.status().as_u16();
+        if !response.status().is_success() {
+            tracing::debug!(llm.provider = %req.provider, http.status_code = status, "metadata probe refused");
+            return if is_transient_status(status) {
+                Discovery::Unknown
+            } else {
+                Discovery::Miss
+            };
         }
-        let data: Value = serde_json::from_slice(&bytes).ok()?;
-        match req.provider.as_ref() {
-            "anthropic" => anthropic_metadata(&data, &self.model),
-            "openrouter" => router_metadata(&data, &self.model),
-            "ollama" => ollama_metadata(&data),
-            _ => None,
-        }
+        let Some(bytes) = read_bounded(response).await else {
+            return Discovery::Unknown;
+        };
+        let Ok(bytes) = bytes else {
+            tracing::debug!(llm.provider = %req.provider, "metadata probe answer is too large");
+            return Discovery::Miss;
+        };
+        let Ok(data) = serde_json::from_slice::<Value>(&bytes) else {
+            return Discovery::Miss;
+        };
+        let capabilities = match self.route {
+            MetadataRoute::Model => anthropic_metadata(&data, &self.model),
+            MetadataRoute::Catalog => router_metadata(&data, &self.model),
+            MetadataRoute::Show => ollama_metadata(&data),
+        };
+        capabilities.map_or(Discovery::Miss, Discovery::Found)
     }
+}
+
+/// The body up to [`MAX_METADATA_BYTES`]: `None` when reading it failed,
+/// `Some(Err(()))` when it is larger. Providers may return a catalog, and a
+/// custom gateway may omit Content-Length.
+async fn read_bounded(mut response: reqwest::Response) -> Option<Result<Vec<u8>, ()>> {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.ok()? {
+        if bytes.len() + chunk.len() > MAX_METADATA_BYTES {
+            return Some(Err(()));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Some(Ok(bytes))
 }
 
 fn metadata_auth(mut request: RequestBuilder, auth: &AuthData, req: &LlmRequest) -> RequestBuilder {
     let headers = req.endpoint.as_ref().map(|endpoint| &endpoint.headers);
-    let auth_header = match req.provider.as_ref() {
-        "anthropic" => Some("x-api-key"),
-        "openrouter" => Some("authorization"),
-        _ => None,
-    };
-    if let Some(name) = auth_header
-        && !headers.is_some_and(|headers| headers.keys().any(|key| key.eq_ignore_ascii_case(name)))
+    let descriptor = ProviderDescriptor::builtin(&req.provider);
+    let auth_header = descriptor.and_then(ProviderDescriptor::auth_header);
+    if let Some(auth_header) = auth_header
+        && !headers.is_some_and(|headers| {
+            headers
+                .keys()
+                .any(|key| key.eq_ignore_ascii_case(auth_header.name()))
+        })
         && let Ok(key) = auth.single_key_value()
         && !key.is_empty()
     {
-        request = if name == "authorization" {
-            request.bearer_auth(key)
-        } else {
-            request.header(name, key)
+        request = match auth_header {
+            AuthHeader::Bearer => request.bearer_auth(key),
+            AuthHeader::ApiKey => request.header(auth_header.name(), key),
         };
     }
-    if req.provider.as_ref() == "anthropic"
+    if descriptor.and_then(ProviderDescriptor::protocol) == Some(ProviderProtocol::Anthropic)
         && !headers.is_some_and(|headers| {
             headers
                 .keys()
@@ -474,48 +548,57 @@ fn is_family(model: &str, family: &str) -> bool {
 }
 
 fn documented(provider: &str, model: &str) -> Option<Capabilities> {
-    use Level::{High, Low, Max, Medium, Minimal, Off, XHigh};
-    let model = if provider == "openrouter" {
+    let descriptor = ProviderDescriptor::builtin(provider)?;
+    if descriptor.is_gateway() {
         let (vendor, model) = model.split_once('/')?;
-        return match vendor {
-            "openai" => documented("openai", model),
-            // A gateway's Claude controls can differ from the Messages API.
-            _ => None,
-        };
-    } else {
-        model
-    };
-    let family = |families: &[&str]| families.iter().any(|name| is_family(model, name));
-    let levels: &[Level] = match provider {
-        "openai" if family(&["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6-astra", "gpt-6.1-sol"]) => {
-            &[Low, Medium, High, XHigh, Max]
-        },
-        "openai" if family(&["gpt-6-sol", "gpt-6-luna", "gpt-6.1-terra"]) => {
-            &[Off, Low, Medium, High, XHigh, Max]
-        },
-        "openai"
-            if family(&[
-                "gpt-5.2",
-                "gpt-5.4",
-                "gpt-5.4-mini",
-                "gpt-5.4-nano",
-                "gpt-5.5",
-            ]) =>
-        {
-            &[Off, Low, Medium, High, XHigh]
-        },
-        "openai" if family(&["gpt-5.1"]) => &[Off, Low, Medium, High],
-        "openai" if family(&["gpt-5", "gpt-5-mini", "gpt-5-nano"]) => &[Minimal, Low, Medium, High],
-        "openai" if family(&["o1", "o3", "o3-mini", "o4-mini"]) => &[Low, Medium, High],
-        "anthropic" => return anthropic_documented(model),
-        "ollama" if matches!(model.split(':').next(), Some("gpt-oss")) => {
-            return Some(Capabilities::new(
+        // A gateway's Claude controls can differ from the Messages API.
+        return ProviderDescriptor::builtin(vendor)
+            .filter(|vendor| {
+                vendor.protocol() == Some(ProviderProtocol::OpenAi) && !vendor.is_gateway()
+            })
+            .and_then(|_| documented_for(ProviderProtocol::OpenAi, model));
+    }
+    documented_for(descriptor.protocol()?, model)
+}
+
+fn documented_for(protocol: ProviderProtocol, model: &str) -> Option<Capabilities> {
+    match protocol {
+        ProviderProtocol::OpenAi => openai_documented(model),
+        ProviderProtocol::Anthropic => anthropic_documented(model),
+        ProviderProtocol::Ollama => matches!(model.split(':').next(), Some("gpt-oss")).then(|| {
+            Capabilities::new(
                 RequestFormat::OllamaLevel,
-                &[Low, Medium, High],
-            ));
-        },
-        _ => return None,
-    };
+                &[Level::Low, Level::Medium, Level::High],
+            )
+        }),
+    }
+}
+
+fn openai_documented(model: &str) -> Option<Capabilities> {
+    use Level::{High, Low, Max, Medium, Minimal, Off, XHigh};
+    let family = |families: &[&str]| families.iter().any(|name| is_family(model, name));
+    let levels: &[Level] =
+        if family(&["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6-astra", "gpt-6.1-sol"]) {
+            &[Low, Medium, High, XHigh, Max]
+        } else if family(&["gpt-6-sol", "gpt-6-luna", "gpt-6.1-terra"]) {
+            &[Off, Low, Medium, High, XHigh, Max]
+        } else if family(&[
+            "gpt-5.2",
+            "gpt-5.4",
+            "gpt-5.4-mini",
+            "gpt-5.4-nano",
+            "gpt-5.5",
+        ]) {
+            &[Off, Low, Medium, High, XHigh]
+        } else if family(&["gpt-5.1"]) {
+            &[Off, Low, Medium, High]
+        } else if family(&["gpt-5", "gpt-5-mini", "gpt-5-nano"]) {
+            &[Minimal, Low, Medium, High]
+        } else if family(&["o1", "o3", "o3-mini", "o4-mini"]) {
+            &[Low, Medium, High]
+        } else {
+            return None;
+        };
     Some(Capabilities::new(RequestFormat::Completions, levels))
 }
 

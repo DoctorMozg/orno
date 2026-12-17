@@ -34,7 +34,7 @@ use crate::error::{AgentError, LlmError};
 use crate::events::redactor::Keep;
 use crate::events::{EventSink, Redactor};
 use crate::llm::{
-    ImagePart, LlmRequest, LlmTransport, OrnoChatMessage, RawBlock, is_provider_auth_header,
+    ImagePart, LlmRequest, LlmTransport, OrnoChatMessage, RawBlock, is_credential_header,
 };
 use crate::middleware::ResolvedMiddleware;
 use crate::middleware::privacy::{self, BlockReason, Boundary, Decision, Disposition, Payload};
@@ -226,7 +226,8 @@ impl LoopAgent {
         let header_policy = canonical_header_policy(middleware);
         let mut rewritten = Vec::new();
         for (name, value) in &endpoint.headers {
-            if is_provider_auth_header(&request.provider, name) {
+            // Credential bytes must reach the provider verbatim; redaction covers them instead.
+            if is_credential_header(name) {
                 continue;
             }
             if let Some(value) = self.protect_provider_header(&header_policy, name, value)? {

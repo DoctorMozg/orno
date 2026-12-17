@@ -8,8 +8,7 @@ use std::path::{Component, Path, PathBuf};
 use crate::agent::loop_agent::wire_name;
 use crate::agent::output_schema::OutputSchema;
 use crate::error::PipelineError;
-use crate::llm::KNOWN_PROVIDERS;
-use crate::llm::genai::has_legacy_effort_suffix;
+use crate::llm::{KNOWN_PROVIDERS, ProviderDescriptor, has_legacy_effort_suffix};
 use crate::tool::net_guard::{is_blocked_ip, literal_ip};
 use crate::tool::{JAILED_BUILTINS, ToolEffect, builtin_effect};
 
@@ -18,7 +17,7 @@ use super::schema::{
     OnHistoryOverflow, OnIterationLimit, RetryPolicy, Root, RootMode,
 };
 use super::secret::SecretString;
-use super::spec::{CallbackToolSpec, CommandSpec, PipelineSpec};
+use super::spec::{CallbackToolSpec, CommandSpec, PipelineSpec, ValidationOptions};
 
 /// One error is reported as is, several as a numbered list.
 pub(crate) fn collect_errors(mut errors: Vec<String>) -> Result<(), PipelineError> {
@@ -281,8 +280,13 @@ pub(crate) fn validate_output_cap(
     }
 }
 
-pub(crate) fn validate_agents(spec: &PipelineSpec, errors: &mut Vec<String>) {
+pub(crate) fn validate_agents(
+    spec: &PipelineSpec,
+    options: &ValidationOptions,
+    errors: &mut Vec<String>,
+) {
     let agents = &spec.agents;
+    let custom_providers = options.custom_providers();
     validate_cost_coverage(agents, errors);
     let declared = Declared {
         agents,
@@ -300,7 +304,7 @@ pub(crate) fn validate_agents(spec: &PipelineSpec, errors: &mut Vec<String>) {
         validate_roots_have_no_parent_dir(name, config, errors);
         validate_primary_root_is_rw(name, config, errors);
         validate_jailed_tools_have_roots(name, config, errors);
-        validate_provider(name, config, errors);
+        validate_provider(name, config, &custom_providers, errors);
         if config.effort.is_some() && has_legacy_effort_suffix(&config.provider, &config.model) {
             errors.push(format!(
                 "agent `{name}`: `effort` conflicts with a model effort suffix; remove the suffix"
@@ -464,14 +468,16 @@ fn validate_output_schema(name: &str, config: &AgentConfig, errors: &mut Vec<Str
 
 // A `..` component survives the lexical `starts_with` compose-down check
 // (`/work/../etc` starts with `/work`), so it is refused outright.
-fn validate_provider(name: &str, config: &AgentConfig, errors: &mut Vec<String>) {
-    if !KNOWN_PROVIDERS.contains(&config.provider.as_str()) {
-        errors.push(format!(
-            "agent `{name}`: unknown provider `{}`; known: {}",
-            config.provider,
-            KNOWN_PROVIDERS.join(", ")
-        ));
+fn validate_provider(name: &str, config: &AgentConfig, custom: &[&str], errors: &mut Vec<String>) {
+    let provider = config.provider.as_str();
+    if ProviderDescriptor::builtin(provider).is_some() || custom.contains(&provider) {
+        return;
     }
+    let known: Vec<&str> = KNOWN_PROVIDERS.iter().chain(custom).copied().collect();
+    errors.push(format!(
+        "agent `{name}`: unknown provider `{provider}`; known: {}",
+        known.join(", ")
+    ));
 }
 
 fn validate_jailed_tools_have_roots(name: &str, config: &AgentConfig, errors: &mut Vec<String>) {

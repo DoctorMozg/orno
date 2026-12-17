@@ -493,3 +493,106 @@ async fn loop_agent_failure_keeps_secrets_out_of_errors_traces_and_events(
     let events = serde_json::to_string(&sink.snapshot()).expect("events serialize");
     assert_no_secret(&events, "the event stream");
 }
+
+/// A gateway credential sent only as an endpoint header, never put in the secrets map.
+const HEADER_SENTINEL: &str = "sentinelC-5e9a7d13-b04f-4c28-a6e1-3f8b2d7c9a40";
+
+fn openai_compatible(provider: &str) -> GenAiTransport {
+    GenAiTransport::from_providers([provider], &BTreeMap::new()).expect("a built-in provider")
+}
+
+// An error body echoing a header credential must not leak it, whatever the header's case.
+#[rstest]
+#[case::azure_api_key("openai", "api-key", HEADER_SENTINEL.to_string())]
+#[case::gateway_x_api_key("openrouter", "X-Api-Key", HEADER_SENTINEL.to_string())]
+#[case::bearer_authorization("openai", "Authorization", format!("Bearer {HEADER_SENTINEL}"))]
+#[tokio::test]
+async fn header_credential_echoed_in_an_error_stays_out_of_the_error(
+    #[case] provider: &str,
+    #[case] header: &str,
+    #[case] value: String,
+    #[values(CallPath::Complete, CallPath::Stream)] path_kind: CallPath,
+) {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({"error": {
+            "message": format!("rejected credential {HEADER_SENTINEL}"),
+            "type": "invalid_request_error",
+        }})))
+        .mount(&server)
+        .await;
+    let mut req = LlmRequest::from_prompt(provider, "gpt-5", "hi");
+    req.endpoint = Some(Arc::new(EndpointOverride {
+        base_url: Some(format!("{}/v1", server.uri())),
+        headers: BTreeMap::from([(header.to_string(), value.clone())]),
+    }));
+    req.retry = FAST;
+    let transport = openai_compatible(provider);
+
+    let outcome = match path_kind {
+        CallPath::Complete => transport.complete(req).await,
+        CallPath::Stream => transport.stream(req, &IgnoreDeltas).await,
+    };
+
+    let err = outcome.expect_err("the gateway rejects the call");
+    assert!(
+        matches!(err, LlmError::ApiError { status: 400, .. }),
+        "{err:?}"
+    );
+    let seen = server.received_requests().await.expect("recording is on");
+    assert_eq!(
+        seen[0].headers.get(header).map(|v| v.to_str().unwrap()),
+        Some(value.as_str()),
+        "the credential was sent verbatim"
+    );
+    let text = error_chain_text(&err);
+    assert!(!text.contains(HEADER_SENTINEL), "{text}");
+    assert!(
+        !text.contains(&HEADER_SENTINEL[..HEADER_SENTINEL.len() / 2]),
+        "{text}"
+    );
+}
+
+// The redactor's own floor for derived patterns: a shorter run is too common to call a leak.
+const SECRET_FRAGMENT_BYTES: usize = 8;
+
+fn assert_no_key_fragment(text: &str, surface: &str) {
+    for fragment in KEY_SENTINEL.as_bytes().windows(SECRET_FRAGMENT_BYTES) {
+        let fragment = std::str::from_utf8(fragment).unwrap();
+        assert!(
+            !text.contains(fragment),
+            "`{fragment}` of the key reached {surface}: {text}"
+        );
+    }
+}
+
+// The key spans byte 512, so any cap taken before redaction leaves a run of it in the excerpt.
+#[rstest]
+#[tokio::test]
+async fn error_body_with_a_key_across_the_cap_leaves_no_key_fragment(
+    #[values(CallPath::Complete, CallPath::Stream)] path_kind: CallPath,
+) {
+    let server = MockServer::start().await;
+    mount(
+        &server,
+        ResponseTemplate::new(400).set_body_raw(straddling_body(), "application/json"),
+    )
+    .await;
+
+    let (outcome, capture) = captured(call(path_kind, request(&server))).await;
+
+    let err = outcome.expect_err("the provider rejects the call");
+    let LlmError::ApiError { status, body, .. } = &err else {
+        panic!("expected ApiError, got {err:?}");
+    };
+    assert_eq!(*status, 400);
+    assert!(
+        body.contains("bytes truncated]"),
+        "the body was not cut: {body}"
+    );
+    assert_secrets_were_sent(&server).await;
+    assert_no_key_fragment(body, "the error body");
+    assert_no_key_fragment(&error_chain_text(&err), "the error text");
+    assert_no_key_fragment(&capture, "tracing");
+}

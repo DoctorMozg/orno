@@ -20,8 +20,8 @@ use crate::error::{AgentError, LlmError};
 use crate::events::{BudgetKind, Event, InMemorySink, LlmFailure};
 use crate::llm::stream::tests::RecordingObserver;
 use crate::llm::{
-    LlmRequest, LlmResponse, LlmTransport, OrnoChatMessage, PreparedCompletion, StreamDelta,
-    StreamObserver, dummy::ScriptedTransport,
+    DestinationPolicy, LlmRequest, LlmResponse, LlmTransport, OrnoChatMessage, PreparedCompletion,
+    StreamDelta, StreamObserver, dummy::ScriptedTransport,
 };
 use crate::middleware::ResolvedMiddleware;
 use crate::middleware::privacy::{PiiSettings, PrivacyAction, Recognizer};
@@ -106,7 +106,7 @@ impl LlmTransport for StreamingTransport {
     async fn prepare_protected(
         &self,
         req: LlmRequest,
-        _middleware: &ResolvedMiddleware,
+        _policy: &DestinationPolicy,
     ) -> Result<PreparedCompletion<'_>, AgentError> {
         self.protected.fetch_add(1, Ordering::SeqCst);
         Ok(self.complete(req))

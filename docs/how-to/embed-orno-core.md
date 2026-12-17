@@ -214,7 +214,32 @@ let transport = GenAiTransport::from_providers_with_options(
 
 **Pass keys in the secrets map.** The map is keyed by env var name, and `provider_api_key_env("anthropic")` returns `Some("ANTHROPIC_API_KEY")`. With `env_key_fallback = true`, each registered provider's key is read from the environment once, at construction, and added to the transport's redactor. A key exported later is not used on `base_url` requests, while the provider's default client may still read it from the environment, and that late key is not redacted. With `env_key_fallback = false`, a default-endpoint request whose key is missing from the map fails with `LlmError::ConfigError`, and a `base_url` request sends an empty key.
 
-Error text from the transport is redacted for every secrets-map value and every env key read at construction. The body of a 2xx reply to a streamed request that is not server-sent events is dropped rather than echoed.
+Error text from the transport is redacted for every secrets-map value, every env key read at construction, and the credential headers (`authorization`, `proxy-authorization`, `x-api-key`, `api-key`) of the request that failed. The body of a 2xx reply to a streamed request that is not server-sent events is dropped rather than echoed.
+
+**`base_url` overrides.** The path is normalized to end in one `/`, so `/v1`, `/v1/` and `/v1//` are the same base, and a query string such as `?api-version=2024-06-01` is kept on the completion route and on effort probes. A `base_url` that is not http(s), carries a user name or password, or has no host is refused before anything is sent.
+
+The four built-in providers are described by `ProviderDescriptor::builtins()`, and `KNOWN_PROVIDERS` lists their names. `ProviderDescriptor::builtin("anthropic")` gives a provider's protocol (`ProviderProtocol::Anthropic`) and its key env var.
+
+### Serve your own provider
+
+A custom `LlmTransport` can serve a provider name orno does not know. Validation rejects unknown names, so register each one through `ValidationOptions`:
+
+```rust
+use orno_core::llm::ProviderDescriptor;
+use orno_core::pipeline::{PipelineSpec, ValidationOptions};
+
+let options = ValidationOptions::default().with_provider(ProviderDescriptor::custom("acme"));
+spec.validate_with(&options)?;
+// or, for a plan value: PipelineSpec::from_plan_value_with(value, declared, &options)
+```
+
+`validate` and `from_plan_value` accept only the built-in providers. A custom name that repeats a built-in one is ignored, and the built-in descriptor wins.
+
+Three trait methods have defaults written for in-process transports. A transport that talks to a network service should override them:
+
+- **`prepare_protected(req, policy)`** runs before the loop records a request start on a privacy-protected call. Check every URL the transport will reach with `policy.check_destination(url)`; it returns `AgentError::PrivacyBlocked` for a refused destination. `DestinationPolicy::unrestricted()` only checks the URL shape, and `DestinationPolicy::from_middleware(middleware)` also applies the agent's `pii` rules.
+- **`resolve_effort(req, policy)`** reports the effort level sent for `req`. Probe an endpoint you did not prepare only when `policy.allows_unprepared_probe()` is true, which is the case without `pii`.
+- **`estimate_input_bytes(req)`** sizes a request for the context budget. The default is `middleware::budget::wire_input_bytes`, the OpenAI-compatible wire shape. Override it when your wire format is much larger or smaller, so history eviction and the final estimate use the same number. `GenAiTransport` uses the Anthropic shape for `anthropic` and the default for the others.
 
 ## Build the agent and the request
 
@@ -300,7 +325,7 @@ A pipeline runs the plan-time checks in `pipeline/checks.rs` before any call. A 
 - **Roots.** No root may contain `..`, because the jail check is lexical and lets `/work/../etc` through. `roots[0]` must be `rw`, since relative paths and the Bash cwd resolve against it.
 - **Budgets.** `max_total_tokens` above 0, `max_tool_calls` above 0 whenever tools are allowed, `max_message_history_bytes` set when `on_history_overflow` is `summarize`, and `max_output_tokens` above 0 and below the context budget's `window_tokens`.
 - **Cost.** `max_cost_usd` must be finite and above 0, and every price field finite and at least 0. Without `AgentRequest.price`, the `max_cost_usd` cap is not enforced: the loop logs a `tracing` warning per response and carries on. Give a price to the agent and to every subagent it can reach.
-- **Model and endpoint.** `effort` must not be combined with a legacy effort suffix on the model name, and the provider must be a known one. To check an endpoint override, call `pipeline::checks::check_endpoint(agent, base_url, headers)`, which is `pub`.
+- **Model and endpoint.** `effort` must not be combined with a legacy effort suffix on the model name, and the provider must be a built-in one or one registered through `ValidationOptions` (see [Serve your own provider](#serve-your-own-provider)). To check an endpoint override, call `pipeline::checks::check_endpoint(agent, base_url, headers)`, which is `pub`.
 - **Middleware.** The `middleware` settings are not validated.
 - **Subagents.** A child's `max_subagent_depth` must be at most the parent's minus one. A child with `allow_mutations` or `allow_network` beyond its parent's is still caught at run time: its subagent tool carries the child's effect, so the parent's policy denies each call to it. Only an `allow_context_writes` beyond the parent's goes unchecked. A child's roots and its shell beside an ancestor's `ro` root are still checked on each call.
 - **Warnings.** `pipeline::checks::warnings` (domain lists under `allow_network: false`, MCP tools next to roots or domains) never runs. It is `pub`, so call it with your agents as a `BTreeMap<String, AgentConfig>`.
