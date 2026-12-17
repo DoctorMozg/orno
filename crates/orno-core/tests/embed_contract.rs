@@ -397,35 +397,6 @@ async fn a_stage_abort_stops_the_turn_before_dispatch() {
     }
 }
 
-/// A block rule refuses what a stage adds, even when the input it was given was clean.
-#[tokio::test]
-async fn input_privacy_blocks_what_a_stage_injects_under_a_block_rule() {
-    let transport = FakeTransport::replying("never released");
-    let stage = Arc::new(MarkerStage {
-        add_to_prompt: Some(SYNTHETIC_EMAIL),
-        ..MarkerStage::default()
-    });
-
-    let run = run_with_stage(
-        transport.clone(),
-        stage.clone(),
-        request("Plan three shots.", pii("block")),
-    )
-    .await;
-
-    let err = run.result.expect_err("a blocked request must not be sent");
-    assert!(
-        matches!(&err, AgentError::PrivacyBlocked { decision }
-            if decision.disposition == Disposition::Blocked(BlockReason::Rule)),
-        "got {err:?}"
-    );
-    assert_eq!(stage.seen_prompts.lock().unwrap().len(), 1, "the stage ran");
-    assert!(transport.requests().is_empty(), "nothing may be sent");
-    for shown in [err.to_string(), format!("{err:?}")] {
-        assert!(!shown.contains(SYNTHETIC_EMAIL), "{shown}");
-    }
-}
-
 /// Lets requests through and refuses every reply.
 struct ReplyRefusingStage;
 
@@ -509,20 +480,35 @@ impl MiddlewareStage for AppendBlockedText {
 }
 
 #[tokio::test]
-async fn input_privacy_blocks_an_appended_message_before_dispatch() {
-    let transport = FakeTransport::replying("done");
-    let run = run_with_stages(
-        transport.clone(),
-        vec![Arc::new(AppendBlockedText)],
-        request("Plan three shots.", pii("block")),
-    )
-    .await;
+async fn input_privacy_blocks_text_added_to_the_prompt_or_appended_history() {
+    let stages: [Arc<dyn MiddlewareStage>; 2] = [
+        Arc::new(MarkerStage {
+            add_to_prompt: Some(SYNTHETIC_EMAIL),
+            ..MarkerStage::default()
+        }),
+        Arc::new(AppendBlockedText),
+    ];
+    for stage in stages {
+        let name = stage.name().to_owned();
+        let transport = FakeTransport::replying("done");
+        let run = run_with_stages(
+            transport.clone(),
+            vec![stage],
+            request("Plan three shots.", pii("block")),
+        )
+        .await;
 
-    assert!(
-        matches!(run.result, Err(AgentError::PrivacyBlocked { decision })
-        if decision.disposition == Disposition::Blocked(BlockReason::Rule))
-    );
-    assert!(transport.requests().is_empty());
+        let err = run.result.expect_err("a blocked request must fail");
+        assert!(
+            matches!(&err, AgentError::PrivacyBlocked { decision }
+                if decision.disposition == Disposition::Blocked(BlockReason::Rule)),
+            "{name}: {err:?}"
+        );
+        assert!(transport.requests().is_empty(), "{name} dispatched");
+        for shown in [err.to_string(), format!("{err:?}")] {
+            assert!(!shown.contains(SYNTHETIC_EMAIL), "{shown}");
+        }
+    }
 }
 
 /// Adds a history message and system text carrying synthetic personal data.

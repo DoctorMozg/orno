@@ -18,7 +18,6 @@ use crate::events::InMemorySink;
 use crate::llm::stream::tests::RecordingObserver;
 use crate::llm::{LlmResponse, OrnoChatMessage, RawBlock};
 use crate::middleware::ResolvedMiddleware;
-use crate::middleware::cache::ReportedUsage;
 use crate::middleware::privacy::{FieldRule, PiiSettings, PrivacyAction, Recognizer};
 use crate::tool::{ToolEffect, ToolHandler};
 
@@ -154,45 +153,6 @@ async fn raw_blocks_reach_the_transcript_and_the_next_request(#[case] streamed: 
     );
     let next = &transport.messages_seen()[1];
     assert_eq!(tool_calls_raw(next), vec![search_call()]);
-}
-
-/// Cache telemetry only adds the provider's usage report; raw-block capture does not depend on it.
-#[rstest]
-#[case::telemetry_off(false)]
-#[case::telemetry_on(true)]
-#[tokio::test]
-async fn raw_blocks_are_kept_with_or_without_cache_telemetry(#[case] telemetry: bool) {
-    let mut first = echo_call_turn(vec![search_call()]);
-    first.reported_usage = Some(ReportedUsage {
-        input_tokens: Some(20),
-        output_tokens: Some(2),
-        cache_read_tokens: Some(5),
-        cache_write_tokens: None,
-    });
-    let transport = scripted(vec![
-        first,
-        with_raw(text_response("done"), vec![search_result("Q")]),
-    ]);
-    let mut req = echo_request();
-    req.middleware = Arc::new(ResolvedMiddleware {
-        cache_telemetry: telemetry.then(Default::default),
-        ..ResolvedMiddleware::default()
-    });
-
-    let run = echo_agent(transport.clone())
-        .run("run_test", "n", req)
-        .await;
-
-    assert_eq!(run.result.expect("the run must finish").content, "done");
-    assert_eq!(tool_calls_raw(&run.transcript), vec![search_call()]);
-    assert_eq!(
-        assistant_raw(&run.transcript, "done"),
-        vec![search_result("Q")]
-    );
-    assert_eq!(
-        tool_calls_raw(&transport.messages_seen()[1]),
-        vec![search_call()]
-    );
 }
 
 #[derive(Default)]

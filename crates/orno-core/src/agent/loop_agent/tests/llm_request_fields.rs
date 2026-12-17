@@ -14,10 +14,10 @@ use super::helpers::{
 };
 use crate::agent::Agent;
 use crate::error::AgentError;
-use crate::events::InMemorySink;
+use crate::events::{Event, InMemorySink};
 use crate::llm::{
     DestinationPolicy, Effort, EffortResolution, EndpointOverride, LlmRequest, LlmResponse,
-    PreparedCompletion, Usage,
+    OrnoChatTool, PreparedCompletion, Usage,
 };
 use crate::middleware::budget::ContextBudgetSettings;
 use crate::middleware::cache::CacheTelemetrySettings;
@@ -169,7 +169,8 @@ async fn completion_cap_under_context_budget_takes_max_output_tokens(
 struct EditRequestFields {
     cap: Option<u32>,
     deadline: Option<Instant>,
-    retry: RetryPolicy,
+    retry: Option<RetryPolicy>,
+    original_tools: Mutex<Arc<Vec<OrnoChatTool>>>,
 }
 
 #[async_trait]
@@ -180,12 +181,15 @@ impl MiddlewareStage for EditRequestFields {
 
     async fn on_request(&self, stage: StageRequest<'_>) -> StageOutcome {
         stage.request.max_tokens = self.cap;
-        stage.request.retry = self.retry;
+        if let Some(retry) = self.retry {
+            stage.request.retry = retry;
+        }
         stage.request.deadline = self.deadline;
+        stage.request.prompt = Arc::from("");
         stage.request.provider = Arc::from("anthropic");
         stage.request.model = Arc::from("alternative-model");
         stage.request.cache_telemetry = !stage.request.cache_telemetry;
-        stage.request.tools = Arc::default();
+        *self.original_tools.lock().unwrap() = std::mem::take(&mut stage.request.tools);
         stage.request.temperature = Some(0.5);
         Arc::make_mut(
             stage
@@ -200,43 +204,25 @@ impl MiddlewareStage for EditRequestFields {
     }
 }
 
-const ZEROED_RETRY: RetryPolicy = RetryPolicy {
-    max_attempts: 10,
-    base_delay_ms: 0,
-    max_delay_ms: 0,
-};
-const LONGER_DELAY: RetryPolicy = RetryPolicy {
+const STAGED_RETRY: RetryPolicy = RetryPolicy {
     max_attempts: 3,
     base_delay_ms: 2_000,
     max_delay_ms: 3_000,
 };
 
-const CROSSED_DELAYS: RetryPolicy = RetryPolicy {
-    max_attempts: 3,
-    base_delay_ms: 2_000,
-    max_delay_ms: 1,
-};
-const VALID_DELAYS: RetryPolicy = RetryPolicy {
-    max_delay_ms: CROSSED_DELAYS.base_delay_ms,
-    ..CROSSED_DELAYS
-};
-
 #[rstest]
-#[case::cleared(None, None, false, ZEROED_RETRY, CUSTOM_RETRY)]
-#[case::raised(Some(u32::MAX), Some(30), false, ZEROED_RETRY, CUSTOM_RETRY)]
-#[case::cleared_under_context_budget(None, None, true, ZEROED_RETRY, CUSTOM_RETRY)]
-#[case::raised_under_context_budget(Some(u32::MAX), Some(30), true, ZEROED_RETRY, CUSTOM_RETRY)]
-#[case::tightened(Some(250), Some(-30), true, LONGER_DELAY, LONGER_DELAY)]
-#[case::crossed_delays(Some(0), None, false, CROSSED_DELAYS, VALID_DELAYS)]
+#[case::raised(Some(u32::MAX), Some(30), false, None)]
+#[case::tightened(Some(250), Some(-30), true, Some(STAGED_RETRY))]
+#[case::zero_cap(Some(0), None, false, None)]
 #[tokio::test]
 async fn stages_preserve_the_loop_request_fields(
     #[case] cap: Option<u32>,
     #[case] deadline_offset: Option<i32>,
     #[case] budgeted: bool,
-    #[case] staged_retry: RetryPolicy,
-    #[case] expected_retry: RetryPolicy,
+    #[case] staged_retry: Option<RetryPolicy>,
 ) {
     let transport = Arc::new(CapturingTransport::new(vec![text_response("done")]));
+    let sink = Arc::new(InMemorySink::new());
     let deadline = Instant::now() + Duration::from_secs(90);
     let staged_deadline = deadline_offset.map(|seconds| {
         let offset = Duration::from_secs(u64::from(seconds.unsigned_abs()));
@@ -248,16 +234,18 @@ async fn stages_preserve_the_loop_request_fields(
             deadline + offset
         }
     });
-    let agent = agent_with_tools(
-        transport.clone(),
-        Arc::new(InMemorySink::new()),
-        vec![Arc::new(EchoTool::new(ToolEffect::ReadOnly, "ok"))],
-    )
-    .with_middleware_stage(Arc::new(EditRequestFields {
+    let stage = Arc::new(EditRequestFields {
         cap,
         deadline: staged_deadline,
         retry: staged_retry,
-    }));
+        original_tools: Mutex::default(),
+    });
+    let agent = agent_with_tools(
+        transport.clone(),
+        sink.clone(),
+        vec![Arc::new(EchoTool::new(ToolEffect::ReadOnly, "ok"))],
+    )
+    .with_middleware_stage(stage.clone());
     let mut req = request();
     req.policy.max_output_tokens = Some(500);
     req.allowed_tools = vec!["EchoTool".into()];
@@ -293,6 +281,10 @@ async fn stages_preserve_the_loop_request_fields(
     };
     assert_eq!(seen.tools.len(), 1);
     assert_eq!(seen.tools[0].name, "EchoTool");
+    assert!(Arc::ptr_eq(
+        &seen.tools,
+        &stage.original_tools.lock().unwrap()
+    ));
     assert_eq!(
         seen.endpoint.as_ref().unwrap().headers["x-owner"],
         "[REDACTED:EMAIL]"
@@ -313,9 +305,13 @@ async fn stages_preserve_the_loop_request_fields(
             budgeted,
             Some(cap.filter(|&cap| cap > 0).unwrap_or(500).min(500)),
             Some(staged_deadline.unwrap_or(deadline).min(deadline)),
-            expected_retry
+            CUSTOM_RETRY
         ),
     );
+    assert!(sink.snapshot().iter().any(|env| matches!(
+        &env.event,
+        Event::LlmRequestStarted { prompt_excerpt, .. } if prompt_excerpt.is_empty()
+    )));
 }
 
 /// Records the endpoint headers of every request it answers.

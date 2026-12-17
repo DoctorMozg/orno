@@ -849,9 +849,6 @@ impl LoopAgent {
                 },
             ));
         }
-        llm_req.max_tokens = llm_req
-            .max_tokens
-            .map(|cap| cap.min(settings.window_tokens - estimated_input_tokens));
         let uncalibrated = budget::estimate_input_tokens(&llm_req, &input_bytes);
         Ok((llm_req, Some(uncalibrated)))
     }
@@ -1078,7 +1075,7 @@ impl LoopAgent {
         req: &AgentRequest,
         llm_req: &LlmRequest,
     ) -> Result<String, AgentError> {
-        if !llm_req.prompt.is_empty() {
+        if !llm_req.prompt.is_empty() || req.history.is_empty() {
             return Ok(self.excerpt_for_wire(&llm_req.prompt));
         }
         let mut prompt = req.initial_prompt.to_string();

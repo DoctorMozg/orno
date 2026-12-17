@@ -12,7 +12,9 @@ use crate::error::AgentError;
 use crate::events::Event;
 use crate::events::redactor::Keep;
 use crate::llm::{ImagePart, LlmRequest, LlmTransport, OrnoChatMessage, RawBlock};
-use crate::middleware::budget::{ContextBudgetError, ContextFit, evictable_history_units};
+use crate::middleware::budget::{
+    ContextBudgetError, ContextFit, check_capacity, evictable_history_units,
+};
 use crate::middleware::privacy::{BlockReason, Decision, Disposition, MAX_PAYLOAD_BYTES};
 use crate::middleware::{ResolvedMiddleware, compress};
 use crate::pipeline::OnHistoryOverflow;
@@ -276,6 +278,7 @@ impl<'a> SummaryRoom<'a> {
             .context_budget
             .as_ref()
             .map(|settings| {
+                check_capacity(frame, settings).map_err(AgentError::ContextOverflow)?;
                 let mut frame = frame.clone();
                 frame.prompt = Arc::from(format!("{head}{PROMPT_TAIL}"));
                 let input_bytes = transport.estimate_input_bytes(&frame);

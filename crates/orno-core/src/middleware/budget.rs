@@ -343,14 +343,8 @@ fn fit_with(
     let tokens = |bytes| scaled_tokens(bytes, plan.scale_milli);
     let units = UnitBytes::new(request, plan.input_bytes);
     let history = &request.messages[..plan.history_len];
-    let cut = if plan.cut < history.len() {
-        plan.cut
-    } else {
-        history
-            .iter()
-            .rposition(|message| !matches!(message, OrnoChatMessage::ToolResult { .. }))
-            .unwrap_or(0)
-    };
+    let cut = plan.cut;
+    debug_assert!(cut == 0 || cut < history.len());
     let pinned = plan.pinned.filter(|&pin| pin < history.len());
     let pinned_bytes = pinned
         .filter(|&pin| pin < cut)
@@ -382,7 +376,6 @@ fn fit_with(
     fitted.max_tokens = Some(
         settings
             .completion_reserve
-            .min(settings.window_tokens - estimated_input_tokens)
             .min(request.max_tokens.unwrap_or(u32::MAX)),
     );
     tracing::debug!(
@@ -469,7 +462,8 @@ fn kept_messages(
         .collect()
 }
 
-fn check_capacity(
+/// Checks the limits before computing how much of the window is available for input.
+pub(crate) fn check_capacity(
     request: &LlmRequest,
     settings: &ContextBudgetSettings,
 ) -> Result<(), ContextBudgetError> {

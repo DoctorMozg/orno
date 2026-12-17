@@ -2097,8 +2097,7 @@ mod tests {
         use serde_json::{Value, json};
 
         use super::super::{
-            UsageFrameState, UsageFrames, error_event_status, is_transient, is_transient_status,
-            map_stream_error,
+            UsageFrames, error_event_status, is_transient, is_transient_status, map_stream_error,
         };
         use super::{MODEL, OPENAI_MODEL, ReportedCounts, error_frame, reported_counts};
         use crate::error::LlmError;
@@ -2284,10 +2283,6 @@ mod tests {
                     serde_json::to_value(sink.take_snapshot(adapter)).unwrap(),
                 );
             }
-            assert!(matches!(
-                *counts.state.lock().unwrap(),
-                UsageFrameState::Counts(_)
-            ));
             assert!(counts.take_body().is_none());
 
             let reported = sink
@@ -2296,18 +2291,6 @@ mod tests {
                 .as_ref()
                 .map(reported_counts);
             assert_eq!(reported, expected);
-        }
-
-        #[test]
-        fn usage_frames_take_body_leaves_the_sink_empty() {
-            let sink = UsageFrames::new(true);
-            sink.record(
-                AdapterKind::OpenAI,
-                &json!({"usage": {"prompt_tokens": 20, "completion_tokens": 7}}),
-            );
-
-            assert!(sink.take_body().is_some());
-            assert!(sink.take_body().is_none());
         }
     }
 

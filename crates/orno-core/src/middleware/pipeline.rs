@@ -25,6 +25,7 @@ pub trait MiddlewareStage: Send + Sync {
 
     /// Edits reply text before final egress. Other edits fail with `HookAborted`
     /// (`middleware.response`) before tool dispatch.
+    /// Leave tool-call arguments as received. The loop compares them by JSON value.
     async fn on_response(&self, _stage: StageResponse<'_>) -> StageOutcome {
         StageOutcome::Continue
     }
@@ -133,7 +134,6 @@ impl MiddlewarePipeline {
         request: &mut LlmRequest,
     ) -> Result<(), StageAbort> {
         self.restore_fields(before, request);
-        self.restore_limits(before, request);
         if kind == LlmCallKind::Summary {
             self.restore("system", &mut request.system, &before.system);
             self.restore("prompt", &mut request.prompt, &before.prompt);
@@ -162,62 +162,42 @@ impl MiddlewarePipeline {
     }
 
     fn restore_fields(&self, before: &LlmRequest, req: &mut LlmRequest) {
-        self.restore("provider", &mut req.provider, &before.provider);
-        self.restore("model", &mut req.model, &before.model);
-        self.restore("endpoint", &mut req.endpoint, &before.endpoint);
-        if !Arc::ptr_eq(&req.tools, &before.tools) {
-            self.restore("tools", &mut req.tools, &before.tools);
+        let LlmRequest {
+            provider,
+            model,
+            effort,
+            prompt: _,
+            system: _,
+            temperature,
+            max_tokens,
+            messages: _,
+            tools,
+            prompt_cache,
+            endpoint,
+            retry,
+            deadline,
+            cache_telemetry,
+        } = req;
+        self.restore("provider", provider, &before.provider);
+        self.restore("model", model, &before.model);
+        self.restore("endpoint", endpoint, &before.endpoint);
+        if !Arc::ptr_eq(tools, &before.tools) {
+            self.restore("tools", tools, &before.tools);
         }
-        self.restore("effort", &mut req.effort, &before.effort);
-        if req.temperature.map(f32::to_bits) != before.temperature.map(f32::to_bits) {
-            self.log_reset("temperature");
-            req.temperature = before.temperature;
-        }
-        self.restore("prompt_cache", &mut req.prompt_cache, &before.prompt_cache);
-        self.restore(
-            "cache_telemetry",
-            &mut req.cache_telemetry,
-            &before.cache_telemetry,
-        );
-    }
-
-    fn restore_limits(&self, before: &LlmRequest, req: &mut LlmRequest) {
-        if req
-            .max_tokens
-            .is_none_or(|cap| cap == 0 || before.max_tokens.is_some_and(|old| cap > old))
-        {
-            self.restore("max_tokens", &mut req.max_tokens, &before.max_tokens);
+        self.restore("effort", effort, &before.effort);
+        self.restore("temperature", temperature, &before.temperature);
+        self.restore("prompt_cache", prompt_cache, &before.prompt_cache);
+        self.restore("cache_telemetry", cache_telemetry, &before.cache_telemetry);
+        self.restore("retry", retry, &before.retry);
+        if max_tokens.is_none_or(|cap| cap == 0 || before.max_tokens.is_some_and(|old| cap > old)) {
+            self.restore("max_tokens", max_tokens, &before.max_tokens);
         }
         if before
             .deadline
-            .is_some_and(|old| req.deadline.is_none_or(|new| new > old))
+            .is_some_and(|old| deadline.is_none_or(|new| new > old))
         {
-            self.restore("deadline", &mut req.deadline, &before.deadline);
+            self.restore("deadline", deadline, &before.deadline);
         }
-        let limits = before.retry;
-        let retry = &mut req.retry;
-        if retry.max_attempts == 0 || retry.max_attempts > limits.max_attempts {
-            self.restore(
-                "retry.max_attempts",
-                &mut retry.max_attempts,
-                &limits.max_attempts,
-            );
-        }
-        if retry.base_delay_ms < limits.base_delay_ms {
-            self.restore(
-                "retry.base_delay_ms",
-                &mut retry.base_delay_ms,
-                &limits.base_delay_ms,
-            );
-        }
-        if retry.max_delay_ms < limits.max_delay_ms {
-            self.restore(
-                "retry.max_delay_ms",
-                &mut retry.max_delay_ms,
-                &limits.max_delay_ms,
-            );
-        }
-        retry.max_delay_ms = retry.max_delay_ms.max(retry.base_delay_ms);
     }
 
     fn restore<T: PartialEq + Clone>(&self, field: &str, current: &mut T, before: &T) {

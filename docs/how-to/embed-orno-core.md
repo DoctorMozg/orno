@@ -558,16 +558,16 @@ Built-in middleware still applies around the chain:
   Input privacy checks changed system text, changed prompts and appended text.
 - Stages may change the system prompt on conversation turns and the separate
   prompt on unseeded turns. They may set or lower a positive completion cap,
-  set or move a deadline earlier, lower the retry attempt limit to at least
-  one, and lengthen retry delays. The maximum retry delay is at least the base
-  delay. Summary requests allow only tighter limits. The loop restores other
-  fields from the protected request entering the chain and logs their names.
+  and set or move a deadline earlier. Summary requests allow only tighter
+  limits. The loop restores other fields, including the retry policy, from the
+  protected request entering the chain and logs their names.
 - Appended text applies to that provider request alone. Context fitting keeps
   it as fixed input while evicting whole units of existing history, retaining
   the newest unit and pinned task. If the protected input cannot fit, the
   call fails with `AgentError::ContextOverflow` before dispatch.
 - Before the reply chain, response privacy checks the text, finish reason,
   tool-call names and ids, and raw blocks. Stages may edit reply text only.
+  Leave tool-call arguments as received. The loop compares them by JSON value.
   Other edits end the call with `AgentError::HookAborted` (`middleware.response`)
   after the transport call. The reply stays out of the output and transcript.
   Validation and final egress precede the public `before_dispatch` hook and
