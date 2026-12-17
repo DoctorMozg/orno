@@ -198,7 +198,11 @@ async fn stream_once(
     };
     let end = read_stream(&mut stream, remaining, observer, forwarded, &model_iden).await?;
     Ok(end.map(|end| StreamedAttempt {
-        raw_usage: frames.usage.take_body(),
+        // The merged usage also feeds the per-poll charge snapshots; only the report is optional.
+        raw_usage: req
+            .cache_telemetry
+            .then(|| frames.usage.take_body())
+            .flatten(),
         blocks: frames.take_blocks(&model_iden),
         model_iden,
         end,
@@ -909,8 +913,11 @@ mod tests {
         model: &str,
     ) -> (Result<LlmResponse, LlmError>, Vec<String>) {
         let observer = RecordingObserver::default();
+        let mut request = provider_request(server, provider, model);
+        // The parity checks compare the provider's report, which only telemetry keeps.
+        request.cache_telemetry = true;
         let result = provider_transport(provider)
-            .stream(provider_request(server, provider, model), &observer)
+            .stream(request, &observer)
             .await;
         (result, observer.texts())
     }
@@ -1095,6 +1102,40 @@ mod tests {
         assert_eq!(
             tool_calls_json(&stream_reply),
             tool_calls_json(&complete_reply)
+        );
+    }
+
+    /// The provider's own usage report is kept only with cache telemetry; the per-attempt
+    /// usage that charging reads and the native blocks are kept either way.
+    #[rstest]
+    #[case::telemetry_off(false)]
+    #[case::telemetry_on(true)]
+    #[tokio::test]
+    async fn streamed_usage_report_follows_cache_telemetry(#[case] telemetry: bool) {
+        let server = MockServer::start().await;
+        mount_stream(&server, searched_answer_stream(), 1).await;
+        let mut request = request(&server);
+        request.cache_telemetry = telemetry;
+        let observer = MeteringObserver::default();
+
+        let reply = provider_transport("anthropic")
+            .stream(request, &observer)
+            .await
+            .expect("the mock streams a full message");
+
+        assert_eq!(reply.reported_usage.is_some(), telemetry);
+        assert!(reply.usage.is_some_and(|usage| usage.input_tokens == 5));
+        assert!(
+            observer.last_usage_per_attempt()[0].is_some(),
+            "the attempt still reports usage for charging"
+        );
+        assert!(
+            reply
+                .raw_blocks
+                .iter()
+                .any(|block| block.data["type"] == "server_tool_use"),
+            "{:?}",
+            reply.raw_blocks
         );
     }
 

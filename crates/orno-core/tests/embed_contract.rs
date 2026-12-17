@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use orno_core::agent::{Agent, AgentRequest, AgentRun, LlmCallKind, LoopAgent, LoopAgentConfig};
 use orno_core::error::{AgentError, LlmError};
-use orno_core::events::{InMemorySink, Redactor};
+use orno_core::events::{Event, InMemorySink, Redactor};
 use orno_core::llm::{LlmRequest, LlmResponse, LlmTransport, OrnoChatMessage};
 use orno_core::middleware::cache::{CacheTtl, PromptCacheSettings};
 use orno_core::middleware::privacy::{BlockReason, Disposition};
@@ -151,9 +151,18 @@ async fn run_with_stages(
     stages: Vec<Arc<dyn MiddlewareStage>>,
     req: AgentRequest,
 ) -> AgentRun {
+    run_into(Arc::new(InMemorySink::new()), transport, stages, req).await
+}
+
+async fn run_into(
+    sink: Arc<InMemorySink>,
+    transport: Arc<FakeTransport>,
+    stages: Vec<Arc<dyn MiddlewareStage>>,
+    req: AgentRequest,
+) -> AgentRun {
     let agent = LoopAgent::new(LoopAgentConfig {
         transport,
-        sink: Arc::new(InMemorySink::new()),
+        sink,
         redactor: Arc::new(Redactor::default()),
         body_excerpt_max_bytes: 2048,
         tools: Vec::new(),
@@ -171,15 +180,6 @@ async fn run_with_stage(
     req: AgentRequest,
 ) -> AgentRun {
     run_with_stages(transport, vec![stage], req).await
-}
-
-fn wire_text(request: &LlmRequest) -> String {
-    format!(
-        "{}\n{}\n{:?}",
-        request.system.as_deref().unwrap_or_default(),
-        request.prompt,
-        request.messages
-    )
 }
 
 #[test]
@@ -217,84 +217,50 @@ fn builtin_stage_labels_keep_their_order() {
     );
 }
 
+/// One redacting turn: the stage's marker edits reach the wire and the returned turn, input
+/// privacy runs before and after the stage, and final egress runs on what the stage returns.
 #[tokio::test]
-async fn custom_stage_changes_reach_the_transport_and_the_returned_turn() {
-    let transport = FakeTransport::replying("done");
+async fn custom_stage_edits_pass_input_privacy_and_final_egress() {
+    let transport = FakeTransport::replying(&format!("Sent to {SYNTHETIC_EMAIL}."));
     let stage = Arc::new(MarkerStage {
-        add_to_reply: Some(REPLY_MARKER.into()),
+        add_to_prompt: Some(SYNTHETIC_CARD),
+        add_to_reply: Some(format!("{REPLY_MARKER} Card {SYNTHETIC_CARD}.")),
         ..MarkerStage::default()
     });
 
     let run = run_with_stage(
         transport.clone(),
         stage.clone(),
-        request("Plan three shots.", Arc::default()),
+        request(&format!("Email {SYNTHETIC_EMAIL} the cut."), pii("redact")),
     )
     .await;
 
-    let output = run.result.expect("turn completes");
-    assert_eq!(output.content, format!("done{REPLY_MARKER}"));
+    let output = run.result.expect("redacted turn completes");
+    assert_eq!(
+        *stage.seen_prompts.lock().unwrap(),
+        ["Email [REDACTED:EMAIL] the cut."],
+        "the stage sees protected input"
+    );
     let sent = transport.only_request();
     assert_eq!(
         sent.system.as_deref(),
         Some(format!("You review storyboards.\n{STAGE_MARKER}").as_str())
     );
-    assert_eq!(sent.prompt.as_ref(), "Plan three shots.");
-    assert_eq!(*stage.seen_prompts.lock().unwrap(), ["Plan three shots."]);
-}
-
-/// Input privacy runs before the stage sees the request and again on what the stage produced.
-#[tokio::test]
-async fn input_privacy_protects_what_a_stage_passes_and_what_it_injects() {
-    let transport = FakeTransport::replying("done");
-    let stage = Arc::new(MarkerStage {
-        add_to_prompt: Some(SYNTHETIC_CARD),
-        ..MarkerStage::default()
-    });
-
-    run_with_stage(
-        transport.clone(),
-        stage.clone(),
-        request(&format!("Email {SYNTHETIC_EMAIL} the cut."), pii("redact")),
-    )
-    .await
-    .result
-    .expect("redacted turn completes");
-
-    let wire = wire_text(&transport.only_request());
-    assert!(wire.contains(STAGE_MARKER), "{wire}");
-    assert!(wire.contains("[REDACTED:EMAIL]"), "{wire}");
-    assert!(wire.contains("[REDACTED:LUHN]"), "{wire}");
-    assert!(!wire.contains(SYNTHETIC_EMAIL), "{wire}");
-    assert!(!wire.contains(SYNTHETIC_CARD_PREFIX), "{wire}");
-    let seen = stage.seen_prompts.lock().unwrap().join("\n");
-    assert!(
-        !seen.contains(SYNTHETIC_EMAIL),
-        "the stage got raw input: {seen}"
+    assert_eq!(
+        sent.prompt.as_ref(),
+        "Email [REDACTED:EMAIL] the cut. [REDACTED:LUHN]"
     );
-}
-
-/// Final egress runs after the stage, on both model text it passed and text it added.
-#[tokio::test]
-async fn final_egress_redacts_reply_text_after_the_stage() {
-    let transport = FakeTransport::replying(&format!("Sent to {SYNTHETIC_EMAIL}."));
-    let stage = Arc::new(MarkerStage {
-        add_to_reply: Some(format!(" Card {SYNTHETIC_CARD}.")),
-        ..MarkerStage::default()
-    });
-
-    let run = run_with_stage(transport, stage, request("Wrap up.", pii("redact"))).await;
-
-    let content = run.result.expect("redacted turn completes").content;
-    assert!(content.contains("[REDACTED:EMAIL]"), "{content}");
-    assert!(content.contains("[REDACTED:LUHN]"), "{content}");
-    assert!(
-        !content.contains(SYNTHETIC_EMAIL) && !content.contains(SYNTHETIC_CARD_PREFIX),
-        "{content}"
+    assert_eq!(
+        output.content,
+        format!("Sent to [REDACTED:EMAIL].{REPLY_MARKER} Card [REDACTED:LUHN].")
     );
+    // The transcript keeps the caller's own prompt as given; the reply in it is protected.
     let transcript = format!("{:?}", run.transcript);
-    assert!(transcript.contains("[REDACTED:EMAIL]"), "{transcript}");
-    assert!(!transcript.contains(SYNTHETIC_EMAIL) && !transcript.contains(SYNTHETIC_CARD_PREFIX));
+    assert!(
+        transcript.contains(&format!("Sent to [REDACTED:EMAIL].{REPLY_MARKER}")),
+        "{transcript}"
+    );
+    assert!(!transcript.contains(SYNTHETIC_CARD_PREFIX), "{transcript}");
 }
 
 #[tokio::test]
@@ -476,17 +442,20 @@ impl MiddlewareStage for ReplyRefusingStage {
     }
 }
 
-/// An abort on the reply ends the turn with a typed error and releases none of the reply.
+/// An abort on the reply keeps it out of the returned turn and the transcript. The paired
+/// response event still carries the reply as the response check left it, as the guide says.
 #[tokio::test]
-async fn a_stage_abort_on_the_reply_releases_nothing() {
+async fn a_stage_abort_on_the_reply_keeps_it_out_of_the_turn() {
     const DRAFT: &str = "unreleased-draft-91c2";
     let transport = FakeTransport::replying(&format!("{DRAFT} for {SYNTHETIC_EMAIL}"));
     let log = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::new(InMemorySink::new());
 
-    let run = run_with_stages(
+    let run = run_into(
+        sink.clone(),
         transport.clone(),
         vec![Arc::new(ReplyRefusingStage), order_stage("later", &log)],
-        request("Wrap up.", Arc::default()),
+        request("Wrap up.", pii("redact")),
     )
     .await;
 
@@ -507,6 +476,22 @@ async fn a_stage_abort_on_the_reply_releases_nothing() {
         assert!(!shown.contains(DRAFT), "{shown}");
         assert!(!shown.contains(SYNTHETIC_EMAIL), "{shown}");
     }
+    let events = sink.snapshot();
+    let started = events
+        .iter()
+        .filter(|env| matches!(env.event, Event::LlmRequestStarted { .. }))
+        .count();
+    let excerpts: Vec<_> = events
+        .iter()
+        .filter_map(|env| match &env.event {
+            Event::LlmResponseReceived {
+                content_excerpt, ..
+            } => Some(content_excerpt.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(started, 1);
+    assert_eq!(excerpts, [format!("{DRAFT} for [REDACTED:EMAIL]")]);
 }
 
 /// Adds a history message and system text carrying synthetic personal data.

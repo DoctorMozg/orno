@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use async_trait::async_trait;
 use rstest::rstest;
 
 use super::helpers::{
@@ -15,9 +16,9 @@ use crate::events::InMemorySink;
 use crate::llm::{
     DestinationPolicy, Effort, EffortResolution, LlmRequest, LlmResponse, PreparedCompletion, Usage,
 };
-use crate::middleware::ResolvedMiddleware;
 use crate::middleware::budget::ContextBudgetSettings;
 use crate::middleware::privacy::{BlockReason, Disposition};
+use crate::middleware::{MiddlewareStage, ResolvedMiddleware, StageOutcome, StageRequest};
 use crate::pipeline::RetryPolicy;
 use crate::tool::ToolEffect;
 
@@ -159,6 +160,63 @@ async fn completion_cap_under_context_budget_takes_max_output_tokens(
         .expect("run must succeed");
 
     assert_eq!(transport.max_tokens_seen(), [expected]);
+}
+
+/// Clears or raises the completion cap and loosens the retry policy and deadline.
+struct LoosenLimitsStage {
+    cap: Option<u32>,
+}
+
+#[async_trait]
+impl MiddlewareStage for LoosenLimitsStage {
+    fn name(&self) -> &'static str {
+        "limit_loosener"
+    }
+
+    async fn on_request(&self, stage: StageRequest<'_>) -> StageOutcome {
+        stage.request.max_tokens = self.cap;
+        stage.request.retry = RetryPolicy {
+            max_attempts: 10,
+            base_delay_ms: 60_000,
+            max_delay_ms: 600_000,
+        };
+        stage.request.deadline = None;
+        StageOutcome::Continue
+    }
+}
+
+#[rstest]
+#[case::cleared(None, false)]
+#[case::raised(Some(u32::MAX), false)]
+#[case::cleared_under_context_budget(None, true)]
+#[case::raised_under_context_budget(Some(u32::MAX), true)]
+#[tokio::test]
+async fn a_stage_cannot_loosen_the_loop_limits(#[case] cap: Option<u32>, #[case] budgeted: bool) {
+    let transport = Arc::new(RecordingScriptedTransport::new(vec![text_response("done")]));
+    let agent = agent_with_tools(transport.clone(), Arc::new(InMemorySink::new()), Vec::new())
+        .with_middleware_stage(Arc::new(LoosenLimitsStage { cap }));
+    let mut req = request();
+    req.policy.max_output_tokens = Some(500);
+    req.retry = CUSTOM_RETRY;
+    if budgeted {
+        req.middleware = Arc::new(ResolvedMiddleware {
+            context_budget: Some(ContextBudgetSettings {
+                window_tokens: 100_000,
+                completion_reserve: 1_000,
+                tools: None,
+            }),
+            ..ResolvedMiddleware::default()
+        });
+    }
+
+    agent
+        .run("run_test", "n", req)
+        .await
+        .result
+        .expect("run must succeed");
+
+    assert_eq!(transport.max_tokens_seen(), [Some(500)]);
+    assert_eq!(transport.retry_seen(), [CUSTOM_RETRY]);
 }
 
 /// Records the endpoint headers of every request it answers.

@@ -1,7 +1,5 @@
 use crate::agent::AgentRequest;
-use crate::agent::loop_agent::{
-    HookAbort, HookContext, LlmCallKind, LoopAgent, LoopAgentConfig, LoopHooks,
-};
+use crate::agent::loop_agent::{LoopAgent, LoopAgentConfig};
 use crate::error::LlmError;
 use crate::error::ToolError;
 use crate::events::{EventSink, Redactor};
@@ -444,18 +442,16 @@ impl ToolHandler for QueuedOutputTool {
 /// Synthetic address used wherever a test needs personal data.
 pub(super) const SYNTHETIC_EMAIL: &str = "jane.doe@example.test";
 
-/// The summary's shape before it is sent: no tools and no structured history.
+/// The summary's shape on the wire: no tools and no structured history.
 /// The agents using `CapturingTransport` always offer a tool, so their turns never match.
 fn looks_like_summary(req: &LlmRequest) -> bool {
     req.tools.is_empty() && req.messages.is_empty()
 }
 
-/// Keeps every request whole, tagged with the `LlmCallKind` the loop announced for it.
-/// Install it as the agent's hooks too; `summary_overhead_bytes` inflates only the summary's estimate.
+/// Keeps every request whole; `summary_overhead_bytes` inflates only the summary's estimate.
 pub(super) struct CapturingTransport {
     responses: Mutex<VecDeque<LlmResponse>>,
-    requests: Mutex<Vec<(LlmCallKind, LlmRequest)>>,
-    announced: Mutex<Option<LlmCallKind>>,
+    requests: Mutex<Vec<LlmRequest>>,
     summary_overhead_bytes: usize,
 }
 
@@ -464,7 +460,6 @@ impl CapturingTransport {
         Self {
             responses: Mutex::new(responses.into()),
             requests: Mutex::new(Vec::new()),
-            announced: Mutex::new(None),
             summary_overhead_bytes: 0,
         }
     }
@@ -475,28 +470,30 @@ impl CapturingTransport {
     }
 
     pub(super) fn requests(&self) -> Vec<LlmRequest> {
-        self.calls().into_iter().map(|(_, req)| req).collect()
-    }
-
-    pub(super) fn kinds(&self) -> Vec<LlmCallKind> {
-        self.calls().into_iter().map(|(kind, _)| kind).collect()
-    }
-
-    fn calls(&self) -> Vec<(LlmCallKind, LlmRequest)> {
         self.requests
             .lock()
             .expect("CapturingTransport mutex poisoned")
             .clone()
     }
 
+    /// How many requests were sent, all of them tool-bearing turns.
+    pub(super) fn turns_sent(&self) -> usize {
+        let requests = self.requests();
+        assert!(
+            !requests.iter().any(looks_like_summary),
+            "a summary request was sent"
+        );
+        requests.len()
+    }
+
     pub(super) fn summary_request(&self) -> LlmRequest {
         let summaries: Vec<_> = self
-            .calls()
+            .requests()
             .into_iter()
-            .filter(|(kind, _)| *kind == LlmCallKind::Summary)
+            .filter(looks_like_summary)
             .collect();
         assert_eq!(summaries.len(), 1, "expected exactly one summary request");
-        summaries.into_iter().next().expect("one summary").1
+        summaries.into_iter().next().expect("one summary")
     }
 
     pub(super) fn summary_prompt(&self) -> String {
@@ -507,16 +504,10 @@ impl CapturingTransport {
 #[async_trait]
 impl LlmTransport for CapturingTransport {
     async fn complete(&self, req: LlmRequest) -> Result<LlmResponse, LlmError> {
-        let kind = self
-            .announced
-            .lock()
-            .expect("CapturingTransport mutex poisoned")
-            .take()
-            .expect("install CapturingTransport as the agent's hooks too");
         self.requests
             .lock()
             .expect("CapturingTransport mutex poisoned")
-            .push((kind, req));
+            .push(req);
         self.responses
             .lock()
             .expect("CapturingTransport mutex poisoned")
@@ -531,21 +522,6 @@ impl LlmTransport for CapturingTransport {
             0
         };
         crate::middleware::budget::wire_input_bytes(req) + overhead
-    }
-}
-
-#[async_trait]
-impl LoopHooks for CapturingTransport {
-    async fn before_llm_call(
-        &self,
-        _ctx: &HookContext<'_>,
-        kind: LlmCallKind,
-    ) -> Result<(), HookAbort> {
-        *self
-            .announced
-            .lock()
-            .expect("CapturingTransport mutex poisoned") = Some(kind);
-        Ok(())
     }
 }
 

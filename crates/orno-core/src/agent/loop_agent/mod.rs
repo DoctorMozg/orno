@@ -35,10 +35,12 @@ use crate::events::redactor::Keep;
 use crate::events::{EventSink, Redactor};
 use crate::llm::{
     ImagePart, LlmRequest, LlmTransport, OrnoChatMessage, OrnoChatToolCall, RawBlock,
-    is_credential_header,
+    ReasoningPart, is_credential_header,
 };
-use crate::middleware::pipeline::MiddlewarePipeline;
-use crate::middleware::privacy::{self, BlockReason, Boundary, Decision, Disposition, Payload};
+use crate::middleware::pipeline::{HistoryShift, MiddlewarePipeline};
+use crate::middleware::privacy::{
+    self, BlockReason, Boundary, Decision, Disposition, Payload, PiiSettings,
+};
 use crate::middleware::{MiddlewareStage, ResolvedMiddleware};
 use crate::tool::ToolHandler;
 use crate::tool::net_guard::{HostResolver, SystemResolver};
@@ -205,6 +207,35 @@ impl LoopAgent {
         middleware: &ResolvedMiddleware,
         request: &mut LlmRequest,
     ) -> Result<(), AgentError> {
+        self.protect_request(middleware, request, &|_, _| true)
+    }
+
+    /// [`Self::protect_provider_request`] for what the stages handed back: reasoning they
+    /// added or changed is checked like other input; the provider's own still goes back verbatim.
+    pub(super) fn protect_staged_request(
+        &self,
+        middleware: &ResolvedMiddleware,
+        request: &mut LlmRequest,
+        before: &[OrnoChatMessage],
+        shift: HistoryShift,
+    ) -> Result<(), AgentError> {
+        let from_provider = |index: usize, staged: &[ReasoningPart]| {
+            shift
+                .input_index(index)
+                .and_then(|index| before.get(index))
+                .and_then(reasoning_of)
+                .is_some_and(|original| original == staged)
+        };
+        self.protect_request(middleware, request, &from_provider)
+    }
+
+    /// `from_provider` tells whether a message's reasoning is the provider's, left as it wrote it.
+    fn protect_request(
+        &self,
+        middleware: &ResolvedMiddleware,
+        request: &mut LlmRequest,
+        from_provider: &dyn Fn(usize, &[ReasoningPart]) -> bool,
+    ) -> Result<(), AgentError> {
         if middleware.pii.is_none() {
             return Ok(());
         }
@@ -215,7 +246,7 @@ impl LoopAgent {
         if let Some(system) = &mut request.system {
             self.protect_request_string(middleware, system, Boundary::Content)?;
         }
-        self.protect_messages(middleware, &mut request.messages)?;
+        self.protect_messages(middleware, &mut request.messages, from_provider)?;
         // Declarations are identities: a match blocks, so the list is never rewritten.
         for tool in request.tools.iter() {
             for text in [&tool.name, &tool.description] {
@@ -231,9 +262,14 @@ impl LoopAgent {
         &self,
         middleware: &ResolvedMiddleware,
         messages: &mut Arc<Vec<OrnoChatMessage>>,
+        from_provider: &dyn Fn(usize, &[ReasoningPart]) -> bool,
     ) -> Result<(), AgentError> {
         for index in 0..messages.len() {
-            let Some(protected) = self.protected_message(middleware, &messages[index])? else {
+            let message = &messages[index];
+            let check_reasoning = reasoning_of(message)
+                .is_some_and(|parts| !parts.is_empty() && !from_provider(index, parts));
+            let Some(protected) = self.protected_message(middleware, message, check_reasoning)?
+            else {
                 continue;
             };
             #[cfg(test)]
@@ -358,10 +394,13 @@ impl LoopAgent {
     }
 
     /// The protected form of `message`, or `None` when the policy leaves it unchanged.
+    /// Reasoning is checked only with `check_reasoning`: provider reasoning goes back verbatim,
+    /// since the provider wrote it and may have signed it.
     fn protected_message(
         &self,
         middleware: &ResolvedMiddleware,
         message: &OrnoChatMessage,
+        check_reasoning: bool,
     ) -> Result<Option<OrnoChatMessage>, AgentError> {
         let content = |text: &str| self.protected_text(middleware, text, Boundary::Content);
         Ok(match message {
@@ -375,20 +414,17 @@ impl LoopAgent {
                     images: images.clone(),
                 })
             },
-            // Reasoning goes back verbatim: the provider wrote it and may have signed it.
             OrnoChatMessage::Assistant {
                 content: text,
                 reasoning,
                 raw,
-            } => {
-                let (text_out, raw_out) =
-                    (content(text)?, self.protected_raw_blocks(middleware, raw)?);
-                (text_out.is_some() || raw_out.is_some()).then(|| OrnoChatMessage::Assistant {
-                    content: text_out.unwrap_or_else(|| text.clone()),
-                    reasoning: reasoning.clone(),
-                    raw: raw_out.unwrap_or_else(|| raw.clone()),
-                })
-            },
+            } => self
+                .protected_turn(middleware, (text, reasoning, raw), check_reasoning)?
+                .map(|(content, reasoning, raw)| OrnoChatMessage::Assistant {
+                    content,
+                    reasoning,
+                    raw,
+                }),
             OrnoChatMessage::ToolResult {
                 call_id,
                 content: text,
@@ -408,19 +444,72 @@ impl LoopAgent {
                 reasoning,
                 raw,
             } => {
-                let text_out = content(text)?;
-                let raw_out = self.protected_raw_blocks(middleware, raw)?;
+                let turn =
+                    self.protected_turn(middleware, (text, reasoning, raw), check_reasoning)?;
                 let calls_out = self.protected_calls(middleware, calls)?;
-                (text_out.is_some() || raw_out.is_some() || calls_out.is_some()).then(|| {
+                (turn.is_some() || calls_out.is_some()).then(|| {
+                    let (content, reasoning, raw) =
+                        turn.unwrap_or_else(|| (text.clone(), reasoning.clone(), raw.clone()));
                     OrnoChatMessage::ToolCalls {
                         calls: calls_out.unwrap_or_else(|| calls.clone()),
-                        content: text_out.unwrap_or_else(|| text.clone()),
-                        reasoning: reasoning.clone(),
-                        raw: raw_out.unwrap_or_else(|| raw.clone()),
+                        content,
+                        reasoning,
+                        raw,
                     }
                 })
             },
         })
+    }
+
+    /// An assistant turn's text, reasoning and raw blocks protected, or `None` when none changes.
+    fn protected_turn(
+        &self,
+        middleware: &ResolvedMiddleware,
+        (text, reasoning, raw): (&String, &Vec<ReasoningPart>, &Vec<RawBlock>),
+        check_reasoning: bool,
+    ) -> Result<Option<AssistantParts>, AgentError> {
+        let text_out = self.protected_text(middleware, text, Boundary::Content)?;
+        let raw_out = self.protected_raw_blocks(middleware, raw)?;
+        let reasoning_out = if check_reasoning {
+            self.protected_reasoning(middleware, reasoning)?
+        } else {
+            None
+        };
+        let changed = text_out.is_some() || raw_out.is_some() || reasoning_out.is_some();
+        Ok(changed.then(|| {
+            (
+                text_out.unwrap_or_else(|| text.clone()),
+                reasoning_out.unwrap_or_else(|| reasoning.clone()),
+                raw_out.unwrap_or_else(|| raw.clone()),
+            )
+        }))
+    }
+
+    /// Text and blocks are checked as content; a signature is an identity, so a match blocks.
+    fn protected_reasoning(
+        &self,
+        middleware: &ResolvedMiddleware,
+        parts: &[ReasoningPart],
+    ) -> Result<Option<Vec<ReasoningPart>>, AgentError> {
+        let mut rewritten: Option<Vec<ReasoningPart>> = None;
+        for (index, part) in parts.iter().enumerate() {
+            let protected = match part {
+                ReasoningPart::Text { text } => self
+                    .protected_text(middleware, text, Boundary::Content)?
+                    .map(|text| ReasoningPart::Text { text }),
+                ReasoningPart::Signature { signature } => {
+                    self.protected_text(middleware, signature, Boundary::Identity)?;
+                    None
+                },
+                ReasoningPart::Block { data } => self
+                    .protected_json(middleware, data, Boundary::Content)?
+                    .map(|data| ReasoningPart::Block { data }),
+            };
+            if let Some(protected) = protected {
+                rewritten.get_or_insert_with(|| parts.to_vec())[index] = protected;
+            }
+        }
+        Ok(rewritten)
     }
 
     /// Call names and ids are identities; only arguments can be rewritten.
@@ -541,24 +630,29 @@ impl LoopAgent {
     }
 }
 
-fn canonical_header_policy(middleware: &ResolvedMiddleware) -> Cow<'_, ResolvedMiddleware> {
-    const PREFIX: &str = "/headers/";
-    let mut normalized = Cow::Borrowed(middleware);
-    if let Some(settings) = &middleware.pii {
-        for (index, field) in settings.fields.iter().enumerate() {
-            let Some(suffix) = field.pointer.strip_prefix(PREFIX) else {
-                continue;
-            };
-            let name = suffix.split('/').next().unwrap_or_default();
-            if name.bytes().any(|byte| byte.is_ascii_uppercase())
-                && let Some(settings) = &mut normalized.to_mut().pii
-            {
-                let name_range = PREFIX.len()..PREFIX.len() + name.len();
-                settings.fields[index].pointer[name_range].make_ascii_lowercase();
-            }
-        }
+/// An assistant turn's text, reasoning and raw blocks.
+type AssistantParts = (String, Vec<ReasoningPart>, Vec<RawBlock>);
+
+fn reasoning_of(message: &OrnoChatMessage) -> Option<&[ReasoningPart]> {
+    match message {
+        OrnoChatMessage::Assistant { reasoning, .. }
+        | OrnoChatMessage::ToolCalls { reasoning, .. } => Some(reasoning),
+        OrnoChatMessage::User { .. } | OrnoChatMessage::ToolResult { .. } => None,
     }
-    normalized
+}
+
+fn canonical_header_policy(middleware: &ResolvedMiddleware) -> Cow<'_, ResolvedMiddleware> {
+    let lowered = middleware
+        .pii
+        .as_ref()
+        .and_then(PiiSettings::with_lowercase_header_fields);
+    match lowered {
+        Some(pii) => Cow::Owned(ResolvedMiddleware {
+            pii: Some(pii),
+            ..middleware.clone()
+        }),
+        None => Cow::Borrowed(middleware),
+    }
 }
 
 /// Translate a declared tool name (possibly containing dots, as

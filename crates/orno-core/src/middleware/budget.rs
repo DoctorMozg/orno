@@ -11,6 +11,7 @@ use serde_json::json;
 use crate::agent::loop_agent::wire_name;
 use crate::agent::output_schema::RESPOND_TOOL;
 use crate::llm::{ImagePart, LlmRequest, OrnoChatMessage, OrnoChatTool, RawBlock, ReasoningPart};
+use crate::middleware::pipeline::HistoryShift;
 use crate::pipeline::checks::mcp_tool_parts;
 pub(crate) use crate::util::json_bytes::byte_len as json_bytes;
 
@@ -225,31 +226,33 @@ impl ContextFit {
     /// Fit one conversation turn. On overflow, old turns are evicted until the
     /// input is at three quarters of its budget, and later turns keep that cut.
     /// The `pinned` message is protected like the task and sent first once older turns are cut.
-    /// `pinned` indexes a single `User` message in `request.messages`: the seeded run's task.
-    /// Eviction groups by position, so each `ToolCalls` message must be followed directly by its
-    /// results.
+    /// `pinned` indexes a single `User` message of the live history: the seeded run's task.
+    /// `shift` maps live history indexes into `request.messages`, so the pin and the kept cut
+    /// follow messages a stage inserted or removed. Eviction groups by position, so each
+    /// `ToolCalls` message must be followed directly by its results.
     #[expect(
         clippy::too_many_arguments,
         reason = "pinned is per turn; allowed/require_respond are shared with fit and fit_once"
     )]
-    pub fn fit_turn(
+    pub(crate) fn fit_turn(
         &self,
         request: &LlmRequest,
         settings: &ContextBudgetSettings,
         allowed: &[String],
         require_respond: bool,
-        pinned: Option<usize>,
+        (pinned, shift): (Option<usize>, HistoryShift),
         input_bytes: InputBytes<'_>,
     ) -> Result<LlmRequest, ContextBudgetError> {
         let plan = FitPlan {
-            cut: self.evicted.load(Ordering::Relaxed),
+            cut: shift.staged_cut(self.evicted.load(Ordering::Relaxed)),
             scale_milli: self.scale_milli.load(Ordering::Relaxed),
             batch: true,
-            pinned,
+            pinned: pinned.and_then(|pin| shift.staged_index(pin)),
             input_bytes,
         };
         let (fitted, evicted) = fit_with(request, settings, allowed, require_respond, plan)?;
-        self.evicted.store(evicted, Ordering::Relaxed);
+        self.evicted
+            .store(shift.input_cut(evicted), Ordering::Relaxed);
         Ok(fitted)
     }
 
@@ -664,7 +667,14 @@ mod tests {
         settings: &ContextBudgetSettings,
         pinned: Option<usize>,
     ) -> Result<LlmRequest, ContextBudgetError> {
-        fit.fit_turn(request, settings, &[], false, pinned, &wire_input_bytes)
+        fit.fit_turn(
+            request,
+            settings,
+            &[],
+            false,
+            (pinned, HistoryShift::default()),
+            &wire_input_bytes,
+        )
     }
 
     fn settings(window_tokens: u32) -> ContextBudgetSettings {
@@ -1352,7 +1362,14 @@ mod tests {
 
         let generic = generic_fit_turn(&ContextFit::default(), &request, &budget, None).unwrap();
         let heavier = ContextFit::default()
-            .fit_turn(&request, &budget, &[], false, None, &doubled)
+            .fit_turn(
+                &request,
+                &budget,
+                &[],
+                false,
+                (None, HistoryShift::default()),
+                &doubled,
+            )
             .unwrap();
 
         assert_eq!(generic.messages.len(), 12);

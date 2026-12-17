@@ -524,7 +524,6 @@ async fn summarize_keeps_the_newest_units_under_the_privacy_cap() {
     req.middleware = resolved_pii(&[email_rule()]);
 
     let out = queued_agent(transport.clone(), sink.clone(), outputs.clone())
-        .with_hooks(transport.clone())
         .run("run_test", "n", req)
         .await
         .result
@@ -573,7 +572,6 @@ async fn summarize_drops_an_oversized_older_unit_whole() {
     req.middleware = literal_pii(vec![email_rule()]);
 
     let out = queued_agent(transport.clone(), sink.clone(), outputs.clone())
-        .with_hooks(transport.clone())
         .run("run_test", "n", req)
         .await
         .result
@@ -609,6 +607,43 @@ async fn summarize_drops_an_oversized_older_unit_whole() {
     );
 }
 
+/// A resumed conversation evicts one message past the privacy cap and two newer ones:
+/// the newer pair is summarized and the oversized message is never sent.
+#[tokio::test]
+async fn summarize_stops_at_an_older_message_past_the_privacy_cap() {
+    let oversized = "o".repeat(PII_PAYLOAD_CAP + 1);
+    let (older, newer) = ("a".repeat(60_000), "b".repeat(60_000));
+    let transport = Arc::new(CapturingTransport::new(vec![
+        summary("kept a and b"),
+        summary("done"),
+    ]));
+    let sink = Arc::new(InMemorySink::new());
+    let mut req = summarizing_request(200_000, 1);
+    req.middleware = resolved_pii(&[email_rule()]);
+    req.history = vec![
+        OrnoChatMessage::user(oversized.as_str()),
+        OrnoChatMessage::assistant(older.as_str()),
+        OrnoChatMessage::user(newer.as_str()),
+        OrnoChatMessage::assistant("c".repeat(60_000)),
+    ];
+
+    let out = queued_agent(transport.clone(), sink.clone(), Vec::new())
+        .run("run_test", "n", req)
+        .await
+        .result
+        .expect("the newer units must be summarized without the oversized one");
+
+    assert_eq!(out.content, "done");
+    assert_eq!(evicted_messages(&sink), [3], "o, a and b are evicted");
+    let prompt = transport.summary_prompt();
+    assert_framed(&prompt);
+    assert!(prompt.contains(&format!("ASSISTANT:\n{older}\n\nUSER:\n{newer}\n")));
+    assert!(
+        !prompt.contains("ooooo"),
+        "the oversized message is never sent"
+    );
+}
+
 /// Three 4 KB units are evicted; the summary keeps the newest that fit the context window,
 /// measured with the transport's own estimator, between the unchanged task and closing text.
 #[tokio::test]
@@ -631,7 +666,6 @@ async fn summarize_keeps_the_newest_units_that_fit_the_context_window() {
     });
 
     let out = queued_agent(transport.clone(), sink.clone(), outputs.clone())
-        .with_hooks(transport.clone())
         .run("run_test", "n", req)
         .await
         .result
@@ -701,7 +735,6 @@ async fn summarize_fails_before_sending_when_its_fixed_overhead_cannot_fit() {
     });
 
     let err = agent(transport.clone(), sink.clone())
-        .with_hooks(transport.clone())
         .run("run_test", "n", req)
         .await
         .result
@@ -714,11 +747,7 @@ async fn summarize_fails_before_sending_when_its_fixed_overhead_cannot_fit() {
         ),
         "got {err:?}",
     );
-    assert_eq!(
-        transport.kinds(),
-        [LlmCallKind::Turn, LlmCallKind::Turn],
-        "only the two turns were sent"
-    );
+    assert_eq!(transport.turns_sent(), 2, "only the two turns were sent");
     assert!(compactions(&sink).is_empty());
 }
 
@@ -780,7 +809,6 @@ async fn summarize_protects_cross_message_matches_and_the_summary_reply() {
     ]);
 
     let out = queued_agent(transport.clone(), sink.clone(), outputs)
-        .with_hooks(transport.clone())
         .run("run_test", "n", req)
         .await
         .result
@@ -868,7 +896,6 @@ async fn registered_stages_run_on_the_summary_call_and_stay_protected() {
     req.middleware = resolved_pii(&[email_rule()]);
 
     let out = agent(transport.clone(), Arc::new(InMemorySink::new()))
-        .with_hooks(transport.clone())
         .with_middleware_stage(stage.clone())
         .run("run_test", "n", req)
         .await
@@ -924,7 +951,6 @@ async fn a_stage_abort_on_the_summary_call_sends_no_summary() {
     ]));
 
     let err = agent(transport.clone(), sink.clone())
-        .with_hooks(transport.clone())
         .with_middleware_stage(Arc::new(SummaryRefusingStage))
         .run(
             "run_test",
@@ -941,8 +967,8 @@ async fn a_stage_abort_on_the_summary_call_sends_no_summary() {
         "got {err:?}"
     );
     assert_eq!(
-        transport.kinds(),
-        [LlmCallKind::Turn, LlmCallKind::Turn],
+        transport.turns_sent(),
+        2,
         "the summary request is never sent"
     );
     assert!(compactions(&sink).is_empty(), "nothing was compacted");

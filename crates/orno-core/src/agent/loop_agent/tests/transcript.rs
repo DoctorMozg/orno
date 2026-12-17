@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use async_trait::async_trait;
 use rstest::rstest;
 use serde_json::{Value, json};
 
@@ -18,9 +19,9 @@ use crate::agent::{Agent, AgentRequest, INTERRUPTED_TOOL_RESULT, RESPOND_ACCEPTE
 use crate::error::{AgentError, LlmError};
 use crate::events::{BudgetKind, Event, InMemorySink, Redactor};
 use crate::llm::{LlmResponse, LlmTransport, OrnoChatMessage, OrnoChatToolCall, ReasoningPart};
-use crate::middleware::ResolvedMiddleware;
 use crate::middleware::budget::{ContextBudgetError, ContextBudgetSettings, wire_input_bytes};
 use crate::middleware::privacy::{PiiSettings, PrivacyAction, Recognizer};
+use crate::middleware::{MiddlewareStage, ResolvedMiddleware, StageOutcome, StageRequest};
 use crate::pipeline::OnHistoryOverflow;
 use crate::tool::{ToolEffect, ToolHandler};
 
@@ -544,13 +545,35 @@ fn budgeted_pinned_task_request() -> AgentRequest {
     req
 }
 
+/// Puts a note between the seed and the task of every request.
+struct NoteBeforeTaskStage;
+
+#[async_trait]
+impl MiddlewareStage for NoteBeforeTaskStage {
+    fn name(&self) -> &'static str {
+        "task_note"
+    }
+
+    async fn on_request(&self, stage: StageRequest<'_>) -> StageOutcome {
+        Arc::make_mut(&mut stage.request.messages).insert(1, OrnoChatMessage::user("note"));
+        StageOutcome::Continue
+    }
+}
+
+/// A stage's note shifts the task's place in the provider copy; the pin follows it.
+#[rstest]
+#[case::no_stage(false)]
+#[case::stage_inserts_before_the_task(true)]
 #[tokio::test]
-async fn pinned_task_survives_context_budget_fitting() {
+async fn pinned_task_survives_context_budget_fitting(#[case] staged: bool) {
     // ~3600 tokens of output: the second turn overflows and evicts the seed,
     // and the task plus the turn still fit at ~9_700. Margins absorb estimator drift.
     const OUTPUT: usize = 14_400;
     let transport = scripted(vec![long_call("c1"), text_response("done")]);
-    let agent = long_output_agent(transport.clone(), OUTPUT);
+    let mut agent = long_output_agent(transport.clone(), OUTPUT);
+    if staged {
+        agent = agent.with_middleware_stage(Arc::new(NoteBeforeTaskStage));
+    }
 
     let run = agent
         .run("run_test", "n", budgeted_pinned_task_request())
