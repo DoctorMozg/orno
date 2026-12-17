@@ -2474,7 +2474,7 @@ mod tests {
         use genai::ModelIden;
         use genai::adapter::AdapterKind;
 
-        use super::super::map_stream_error;
+        use super::super::{is_transient, map_stream_error};
         use super::retry_policy::{FAST, requests};
         use super::*;
         use crate::events::Redactor;
@@ -2482,6 +2482,14 @@ mod tests {
             is_auth_failed, is_model_not_found, is_rate_limited, is_spend_limit, is_unavailable,
             is_unprocessable, openai_error, spend_limit,
         };
+
+        const KEY: &str = "sentinel-7c1e2a94-5b3d-4f60-8e21-d9a0b4c6f817";
+        const API_ERROR_BODY_CAP: usize = 512;
+        /// genai cuts a non-SSE body at 4 KiB and ends it with this marker.
+        const GENAI_CUT_AT: usize = 4096;
+        const GENAI_CUT_MARKER: &str = "\n[truncated]";
+        // The redactor's own floor for derived patterns: a shorter run is too common to call a leak.
+        const SECRET_FRAGMENT_BYTES: usize = 8;
 
         fn not_sse(status: u16, body: &str) -> genai::Error {
             genai::Error::StreamResponseNotSse {
@@ -2504,7 +2512,22 @@ mod tests {
             if wrapped { boxed(err) } else { err }
         }
 
-        // Only what the wiremock matrix below lacks: a 503, and the reply boxed in `WebStream`.
+        #[rstest]
+        #[case::unavailable_503(503, openai_error("try later"), true)]
+        #[case::rate_limited_429(429, openai_error("slow down"), true)]
+        #[case::spend_limit_429(429, spend_limit(), false)]
+        fn non_sse_reply_is_classified_transient_like_the_same_http_status(
+            #[case] status: u16,
+            #[case] body: Value,
+            #[case] transient: bool,
+            #[values(false, true)] wrapped: bool,
+        ) {
+            let err = shaped(status, &body.to_string(), wrapped);
+
+            assert_eq!(is_transient(&err), transient);
+        }
+
+        // By hand: genai maps non-2xx to `HttpError` first, so wiremock can't send a non-SSE error.
         #[rstest]
         #[case::unavailable_503(503, openai_error("try later"), is_unavailable, false)]
         #[case::unavailable_503_boxed(503, openai_error("try later"), is_unavailable, true)]
@@ -2530,6 +2553,40 @@ mod tests {
             let mapped = map_stream_error("openai", OPENAI_MODEL, err, &Redactor::default());
 
             assert!(expected(&mapped), "{mapped:?}");
+        }
+
+        /// A body as genai cut it: the key spans byte 512, so a cap taken before
+        /// redaction would leave the key's head in the excerpt.
+        fn cut_body_with_a_key_across_the_cap() -> String {
+            let start = API_ERROR_BODY_CAP - KEY.len() / 2;
+            let mut body = String::from(r#"{"error":{"message":""#);
+            body.push_str(&"x".repeat(start - body.len()));
+            body.push_str(KEY);
+            body.push_str(&"y".repeat(GENAI_CUT_AT - body.len()));
+            body.push_str(GENAI_CUT_MARKER);
+            body
+        }
+
+        #[test]
+        fn non_sse_error_body_is_redacted_before_the_cap_and_drops_the_cut_marker() {
+            let redactor = Redactor::new(&BTreeMap::from([(
+                "OPENAI_API_KEY".to_string(),
+                KEY.to_string(),
+            )]));
+            let err = not_sse(400, &cut_body_with_a_key_across_the_cap());
+
+            let mapped = map_stream_error("openai", OPENAI_MODEL, err, &redactor);
+
+            let LlmError::ApiError { status, body, .. } = &mapped else {
+                panic!("expected ApiError, got {mapped:?}");
+            };
+            assert_eq!(*status, 400);
+            assert!(!body.contains(GENAI_CUT_MARKER), "{body}");
+            let text = format!("{mapped} {mapped:?}");
+            for fragment in KEY.as_bytes().windows(SECRET_FRAGMENT_BYTES) {
+                let fragment = std::str::from_utf8(fragment).unwrap();
+                assert!(!text.contains(fragment), "`{fragment}` survived in {text}");
+            }
         }
 
         fn json_reply(status: u16, body: &Value) -> ResponseTemplate {
