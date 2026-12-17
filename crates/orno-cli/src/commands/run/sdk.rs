@@ -4711,7 +4711,7 @@ pub(in crate::commands::run) mod tests {
         assert_run_budget_result(run, kind).await;
         assert_settlement_budget_frames(
             &drain_captured_frames(&out, &captured),
-            kind,
+            Some(kind),
             boundary == BudgetBoundary::AfterAdmission,
         );
     }
@@ -4863,7 +4863,12 @@ pub(in crate::commands::run) mod tests {
             .expect("retire after the deadline");
     }
 
-    fn assert_settlement_budget_frames(frames: &[Value], kind: BudgetKind, admitted_first: bool) {
+    /// `kind` is the run budget breached, `None` for a run that ends within it.
+    fn assert_settlement_budget_frames(
+        frames: &[Value],
+        kind: Option<BudgetKind>,
+        admitted_first: bool,
+    ) {
         let terminal: Vec<_> = frames
             .iter()
             .filter(|frame| {
@@ -4900,11 +4905,17 @@ pub(in crate::commands::run) mod tests {
         assert_eq!(node["ok"], true);
         let summary = &summary["event"]["event"];
         assert_eq!(summary["type"], "run_finished");
-        assert_eq!(summary["ok"], false);
-        assert_eq!(
-            summary["error"],
-            json!({"kind": "budget_exceeded", "budget_kind": kind})
-        );
+        assert_eq!(summary["ok"], kind.is_none());
+        match kind {
+            Some(kind) => assert_eq!(
+                summary["error"],
+                json!({"kind": "budget_exceeded", "budget_kind": kind})
+            ),
+            None => assert!(
+                summary.get("error").is_none(),
+                "the run must not breach on raw tokens: {summary}"
+            ),
+        }
         assert!(
             !summary["failed_nodes"]
                 .as_array()
@@ -4986,7 +4997,15 @@ pub(in crate::commands::run) mod tests {
     }
 
     impl WeightedSibling {
-        fn assert_charged(&self) {
+        /// `weighted` is the run's token spend once the sibling has charged.
+        fn assert_charged(&self, weighted: u64) {
+            let run_budget = self.run_budget.lock().unwrap().clone();
+            let run_budget = run_budget.expect("the sibling shares the run budget");
+            assert_eq!(
+                run_budget.tokens_used(),
+                weighted,
+                "the run's weighted spend"
+            );
             let result = self.result.lock().unwrap().take();
             let result = result.expect("the sibling recorded its result");
             if self.breaches {
@@ -5008,69 +5027,27 @@ pub(in crate::commands::run) mod tests {
         }
     }
 
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    enum WeightedOutcome {
-        /// The sibling stays within the cap; the candidate gets its reply.
-        Admitted,
-        /// The sibling breaches the cap; the candidate's reply is withheld or kept per boundary.
-        Breached,
-    }
-
-    // 12k prompt + 3k completion is 15k raw against the 10k run cap; 9k cache
-    // reads at a tenth of the input price weigh 900, so the sibling spends 6.9k.
+    // 12k prompt + 3k completion is 15k raw against the 10k run cap. Cache reads weigh a
+    // tenth of the input price: 9k weigh 900, so the sibling spends 6.9k and fits; 3k weigh
+    // 300, so 12.3k breaches, before the candidate's admission or after it.
     #[tokio::test]
-    async fn sdk_settlement_weighted_token_charge_governs_admission_within_cap() {
-        assert_weighted_settlement(
-            9_000,
-            BudgetBoundary::BeforeCommit,
-            WeightedOutcome::Admitted,
-            6_900,
-        )
-        .await;
+    async fn sdk_settlement_weighted_token_charge_governs_admission() {
+        for (cache_reads, boundary, breaches, weighted) in [
+            (9_000, BudgetBoundary::BeforeCommit, false, 6_900),
+            (3_000, BudgetBoundary::BeforeCommit, true, 12_300),
+            (3_000, BudgetBoundary::AfterAdmission, true, 12_300),
+        ] {
+            assert_weighted_settlement(cache_reads, boundary, breaches, weighted).await;
+        }
     }
 
-    // 3k cache reads weigh 300: 12.3k breaches before the candidate is admitted.
-    #[tokio::test]
-    async fn sdk_settlement_weighted_token_charge_governs_admission_breached_before_admission() {
-        assert_weighted_settlement(
-            3_000,
-            BudgetBoundary::BeforeCommit,
-            WeightedOutcome::Breached,
-            12_300,
-        )
-        .await;
-    }
-
-    // The same breach after admission leaves the admitted outcome and reply fixed.
-    #[tokio::test]
-    async fn sdk_settlement_weighted_token_charge_governs_admission_admitted_before_breach() {
-        assert_weighted_settlement(
-            3_000,
-            BudgetBoundary::AfterAdmission,
-            WeightedOutcome::Breached,
-            12_300,
-        )
-        .await;
-    }
-
-    struct WeightedSetup {
-        out: SdkOut,
-        captured: CapturedFrames,
-        first_flush: oneshot::Receiver<()>,
-        resume: std::sync::mpsc::Sender<()>,
-        sink: Arc<super::SdkEventSink>,
-        redactor: Arc<Redactor>,
-        sibling: Arc<WeightedSibling>,
-        events: mpsc::UnboundedSender<ScriptEvent>,
-        incoming: UnboundedReceiver<ScriptEvent>,
-        candidates: UnboundedReceiver<super::ExternalSettlement>,
-        in_flight: InFlight,
-        runner: ScriptRunner,
-        inputs: ScriptRunInputs,
-    }
-
-    /// The streamed candidate `helper#1` and the queued cache-hit sibling `helper#2`.
-    fn weighted_setup(cache_reads: u32, outcome: WeightedOutcome) -> WeightedSetup {
+    /// Streams the candidate `helper#1` while the queued cache-hit sibling `helper#2` charges.
+    async fn assert_weighted_settlement(
+        cache_reads: u32,
+        boundary: BudgetBoundary,
+        breaches: bool,
+        weighted: u64,
+    ) {
         let (out, captured, first_flush, resume) = PausedSettlementWriter::start();
         let sink = super::event_sink(out.clone());
         let redactor = Arc::new(Redactor::default());
@@ -5080,7 +5057,7 @@ pub(in crate::commands::run) mod tests {
                 started: tokio::sync::Notify::new(),
                 release: tokio::sync::Notify::new(),
             }),
-            breaches: outcome == WeightedOutcome::Breached,
+            breaches,
             run_budget: std::sync::Mutex::new(None),
             result: std::sync::Mutex::new(None),
             charged: tokio::sync::Notify::new(),
@@ -5088,49 +5065,11 @@ pub(in crate::commands::run) mod tests {
         let (runner, inputs) =
             weighted_settlement_runner(sink.clone(), redactor.clone(), sibling.clone());
         let (events, incoming) = mpsc::unbounded_channel();
-        let (settlement, candidates) = mpsc::unbounded_channel();
+        let (settlement, mut candidates) = mpsc::unbounded_channel();
         redactor.register("longer-seed-that-keeps-the-fixture-delta-buffered-until-settlement");
         let (call, in_flight) = prepare_settlement_call(&out, &redactor, true, settlement.clone());
         events.send(ScriptEvent::Call(call)).expect("send call");
         queue_budget_sibling(&events, settlement);
-        WeightedSetup {
-            out,
-            captured,
-            first_flush,
-            resume,
-            sink,
-            redactor,
-            sibling,
-            events,
-            incoming,
-            candidates,
-            in_flight,
-            runner,
-            inputs,
-        }
-    }
-
-    async fn assert_weighted_settlement(
-        cache_reads: u32,
-        boundary: BudgetBoundary,
-        outcome: WeightedOutcome,
-        weighted: u64,
-    ) {
-        let WeightedSetup {
-            out,
-            captured,
-            first_flush,
-            resume,
-            sink,
-            redactor,
-            sibling,
-            events,
-            incoming,
-            mut candidates,
-            in_flight,
-            runner,
-            inputs,
-        } = weighted_setup(cache_reads, outcome);
         let mut run = std::pin::pin!(
             runner.run_with(inputs, |_| { Ok(super::ScriptRun::external(incoming)) })
         );
@@ -5157,27 +5096,22 @@ pub(in crate::commands::run) mod tests {
             candidate,
         };
         commit_around_budget(boundary, admission, charge).await;
-        sibling.assert_charged();
-        let run_budget = sibling.run_budget.lock().unwrap().clone();
-        let run_budget = run_budget.expect("the sibling shares the run budget");
-        assert_eq!(
-            run_budget.tokens_used(),
-            weighted,
-            "the run's weighted spend"
-        );
+        sibling.assert_charged(weighted);
         resume.send(()).expect("resume writer");
         let frames = || drain_captured_frames(&out, &captured);
-        assert_weighted_end(run, &events, frames, outcome, boundary).await;
+        assert_weighted_end(run, &events, frames, breaches, boundary).await;
     }
 
     async fn assert_weighted_end(
         run: impl Future<Output = super::ScriptRunOutcome>,
         events: &mpsc::UnboundedSender<ScriptEvent>,
         frames: impl FnOnce() -> Vec<Value>,
-        outcome: WeightedOutcome,
+        breaches: bool,
         boundary: BudgetBoundary,
     ) {
-        if outcome == WeightedOutcome::Admitted {
+        if breaches {
+            assert_run_budget_result(run, BudgetKind::Tokens).await;
+        } else {
             events
                 .send(ScriptEvent::Finished(Ok(None)))
                 .expect("finish after the admitted reply");
@@ -5185,15 +5119,12 @@ pub(in crate::commands::run) mod tests {
                 .await
                 .expect("finish run");
             assert!(finished.error.is_none(), "{finished:?}");
-            assert_weighted_admission_frames(&frames());
-        } else {
-            assert_run_budget_result(run, BudgetKind::Tokens).await;
-            assert_settlement_budget_frames(
-                &frames(),
-                BudgetKind::Tokens,
-                boundary == BudgetBoundary::AfterAdmission,
-            );
         }
+        assert_settlement_budget_frames(
+            &frames(),
+            breaches.then_some(BudgetKind::Tokens),
+            !breaches || boundary == BudgetBoundary::AfterAdmission,
+        );
     }
 
     fn weighted_settlement_runner(
@@ -5222,43 +5153,6 @@ pub(in crate::commands::run) mod tests {
         registry.register("agent", executor);
         let runner = ScriptRunner::new(sink, Arc::new(registry), redactor, RunnerConfig::default());
         (runner, inputs)
-    }
-
-    fn assert_weighted_admission_frames(frames: &[Value]) {
-        let terminal: Vec<_> = frames
-            .iter()
-            .filter(|frame| {
-                let event = &frame["event"]["event"];
-                matches!(frame["type"].as_str(), Some("reply" | "delta"))
-                    || event["type"] == "run_finished"
-                    || (event["type"] == "node_finished" && event["node_id"] == "helper#1")
-            })
-            .collect();
-        let [node, tail, reply, summary] = terminal.as_slice() else {
-            panic!("expected node, tail, reply and run summary: {terminal:?}");
-        };
-        let node = &node["event"]["event"];
-        assert_eq!(node["type"], "node_finished");
-        assert_eq!(node["ok"], true);
-        assert_eq!(tail["type"], "delta");
-        assert_eq!(tail["id"], 41);
-        assert_eq!(tail["text"], LATE_SETTLEMENT_TOKEN);
-        assert_eq!(reply["type"], "reply");
-        assert_eq!(reply["id"], 41);
-        assert_eq!(reply["ok"], true);
-        assert_eq!(reply["value"]["text"], "fixture reply");
-        let summary = &summary["event"]["event"];
-        assert_eq!(summary["type"], "run_finished");
-        assert!(
-            summary.get("error").is_none(),
-            "the run must not breach on raw tokens: {summary}"
-        );
-        assert!(
-            !summary["failed_nodes"]
-                .as_array()
-                .unwrap()
-                .contains(&json!("helper#1"))
-        );
     }
 
     async fn assert_settlement_registration(stream: bool, after_admission: bool) {

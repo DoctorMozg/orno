@@ -362,8 +362,8 @@ impl ChatFrameSink for UsageFrames {
     }
 }
 
-/// Hands the observer the attempt's usage after each polled event whose frames changed it,
-/// so a failed, timed-out or dropped attempt has still reported what it spent.
+/// Hands the observer the attempt's usage after each poll whose frames changed it, pending
+/// ones included, so a failed, timed-out or dropped attempt has still reported what it spent.
 struct UsageReporting<'a, S> {
     inner: S,
     frames: &'a UsageFrames,
@@ -379,9 +379,8 @@ where
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let polled = Pin::new(&mut self.inner).poll_next(cx);
-        if polled.is_ready()
-            && let Some(usage) = self.frames.take_snapshot(self.adapter)
-        {
+        // A usage frame can arrive in a poll that yields no event, as OpenAI's before `[DONE]`.
+        if let Some(usage) = self.frames.take_snapshot(self.adapter) {
             self.observer.on_usage(&usage);
         }
         polled
@@ -1748,19 +1747,19 @@ mod tests {
         }
     }
 
-    /// One observer callback, in arrival order.
+    /// One attempt or usage callback, in arrival order.
     #[derive(Debug, Clone, PartialEq, Eq)]
     enum Seen {
         Attempt,
         /// Input, output and total of a usage snapshot.
         Usage(u32, u32, u32),
-        Text(String),
     }
 
-    /// Logs attempts, usage snapshots and text deltas in the order they arrive.
+    /// Logs attempts and usage snapshots in the order they arrive, and text deltas in `deltas`.
     #[derive(Default)]
     struct MeteringObserver {
         seen: std::sync::Mutex<Vec<Seen>>,
+        deltas: RecordingObserver,
     }
 
     impl MeteringObserver {
@@ -1783,27 +1782,15 @@ mod tests {
                     Seen::Usage(input, output, total) => {
                         *attempts.last_mut().unwrap() = Some((input, output, total));
                     },
-                    Seen::Text(_) => {},
                 }
             }
             attempts
-        }
-
-        fn texts(&self) -> Vec<String> {
-            self.seen()
-                .into_iter()
-                .filter_map(|event| match event {
-                    Seen::Text(text) => Some(text),
-                    _ => None,
-                })
-                .collect()
         }
     }
 
     impl StreamObserver for MeteringObserver {
         fn on_delta(&self, delta: &StreamDelta) {
-            let StreamDelta::Text { text, .. } = delta;
-            self.seen.lock().unwrap().push(Seen::Text(text.clone()));
+            self.deltas.on_delta(delta);
         }
 
         fn on_attempt(&self) {
@@ -1831,50 +1818,55 @@ mod tests {
         (result, observer)
     }
 
-    #[tokio::test]
-    async fn a_failed_attempt_reports_its_usage_before_the_retry_starts() {
-        let server = MockServer::start().await;
-        let broken = sse(&[
+    fn overloaded_after_usage() -> String {
+        sse(&[
             message_start(json!({"input_tokens": 7, "output_tokens": 3})),
             error_frame("overloaded_error", "Overloaded"),
-        ]);
-        mount_stream_at(&server, ANTHROPIC_ROUTE, broken, Some(1), 1).await;
-        mount_stream(&server, hello_stream(), 1).await;
-
-        let (result, observer) = metered_stream(&server, "anthropic", MODEL).await;
-
-        let reply = result.expect("the retry reaches the good stream");
-        assert_eq!(
-            observer.last_usage_per_attempt(),
-            [Some((7, 3, 10)), Some((4, 2, 6))],
-            "{:?}",
-            observer.seen()
-        );
-        let usage = reply.usage.expect("the reply reports usage");
-        assert_eq!(
-            (usage.input_tokens, usage.output_tokens, usage.total_tokens),
-            (4, 2, 6),
-            "the winning attempt's last snapshot is the reply's usage"
-        );
-        assert_eq!(observer.texts(), ["Good", "bye"]);
-        server.verify().await;
+        ])
     }
 
+    /// Each attempt reports its usage before it fails; the reply's usage is the winner's last
+    /// snapshot. `reply` is `None` when the stream fails.
+    #[rstest]
+    #[case::failed_before_the_retry_starts(
+        vec![overloaded_after_usage(), hello_stream()],
+        &[Some((7, 3, 10)), Some((4, 2, 6))],
+        &["Good", "bye"],
+        Some((4, 2, 6)),
+    )]
+    #[case::failing_after_a_delta(
+        vec![partial_then_error_stream("overloaded_error")],
+        &[Some((4, 1, 5))],
+        &["partial "],
+        None,
+    )]
     #[tokio::test]
-    async fn an_attempt_failing_after_a_delta_still_reports_its_usage() {
+    async fn an_anthropic_attempt_reports_its_usage_even_when_it_fails(
+        #[case] bodies: Vec<String>,
+        #[case] usage_per_attempt: &[Option<(u32, u32, u32)>],
+        #[case] texts: &[&str],
+        #[case] reply: Option<(u32, u32, u32)>,
+    ) {
         let server = MockServer::start().await;
-        mount_stream(&server, partial_then_error_stream("overloaded_error"), 1).await;
+        for body in bodies {
+            mount_stream_at(&server, ANTHROPIC_ROUTE, body, Some(1), 1).await;
+        }
 
         let (result, observer) = metered_stream(&server, "anthropic", MODEL).await;
 
-        result.expect_err("the stream broke after a delta");
+        assert_eq!(result.is_ok(), reply.is_some(), "{result:?}");
+        let reply_usage = result.ok().and_then(|reply| reply.usage);
+        let reply_usage =
+            reply_usage.map(|usage| (usage.input_tokens, usage.output_tokens, usage.total_tokens));
+        assert_eq!(reply_usage, reply);
         assert_eq!(
             observer.last_usage_per_attempt(),
-            [Some((4, 1, 5))],
+            usage_per_attempt,
             "{:?}",
             observer.seen()
         );
-        assert_eq!(observer.texts(), ["partial "]);
+        assert_eq!(observer.deltas.texts(), texts);
+        server.verify().await;
     }
 
     #[tokio::test]
@@ -1895,7 +1887,7 @@ mod tests {
             "{:?}",
             observer.seen()
         );
-        assert_eq!(observer.texts(), ["good", "bye"]);
+        assert_eq!(observer.deltas.texts(), ["good", "bye"]);
     }
 
     mod retry_policy {
@@ -2675,9 +2667,23 @@ mod tests {
             assert_eq!(server.connections(), 1);
         }
 
+        /// A reply that stalls after its `message_delta` usage frame, before `message_stop`.
+        /// genai yields no event for either frame, so the usage lands in a pending poll.
+        fn stall_after_the_final_usage() -> Vec<Frame> {
+            let mut frames = paced_reply(&[(GAP, "one")]);
+            frames.last_mut().expect("message_stop ends the reply").0 = STALL;
+            frames
+        }
+
+        #[rstest]
+        #[case::after_a_delta(paced_reply(&[(GAP, "one"), (STALL, "two")]), (4, 1, 5))]
+        #[case::after_a_usage_only_frame(stall_after_the_final_usage(), (4, 2, 6))]
         #[tokio::test]
-        async fn stream_idle_stall_after_a_usage_frame_reports_that_usage() {
-            let server = PacedServer::start(paced_reply(&[(GAP, "one"), (STALL, "two")]));
+        async fn stream_idle_stall_after_a_usage_frame_reports_that_usage(
+            #[case] frames: Vec<Frame>,
+            #[case] last_usage: (u32, u32, u32),
+        ) {
+            let server = PacedServer::start(frames);
             let mut req = server.request();
             req.retry = FAST;
             let t = transport();
@@ -2698,11 +2704,11 @@ mod tests {
             assert_idle_timeout(&result.expect_err("the stall outlasts the idle bound"));
             assert_eq!(
                 observer.last_usage_per_attempt(),
-                [Some((4, 1, 5))],
+                [Some(last_usage)],
                 "{:?}",
                 observer.seen()
             );
-            assert_eq!(observer.texts(), ["one"]);
+            assert_eq!(observer.deltas.texts(), ["one"]);
         }
     }
 
