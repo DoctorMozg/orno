@@ -8,16 +8,18 @@ use crate::error::{AgentError, LlmError};
 use crate::events::{InMemorySink, Redactor};
 use crate::llm::dummy::ScriptedTransport;
 use crate::llm::{
-    LlmRequest, LlmResponse, LlmTransport, OrnoChatMessage, OrnoChatTool, OrnoChatToolCall, Usage,
+    EndpointOverride, LlmRequest, LlmResponse, LlmTransport, OrnoChatMessage, OrnoChatTool,
+    OrnoChatToolCall, ReasoningPart, Usage,
 };
 use crate::middleware::pipeline::counters;
-use crate::middleware::privacy::{BlockReason, Disposition, Recognizer};
+use crate::middleware::privacy::{BlockReason, Disposition, PrivacyAction, Recognizer};
 use crate::middleware::{
-    MiddlewareStage, ResolvedMiddleware, StageOutcome, StageRequest, StageResponse,
+    MiddlewareConfig, MiddlewareStage, ResolvedMiddleware, StageOutcome, StageRequest,
+    StageResponse,
 };
 use crate::tool::ToolEffect;
 use async_trait::async_trait;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -269,67 +271,6 @@ fn echo_request(middleware: Option<Arc<ResolvedMiddleware>>) -> AgentRequest {
     req
 }
 
-async fn run_echo(
-    transport: Arc<dyn LlmTransport>,
-    middleware: Option<Arc<ResolvedMiddleware>>,
-) -> AgentRun {
-    echo_agent(transport)
-        .run("run_test", "n", echo_request(middleware))
-        .await
-}
-
-/// A privacy check that finds nothing sends the loop's own history and tool list, not copies.
-#[rstest::rstest]
-#[case::no_policy(None)]
-#[case::clean_privacy_check(Some(regex_policy(&PATTERNS)))]
-#[tokio::test]
-async fn clean_requests_share_the_history_and_tool_arcs(
-    #[case] middleware: Option<Arc<ResolvedMiddleware>>,
-) {
-    let transport = Arc::new(SharingProbe::new(echo_turns()));
-
-    run_echo(transport.clone(), middleware)
-        .await
-        .result
-        .expect("loop must complete");
-
-    let probes = transport.take();
-    assert_eq!(probes.len(), 3);
-    for (turn, probe) in probes.iter().enumerate() {
-        assert!(
-            probe.history_refs >= 2,
-            "turn {turn}: the request must share the loop's history, not a deep copy",
-        );
-        assert_eq!(
-            probe.history_addr, probes[0].history_addr,
-            "turn {turn}: every request must carry the loop's one history allocation",
-        );
-        assert!(
-            Arc::ptr_eq(&probe.tools, &probes[0].tools),
-            "turn {turn}: the tool list must be the same allocation on every turn",
-        );
-    }
-}
-
-#[tokio::test]
-async fn clean_privacy_check_sends_the_same_requests_as_no_policy() {
-    let plain = Arc::new(SharingProbe::new(echo_turns()));
-    let checked = Arc::new(SharingProbe::new(echo_turns()));
-
-    let plain_out = run_echo(plain.clone(), None).await;
-    let checked_out = run_echo(checked.clone(), Some(regex_policy(&PATTERNS))).await;
-
-    let content = |run: AgentRun| run.result.expect("loop must complete").content;
-    assert_eq!(content(checked_out), content(plain_out));
-    let messages = |probes: Vec<Probe>| -> Vec<String> {
-        probes
-            .into_iter()
-            .map(|probe| serde_json::to_string(&probe.messages).expect("serializes"))
-            .collect()
-    };
-    assert_eq!(messages(checked.take()), messages(plain.take()));
-}
-
 /// Records every hook call and changes nothing.
 #[derive(Default)]
 struct WatchingStage {
@@ -359,27 +300,61 @@ impl MiddlewareStage for WatchingStage {
     }
 }
 
-/// A stage that changes nothing runs on every turn of a tool-calling run and costs no copies.
+/// With no policy, a privacy check that finds nothing, and that check plus a stage that changes
+/// nothing, every turn carries the loop's own history and tool list, and the runs send the same.
 #[tokio::test]
-async fn a_no_op_stage_runs_every_turn_and_keeps_the_shared_arcs() {
-    let plain = Arc::new(SharingProbe::new(echo_turns()));
-    let watched = Arc::new(SharingProbe::new(echo_turns()));
+async fn clean_requests_share_the_loop_arcs_with_or_without_a_no_op_stage() {
     let stage = Arc::new(WatchingStage::default());
-    run_echo(plain.clone(), Some(regex_policy(&PATTERNS)))
-        .await
-        .result
-        .expect("loop must complete");
-    counters::reset();
-    let middleware = regex_policy(&PATTERNS);
+    let mut sent = Vec::new();
+    for (middleware, staged) in [
+        (None, false),
+        (Some(regex_policy(&PATTERNS)), false),
+        (Some(regex_policy(&PATTERNS)), true),
+    ] {
+        let transport = Arc::new(SharingProbe::new(echo_turns()));
+        let mut agent = echo_agent(transport.clone());
+        if staged {
+            agent = agent.with_middleware_stage(stage.clone());
+        }
+        counters::reset();
 
-    let out = echo_agent(watched.clone())
-        .with_middleware_stage(stage.clone())
-        .run("run_test", "n", echo_request(Some(middleware)))
-        .await
-        .result
-        .expect("loop must complete");
+        let out = agent
+            .run("run_test", "n", echo_request(middleware))
+            .await
+            .result
+            .expect("loop must complete");
 
-    assert_eq!(out.content, "done");
+        let counts = counters::snapshot();
+        assert_eq!(
+            (counts.message_clones, counts.tool_clones),
+            (0, 0),
+            "{counts:?}"
+        );
+        let probes = transport.take();
+        assert_eq!(probes.len(), 3);
+        for (turn, probe) in probes.iter().enumerate() {
+            assert!(
+                probe.history_refs >= 2,
+                "turn {turn}: the request must share the loop's history, not a deep copy",
+            );
+            assert_eq!(
+                probe.history_addr, probes[0].history_addr,
+                "turn {turn}: every request must carry the loop's one history allocation",
+            );
+            assert!(
+                Arc::ptr_eq(&probe.tools, &probes[0].tools),
+                "turn {turn}: the tool list must be the same allocation on every turn",
+            );
+        }
+        let history = probes.iter().map(|p| &p.messages).collect::<Vec<_>>();
+        sent.push((
+            out.content,
+            serde_json::to_string(&history).expect("serializes"),
+        ));
+    }
+
+    assert_eq!(sent[1], sent[0], "a clean check changes nothing");
+    assert_eq!(sent[2], sent[0], "a no-op stage changes nothing");
     let one_turn = [
         (LlmCallKind::Turn, "request"),
         (LlmCallKind::Turn, "response"),
@@ -389,24 +364,100 @@ async fn a_no_op_stage_runs_every_turn_and_keeps_the_shared_arcs() {
         one_turn.repeat(3),
         "the stage runs on every turn"
     );
-    let counts = counters::snapshot();
-    assert_eq!(
-        (counts.message_clones, counts.tool_clones),
-        (0, 0),
-        "{counts:?}"
-    );
-    let probes = watched.take();
-    assert_eq!(probes.len(), 3);
-    for (turn, probe) in probes.iter().enumerate() {
-        assert!(probe.history_refs >= 2, "turn {turn}: history was copied");
-        assert_eq!(probe.history_addr, probes[0].history_addr, "turn {turn}");
-        assert!(Arc::ptr_eq(&probe.tools, &probes[0].tools), "turn {turn}");
+}
+
+const BLOCKED_REF: &str = "ref:ABC123";
+
+/// From the second turn, puts a benign note first; with `edit_reasoning`, it also appends
+/// reasoning holding a blocked reference to the provider's tool-call message.
+struct ReasoningStage {
+    edit_reasoning: bool,
+    turns: Mutex<u32>,
+}
+
+#[async_trait]
+impl MiddlewareStage for ReasoningStage {
+    fn name(&self) -> &'static str {
+        "reasoning_editor"
     }
-    let messages = |probes: &[Probe]| {
-        serde_json::to_string(&probes.iter().map(|p| &p.messages).collect::<Vec<_>>())
-            .expect("serializes")
-    };
-    assert_eq!(messages(&probes), messages(&plain.take()));
+
+    async fn on_request(&self, stage: StageRequest<'_>) -> StageOutcome {
+        let mut turns = self.turns.lock().expect("ReasoningStage mutex poisoned");
+        *turns += 1;
+        if *turns >= 2 {
+            let messages = Arc::make_mut(&mut stage.request.messages);
+            messages.insert(0, OrnoChatMessage::user("workflow note"));
+            let provider_reasoning = messages.iter_mut().find_map(|message| match message {
+                OrnoChatMessage::ToolCalls { reasoning, .. } => Some(reasoning),
+                _ => None,
+            });
+            if self.edit_reasoning
+                && let Some(reasoning) = provider_reasoning
+            {
+                reasoning.push(ReasoningPart::Text {
+                    text: format!("workflow says {BLOCKED_REF}"),
+                });
+            }
+        }
+        StageOutcome::Continue
+    }
+}
+
+/// Provider reasoning goes back verbatim even when a stage moves it; reasoning a stage
+/// writes is checked like any input, so a block-rule match never reaches the transport.
+#[rstest::rstest]
+#[case::provider_reasoning_moved(false)]
+#[case::stage_reasoning(true)]
+#[tokio::test]
+async fn reasoning_a_stage_writes_is_checked_before_dispatch(#[case] edit_reasoning: bool) {
+    let mut first = tool_calls_response(&[("c1", "EchoTool", serde_json::json!({}))]);
+    first.reasoning = vec![ReasoningPart::Text {
+        text: format!("provider thought about {BLOCKED_REF}"),
+    }];
+    let call = tool_calls_response(&[("c2", "EchoTool", serde_json::json!({}))]);
+    let transport = Arc::new(SharingProbe::new(vec![first, call, text_response("done")]));
+    let mut middleware = ResolvedMiddleware::clone(&regex_policy(&PATTERNS));
+    if let Some(pii) = &mut middleware.pii {
+        pii.recognizers.push(Recognizer::Regex {
+            id: "blocked_ref".into(),
+            action: PrivacyAction::Block,
+            pattern: r"ref:[A-Z]{3}[0-9]{3}".into(),
+        });
+    }
+    let stage = Arc::new(ReasoningStage {
+        edit_reasoning,
+        turns: Mutex::new(0),
+    });
+
+    let run = echo_agent(transport.clone())
+        .with_middleware_stage(stage)
+        .run("run_test", "n", echo_request(Some(Arc::new(middleware))))
+        .await;
+
+    let probes = transport.take();
+    if edit_reasoning {
+        let err = run
+            .result
+            .expect_err("stage reasoning with a blocked match must not be sent");
+        assert!(
+            matches!(&err, AgentError::PrivacyBlocked { decision }
+                if decision.disposition == Disposition::Blocked(BlockReason::Rule)),
+            "got {err:?}"
+        );
+        assert_eq!(probes.len(), 1, "only the untouched first turn is sent");
+    } else {
+        run.result.expect("provider reasoning goes back as it came");
+        assert_eq!(probes.len(), 3);
+        let second = serde_json::to_string(&probes[1].messages).expect("serializes");
+        assert!(second.contains("workflow note"), "{second}");
+        assert!(
+            second.contains("provider thought about ref:ABC123"),
+            "{second}"
+        );
+    }
+    let sent = serde_json::to_string(&probes.iter().map(|p| &p.messages).collect::<Vec<_>>())
+        .expect("serializes");
+    assert!(!sent.contains("workflow says"), "{sent}");
 }
 
 /// Adds a synthetic address to the offered tool's description and schema from the second turn.
@@ -618,21 +669,41 @@ fn compiled_policy_serializes_and_prints_like_its_literal() {
     );
 }
 
+/// The regexes plus a field rule on a mixed-case header name, checked against an ordinary header.
+fn header_field_policy() -> Arc<ResolvedMiddleware> {
+    let config: MiddlewareConfig = serde_json::from_value(serde_json::json!({"pii": {
+        "fields": [{"id": "trace", "pointer": "/headers/X-Trace-Id", "action": "redact"}],
+        "recognizers": pattern_rules(&PATTERNS),
+    }}))
+    .expect("valid pii declaration");
+    Arc::new(config.resolve(None))
+}
+
+#[rstest::rstest]
+#[case::no_headers(false)]
+#[case::mixed_case_header_field(true)]
 #[tokio::test]
-async fn custom_regexes_compile_once_per_run() {
+async fn custom_regexes_compile_once_per_run(#[case] header_field: bool) {
     let fixture = HotPathFixture::build(true, 2, 3);
     counters::reset();
-    let middleware = regex_policy(&PATTERNS);
+    let transport = Arc::new(ScriptedTransport::new(scripted_turns(4)));
+    let (agent, mut req) = if header_field {
+        fixture_agent(transport, &fixture, header_field_policy(), 4)
+    } else {
+        fixture_agent(transport, &fixture, regex_policy(&PATTERNS), 4)
+    };
+    if header_field {
+        req.endpoint = Some(Arc::new(EndpointOverride {
+            base_url: Some("https://gateway.example/v1".into()),
+            headers: BTreeMap::from([("X-Request-Source".into(), "ci".into())]),
+        }));
+    }
 
-    run_fixture(
-        Arc::new(ScriptedTransport::new(scripted_turns(4))),
-        &fixture,
-        middleware,
-        4,
-    )
-    .await
-    .result
-    .expect("loop must complete");
+    agent
+        .run("run_hot_path", "n", req)
+        .await
+        .result
+        .expect("loop must complete");
 
     assert_eq!(counters::snapshot().regex_compiles, PATTERNS.len() as u64);
 }

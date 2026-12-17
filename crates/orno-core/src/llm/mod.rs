@@ -168,6 +168,10 @@ pub struct LlmRequest {
     /// Runtime-only, so request hashes and tapes do not change.
     #[serde(skip)]
     pub deadline: Option<Instant>,
+    /// Whether a streamed call keeps the provider's own usage report as
+    /// [`LlmResponse::reported_usage`]. Runtime-only, like `deadline`.
+    #[serde(skip)]
+    pub cache_telemetry: bool,
 }
 
 impl LlmRequest {
@@ -193,6 +197,7 @@ impl LlmRequest {
             endpoint: None,
             retry: crate::pipeline::RetryPolicy::default(),
             deadline: None,
+            cache_telemetry: false,
         }
     }
 
@@ -208,7 +213,7 @@ impl LlmRequest {
 
 /// A single tool call issued by the model (part of an assistant turn).
 /// Orno-owned type — keeps `genai::ToolCall` off the public surface.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OrnoChatToolCall {
     /// Provider-issued id that pairs this call with its later `ToolResult`.
     pub call_id: String,
@@ -355,7 +360,7 @@ pub struct OrnoChatTool {
 ///
 /// Serializes with a `role` discriminator so each variant lands as
 /// `{ "role": "user", "content": "..." }` on the wire.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "role", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum OrnoChatMessage {

@@ -115,7 +115,7 @@ struct RuleSet {
     fields: Vec<FieldRule>,
     recognizers: Vec<Recognizer>,
     /// `None` when the rules do not validate.
-    rules: Option<Vec<TextRule>>,
+    rules: Option<Arc<[TextRule]>>,
 }
 
 #[expect(
@@ -160,13 +160,44 @@ impl PiiSettings {
         let set = Arc::new(RuleSet {
             fields: self.fields.clone(),
             recognizers: self.recognizers.clone(),
-            rules: errors.is_empty().then_some(rules),
+            rules: errors.is_empty().then(|| rules.into()),
         });
         if self.compiled.0.set(Arc::clone(&set)).is_err() {
             // The cache holds rules from before an edit to this copy, so it cannot serve it.
             tracing::debug!("privacy rules changed after compilation; compiling for this call");
         }
         set
+    }
+
+    /// This policy with every `/headers/<name>` field pointer's name lowercased, the way header
+    /// checks see names; `None` when none changes. It reuses the compiled recognizers, since
+    /// lowercasing a name keeps every pointer and id as valid as it was.
+    pub(crate) fn with_lowercase_header_fields(&self) -> Option<Self> {
+        const PREFIX: &str = "/headers/";
+        let mut fields = None;
+        for (index, field) in self.fields.iter().enumerate() {
+            let Some(suffix) = field.pointer.strip_prefix(PREFIX) else {
+                continue;
+            };
+            let name = suffix.split('/').next().unwrap_or_default();
+            if name.bytes().any(|byte| byte.is_ascii_uppercase()) {
+                let fields: &mut Vec<FieldRule> = fields.get_or_insert_with(|| self.fields.clone());
+                fields[index].pointer[PREFIX.len()..PREFIX.len() + name.len()]
+                    .make_ascii_lowercase();
+            }
+        }
+        let fields = fields?;
+        let set = self.rule_set();
+        let compiled = CompiledRules(OnceLock::from(Arc::new(RuleSet {
+            fields: fields.clone(),
+            recognizers: set.recognizers.clone(),
+            rules: set.rules.clone(),
+        })));
+        Some(Self {
+            fields,
+            recognizers: self.recognizers.clone(),
+            compiled,
+        })
     }
 
     fn compile_recognizers(&self, path: &str, errors: &mut Vec<String>) -> Vec<TextRule> {

@@ -10,7 +10,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 
 use crate::agent::LlmCallKind;
-use crate::llm::{LlmRequest, LlmResponse};
+use crate::llm::{LlmRequest, LlmResponse, OrnoChatMessage};
 
 /// A stage an embedder adds to every model call of a `LoopAgent`, summaries included.
 #[async_trait]
@@ -119,6 +119,61 @@ impl MiddlewarePipeline {
     }
 }
 
+/// Where the stages moved the messages they were given, read as one inserted or removed run
+/// starting at `at`; edits in place keep every index.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct HistoryShift {
+    at: usize,
+    delta: isize,
+}
+
+impl HistoryShift {
+    pub(crate) fn between(before: &[OrnoChatMessage], after: &[OrnoChatMessage]) -> Self {
+        let at = before.iter().zip(after).take_while(|(a, b)| a == b).count();
+        let signed = |len: usize| isize::try_from(len).unwrap_or(isize::MAX);
+        Self {
+            at,
+            delta: signed(after.len()) - signed(before.len()),
+        }
+    }
+
+    /// Where message `index` of the stages' input sits now; `None` when they removed it.
+    pub(crate) fn staged_index(self, index: usize) -> Option<usize> {
+        if index < self.at {
+            return Some(index);
+        }
+        index
+            .checked_add_signed(self.delta)
+            .filter(|&i| i >= self.at)
+    }
+
+    /// The input message now at staged `index`; `None` when a stage inserted it.
+    pub(crate) fn input_index(self, index: usize) -> Option<usize> {
+        if index < self.at {
+            return Some(index);
+        }
+        index
+            .checked_add_signed(-self.delta)
+            .filter(|&i| i >= self.at)
+    }
+
+    /// The staged boundary after the first `cut` input messages.
+    pub(crate) fn staged_cut(self, cut: usize) -> usize {
+        if cut <= self.at {
+            return cut;
+        }
+        cut.saturating_add_signed(self.delta).max(self.at)
+    }
+
+    /// The input boundary for a cut after the first `cut` staged messages.
+    pub(crate) fn input_cut(self, cut: usize) -> usize {
+        if cut <= self.at {
+            return cut;
+        }
+        cut.saturating_add_signed(-self.delta).max(self.at)
+    }
+}
+
 fn settle(stage: &dyn MiddlewareStage, outcome: StageOutcome) -> Result<(), StageAbort> {
     match outcome {
         StageOutcome::Continue => Ok(()),
@@ -158,5 +213,34 @@ pub(crate) mod counters {
         let mut counts = COUNTS.get();
         update(&mut counts);
         COUNTS.set(counts);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::HistoryShift;
+    use crate::llm::OrnoChatMessage;
+
+    #[test]
+    fn history_shift_maps_indexes_and_cuts_across_an_insert() {
+        let before = ["a", "b", "c"].map(OrnoChatMessage::user);
+        let mut after = before.to_vec();
+        after.insert(1, OrnoChatMessage::user("note"));
+
+        let shift = HistoryShift::between(&before, &after);
+
+        assert_eq!(
+            [0, 1, 2].map(|i| shift.staged_index(i)),
+            [Some(0), Some(2), Some(3)]
+        );
+        assert_eq!(
+            [0, 1, 2, 3].map(|i| shift.input_index(i)),
+            [Some(0), None, Some(1), Some(2)]
+        );
+        assert_eq!([0, 1, 2, 3].map(|cut| shift.staged_cut(cut)), [0, 1, 3, 4]);
+        assert_eq!(
+            [0, 1, 2, 3, 4].map(|cut| shift.input_cut(cut)),
+            [0, 1, 1, 2, 3]
+        );
     }
 }

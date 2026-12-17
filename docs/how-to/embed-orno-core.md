@@ -539,23 +539,46 @@ impl MiddlewareStage for HouseStyle {
 let agent = LoopAgent::new(config).with_middleware_stage(Arc::new(HouseStyle));
 ```
 
-Built-in middleware still applies around every stage:
+Stages are trusted embedder code: they see what the built-in checks let through, and
+the checks run around the whole chain, not between stages. A later stage sees an
+earlier stage's edits before any check has looked at them.
 
-- Requests pass the identity and input privacy checks before a stage sees them,
-  so a stage never sees raw data that `pii` removes. Whatever a stage changes
-  in the prompt, system prompt, messages, tools, provider, model, or endpoint
-  is checked again before `context_budget` and dispatch. A stage that adds
-  a match under a `block` rule, or writes one into a tool declaration, ends the
-  call with `AgentError::PrivacyBlocked` before anything is sent.
-- Replies pass the response privacy check before a stage sees them. Final
-  egress checks the stage's result again before the reply reaches
-  `AgentOutput.content`, the transcript, or the next request.
-- A stage edits the request copy only. The loop's own history is unchanged.
+Built-in middleware still applies around the chain:
+
+- Before the chain, requests pass the identity and input privacy checks, so a
+  stage never sees raw data that `pii` removes. The checks scan the provider and
+  model names, non-credential endpoint headers, the prompt, the system prompt,
+  message text, raw blocks, tool-call names, ids and arguments, tool-result ids
+  and text, and tool declarations. Provider reasoning in earlier assistant
+  messages is not scanned: it goes back verbatim, since the provider wrote it
+  and may have signed it.
+- After the chain, the same checks run again on everything the stages hand back,
+  before `context_budget` and dispatch. Reasoning a stage added or changed is
+  scanned like other input; provider reasoning the stages left as it was is not.
+  A stage that adds a match under a `block` rule, or writes one into a tool
+  declaration, ends the call with `AgentError::PrivacyBlocked` before anything
+  is sent.
+- A stage may lower the completion cap, the retry policy and the deadline the
+  loop set on a request, but not raise or clear them: the loop puts its own
+  limit back where a stage loosened it.
+- A stage edits the request copy only. The loop's own history is unchanged, and
+  context fitting keeps the seeded task and its saved cut on the right messages
+  when a stage inserts or removes one.
+- Before the chain, replies pass the response privacy check, which scans the
+  reply text, the finish reason, tool-call names and ids, and raw blocks. It
+  does not scan tool-call arguments or reasoning, so reply stages see them as
+  the provider sent them. Arguments are checked when the tool call is
+  dispatched, and reasoning goes back verbatim on later requests. After the chain, final egress runs the same check on the stage's
+  result before the reply reaches `AgentOutput.content`, the transcript, or the
+  next request.
 - `StageOutcome::Abort { reason }` ends the call with
   `AgentError::HookAborted { hook, reason }`, where `hook` is the stage's
   `name()`. Later stages do not run. An abort on a request sends nothing. An
-  abort on a reply releases none of it. Keep personal data out of `reason`;
-  only its length is logged.
+  abort on a reply keeps it out of the returned call and the transcript only.
+  By then the `llm_response_received` event's excerpt already carries the reply
+  as the response check left it, and a turn streamed without `pii` has already
+  sent its text deltas; neither is taken back. Keep personal data out of
+  `reason`; only its length is logged.
 
 ## Cancel and resume
 

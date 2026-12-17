@@ -146,6 +146,7 @@ impl LoopAgent {
             endpoint: st.req.endpoint.clone(),
             retry: st.req.retry,
             deadline: st.req.deadline,
+            cache_telemetry: middleware.cache_telemetry.is_some(),
         };
         let compressed;
         let evicted = if let Some(settings) = middleware.compression {
@@ -185,10 +186,15 @@ impl LoopAgent {
         let mut kept = Vec::new();
         let units = summary_units(evicted);
         for unit in units.iter().rev() {
-            let text = self.unit_text(middleware, unit)?;
-            match room.take(&text) {
-                Ok(()) => kept.push(text),
-                Err(refusal) if kept.is_empty() => return Err(refusal),
+            // A message past the privacy cap is a size refusal like a unit past the room left.
+            let taken = self
+                .unit_text(middleware, unit)
+                .and_then(|text| room.take(&text).map(|()| text));
+            match taken {
+                Ok(text) => kept.push(text),
+                Err(refusal) if kept.is_empty() || !is_size_refusal(&refusal) => {
+                    return Err(refusal);
+                },
                 Err(_) => break,
             }
         }
@@ -220,7 +226,8 @@ impl LoopAgent {
             return Ok(text);
         }
         for message in unit {
-            let protected = self.protected_message(middleware, message)?;
+            // `write_turns` leaves reasoning out of the prompt, so it needs no check.
+            let protected = self.protected_message(middleware, message, false)?;
             write_turns(
                 &mut text,
                 slice::from_ref(protected.as_ref().unwrap_or(message)),
@@ -328,6 +335,16 @@ impl SummaryWindow<'_> {
         }
         self.input_bytes = input_bytes;
         Ok(())
+    }
+}
+
+fn is_size_refusal(err: &AgentError) -> bool {
+    match err {
+        AgentError::PrivacyBlocked { decision } => {
+            decision.disposition == Disposition::Blocked(BlockReason::Limit)
+        },
+        AgentError::ContextOverflow(_) => true,
+        _ => false,
     }
 }
 
