@@ -4,8 +4,8 @@ use crate::agent::{Agent, AgentOutput, AgentRequest, BudgetScope};
 use crate::error::{AgentError, LlmError};
 use crate::events::{Event, EventEnvelope, InMemorySink, LlmFailure, Redactor};
 use crate::llm::{
-    DummyTransport, Effort, EffortResolution, LlmRequest, LlmResponse, LlmTransport,
-    ScriptedTransport, Usage,
+    DestinationPolicy, DummyTransport, Effort, EffortResolution, LlmRequest, LlmResponse,
+    LlmTransport, ScriptedTransport, Usage,
 };
 use crate::middleware::ResolvedMiddleware;
 use crate::middleware::cache::{CacheTtl, PromptCacheSettings};
@@ -1085,7 +1085,7 @@ impl LlmTransport for HighEffortTransport {
     async fn resolve_effort(
         &self,
         req: &LlmRequest,
-        _middleware: &ResolvedMiddleware,
+        _policy: &DestinationPolicy,
     ) -> Option<EffortResolution> {
         req.effort.map(|requested| EffortResolution {
             requested,

@@ -3045,7 +3045,7 @@ impl LlmTransport for HighEffortTransport {
     async fn resolve_effort(
         &self,
         req: &LlmRequest,
-        _middleware: &ResolvedMiddleware,
+        _policy: &crate::llm::DestinationPolicy,
     ) -> Option<crate::llm::EffortResolution> {
         req.effort.map(|requested| crate::llm::EffortResolution {
             requested,

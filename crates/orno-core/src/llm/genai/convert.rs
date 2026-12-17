@@ -17,6 +17,7 @@ use genai::chat::{
 };
 use genai::resolver::{AuthData, Endpoint, ServiceTargetResolver};
 use genai::{Client, ModelIden, ServiceTarget};
+use reqwest::Url;
 use reqwest::header::{HeaderMap, RETRY_AFTER};
 use serde_json::{Value, json};
 use time::OffsetDateTime;
@@ -24,30 +25,28 @@ use time::format_description::well_known::Rfc2822;
 
 use crate::error::LlmError;
 use crate::events::Redactor;
+use crate::llm::providers::AuthHeader;
 use crate::llm::{
-    ImagePart, KNOWN_PROVIDERS, LlmRequest, OrnoChatMessage, OrnoChatTool, RawBlock, ReasoningPart,
-    Usage,
+    ImagePart, KNOWN_PROVIDERS, LlmRequest, OrnoChatMessage, OrnoChatTool, ProviderDescriptor,
+    ProviderProtocol, RawBlock, ReasoningPart, Usage, provider_api_key_env,
+};
+use crate::middleware::budget::{
+    images_bytes, json_bytes, message_bytes, raw_bytes, reasoning_bytes, text_message_bytes,
 };
 use crate::middleware::cache::ReportedUsage;
 
-/// Providers known in v0.1. Kept explicit so a typo in an agent config
-/// surfaces as `ConfigError` at run start, not a confusing genai
-/// adapter-mapping error mid-run.
-const OPENAI_KEY_ENV: &str = "OPENAI_API_KEY";
-const ANTHROPIC_KEY_ENV: &str = "ANTHROPIC_API_KEY";
-const OPENROUTER_KEY_ENV: &str = "OPENROUTER_API_KEY";
-
-/// Env var a provider's API key is resolved from, or `None` for keyless
-/// providers (and unknown names). The CLI uses it to redact keys that
-/// were never declared under `secrets:`.
-#[must_use]
-pub fn provider_api_key_env(provider: &str) -> Option<&'static str> {
-    match provider {
-        "openai" => Some(OPENAI_KEY_ENV),
-        "anthropic" => Some(ANTHROPIC_KEY_ENV),
-        "openrouter" => Some(OPENROUTER_KEY_ENV),
-        _ => None,
+/// The genai adapter that speaks `protocol`.
+pub(super) fn adapter_kind(protocol: ProviderProtocol) -> AdapterKind {
+    match protocol {
+        ProviderProtocol::OpenAi => AdapterKind::OpenAI,
+        ProviderProtocol::Anthropic => AdapterKind::Anthropic,
+        ProviderProtocol::Ollama => AdapterKind::Ollama,
     }
+}
+
+/// The protocol a request's provider speaks; `None` for a name outside the registry.
+pub(super) fn protocol_of(provider: &str) -> Option<ProviderProtocol> {
+    ProviderDescriptor::builtin(provider).and_then(ProviderDescriptor::protocol)
 }
 
 /// Pick the `AuthData` the resolver will hand genai for a given
@@ -126,7 +125,7 @@ fn with_default_port(raw: &str) -> Cow<'_, str> {
 /// Loud once at client construction is the right balance — silent is
 /// dangerous, per-request is noise.
 fn warn_if_ollama_remote(endpoint: &str) {
-    let Ok(url) = reqwest::Url::parse(endpoint) else {
+    let Ok(url) = Url::parse(endpoint) else {
         // genai surfaces the malformed value at request time; warning
         // here too would double the noise on one misconfiguration.
         return;
@@ -154,9 +153,14 @@ pub(super) fn pinned_client(
     Client::builder()
         .with_service_target_resolver(ServiceTargetResolver::from_resolver_fn(
             move |st: ServiceTarget| -> Result<ServiceTarget, genai::resolver::Error> {
+                // genai re-resolves an explicit target; keep a query-preserving route override.
+                let auth = match st.auth {
+                    AuthData::RequestOverride { .. } => st.auth,
+                    _ => auth.clone(),
+                };
                 Ok(ServiceTarget {
                     endpoint: endpoint.clone(),
-                    auth: auth.clone(),
+                    auth,
                     model: ModelIden::new(adapter, st.model.model_name),
                 })
             },
@@ -184,34 +188,20 @@ fn provider_target(
             .get(env_name)
             .map_or(AuthData::None, |key| AuthData::from_single(key.clone()))
     };
-    Ok(match provider {
-        "openai" => (
-            Endpoint::from_static("https://api.openai.com/v1/"),
-            auth(OPENAI_KEY_ENV),
-            AdapterKind::OpenAI,
-        ),
-        "anthropic" => (
-            Endpoint::from_static("https://api.anthropic.com/v1/"),
-            auth(ANTHROPIC_KEY_ENV),
-            AdapterKind::Anthropic,
-        ),
-        "ollama" => (
-            Endpoint::from_owned(ollama_endpoint(ollama_host)),
-            AuthData::None,
-            AdapterKind::Ollama,
-        ),
-        "openrouter" => (
-            Endpoint::from_static("https://openrouter.ai/api/v1/"),
-            auth(OPENROUTER_KEY_ENV),
-            AdapterKind::OpenAI,
-        ),
-        other => {
-            return Err(LlmError::ConfigError(format!(
-                "unknown provider `{other}`; known: {}",
-                KNOWN_PROVIDERS.join(", "),
-            )));
-        },
-    })
+    let Some((descriptor, protocol)) = ProviderDescriptor::builtin(provider)
+        .and_then(|descriptor| Some((descriptor, descriptor.protocol()?)))
+    else {
+        return Err(LlmError::ConfigError(format!(
+            "unknown provider `{provider}`; known: {}",
+            KNOWN_PROVIDERS.join(", "),
+        )));
+    };
+    let endpoint = match descriptor.default_base_url() {
+        Some(base_url) => Endpoint::from_static(base_url),
+        None => Endpoint::from_owned(ollama_endpoint(ollama_host)),
+    };
+    let auth = descriptor.key_env().map_or(AuthData::None, auth);
+    Ok((endpoint, auth, adapter_kind(protocol)))
 }
 
 /// Endpoint, auth and adapter for an agent that sets `base_url`. The
@@ -237,13 +227,32 @@ fn override_target(
         ),
         None => default_auth,
     };
-    let endpoint = if adapter == AdapterKind::Ollama {
-        ollama_endpoint(Some(base_url))
-    } else {
-        // genai appends the route without a separator.
-        format!("{}/", base_url.trim_end_matches('/'))
-    };
+    let endpoint = override_base(base_url, adapter == AdapterKind::Ollama)?;
     Ok((Endpoint::from_owned(endpoint), auth, adapter))
+}
+
+/// `base_url` with its path ending in exactly one `/`, since routes are joined
+/// onto it, and its query kept for every route the transport builds.
+fn override_base(base_url: &str, ollama: bool) -> Result<String, LlmError> {
+    let (head, query) = base_url
+        .split_once('?')
+        .map_or((base_url, None), |(head, query)| (head, Some(query)));
+    let mut base = if ollama {
+        ollama_endpoint(Some(head))
+    } else {
+        // The value can hold a credential, so the error does not echo it.
+        let mut url = Url::parse(head)
+            .map_err(|_| LlmError::ConfigError("agent `base_url` is not a valid URL".into()))?;
+        let path = format!("{}/", url.path().trim_end_matches('/'));
+        url.set_path(&path);
+        url.set_fragment(None);
+        String::from(url)
+    };
+    if let Some(query) = query.filter(|query| !query.is_empty()) {
+        base.push('?');
+        base.push_str(query);
+    }
+    Ok(base)
 }
 
 /// Client for an agent whose `base_url` replaces the provider default. `keys`
@@ -261,11 +270,9 @@ pub(super) fn build_override_client(
 /// Header the adapter builds from the API key, which a user header of the
 /// same name (in any case) must replace rather than sit beside.
 fn auth_header_name(provider: &str) -> Option<&'static str> {
-    match provider {
-        "openai" | "openrouter" => Some("Authorization"),
-        "anthropic" => Some("x-api-key"),
-        _ => None,
-    }
+    ProviderDescriptor::builtin(provider)
+        .and_then(ProviderDescriptor::auth_header)
+        .map(AuthHeader::name)
 }
 
 /// Request headers in the casing genai keys its own, so the merge replaces
@@ -292,7 +299,7 @@ pub(super) fn build_client(
     secrets: &BTreeMap<String, String>,
     env_key_fallback: bool,
 ) -> Result<Client, LlmError> {
-    let ollama_host = if provider == "ollama" {
+    let ollama_host = if protocol_of(provider) == Some(ProviderProtocol::Ollama) {
         std::env::var("OLLAMA_HOST").ok()
     } else {
         None
@@ -314,7 +321,7 @@ pub(super) fn is_transient_genai_error(err: &genai::Error) -> bool {
         G::WebAdapterCall { webc_error, .. } | G::WebModelCall { webc_error, .. } => {
             webc_status(webc_error)
         },
-        _ => None,
+        _ => not_sse_reply(err).map(|reply| (reply.status, without_cut_marker(reply.body).0)),
     };
     if let Some((status, body)) = response {
         if !is_transient_status(status) {
@@ -433,13 +440,16 @@ fn map_genai_error_with(
     {
         return status_to_error(provider, model, status, &redact(body));
     }
-    // genai cuts the body at 4 KiB before orno sees it, so a key across the
-    // cut would survive redaction as a fragment; only the head is kept.
-    if let Some((status, content_type)) = not_sse_reply(&err) {
+    if let Some(reply) = not_sse_reply(&err) {
+        if reply.status >= 400 {
+            let body = not_sse_body(reply.body, redactor);
+            return status_to_error(provider, model, reply.status, &body);
+        }
         return LlmError::Transport(Box::new(GenAiErrorAdapter(format!(
-            "stream response is not server-sent events (status {status}, content type `{}`); \
+            "stream response is not server-sent events (status {}, content type `{}`); \
              body dropped",
-            redact(content_type),
+            reply.status,
+            redact(reply.content_type),
         ))));
     }
     let mapped = match err {
@@ -480,19 +490,56 @@ fn map_genai_error_with(
     }
 }
 
-/// Status and content type of a non-SSE stream reply, bare or still boxed in `WebStream`.
-fn not_sse_reply(err: &genai::Error) -> Option<(u16, &str)> {
+/// A stream reply that was not server-sent events.
+struct NotSse<'a> {
+    status: u16,
+    content_type: &'a str,
+    /// At most 4 KiB, ending in [`GENAI_CUT_MARKER`] when genai cut it.
+    body: &'a str,
+}
+
+/// What genai appends to a non-SSE body it cut at 4 KiB.
+const GENAI_CUT_MARKER: &str = "\n[truncated]";
+
+/// A non-SSE stream reply, bare or still boxed in `WebStream`.
+fn not_sse_reply(err: &genai::Error) -> Option<NotSse<'_>> {
     match err {
         genai::Error::StreamResponseNotSse {
             status,
             content_type,
-            ..
-        } => Some((status.as_u16(), content_type)),
+            body,
+        } => Some(NotSse {
+            status: status.as_u16(),
+            content_type,
+            body,
+        }),
         genai::Error::WebStream { error, .. } => {
             error.downcast_ref::<genai::Error>().and_then(not_sse_reply)
         },
         _ => None,
     }
+}
+
+/// `body` without genai's cut marker, and whether genai cut it.
+fn without_cut_marker(body: &str) -> (&str, bool) {
+    body.strip_suffix(GENAI_CUT_MARKER)
+        .map_or((body, false), |head| (head, true))
+}
+
+/// A non-SSE error body ready for [`status_to_error`]: marker removed, then
+/// redacted. A key straddling genai's cut leaves only a head no pattern
+/// matches, so the bytes such a head could span are dropped first.
+fn not_sse_body(body: &str, redactor: Option<&Redactor>) -> String {
+    let (body, cut) = without_cut_marker(body);
+    let Some(redactor) = redactor else {
+        return body.to_string();
+    };
+    let kept = if cut {
+        &body[..body.floor_char_boundary(body.len().saturating_sub(redactor.max_secret_len()))]
+    } else {
+        body
+    };
+    redactor.redact(kept).into_owned()
 }
 
 /// A request that never had a credential to send. `env_name` is the
@@ -545,10 +592,7 @@ fn truncate_api_err_body(body: &str) -> String {
     if body.len() <= MAX_API_ERR_BODY_BYTES {
         return body.to_string();
     }
-    let mut end = MAX_API_ERR_BODY_BYTES;
-    while !body.is_char_boundary(end) {
-        end -= 1;
-    }
+    let end = body.floor_char_boundary(MAX_API_ERR_BODY_BYTES);
     let dropped = body.len() - end;
     format!("{}…[{dropped} bytes truncated]", &body[..end])
 }
@@ -755,7 +799,7 @@ fn raw_to_genai(raw: &[RawBlock], target_provider: &str) -> Vec<ContentPart> {
 ///
 /// Returns [`LlmError::ConfigError`] naming the provider.
 pub(super) fn check_tool_result_images(req: &LlmRequest) -> Result<(), LlmError> {
-    if &*req.provider == "anthropic" {
+    if carries_tool_result_images(&req.provider) {
         return Ok(());
     }
     let carries_images = req
@@ -769,6 +813,11 @@ pub(super) fn check_tool_result_images(req: &LlmRequest) -> Result<(), LlmError>
         )));
     }
     Ok(())
+}
+
+/// Whether `provider` takes images inside a tool result.
+fn carries_tool_result_images(provider: &str) -> bool {
+    ProviderDescriptor::builtin(provider).is_some_and(ProviderDescriptor::tool_result_images)
 }
 
 fn image_to_genai(image: &ImagePart) -> ContentPart {
@@ -858,7 +907,7 @@ pub(super) fn orno_msg_to_genai(msg: &OrnoChatMessage, target_provider: &str) ->
             content,
             images,
         } => {
-            if !images.is_empty() && target_provider == "anthropic" {
+            if !images.is_empty() && carries_tool_result_images(target_provider) {
                 return anthropic_tool_result(call_id, content, images);
             }
             ChatMessage::from(ToolResponse::new(call_id.clone(), content.clone()))
@@ -873,6 +922,76 @@ pub(super) fn orno_tool_to_genai(t: &OrnoChatTool) -> Tool {
     Tool::new(ToolName::Custom(t.name.clone()))
         .with_description(t.description.clone())
         .with_schema(t.schema.clone())
+}
+
+/// Request bytes in the Anthropic Messages shape: a top-level `system`,
+/// content blocks for tool use and results, and the reserved `web_search`
+/// tool sized as genai sends it, without its custom schema.
+pub(super) fn anthropic_input_bytes(request: &LlmRequest) -> usize {
+    let mut bytes = r#"{"messages":[]}"#.len() + text_message_bytes("user", &request.prompt);
+    if let Some(system) = &request.system {
+        bytes += r#","system":"#.len() + json_bytes(&**system);
+    }
+    bytes += request
+        .messages
+        .iter()
+        .map(|message| anthropic_message_bytes(message) + 1)
+        .sum::<usize>();
+    if !request.tools.is_empty() {
+        bytes += r#","tools":[]"#.len() + request.tools.len() - 1;
+        bytes += request
+            .tools
+            .iter()
+            .map(anthropic_tool_bytes)
+            .sum::<usize>();
+    }
+    bytes
+}
+
+fn anthropic_message_bytes(message: &OrnoChatMessage) -> usize {
+    match message {
+        OrnoChatMessage::ToolCalls {
+            calls,
+            reasoning,
+            raw,
+        } => {
+            let calls: Vec<Value> = calls
+                .iter()
+                .map(|call| {
+                    let input = if call.fn_arguments.is_null() {
+                        json!({})
+                    } else {
+                        call.fn_arguments.clone()
+                    };
+                    json!({"type": "tool_use", "id": call.call_id, "name": call.fn_name, "input": input})
+                })
+                .collect();
+            reasoning_bytes(reasoning)
+                + raw_bytes(raw)
+                + json_bytes(&json!({"role": "assistant", "content": calls}))
+        },
+        OrnoChatMessage::ToolResult {
+            call_id,
+            content,
+            images,
+        } => {
+            json_bytes(&json!({"role": "user", "content": [{
+                "type": "tool_result", "tool_use_id": call_id, "content": content
+            }]}))
+                + images_bytes(images)
+        },
+        other => message_bytes(other),
+    }
+}
+
+fn anthropic_tool_bytes(tool: &OrnoChatTool) -> usize {
+    // genai treats this reserved wire name as its built-in tool and omits the custom schema.
+    if tool.name == "web_search" {
+        return json_bytes(&json!({"name": tool.name, "type": "web_search_20250305"}));
+    }
+    json_bytes(
+        &json!({"name": tool.name, "description": tool.description, "input_schema": tool.schema}),
+    )
 }
 
 /// The `Display` text of a `genai::Error` behind `LlmError::Transport`,

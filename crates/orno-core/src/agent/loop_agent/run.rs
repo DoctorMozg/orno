@@ -22,8 +22,8 @@ use crate::events::failure::NOT_LISTED_REASON;
 use crate::events::redactor::Keep;
 use crate::events::{BudgetKind, Event, LlmFailure, ToolDenialCode};
 use crate::llm::{
-    EffortResolution, LlmRequest, LlmResponse, OrnoChatMessage, OrnoChatTool, OrnoChatToolCall,
-    PreparedCompletion,
+    DestinationPolicy, EffortResolution, LlmRequest, LlmResponse, OrnoChatMessage, OrnoChatTool,
+    OrnoChatToolCall, PreparedCompletion,
 };
 use crate::middleware::budget::{self, ContextBudgetError, ContextFit};
 use crate::middleware::cache::CacheTtl;
@@ -747,6 +747,8 @@ impl LoopAgent {
             return Ok((llm_req, None));
         };
         let allowed = &req.allowed_tools;
+        let transport = &self.config.transport;
+        let input_bytes = |request: &LlmRequest| transport.estimate_input_bytes(request);
         llm_req = match kind {
             RequestKind::Turn { .. } => st.context.fit_turn(
                 &llm_req,
@@ -754,16 +756,17 @@ impl LoopAgent {
                 allowed,
                 require_respond,
                 st.history.pinned(),
+                &input_bytes,
             ),
             RequestKind::Summary => {
                 st.context
-                    .fit_once(&llm_req, settings, allowed, require_respond)
+                    .fit_once(&llm_req, settings, allowed, require_respond, &input_bytes)
             },
         }
         .map_err(AgentError::ContextOverflow)?;
         self.protect_provider_request(middleware, &mut llm_req)?;
 
-        let estimated_input_tokens = st.context.estimate(&llm_req);
+        let estimated_input_tokens = st.context.estimate(&llm_req, &input_bytes);
         let available_input_tokens = settings.window_tokens - settings.completion_reserve;
         if estimated_input_tokens > available_input_tokens {
             return Err(AgentError::ContextOverflow(
@@ -776,7 +779,7 @@ impl LoopAgent {
         llm_req.max_tokens = llm_req
             .max_tokens
             .map(|cap| cap.min(settings.window_tokens - estimated_input_tokens));
-        let uncalibrated = budget::estimate_input_tokens(&llm_req);
+        let uncalibrated = budget::estimate_input_tokens(&llm_req, &input_bytes);
         Ok((llm_req, Some(uncalibrated)))
     }
 
@@ -891,10 +894,8 @@ impl LoopAgent {
         let Some(llm_req) = llm_req else {
             return Ok(None);
         };
-        let discovery = self
-            .config
-            .transport
-            .resolve_effort(llm_req, &st.req.middleware);
+        let policy = DestinationPolicy::from_middleware(Arc::clone(&st.req.middleware));
+        let discovery = self.config.transport.resolve_effort(llm_req, &policy);
         // No request has started yet, so a cancel here has no `LlmRequestFailed` to pair.
         let Some(effort) = unless_cancelled(st.req.cancel.as_ref(), discovery).await else {
             return Err(st.cancelled());
@@ -923,7 +924,8 @@ impl LoopAgent {
             }
             // Preparation can probe the endpoint; no request has started, so a
             // cancel here has no `LlmRequestFailed` to pair.
-            let preparation = transport.prepare_protected(llm_req, &req.middleware);
+            let policy = DestinationPolicy::from_middleware(Arc::clone(&req.middleware));
+            let preparation = transport.prepare_protected(llm_req, &policy);
             return unless_cancelled(req.cancel.as_ref(), preparation)
                 .await
                 .unwrap_or_else(|| Err(st.cancelled()));

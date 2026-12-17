@@ -170,20 +170,26 @@ pub fn select_tools(
     }
 }
 
+/// Request bytes on a transport's wire; see `LlmTransport::estimate_input_bytes`.
+pub type InputBytes<'a> = &'a dyn Fn(&LlmRequest) -> usize;
+
 /// Fit a request copy while protecting its system prompt, task, selected
 /// schemas and newest history unit. Successful requests carry a positive
-/// completion cap and fit within the window according to [`estimate_input_tokens`].
+/// completion cap and fit within the window according to [`estimate_input_tokens`]
+/// over `input_bytes`, which also measures each evicted unit.
 pub fn fit(
     request: &LlmRequest,
     settings: &ContextBudgetSettings,
     allowed: &[String],
     require_respond: bool,
+    input_bytes: InputBytes<'_>,
 ) -> Result<LlmRequest, ContextBudgetError> {
     let plan = FitPlan {
         cut: 0,
         scale_milli: UNSCALED,
         batch: false,
         pinned: None,
+        input_bytes,
     };
     fit_with(request, settings, allowed, require_respond, plan).map(|(fitted, _)| fitted)
 }
@@ -232,12 +238,14 @@ impl ContextFit {
         allowed: &[String],
         require_respond: bool,
         pinned: Option<usize>,
+        input_bytes: InputBytes<'_>,
     ) -> Result<LlmRequest, ContextBudgetError> {
         let plan = FitPlan {
             cut: self.evicted.load(Ordering::Relaxed),
             scale_milli: self.scale_milli.load(Ordering::Relaxed),
             batch: true,
             pinned,
+            input_bytes,
         };
         let (fitted, evicted) = fit_with(request, settings, allowed, require_respond, plan)?;
         self.evicted.store(evicted, Ordering::Relaxed);
@@ -245,25 +253,31 @@ impl ContextFit {
     }
 
     /// Fit a request outside the conversation, such as a history summary.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the same inputs as fit, plus the calibrated state"
+    )]
     pub fn fit_once(
         &self,
         request: &LlmRequest,
         settings: &ContextBudgetSettings,
         allowed: &[String],
         require_respond: bool,
+        input_bytes: InputBytes<'_>,
     ) -> Result<LlmRequest, ContextBudgetError> {
         let plan = FitPlan {
             cut: 0,
             scale_milli: self.scale_milli.load(Ordering::Relaxed),
             batch: false,
             pinned: None,
+            input_bytes,
         };
         fit_with(request, settings, allowed, require_respond, plan).map(|(fitted, _)| fitted)
     }
 
-    /// The calibrated estimate for `request`.
+    /// The calibrated estimate for `request`, measured with `input_bytes`.
     #[must_use]
-    pub fn estimate(&self, request: &LlmRequest) -> u32 {
+    pub fn estimate(&self, request: &LlmRequest, input_bytes: InputBytes<'_>) -> u32 {
         scaled_tokens(
             input_bytes(request),
             self.scale_milli.load(Ordering::Relaxed),
@@ -299,7 +313,7 @@ impl ContextFit {
 }
 
 #[derive(Clone, Copy)]
-struct FitPlan {
+struct FitPlan<'a> {
     /// Leading messages already left out; always a unit boundary.
     cut: usize,
     scale_milli: u32,
@@ -307,6 +321,7 @@ struct FitPlan {
     batch: bool,
     /// Message index that is never evicted and goes first when the cut passes it.
     pinned: Option<usize>,
+    input_bytes: InputBytes<'a>,
 }
 
 /// Returns the fitted copy and how many leading messages it leaves out.
@@ -315,7 +330,7 @@ fn fit_with(
     settings: &ContextBudgetSettings,
     allowed: &[String],
     require_respond: bool,
-    plan: FitPlan,
+    plan: FitPlan<'_>,
 ) -> Result<(LlmRequest, usize), ContextBudgetError> {
     check_capacity(request, settings)?;
     let ContextBudgetSettings {
@@ -327,18 +342,17 @@ fn fit_with(
     fitted.tools = select_tools(request, settings, allowed, require_respond)?;
     let available_input_tokens = window_tokens - completion_reserve;
     let tokens = |bytes| scaled_tokens(bytes, plan.scale_milli);
-    let anthropic = &*fitted.provider == "anthropic";
-    let cut = if plan.cut < request.messages.len() {
-        plan.cut
-    } else {
-        0
-    };
+    let units = UnitBytes::new(request, plan.input_bytes);
+    let cut = Some(plan.cut)
+        .filter(|&cut| cut < request.messages.len())
+        .unwrap_or(0);
     let pinned = plan.pinned.filter(|&pin| pin < request.messages.len());
     let pinned_bytes = pinned
         .filter(|&pin| pin < cut)
-        .map_or(0, |pin| unit_bytes(&request.messages[pin..=pin], anthropic));
-    let mut remaining_bytes =
-        input_bytes(&fitted) - unit_bytes(&request.messages[..cut], anthropic) + pinned_bytes;
+        .map_or(0, |pin| units.of(&request.messages[pin..=pin]));
+    let mut remaining_bytes = (plan.input_bytes)(&fitted)
+        .saturating_sub(units.of(&request.messages[..cut]))
+        + pinned_bytes;
     let mut evicted = cut;
     if tokens(remaining_bytes) > available_input_tokens {
         let target = if plan.batch {
@@ -346,9 +360,13 @@ fn fit_with(
         } else {
             available_input_tokens
         };
-        (evicted, remaining_bytes) = evict_until(request, cut, pinned, remaining_bytes, |bytes| {
-            tokens(bytes) <= target
-        });
+        (evicted, remaining_bytes) = evict_until(
+            &request.messages,
+            &units,
+            (cut, pinned),
+            remaining_bytes,
+            |bytes| tokens(bytes) <= target,
+        );
     }
     let estimated_input_tokens = tokens(remaining_bytes);
     if estimated_input_tokens > available_input_tokens {
@@ -375,33 +393,59 @@ fn fit_with(
     Ok((fitted, evicted))
 }
 
-/// Bytes `unit` adds to the request body. Each removed JSON array entry has a
-/// following comma, since eviction always leaves the newest unit in the array.
-fn unit_bytes(unit: &[OrnoChatMessage], anthropic: bool) -> usize {
-    unit.iter()
-        .map(|message| message_bytes(message, anthropic) + 1)
-        .sum()
+/// Measures what a run of history messages adds to the request with the
+/// transport's own estimate, so eviction and the final estimate always agree.
+struct UnitBytes<'a> {
+    /// The request reduced to its framing: no prompt, system prompt, tools or history.
+    scratch: LlmRequest,
+    empty_bytes: usize,
+    input_bytes: InputBytes<'a>,
+}
+
+impl<'a> UnitBytes<'a> {
+    fn new(request: &LlmRequest, input_bytes: InputBytes<'a>) -> Self {
+        let mut scratch = request.clone();
+        scratch.prompt = Arc::from("");
+        scratch.system = None;
+        scratch.tools = Arc::new(Vec::new());
+        scratch.messages = Arc::new(Vec::new());
+        let empty_bytes = input_bytes(&scratch);
+        Self {
+            scratch,
+            empty_bytes,
+            input_bytes,
+        }
+    }
+
+    /// Bytes `unit` adds: the estimate with only these messages minus the estimate with none.
+    fn of(&self, unit: &[OrnoChatMessage]) -> usize {
+        if unit.is_empty() {
+            return 0;
+        }
+        let mut scratch = self.scratch.clone();
+        scratch.messages = Arc::new(unit.to_vec());
+        (self.input_bytes)(&scratch).saturating_sub(self.empty_bytes)
+    }
 }
 
 /// Evicts the oldest units after `cut`, never the `pinned` one, until `fits`
 /// accepts the bytes left. Returns the new cut and those bytes.
 fn evict_until(
-    request: &LlmRequest,
-    cut: usize,
-    pinned: Option<usize>,
+    messages: &[OrnoChatMessage],
+    units: &UnitBytes<'_>,
+    (cut, pinned): (usize, Option<usize>),
     mut remaining_bytes: usize,
     fits: impl Fn(usize) -> bool,
 ) -> (usize, usize) {
-    let anthropic = &*request.provider == "anthropic";
     let mut evicted = cut;
-    let mut units = evictable_history_units(
-        &request.messages[cut..],
+    let mut history = evictable_history_units(
+        &messages[cut..],
         pinned.and_then(|pin| pin.checked_sub(cut)),
     );
     while !fits(remaining_bytes)
-        && let Some((start, unit)) = units.next()
+        && let Some((start, unit)) = history.next()
     {
-        remaining_bytes -= unit_bytes(unit, anthropic);
+        remaining_bytes = remaining_bytes.saturating_sub(units.of(unit));
         evicted = cut + start + unit.len();
     }
     (evicted, remaining_bytes)
@@ -446,11 +490,10 @@ fn check_capacity(
 
 /// Estimate input size for the request as supplied, including after a final
 /// privacy pass. The estimate rounds up four UTF-8 bytes per token over the
-/// provider-shaped model input, including JSON framing and each schema once.
-/// Ollama uses the larger OpenAI-compatible estimate. This is a byte proxy
-/// for context use; [`ContextFit`] scales it by what the provider reports.
+/// bytes `input_bytes` reports for the provider-shaped model input. This is a
+/// byte proxy for context use; [`ContextFit`] scales it by what the provider reports.
 #[must_use]
-pub fn estimate_input_tokens(request: &LlmRequest) -> u32 {
+pub fn estimate_input_tokens(request: &LlmRequest, input_bytes: InputBytes<'_>) -> u32 {
     tokens(input_bytes(request))
 }
 
@@ -467,108 +510,89 @@ fn scaled_tokens(bytes: usize, scale_milli: u32) -> u32 {
     u32::try_from(scaled).unwrap_or(u32::MAX)
 }
 
-fn input_bytes(request: &LlmRequest) -> usize {
-    let anthropic = &*request.provider == "anthropic";
+/// Generic `OpenAI`-compatible wire estimate: the `LlmTransport::estimate_input_bytes`
+/// default. Ollama and custom transports are sized with this shape too.
+#[must_use]
+pub fn wire_input_bytes(request: &LlmRequest) -> usize {
     let mut bytes = r#"{"messages":[]}"#.len() + text_message_bytes("user", &request.prompt);
     if let Some(system) = &request.system {
-        bytes += if anthropic {
-            r#","system":"#.len() + json_bytes(&**system)
-        } else {
-            text_message_bytes("system", system) + 1
-        };
+        bytes += text_message_bytes("system", system) + 1;
     }
     bytes += request
         .messages
         .iter()
-        .map(|message| message_bytes(message, anthropic) + 1)
+        .map(|message| message_bytes(message) + 1)
         .sum::<usize>();
     if !request.tools.is_empty() {
         bytes += r#","tools":[]"#.len() + request.tools.len() - 1;
         bytes += request
             .tools
             .iter()
-            .map(|tool| tool_schema_bytes(tool, anthropic))
+            .map(|tool| {
+                json_bytes(&json!({"type": "function", "function": {
+                    "name": tool.name, "description": tool.description, "parameters": tool.schema, "strict": false
+                }}))
+            })
             .sum::<usize>();
     }
     bytes
 }
 
-fn text_message_bytes(role: &str, content: &str) -> usize {
+pub(crate) fn text_message_bytes(role: &str, content: &str) -> usize {
     json_bytes(&json!({"role": role, "content": content}))
 }
 
-fn message_bytes(message: &OrnoChatMessage, anthropic: bool) -> usize {
+/// One history message in the generic shape.
+pub(crate) fn message_bytes(message: &OrnoChatMessage) -> usize {
     match message {
         OrnoChatMessage::User { content, images } => {
             text_message_bytes("user", content) + images_bytes(images)
         },
         OrnoChatMessage::Assistant { content, raw } => {
-            text_message_bytes("assistant", content)
-                + raw.iter().map(RawBlock::byte_len).sum::<usize>()
+            text_message_bytes("assistant", content) + raw_bytes(raw)
         },
         OrnoChatMessage::ToolCalls {
             calls,
             reasoning,
             raw,
         } => {
-            let opaque = reasoning.iter().map(ReasoningPart::byte_len).sum::<usize>()
-                + raw.iter().map(RawBlock::byte_len).sum::<usize>();
-            let calls: Vec<_> = calls.iter().map(|call| {
-                if anthropic {
-                    let input = if call.fn_arguments.is_null() { json!({}) } else { call.fn_arguments.clone() };
-                    json!({"type": "tool_use", "id": call.call_id, "name": call.fn_name, "input": input})
-                } else {
+            let calls: Vec<_> = calls
+                .iter()
+                .map(|call| {
                     json!({"type": "function", "id": call.call_id, "function": {
                         "name": call.fn_name, "arguments": call.fn_arguments.to_string()
                     }})
-                }
-            }).collect();
-            opaque
-                + if anthropic {
-                    json_bytes(&json!({"role": "assistant", "content": calls}))
-                } else {
-                    json_bytes(&json!({"role": "assistant", "content": "", "tool_calls": calls}))
-                }
+                })
+                .collect();
+            reasoning_bytes(reasoning)
+                + raw_bytes(raw)
+                + json_bytes(&json!({"role": "assistant", "content": "", "tool_calls": calls}))
         },
         OrnoChatMessage::ToolResult {
             call_id,
             content,
             images,
         } => {
-            let text = if anthropic {
-                json_bytes(&json!({"role": "user", "content": [{
-                    "type": "tool_result", "tool_use_id": call_id, "content": content
-                }]}))
-            } else {
-                json_bytes(&json!({"role": "tool", "tool_call_id": call_id, "content": content}))
-            };
-            text + images_bytes(images)
+            json_bytes(&json!({"role": "tool", "tool_call_id": call_id, "content": content}))
+                + images_bytes(images)
         },
     }
 }
 
 /// Base64 length only: the wrapping JSON is small next to the data it carries.
-fn images_bytes(images: &[ImagePart]) -> usize {
+pub(crate) fn images_bytes(images: &[ImagePart]) -> usize {
     images.iter().map(ImagePart::byte_len).sum()
 }
 
-fn tool_schema_bytes(tool: &OrnoChatTool, anthropic: bool) -> usize {
-    if anthropic {
-        // genai treats this reserved wire name as its built-in tool and omits the custom schema.
-        if tool.name == "web_search" {
-            return json_bytes(&json!({"name": tool.name, "type": "web_search_20250305"}));
-        }
-        json_bytes(
-            &json!({"name": tool.name, "description": tool.description, "input_schema": tool.schema}),
-        )
-    } else {
-        json_bytes(&json!({"type": "function", "function": {
-            "name": tool.name, "description": tool.description, "parameters": tool.schema, "strict": false
-        }}))
-    }
+pub(crate) fn raw_bytes(raw: &[RawBlock]) -> usize {
+    raw.iter().map(RawBlock::byte_len).sum()
 }
 
-fn json_bytes(input: &(impl Serialize + ?Sized)) -> usize {
+pub(crate) fn reasoning_bytes(reasoning: &[ReasoningPart]) -> usize {
+    reasoning.iter().map(ReasoningPart::byte_len).sum()
+}
+
+pub(crate) fn json_bytes(input: &(impl Serialize + ?Sized)) -> usize {
     #[derive(Default)]
     struct ByteCount(usize);
 
@@ -619,6 +643,7 @@ pub(crate) fn evictable_history_units(
     })
 }
 
+// U7-TEST-REGION-START
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -630,6 +655,34 @@ mod tests {
     use crate::llm::{
         ImagePart, LlmRequest, OrnoChatMessage, OrnoChatTool, OrnoChatToolCall, RawBlock,
     };
+
+    fn generic_tokens(request: &LlmRequest) -> u32 {
+        estimate_input_tokens(request, &wire_input_bytes)
+    }
+
+    fn generic_fit(
+        request: &LlmRequest,
+        settings: &ContextBudgetSettings,
+        allowed: &[String],
+        require_respond: bool,
+    ) -> Result<LlmRequest, ContextBudgetError> {
+        fit(
+            request,
+            settings,
+            allowed,
+            require_respond,
+            &wire_input_bytes,
+        )
+    }
+
+    fn generic_fit_turn(
+        fit: &ContextFit,
+        request: &LlmRequest,
+        settings: &ContextBudgetSettings,
+        pinned: Option<usize>,
+    ) -> Result<LlmRequest, ContextBudgetError> {
+        fit.fit_turn(request, settings, &[], false, pinned, &wire_input_bytes)
+    }
 
     fn settings(window_tokens: u32) -> ContextBudgetSettings {
         ContextBudgetSettings {
@@ -699,74 +752,22 @@ mod tests {
             }}],
         });
         let expected = u32::try_from(serialized.to_string().len().div_ceil(4)).unwrap();
-        assert_eq!(estimate_input_tokens(&request), expected);
+        assert_eq!(generic_tokens(&request), expected);
         assert!(matches!(
-            fit(&request, &settings(expected + 15), &["Read".into()], false),
+            generic_fit(&request, &settings(expected + 15), &["Read".into()], false),
             Err(ContextBudgetError::ProtectedInputOverflow { .. })
         ));
         assert_eq!(
-            fit(&request, &settings(expected + 16), &["Read".into()], false)
+            generic_fit(&request, &settings(expected + 16), &["Read".into()], false)
                 .unwrap()
                 .max_tokens,
             Some(16)
         );
 
         request.max_tokens = Some(200);
-        assert_eq!(estimate_input_tokens(&request), expected);
+        assert_eq!(generic_tokens(&request), expected);
         request.messages = Arc::new(turn(&["first", "second"], "[redacted]"));
-        assert!(estimate_input_tokens(&request) < expected);
-    }
-
-    #[test]
-    fn estimator_counts_anthropic_content_blocks() {
-        let mut request = LlmRequest::from_prompt("anthropic", "fake-model", "Task")
-            .with_tools(vec![tool("Read", json!({"type": "object"}))]);
-        request.system = Some(Arc::from("System"));
-        let mut history = turn(&["first"], "quoted \"λ\"");
-        if let OrnoChatMessage::ToolCalls { calls, .. } = &mut history[0] {
-            calls[0].fn_arguments = serde_json::Value::Null;
-        }
-        request.messages = Arc::new(history);
-        let serialized = json!({
-            "system": "System",
-            "messages": [
-                {"role": "user", "content": "Task"},
-                {"role": "assistant", "content": [
-                    {"type": "tool_use", "id": "first", "name": "Read", "input": {}}
-                ]},
-                {"role": "user", "content": [
-                    {"type": "tool_result", "tool_use_id": "first", "content": "quoted \"λ\""}
-                ]}
-            ],
-            "tools": [{"name": "Read", "description": "Definition for Read", "input_schema": {"type": "object"}}]
-        });
-        assert_eq!(
-            estimate_input_tokens(&request),
-            tokens(serialized.to_string().len())
-        );
-    }
-
-    #[test]
-    fn anthropic_web_search_fits_without_the_omitted_custom_schema() {
-        let request =
-            LlmRequest::from_prompt("anthropic", "fake-model", "Task").with_tools(vec![tool(
-                "web_search",
-                json!({"type": "object", "description": "x".repeat(8192)}),
-            )]);
-        let provider_input = json!({
-            "messages": [{"role": "user", "content": "Task"}],
-            "tools": [{"name": "web_search", "type": "web_search_20250305"}],
-        });
-        let expected = tokens(provider_input.to_string().len());
-        let allowed = ["web_search".into()];
-        assert_eq!(estimate_input_tokens(&request), expected);
-        assert!(matches!(
-            fit(&request, &settings(expected + 15), &allowed, false),
-            Err(ContextBudgetError::ProtectedInputOverflow { .. })
-        ));
-        let fitted = fit(&request, &settings(expected + 16), &allowed, false).unwrap();
-        assert_eq!(fitted.max_tokens, Some(16));
-        assert_eq!(fitted.tools.len(), 1);
+        assert!(generic_tokens(&request) < expected);
     }
 
     #[rstest]
@@ -782,16 +783,16 @@ mod tests {
         request.system = Some(Arc::from("System instruction"));
         request.messages = Arc::new(turn(&["first", "second"], "small result"));
         request.max_tokens = previous_cap;
-        let budget = settings(estimate_input_tokens(&request) + 16);
+        let budget = settings(generic_tokens(&request) + 16);
 
-        let fitted = fit(&request, &budget, &["Read".into()], false).unwrap();
+        let fitted = generic_fit(&request, &budget, &["Read".into()], false).unwrap();
 
         assert_eq!(fitted.max_tokens, Some(expected_cap));
         assert_eq!(request.max_tokens, previous_cap);
         assert!(Arc::ptr_eq(&request.messages, &fitted.messages));
         assert!(Arc::ptr_eq(&request.tools, &fitted.tools));
-        assert_eq!(estimate_input_tokens(&fitted) + 16, budget.window_tokens);
-        assert!(estimate_input_tokens(&fitted) + expected_cap <= budget.window_tokens);
+        assert_eq!(generic_tokens(&fitted) + 16, budget.window_tokens);
+        assert!(generic_tokens(&fitted) + expected_cap <= budget.window_tokens);
     }
 
     #[test]
@@ -809,11 +810,11 @@ mod tests {
         ]
         .concat();
         request.messages = Arc::new(kept);
-        let budget = settings(estimate_input_tokens(&request) + 16);
+        let budget = settings(generic_tokens(&request) + 16);
         let expected_messages = serde_json::to_value(&request.messages).unwrap();
         request.messages = Arc::new([oldest, request.messages.to_vec()].concat());
 
-        let fitted = fit(&request, &budget, &[], false).unwrap();
+        let fitted = generic_fit(&request, &budget, &[], false).unwrap();
 
         assert_eq!(
             serde_json::to_value(&fitted.messages).unwrap(),
@@ -823,7 +824,7 @@ mod tests {
         assert_eq!(fitted.prompt, request.prompt);
         assert_eq!(fitted.system, request.system);
         assert_eq!(
-            estimate_input_tokens(&fitted) + fitted.max_tokens.unwrap(),
+            generic_tokens(&fitted) + fitted.max_tokens.unwrap(),
             budget.window_tokens
         );
     }
@@ -832,13 +833,13 @@ mod tests {
     fn protected_multi_call_turn_overflow_keeps_the_request_intact() {
         let mut request = LlmRequest::from_prompt("openai", "fake-model", "Original task");
         request.messages = Arc::new(turn(&["new1", "new2"], &"large result".repeat(100)));
-        let protected_tokens = estimate_input_tokens(&request);
+        let protected_tokens = generic_tokens(&request);
         let budget = settings(protected_tokens + 15);
         Arc::make_mut(&mut request.messages)
             .insert(0, OrnoChatMessage::assistant("evictable previous reply"));
 
         assert_eq!(
-            fit(&request, &budget, &[], false).unwrap_err(),
+            generic_fit(&request, &budget, &[], false).unwrap_err(),
             ContextBudgetError::ProtectedInputOverflow {
                 estimated_input_tokens: protected_tokens,
                 available_input_tokens: protected_tokens - 1,
@@ -873,7 +874,7 @@ mod tests {
         };
 
         let selected = select_tools(&request, &budget, &allowed, true).unwrap();
-        let fitted = fit(&request, &budget, &allowed, true).unwrap();
+        let fitted = generic_fit(&request, &budget, &allowed, true).unwrap();
 
         assert_eq!(
             selected
@@ -893,14 +894,14 @@ mod tests {
     #[test]
     fn large_selected_schema_is_protected_even_without_history() {
         let bare = LlmRequest::from_prompt("openai", "fake-model", "");
-        let budget = settings(estimate_input_tokens(&bare) + 16);
+        let budget = settings(generic_tokens(&bare) + 16);
         let request = bare.with_tools(vec![tool("Read", json!({"title": "x".repeat(8192)}))]);
         let allowed = ["Read".into()];
 
         assert_eq!(
-            fit(&request, &budget, &allowed, false).unwrap_err(),
+            generic_fit(&request, &budget, &allowed, false).unwrap_err(),
             ContextBudgetError::ProtectedInputOverflow {
-                estimated_input_tokens: estimate_input_tokens(&request),
+                estimated_input_tokens: generic_tokens(&request),
                 available_input_tokens: budget.window_tokens - budget.completion_reserve,
             },
         );
@@ -908,7 +909,7 @@ mod tests {
             tools: Some(Vec::new()),
             ..budget
         };
-        let fitted = fit(&request, &budget, &allowed, false).unwrap();
+        let fitted = generic_fit(&request, &budget, &allowed, false).unwrap();
         assert!(fitted.tools.is_empty());
         assert_eq!(fitted.max_tokens, Some(16));
     }
@@ -929,43 +930,47 @@ mod tests {
     #[test]
     fn calibration_scales_the_estimate_but_never_below_bytes() {
         let request = LlmRequest::from_prompt("openai", "fake-model", "x".repeat(4000));
-        let raw = estimate_input_tokens(&request);
+        let raw = generic_tokens(&request);
         let fit = ContextFit::default();
-        assert_eq!(fit.estimate(&request), raw);
+        assert_eq!(fit.estimate(&request, &wire_input_bytes), raw);
 
         fit.observe(raw, raw * 3 / 2);
-        assert_eq!(fit.estimate(&request), raw * 3 / 2);
+        assert_eq!(fit.estimate(&request, &wire_input_bytes), raw * 3 / 2);
 
         fit.observe(raw, raw / 2);
         assert_eq!(
-            fit.estimate(&request),
+            fit.estimate(&request, &wire_input_bytes),
             raw,
             "an overcount keeps the byte estimate"
         );
         fit.observe(raw, raw * 100);
-        assert_eq!(fit.estimate(&request), raw * 4, "a wild count is capped");
+        assert_eq!(
+            fit.estimate(&request, &wire_input_bytes),
+            raw * 4,
+            "a wild count is capped"
+        );
     }
 
     #[test]
     fn calibrated_turn_evicts_what_the_byte_estimate_would_keep() {
         let mut request = LlmRequest::from_prompt("openai", "fake-model", "Task");
         request.messages = Arc::new(history_of(6, &"code ".repeat(40)));
-        let budget = settings(estimate_input_tokens(&request) + 16);
+        let budget = settings(generic_tokens(&request) + 16);
         let fit = ContextFit::default();
         assert_eq!(
-            fit.fit_turn(&request, &budget, &[], false, None)
+            generic_fit_turn(&fit, &request, &budget, None)
                 .unwrap()
                 .messages
                 .len(),
             12
         );
 
-        let raw = estimate_input_tokens(&request);
+        let raw = generic_tokens(&request);
         fit.observe(raw, raw * 3 / 2);
-        let fitted = fit.fit_turn(&request, &budget, &[], false, None).unwrap();
+        let fitted = generic_fit_turn(&fit, &request, &budget, None).unwrap();
 
         assert!(fitted.messages.len() < 12);
-        assert!(fit.estimate(&fitted) + 16 <= budget.window_tokens);
+        assert!(fit.estimate(&fitted, &wire_input_bytes) + 16 <= budget.window_tokens);
     }
 
     #[test]
@@ -973,35 +978,35 @@ mod tests {
         let unit = "result ".repeat(30);
         let mut request = LlmRequest::from_prompt("openai", "fake-model", "Task");
         request.messages = Arc::new(history_of(8, &unit));
-        let budget = settings(estimate_input_tokens(&request) + 16);
+        let budget = settings(generic_tokens(&request) + 16);
         let available = budget.window_tokens - budget.completion_reserve;
         let fit = ContextFit::default();
 
         // Two more turns push the request over its budget.
         let mut grown = request.clone();
         grown.messages = Arc::new(history_of(10, &unit));
-        let first = fit.fit_turn(&grown, &budget, &[], false, None).unwrap();
+        let first = generic_fit_turn(&fit, &grown, &budget, None).unwrap();
         assert!(
-            estimate_input_tokens(&first) <= available / 4 * 3,
+            generic_tokens(&first) <= available / 4 * 3,
             "a batch eviction lands at the low watermark"
         );
         let head = first_call_id(&first);
 
         // The next turn fits under the cut, so the prefix stays the same.
         grown.messages = Arc::new(history_of(11, &unit));
-        let next = fit.fit_turn(&grown, &budget, &[], false, None).unwrap();
+        let next = generic_fit_turn(&fit, &grown, &budget, None).unwrap();
         assert_eq!(first_call_id(&next), head);
         assert_eq!(next.messages.len(), first.messages.len() + 2);
 
         // Once it overflows again, the cut moves forward.
         grown.messages = Arc::new(history_of(16, &unit));
-        let later = fit.fit_turn(&grown, &budget, &[], false, None).unwrap();
+        let later = generic_fit_turn(&fit, &grown, &budget, None).unwrap();
         assert_ne!(first_call_id(&later), head);
 
         fit.reset_cut();
         grown.messages = Arc::new(history_of(4, &unit));
         assert_eq!(
-            fit.fit_turn(&grown, &budget, &[], false, None)
+            generic_fit_turn(&fit, &grown, &budget, None)
                 .unwrap()
                 .messages
                 .len(),
@@ -1045,19 +1050,15 @@ mod tests {
         let request = seeded_with_task(turn(&["c1"], "result"));
         let kept = without_seed(&request);
         // Room for exactly the task and the newest turn, so only the seed can go.
-        let budget = settings(estimate_input_tokens(&kept) + 16);
+        let budget = settings(generic_tokens(&kept) + 16);
 
-        let fitted = ContextFit::default()
-            .fit_turn(&request, &budget, &[], false, Some(1))
-            .unwrap();
+        let fitted = generic_fit_turn(&ContextFit::default(), &request, &budget, Some(1)).unwrap();
 
         assert_eq!(fitted.messages.len(), 3, "{:?}", fitted.messages);
         assert!(starts_with_task(&fitted), "{:?}", fitted.messages);
-        assert_eq!(estimate_input_tokens(&fitted), estimate_input_tokens(&kept));
+        assert_eq!(generic_tokens(&fitted), generic_tokens(&kept));
 
-        let unpinned = ContextFit::default()
-            .fit_turn(&request, &budget, &[], false, None)
-            .unwrap();
+        let unpinned = generic_fit_turn(&ContextFit::default(), &request, &budget, None).unwrap();
         assert!(
             matches!(
                 unpinned.messages.as_slice(),
@@ -1074,21 +1075,18 @@ mod tests {
     #[test]
     fn pinned_message_and_newest_turn_over_the_window_overflow() {
         let request = seeded_with_task(turn(&["c1"], "result"));
-        let protected_tokens = estimate_input_tokens(&without_seed(&request));
+        let protected_tokens = generic_tokens(&without_seed(&request));
         // One token short of the task plus the newest turn.
         let budget = settings(protected_tokens + 15);
 
         assert_eq!(
-            ContextFit::default()
-                .fit_turn(&request, &budget, &[], false, Some(1))
-                .unwrap_err(),
+            generic_fit_turn(&ContextFit::default(), &request, &budget, Some(1)).unwrap_err(),
             ContextBudgetError::ProtectedInputOverflow {
                 estimated_input_tokens: protected_tokens,
                 available_input_tokens: protected_tokens - 1,
             },
         );
-        let unpinned = ContextFit::default()
-            .fit_turn(&request, &budget, &[], false, None)
+        let unpinned = generic_fit_turn(&ContextFit::default(), &request, &budget, None)
             .expect("without the pin the task can be evicted");
         assert!(
             matches!(
@@ -1107,7 +1105,7 @@ mod tests {
     fn pinned_message_stays_first_under_a_kept_cut() {
         let unit = "result ".repeat(30);
         let with_turns = |n| seeded_with_task(history_of(n, &unit));
-        let budget = settings(estimate_input_tokens(&with_turns(8)) + 16);
+        let budget = settings(generic_tokens(&with_turns(8)) + 16);
         let available = budget.window_tokens - budget.completion_reserve;
         let fit = ContextFit::default();
         let call_id_after_task = |request: &LlmRequest| match &request.messages[1] {
@@ -1115,20 +1113,16 @@ mod tests {
             other => panic!("the pinned task must be followed by a turn: {other:?}"),
         };
 
-        let first = fit
-            .fit_turn(&with_turns(10), &budget, &[], false, Some(1))
-            .unwrap();
+        let first = generic_fit_turn(&fit, &with_turns(10), &budget, Some(1)).unwrap();
         assert!(starts_with_task(&first), "{:?}", first.messages);
         assert!(
-            estimate_input_tokens(&first) <= available / 4 * 3,
+            generic_tokens(&first) <= available / 4 * 3,
             "a batch eviction lands at the low watermark"
         );
         let head = call_id_after_task(&first);
 
         // The cut lies past the pin, so the pin is put back in front of the kept prefix.
-        let next = fit
-            .fit_turn(&with_turns(11), &budget, &[], false, Some(1))
-            .unwrap();
+        let next = generic_fit_turn(&fit, &with_turns(11), &budget, Some(1)).unwrap();
         assert!(starts_with_task(&next), "{:?}", next.messages);
         assert_eq!(call_id_after_task(&next), head);
         assert_eq!(next.messages.len(), first.messages.len() + 2);
@@ -1197,14 +1191,14 @@ mod tests {
         );
         let mut protected = request.clone();
         protected.messages = Arc::new(request.messages[7..].to_vec());
-        let lowest = estimate_input_tokens(&protected) + 16;
-        let highest = estimate_input_tokens(&request) + 16;
+        let lowest = generic_tokens(&protected) + 16;
+        let highest = generic_tokens(&request) + 16;
         let mut evicted_any = false;
 
         for window in lowest..=highest {
-            let fitted = ContextFit::default()
-                .fit_turn(&request, &settings(window), &[], false, Some(7))
-                .unwrap_or_else(|err| panic!("window {window}: {err:?}"));
+            let fitted =
+                generic_fit_turn(&ContextFit::default(), &request, &settings(window), Some(7))
+                    .unwrap_or_else(|err| panic!("window {window}: {err:?}"));
 
             assert!(
                 tool_pairs_intact(&fitted.messages),
@@ -1223,7 +1217,7 @@ mod tests {
         let budget = settings(4096);
 
         assert_eq!(
-            fit(&request, &budget, &[], false).unwrap_err(),
+            generic_fit(&request, &budget, &[], false).unwrap_err(),
             ContextBudgetError::NoCompletionCapacity
         );
         let invalid = ContextBudgetSettings {
@@ -1231,7 +1225,7 @@ mod tests {
             ..budget
         };
         assert_eq!(
-            fit(&request, &invalid, &[], false).unwrap_err(),
+            generic_fit(&request, &invalid, &[], false).unwrap_err(),
             ContextBudgetError::InvalidCompletionReserve {
                 window_tokens: 4096,
                 completion_reserve: 0
@@ -1270,8 +1264,8 @@ mod tests {
         }
 
         assert_eq!(
-            message_bytes(&with_raw, true),
-            message_bytes(&plain, true) + search_block().data.to_string().len(),
+            wire_input_bytes(&with_history(vec![with_raw])),
+            wire_input_bytes(&with_history(vec![plain])) + search_block().data.to_string().len(),
         );
     }
 
@@ -1283,14 +1277,9 @@ mod tests {
     }
 
     #[rstest]
-    #[case::user_anthropic(OrnoChatMessage::user("what is this?"), true)]
-    #[case::user_openai(OrnoChatMessage::user("what is this?"), false)]
-    #[case::tool_result_anthropic(OrnoChatMessage::tool_result("c1", "screenshot"), true)]
-    #[case::tool_result_openai(OrnoChatMessage::tool_result("c1", "screenshot"), false)]
-    fn estimator_counts_image_base64_length(
-        #[case] plain: OrnoChatMessage,
-        #[case] anthropic: bool,
-    ) {
+    #[case::user(OrnoChatMessage::user("what is this?"))]
+    #[case::tool_result(OrnoChatMessage::tool_result("c1", "screenshot"))]
+    fn estimator_counts_image_base64_length(#[case] plain: OrnoChatMessage) {
         let mut with_image = plain.clone();
         match &mut with_image {
             OrnoChatMessage::User { images, .. } | OrnoChatMessage::ToolResult { images, .. } => {
@@ -1300,8 +1289,92 @@ mod tests {
         }
 
         assert_eq!(
-            message_bytes(&with_image, anthropic),
-            message_bytes(&plain, anthropic) + png().data.len(),
+            wire_input_bytes(&with_history(vec![with_image])),
+            wire_input_bytes(&with_history(vec![plain])) + png().data.len(),
         );
     }
+
+    fn with_history(messages: Vec<OrnoChatMessage>) -> LlmRequest {
+        let mut request = LlmRequest::from_prompt("openai", "fake-model", "Task");
+        request.messages = Arc::new(messages);
+        request
+    }
+
+    #[test]
+    fn estimate_input_tokens_uses_the_given_estimator() {
+        let request = LlmRequest::from_prompt("openai", "fake-model", "Task");
+
+        assert_eq!(estimate_input_tokens(&request, &|_| 4000), 1000);
+        assert_eq!(ContextFit::default().estimate(&request, &|_| 4000), 1000);
+    }
+
+    #[rstest]
+    #[case::openai("openai")]
+    #[case::anthropic("anthropic")]
+    #[case::ollama("ollama")]
+    #[case::custom("mycorp")]
+    fn generic_estimate_ignores_the_provider_name(#[case] provider: &str) {
+        let mut request = LlmRequest::from_prompt(provider, "fake-model", "Original task")
+            .with_tools(vec![tool("Read", json!({"type": "object"}))]);
+        request.system = Some(Arc::from("System instruction"));
+        request.messages = Arc::new(turn(&["first"], "result"));
+        let mut openai = request.clone();
+        openai.provider = Arc::from("openai");
+
+        assert_eq!(wire_input_bytes(&request), wire_input_bytes(&openai));
+    }
+
+    /// Generic bytes plus a surcharge for each user message mentioning `heavy`.
+    fn heavy_weighted(request: &LlmRequest) -> usize {
+        let heavy = request
+            .messages
+            .iter()
+            .filter(
+                |m| matches!(m, OrnoChatMessage::User { content, .. } if content.contains("heavy")),
+            )
+            .count();
+        wire_input_bytes(request) + heavy * 40_000
+    }
+
+    // Eviction must measure each unit with the same estimator as the total, or the heavy
+    // unit's surcharge is never subtracted and every evictable unit goes with it.
+    #[test]
+    fn eviction_measures_units_with_the_given_estimator() {
+        let mut request = LlmRequest::from_prompt("openai", "fake-model", "Task");
+        let kept = [turn(&["c1"], "one"), turn(&["c2"], "two")].concat();
+        request.messages = Arc::new(kept.clone());
+        let budget = settings(estimate_input_tokens(&request, &heavy_weighted) + 16);
+        request.messages =
+            Arc::new([vec![OrnoChatMessage::user("heavy seed")], kept.clone()].concat());
+
+        let fitted = fit(&request, &budget, &[], false, &heavy_weighted)
+            .expect("evicting the heavy seed is enough");
+
+        assert_eq!(
+            serde_json::to_value(&fitted.messages).unwrap(),
+            serde_json::to_value(&kept).unwrap()
+        );
+        assert!(
+            estimate_input_tokens(&fitted, &heavy_weighted) + 16 <= budget.window_tokens,
+            "the fitted request fits under the same estimator"
+        );
+    }
+
+    #[test]
+    fn an_estimator_reporting_more_bytes_evicts_more_turns() {
+        let doubled = |request: &LlmRequest| wire_input_bytes(request) * 2;
+        let mut request = LlmRequest::from_prompt("openai", "fake-model", "Task");
+        request.messages = Arc::new(history_of(6, &"code ".repeat(40)));
+        let budget = settings(generic_tokens(&request) + 16);
+
+        let generic = generic_fit_turn(&ContextFit::default(), &request, &budget, None).unwrap();
+        let heavier = ContextFit::default()
+            .fit_turn(&request, &budget, &[], false, None, &doubled)
+            .unwrap();
+
+        assert_eq!(generic.messages.len(), 12);
+        assert!(heavier.messages.len() < generic.messages.len());
+        assert!(estimate_input_tokens(&heavier, &doubled) + 16 <= budget.window_tokens);
+    }
 }
+// U7-TEST-REGION-END

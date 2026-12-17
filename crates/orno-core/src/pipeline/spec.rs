@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::error::PipelineError;
+use crate::llm::ProviderDescriptor;
 use crate::middleware::{MiddlewareConfig, ResolvedMiddleware, STAGE_ORDER};
 use crate::sandbox::{SandboxSite, SandboxSpec};
 
@@ -131,17 +132,56 @@ pub struct CallbackToolSpec {
     pub timeout_secs: Option<u64>,
 }
 
+/// Options for validating a plan beyond the built-in providers.
+#[derive(Debug, Clone, Default)]
+pub struct ValidationOptions {
+    providers: Vec<ProviderDescriptor>,
+}
+
+impl ValidationOptions {
+    /// Accept agents naming `descriptor`'s provider, served by an embedder's transport.
+    /// A descriptor named like a built-in provider changes nothing.
+    #[must_use]
+    pub fn with_provider(mut self, descriptor: ProviderDescriptor) -> Self {
+        self.providers.push(descriptor);
+        self
+    }
+
+    /// The custom provider names, without built-in names or repeats, in registration order.
+    pub(crate) fn custom_providers(&self) -> Vec<&str> {
+        let mut names: Vec<&str> = Vec::new();
+        for name in self.providers.iter().map(ProviderDescriptor::name) {
+            if ProviderDescriptor::builtin(name).is_none() && !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        names
+    }
+}
+
 impl PipelineSpec {
+    /// Build a spec from `plan()`'s JSON result, accepting only the built-in
+    /// providers; see [`Self::from_plan_value_with`].
+    ///
+    /// Errors: `PipelineError::Validation` listing every problem found.
+    pub fn from_plan_value(
+        value: Value,
+        declared_secrets: &[String],
+    ) -> Result<Self, PipelineError> {
+        Self::from_plan_value_with(value, declared_secrets, &ValidationOptions::default())
+    }
+
     /// Build a spec from `plan()`'s JSON result.
     ///
     /// The shape is validated against the schema so errors carry the JSON
     /// field path, then every secret handle is checked against
-    /// `declared_secrets`, then the semantic checks run.
+    /// `declared_secrets`, then the semantic checks run under `options`.
     ///
     /// Errors: `PipelineError::Validation` listing every problem found.
-    pub fn from_plan_value(
+    pub fn from_plan_value_with(
         mut value: Value,
         declared_secrets: &[String],
+        options: &ValidationOptions,
     ) -> Result<Self, PipelineError> {
         // Normalize effort before the canonical schema checks its uppercase enum.
         if let Some(agents) = value.get_mut("agents").and_then(Value::as_object_mut) {
@@ -155,7 +195,7 @@ impl PipelineSpec {
         let spec: Self = serde_json::from_value(value)
             .map_err(|e| PipelineError::Validation(format!("plan() result: {e}")))?;
         checks::collect_errors(undeclared_secrets(&spec, declared_secrets))?;
-        spec.validate()?;
+        spec.validate_with(options)?;
         Ok(spec)
     }
 
@@ -170,11 +210,19 @@ impl PipelineSpec {
         commands.chain(agent_sandbox_sites(&mut self.agents, true))
     }
 
-    /// The semantic checks: budgets, commands, the git block, retry, MCP
-    /// defaults and servers, and agents.
+    /// [`Self::validate_with`] accepting only the built-in providers.
     ///
     /// Errors: `PipelineError::Validation` listing every problem found.
     pub fn validate(&self) -> Result<(), PipelineError> {
+        self.validate_with(&ValidationOptions::default())
+    }
+
+    /// The semantic checks: budgets, commands, the git block, retry, MCP
+    /// defaults and servers, and agents, whose providers are the built-ins
+    /// plus the custom ones `options` registers.
+    ///
+    /// Errors: `PipelineError::Validation` listing every problem found.
+    pub fn validate_with(&self, options: &ValidationOptions) -> Result<(), PipelineError> {
         let mut errors = Vec::new();
         validate_budget(&self.budget, &self.agents, &mut errors);
         validate_commands(&self.commands, &mut errors);
@@ -199,7 +247,7 @@ impl PipelineSpec {
             checks::validate_mcp_defaults(defaults, &mut errors);
         }
         checks::validate_mcp_servers(&self.mcp_servers, &mut errors);
-        checks::validate_agents(self, &mut errors);
+        checks::validate_agents(self, options, &mut errors);
         for (name, agent) in &self.agents {
             let window = self
                 .middleware

@@ -10,10 +10,14 @@ use super::helpers::{
     tool_calls_response,
 };
 use crate::agent::Agent;
+use crate::error::AgentError;
 use crate::events::InMemorySink;
-use crate::llm::{LlmResponse, Usage};
+use crate::llm::{
+    DestinationPolicy, Effort, EffortResolution, LlmRequest, LlmResponse, PreparedCompletion, Usage,
+};
 use crate::middleware::ResolvedMiddleware;
 use crate::middleware::budget::ContextBudgetSettings;
+use crate::middleware::privacy::{BlockReason, Disposition};
 use crate::pipeline::RetryPolicy;
 use crate::tool::ToolEffect;
 
@@ -155,4 +159,165 @@ async fn completion_cap_under_context_budget_takes_max_output_tokens(
         .expect("run must succeed");
 
     assert_eq!(transport.max_tokens_seen(), [expected]);
+}
+
+/// Records the endpoint headers of every request it answers.
+#[derive(Default)]
+struct HeaderRecordingTransport {
+    headers_seen: std::sync::Mutex<Vec<std::collections::BTreeMap<String, String>>>,
+}
+
+#[async_trait::async_trait]
+impl crate::llm::LlmTransport for HeaderRecordingTransport {
+    async fn complete(&self, req: LlmRequest) -> Result<LlmResponse, crate::error::LlmError> {
+        let headers = req
+            .endpoint
+            .as_ref()
+            .map(|endpoint| endpoint.headers.clone())
+            .unwrap_or_default();
+        self.headers_seen.lock().unwrap().push(headers);
+        Ok(text_response("done"))
+    }
+}
+
+const TENANT_KEY: &str = "tenant-key-4711";
+
+// The recognizer matches the credential itself, so only the credential-header rule keeps it intact.
+#[rstest]
+#[case::azure_style("openai", "api-key")]
+#[case::gateway_x_api_key("openrouter", "X-Api-Key")]
+#[case::lower_x_api_key("openai", "x-api-key")]
+#[case::proxy_authorization("ollama", "Proxy-Authorization")]
+#[tokio::test]
+async fn credential_header_reaches_the_transport_verbatim_under_pii(
+    #[case] provider: &str,
+    #[case] header: &str,
+) {
+    let transport = Arc::new(HeaderRecordingTransport::default());
+    let agent = agent_with_tools(transport.clone(), Arc::new(InMemorySink::new()), Vec::new());
+    let mut req = request();
+    req.provider = Arc::from(provider);
+    req.endpoint = Some(Arc::new(crate::llm::EndpointOverride {
+        base_url: Some("https://gateway.example/v1".into()),
+        headers: std::collections::BTreeMap::from([(header.to_string(), TENANT_KEY.to_string())]),
+    }));
+    let config: crate::middleware::MiddlewareConfig = serde_json::from_value(serde_json::json!({
+        "pii": {"recognizers": [
+            {"id": "tenant_key", "kind": "regex", "pattern": "tenant-key-\\d+", "action": "redact"}
+        ]}
+    }))
+    .unwrap();
+    req.middleware = Arc::new(config.resolve(None));
+
+    agent
+        .run("run_test", "n", req)
+        .await
+        .result
+        .expect("a credential header is not privacy-checked content");
+
+    let seen = transport.headers_seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].get(header).map(String::as_str), Some(TENANT_KEY));
+}
+
+/// Whether probes were allowed, and how `BLOCKED_DESTINATION` fared, as one transport method saw it.
+type PolicySeen = (bool, Result<(), Disposition>);
+
+const BLOCKED_DESTINATION: &str = "https://blocked.example/v1";
+
+/// Records what the loop's destination policy allows, from both policy-taking methods.
+#[derive(Default)]
+struct PolicyRecordingTransport {
+    effort_seen: std::sync::Mutex<Vec<PolicySeen>>,
+    protected_seen: std::sync::Mutex<Vec<PolicySeen>>,
+}
+
+fn observe(policy: &DestinationPolicy) -> PolicySeen {
+    let checked = match policy.check_destination(BLOCKED_DESTINATION) {
+        Ok(()) => Ok(()),
+        Err(AgentError::PrivacyBlocked { decision }) => Err(decision.disposition),
+        Err(other) => panic!("expected PrivacyBlocked, got {other:?}"),
+    };
+    (policy.allows_unprepared_probe(), checked)
+}
+
+#[async_trait::async_trait]
+impl crate::llm::LlmTransport for PolicyRecordingTransport {
+    async fn complete(&self, _req: LlmRequest) -> Result<LlmResponse, crate::error::LlmError> {
+        Ok(text_response("done"))
+    }
+
+    async fn prepare_protected(
+        &self,
+        req: LlmRequest,
+        policy: &DestinationPolicy,
+    ) -> Result<PreparedCompletion<'_>, AgentError> {
+        self.protected_seen.lock().unwrap().push(observe(policy));
+        Ok(self.complete(req))
+    }
+
+    async fn resolve_effort(
+        &self,
+        req: &LlmRequest,
+        policy: &DestinationPolicy,
+    ) -> Option<EffortResolution> {
+        self.effort_seen.lock().unwrap().push(observe(policy));
+        req.effort.map(|requested| EffortResolution {
+            requested,
+            resolved: None,
+        })
+    }
+}
+
+fn middleware(pii: bool) -> Arc<ResolvedMiddleware> {
+    if !pii {
+        return Arc::new(ResolvedMiddleware::default());
+    }
+    let config: crate::middleware::MiddlewareConfig = serde_json::from_value(serde_json::json!({
+        "pii": {"recognizers": [
+            {"id": "blocked_host", "kind": "regex", "pattern": "blocked\\.example", "action": "redact"}
+        ]}
+    }))
+    .unwrap();
+    Arc::new(config.resolve(None))
+}
+
+// Only `pii` routes the call through `prepare_protected`, so without it that method may stay unseen.
+#[rstest]
+#[case::pii(true, (false, Err(Disposition::Blocked(BlockReason::Identity))))]
+#[case::no_pii(false, (true, Ok(())))]
+#[tokio::test]
+async fn loop_hands_the_transport_the_policy_its_middleware_implies(
+    #[case] pii: bool,
+    #[case] expected: PolicySeen,
+) {
+    let transport = Arc::new(PolicyRecordingTransport::default());
+    let agent = agent_with_tools(transport.clone(), Arc::new(InMemorySink::new()), Vec::new());
+    let mut req = request();
+    req.effort = Some(Effort::High);
+    req.middleware = middleware(pii);
+
+    agent
+        .run("run_test", "n", req)
+        .await
+        .result
+        .expect("the run must finish");
+
+    let effort_seen = transport.effort_seen.lock().unwrap().clone();
+    let protected_seen = transport.protected_seen.lock().unwrap().clone();
+    assert!(!effort_seen.is_empty(), "resolve_effort was never called");
+    assert!(
+        effort_seen.iter().all(|seen| *seen == expected),
+        "{effort_seen:?}"
+    );
+    if pii {
+        assert!(
+            !protected_seen.is_empty(),
+            "prepare_protected was never called"
+        );
+    }
+    assert!(
+        protected_seen.iter().all(|seen| *seen == expected),
+        "{protected_seen:?}"
+    );
 }

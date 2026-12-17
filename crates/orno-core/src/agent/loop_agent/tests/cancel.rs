@@ -265,7 +265,7 @@ impl LlmTransport for ParkedEffortTransport {
     async fn resolve_effort(
         &self,
         _req: &LlmRequest,
-        _middleware: &crate::middleware::ResolvedMiddleware,
+        _policy: &crate::llm::DestinationPolicy,
     ) -> Option<crate::llm::EffortResolution> {
         self.started.notify_one();
         std::future::pending().await
@@ -327,7 +327,7 @@ impl LlmTransport for ParkedPrepareTransport {
     async fn prepare_protected(
         &self,
         _req: LlmRequest,
-        _middleware: &crate::middleware::ResolvedMiddleware,
+        _policy: &crate::llm::DestinationPolicy,
     ) -> Result<PreparedCompletion<'_>, AgentError> {
         self.started.notify_one();
         std::future::pending().await

@@ -1,6 +1,7 @@
 //! Streaming counterpart of `exec_chat_with_retry`: the same request, retry
 //! policy and reply conversion, with reply text forwarded as it arrives.
 
+use std::borrow::Cow;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -9,7 +10,7 @@ use futures_core::Stream;
 use genai::chat::{
     ChatFrameSink, ChatOptions, ChatResponse, ChatStreamEvent, FrameCtx, RawFrameRef, StreamEnd,
 };
-use genai::{Client, ModelIden};
+use genai::{Client, ModelIden, ModelSpec};
 use serde_json::{Map, Value};
 use tokio::time::Instant;
 use tracing::Dispatch;
@@ -17,14 +18,13 @@ use tracing::instrument::WithSubscriber;
 
 use super::convert::{
     is_spend_limit, is_transient_genai_error, is_transient_status, map_genai_error_redacted,
-    retry_after,
 };
-use super::{
-    LLM_REQUEST_TIMEOUT, build_chat, chat_model, chat_response_to_llm_response, retry_delay,
-    retry_wait_reaches_deadline, within,
-};
+use super::retry::{LLM_REQUEST_TIMEOUT, backoff, within};
+use super::routes::query_route;
+use super::{build_chat, chat_model, chat_response_to_llm_response};
 use crate::error::LlmError;
 use crate::events::Redactor;
+use crate::events::redactor::Keep;
 use crate::llm::{LlmRequest, LlmResponse, StreamDelta, StreamObserver};
 
 /// Ollama reports usage as top-level fields of its final `done` line.
@@ -98,10 +98,21 @@ async fn exec_chat_stream_with_timeouts(
     if let Some(effort) = legacy_effort {
         options = options.with_reasoning_effort(effort);
     }
+    let target: ModelSpec = query_route(client, req)
+        .await?
+        .map_or_else(|| model.into(), Into::into);
     let mut attempt: u32 = 1;
     loop {
         let mut forwarded = false;
-        let call = stream_once(client, req, &options, timeouts, observer, &mut forwarded);
+        let call = stream_once(
+            client,
+            req,
+            &target,
+            &options,
+            timeouts,
+            observer,
+            &mut forwarded,
+        );
         let err = match call.await? {
             Ok((model_iden, end, raw_usage)) => {
                 return stream_end_to_llm_response(req, model_iden, end, raw_usage);
@@ -114,27 +125,13 @@ async fn exec_chat_stream_with_timeouts(
                 llm.model = %model,
                 "LLM stream failed after delivering output; not retrying",
             );
-        } else if attempt < req.retry.max_attempts && is_transient(&err) {
-            let status = err.status().map(|status| status.as_u16());
-            let delay = retry_delay(&req.retry, attempt, retry_after(&err));
-            if retry_wait_reaches_deadline(req, delay, status) {
-                return Err(map_stream_error(provider, model, err, redactor));
-            }
-            drop(err);
-            tracing::warn!(
-                llm.provider = %provider,
-                llm.model = %model,
-                attempt,
-                max_attempts = req.retry.max_attempts,
-                delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
-                http.status_code = status,
-                "LLM stream transient error; retrying after backoff",
-            );
-            tokio::time::sleep(delay).await;
-            attempt += 1;
-            continue;
+            return Err(map_stream_error(provider, model, err, redactor));
         }
-        return Err(map_stream_error(provider, model, err, redactor));
+        let transient = is_transient(&err);
+        if let Err(err) = backoff(req, attempt, err, transient).await {
+            return Err(map_stream_error(provider, model, err, redactor));
+        }
+        attempt += 1;
     }
 }
 
@@ -143,17 +140,17 @@ async fn exec_chat_stream_with_timeouts(
 /// delta. Each attempt gets its own usage sink, so a failed attempt's usage never reaches the reply.
 #[expect(
     clippy::too_many_arguments,
-    reason = "the attempt's request, its bounds and the observer with its forwarded flag"
+    reason = "the attempt's request and target, its bounds and the observer with its forwarded flag"
 )]
 async fn stream_once(
     client: &Client,
     req: &LlmRequest,
+    target: &ModelSpec,
     options: &ChatOptions,
     timeouts: StreamTimeouts,
     observer: &dyn StreamObserver,
     forwarded: &mut bool,
 ) -> Result<Result<(ModelIden, StreamEnd, Option<Value>), genai::Error>, LlmError> {
-    let (model, _) = chat_model(req);
     let usage = Arc::new(UsageFrames::default());
     let options = options
         .clone()
@@ -162,7 +159,7 @@ async fn stream_once(
     // genai's streamers log raw SSE payloads, error bodies included, so every
     // SDK call and poll runs without a subscriber.
     let connect = client
-        .exec_chat_stream(model, build_chat(req), Some(&options))
+        .exec_chat_stream(target.clone(), build_chat(req), Some(&options))
         .with_subscriber(Dispatch::none());
     let response = match within(timeouts.first_event, connect).await? {
         Ok(response) => response,
@@ -409,6 +406,9 @@ fn status_for_error_name(name: &str) -> Option<u16> {
     Some(status)
 }
 
+/// Longest excerpt of an error event whose status is unknown.
+const MAX_REJECTED_EXCERPT_BYTES: usize = 512;
+
 fn map_stream_error(
     provider: &str,
     model: &str,
@@ -418,17 +418,32 @@ fn map_stream_error(
     let err = match err {
         // Events map like their HTTP status, so a script sees the kind `complete` gives, except
         // quota (402 here, never retried; 429 there) and `slow_down` (429 here; OpenAI sends 503).
-        genai::Error::ChatResponse { body, .. } => error_event_as_http(body),
+        genai::Error::ChatResponse { body, .. } => match error_event_status(&body) {
+            Some(status) => error_event_as_http(status, body),
+            None => return statusless_event(provider, &body, redactor),
+        },
         other => other,
     };
     map_genai_error_redacted(provider, model, err, redactor)
 }
 
-/// The HTTP error an in-band error event stands for, so the shared mapper
-/// applies its typed variants and body truncation.
-fn error_event_as_http(body: Value) -> genai::Error {
-    // An unknown event keeps the response's real 200, which is neither retried nor typed.
-    let status = error_event_status(&body).unwrap_or(200);
+/// An error event whose status cannot be told: the reply's 200 says nothing
+/// about the failure, so it is a rejection with a redacted, bounded excerpt.
+fn statusless_event(provider: &str, body: &Value, redactor: &Redactor) -> LlmError {
+    tracing::warn!(llm.provider = %provider, "provider stream sent an error event without a status");
+    let text = match body {
+        Value::String(text) => Cow::Borrowed(text.as_str()),
+        other => Cow::Owned(other.to_string()),
+    };
+    let excerpt = redactor.redact_bounded(&text, MAX_REJECTED_EXCERPT_BYTES, Keep::Head);
+    LlmError::Rejected(format!(
+        "provider `{provider}` sent a stream error event: {excerpt}"
+    ))
+}
+
+/// The HTTP error an in-band error event with a known status stands for, so
+/// the shared mapper applies its typed variants and body truncation.
+fn error_event_as_http(status: u16, body: Value) -> genai::Error {
     let body = match body {
         Value::String(text) => text,
         other => other.to_string(),
@@ -441,6 +456,7 @@ fn error_event_as_http(body: Value) -> genai::Error {
     }
 }
 
+// U7-TEST-REGION-START
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -456,7 +472,7 @@ mod tests {
     use crate::llm::stream::tests::RecordingObserver;
     use crate::llm::{
         Effort, EndpointOverride, GenAiTransport, LlmRequest, LlmResponse, LlmTransport,
-        OrnoChatTool, ReasoningPart, provider_api_key_env,
+        OrnoChatTool, ReasoningPart,
     };
     use crate::middleware::cache::{PromptCacheSettings, ReportedUsage};
 
@@ -473,11 +489,7 @@ mod tests {
     type ReportedCounts = (Option<u32>, Option<u32>, Option<u32>, Option<u32>);
 
     fn provider_transport(provider: &str) -> GenAiTransport {
-        let secrets = provider_api_key_env(provider)
-            .map(|key| (key.to_string(), "loopback-key".to_string()))
-            .into_iter()
-            .collect();
-        GenAiTransport::from_providers([provider], &secrets).unwrap()
+        crate::llm::genai::test_support::transport_for(provider)
     }
 
     fn transport() -> GenAiTransport {
@@ -1251,17 +1263,6 @@ mod tests {
         ]),
         (400, "invalid_request_error"),
     )]
-    // An unknown type keeps the response's real 200: neither retried nor typed.
-    #[case::unknown_type(
-        "anthropic",
-        MODEL,
-        ANTHROPIC_ROUTE,
-        sse(&[
-            message_start(json!({"input_tokens": 4, "output_tokens": 1})),
-            error_frame("mystery_error", &long_message()),
-        ]),
-        (200, "mystery_error"),
-    )]
     #[tokio::test]
     async fn a_permanent_error_event_is_returned_after_one_attempt(
         #[case] provider: &str,
@@ -1574,7 +1575,7 @@ mod tests {
         }
 
         #[test]
-        fn a_non_json_error_event_keeps_its_text_verbatim() {
+        fn a_non_json_error_event_is_rejected_with_its_text() {
             let err = map_stream_error(
                 "anthropic",
                 MODEL,
@@ -1583,9 +1584,10 @@ mod tests {
             );
 
             assert!(
-                matches!(&err, LlmError::ApiError { status: 200, body, .. } if body == "upstream exploded"),
+                matches!(&err, LlmError::Rejected(text) if text.contains("upstream exploded")),
                 "{err:?}"
             );
+            assert!(!err.to_string().contains("200"), "{err}");
         }
 
         // Same typed errors `complete` gives for the HTTP 401/403/404-model statuses.
@@ -2466,4 +2468,308 @@ mod tests {
             assert_eq!(server.connections(), 1);
         }
     }
+
+    // genai turns any non-2xx stream reply into `HttpError` before its SSE check, so a non-SSE
+    // reply with an error status is built directly, bare and boxed as genai yields it.
+    mod non_sse_status_tests {
+        use genai::ModelIden;
+        use genai::adapter::AdapterKind;
+
+        use super::super::{is_transient, map_stream_error};
+        use super::retry_policy::{FAST, requests};
+        use super::*;
+        use crate::events::Redactor;
+        use crate::llm::genai::test_support::{
+            is_auth_failed, is_model_not_found, is_rate_limited, is_spend_limit, is_unavailable,
+            is_unprocessable, openai_error, spend_limit,
+        };
+
+        const KEY: &str = "sentinel-7c1e2a94-5b3d-4f60-8e21-d9a0b4c6f817";
+        const API_ERROR_BODY_CAP: usize = 512;
+        /// genai cuts a non-SSE body at 4 KiB and ends it with this marker.
+        const GENAI_CUT_AT: usize = 4096;
+        const GENAI_CUT_MARKER: &str = "\n[truncated]";
+        // The cap appends `…[N bytes truncated]`; five digits cover any body these tests build.
+        const TRUNCATION_SUFFIX_ROOM: usize = "…[99999 bytes truncated]".len();
+        // The redactor's own floor for derived patterns: a shorter run is too common to call a leak.
+        const SECRET_FRAGMENT_BYTES: usize = 8;
+
+        fn not_sse(status: u16, body: &str) -> genai::Error {
+            genai::Error::StreamResponseNotSse {
+                status: reqwest::StatusCode::from_u16(status).unwrap(),
+                content_type: "application/json".into(),
+                body: body.into(),
+            }
+        }
+
+        fn boxed(err: genai::Error) -> genai::Error {
+            genai::Error::WebStream {
+                model_iden: ModelIden::new(AdapterKind::OpenAI, OPENAI_MODEL),
+                cause: "stream response is not server-sent events".into(),
+                error: Box::new(err),
+            }
+        }
+
+        fn shaped(status: u16, body: &str, wrapped: bool) -> genai::Error {
+            let err = not_sse(status, body);
+            if wrapped { boxed(err) } else { err }
+        }
+
+        #[rstest]
+        #[case::unavailable_503(503, openai_error("try later"), true)]
+        #[case::internal_500(500, openai_error("boom"), true)]
+        #[case::overloaded_529(529, openai_error("overloaded"), true)]
+        #[case::rate_limited_429(429, openai_error("slow down"), true)]
+        #[case::spend_limit_429(429, spend_limit(), false)]
+        #[case::unauthorized_401(401, openai_error("bad key"), false)]
+        #[case::bad_request_400(400, openai_error("bad"), false)]
+        #[case::ok_200(200, openai_error("not a stream"), false)]
+        fn non_sse_reply_is_classified_transient_like_the_same_http_status(
+            #[case] status: u16,
+            #[case] body: Value,
+            #[case] transient: bool,
+            #[values(false, true)] wrapped: bool,
+        ) {
+            let err = shaped(status, &body.to_string(), wrapped);
+
+            assert_eq!(is_transient(&err), transient);
+        }
+
+        #[rstest]
+        #[case::unauthorized_401(401, openai_error("bad key"), is_auth_failed)]
+        #[case::forbidden_403(403, openai_error("no access"), is_auth_failed)]
+        #[case::rate_limited_429(429, openai_error("slow down"), is_rate_limited)]
+        #[case::spend_limit_429(429, spend_limit(), is_spend_limit)]
+        #[case::unprocessable_422(422, openai_error("bad field"), is_unprocessable)]
+        #[case::unavailable_503(503, openai_error("try later"), is_unavailable)]
+        #[case::model_not_found_404(
+            404,
+            openai_error("The model `gpt-5` does not exist"),
+            is_model_not_found
+        )]
+        fn non_sse_reply_with_an_error_status_maps_like_complete(
+            #[case] status: u16,
+            #[case] body: Value,
+            #[case] expected: fn(&LlmError) -> bool,
+            #[values(false, true)] wrapped: bool,
+        ) {
+            let err = shaped(status, &body.to_string(), wrapped);
+
+            let mapped = map_stream_error("openai", OPENAI_MODEL, err, &Redactor::default());
+
+            assert!(expected(&mapped), "{mapped:?}");
+        }
+
+        /// A body as genai cut it: the key spans byte 512, so a cap taken before
+        /// redaction would leave the key's head in the excerpt.
+        fn cut_body_with_a_key_across_the_cap() -> String {
+            let start = API_ERROR_BODY_CAP - KEY.len() / 2;
+            let mut body = String::from(r#"{"error":{"message":""#);
+            body.push_str(&"x".repeat(start - body.len()));
+            body.push_str(KEY);
+            body.push_str(&"y".repeat(GENAI_CUT_AT - body.len()));
+            body.push_str(GENAI_CUT_MARKER);
+            assert!((start..start + KEY.len()).contains(&API_ERROR_BODY_CAP));
+            body
+        }
+
+        fn assert_no_key_fragment(text: &str) {
+            for fragment in KEY.as_bytes().windows(SECRET_FRAGMENT_BYTES) {
+                let fragment = std::str::from_utf8(fragment).unwrap();
+                assert!(!text.contains(fragment), "`{fragment}` survived in {text}");
+            }
+        }
+
+        #[rstest]
+        fn non_sse_error_body_is_redacted_before_the_cap_and_drops_the_cut_marker(
+            #[values(false, true)] wrapped: bool,
+        ) {
+            let redactor = Redactor::new(&BTreeMap::from([(
+                "OPENAI_API_KEY".to_string(),
+                KEY.to_string(),
+            )]));
+            let err = shaped(400, &cut_body_with_a_key_across_the_cap(), wrapped);
+
+            let mapped = map_stream_error("openai", OPENAI_MODEL, err, &redactor);
+
+            let LlmError::ApiError { status, body, .. } = &mapped else {
+                panic!("expected ApiError, got {mapped:?}");
+            };
+            assert_eq!(*status, 400);
+            assert_no_key_fragment(body);
+            assert_no_key_fragment(&format!("{mapped} {mapped:?}"));
+            assert!(!body.contains(GENAI_CUT_MARKER), "{body}");
+            assert!(body.contains("bytes truncated]"), "{body}");
+            assert!(
+                body.len() <= API_ERROR_BODY_CAP + TRUNCATION_SUFFIX_ROOM,
+                "{}",
+                body.len()
+            );
+        }
+
+        fn json_reply(status: u16, body: &Value) -> ResponseTemplate {
+            ResponseTemplate::new(status).set_body_raw(body.to_string(), "application/json")
+        }
+
+        async fn openai_stream(
+            server: &MockServer,
+        ) -> (Result<LlmResponse, LlmError>, Vec<String>) {
+            let mut req = provider_request(server, "openai", OPENAI_MODEL);
+            req.retry = FAST;
+            let observer = RecordingObserver::default();
+            let result = provider_transport("openai").stream(req, &observer).await;
+            (result, observer.texts())
+        }
+
+        // A real JSON reply (not SSE) with an error status classifies as `complete` does.
+        #[rstest]
+        #[case::unauthorized_401(json_reply(401, &openai_error("bad key")), is_auth_failed, 1)]
+        #[case::forbidden_403(json_reply(403, &openai_error("no access")), is_auth_failed, 1)]
+        #[case::model_not_found_404(
+            json_reply(404, &openai_error("The model `gpt-5` does not exist")),
+            is_model_not_found,
+            1
+        )]
+        #[case::unprocessable_422(json_reply(422, &openai_error("bad field")), is_unprocessable, 1)]
+        #[case::rate_limited_429(json_reply(429, &openai_error("slow down")), is_rate_limited, 3)]
+        #[case::spend_limit_429(json_reply(429, &spend_limit()), is_spend_limit, 1)]
+        #[tokio::test]
+        async fn non_sse_error_status_classifies_and_retries_like_complete(
+            #[case] reply: ResponseTemplate,
+            #[case] expected: fn(&LlmError) -> bool,
+            #[case] attempts: usize,
+        ) {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path(OPENAI_ROUTE))
+                .respond_with(reply)
+                .mount(&server)
+                .await;
+
+            let (result, texts) = openai_stream(&server).await;
+
+            let err = result.expect_err("every attempt fails");
+            assert!(expected(&err), "{err:?}");
+            assert_eq!(requests(&server).await, attempts);
+            assert!(texts.is_empty());
+        }
+
+        #[rstest]
+        #[case::unavailable_503(503)]
+        #[case::bad_gateway_502(502)]
+        #[case::too_many_requests_429(429)]
+        #[tokio::test]
+        async fn transient_non_sse_reply_is_retried_into_the_stream(#[case] status: u16) {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path(OPENAI_ROUTE))
+                .respond_with(json_reply(status, &openai_error("try later")))
+                .up_to_n_times(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path(OPENAI_ROUTE))
+                .respond_with(sse_reply(openai_text_stream(&["hello"], None)))
+                .mount(&server)
+                .await;
+
+            let (result, texts) = openai_stream(&server).await;
+
+            let response =
+                result.unwrap_or_else(|err| panic!("a {status} must be retried: {err:?}"));
+            assert_eq!(response.content, "hello");
+            assert_eq!(texts, ["hello"]);
+            assert_eq!(requests(&server).await, 2);
+        }
+
+        #[tokio::test]
+        async fn non_sse_success_reply_stays_a_transport_error_without_retry() {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path(OPENAI_ROUTE))
+                .respond_with(json_reply(200, &openai_error("not a stream")))
+                .mount(&server)
+                .await;
+
+            let (result, _) = openai_stream(&server).await;
+
+            let err = result.expect_err("a JSON body is not an event stream");
+            assert!(matches!(err, LlmError::Transport(_)), "{err:?}");
+            assert_eq!(requests(&server).await, 1);
+        }
+    }
+
+    mod statusless_error_event_tests {
+        use super::retry_policy::{FAST, requests};
+        use super::*;
+        use crate::llm::genai::test_support::LOOPBACK_KEY;
+
+        // The echo alone runs past 2000 bytes, so a shorter excerpt proves the message was cut.
+        const MAX_REJECTED_EXCERPT_BYTES: usize = 2000;
+
+        /// A message that echoes the key and runs well past any excerpt cap.
+        fn long_echo() -> String {
+            format!("echoed {LOOPBACK_KEY} {}", "z".repeat(2000))
+        }
+
+        fn anthropic_statusless_stream() -> String {
+            sse(&[
+                message_start(json!({"input_tokens": 4, "output_tokens": 1})),
+                error_frame("mystery_error", &long_echo()),
+            ])
+        }
+
+        fn openai_statusless_stream() -> String {
+            openai_sse(&[json!({"error": {"type": "mystery_error", "message": long_echo()}})])
+        }
+
+        #[rstest]
+        #[case::anthropic("anthropic", MODEL, ANTHROPIC_ROUTE, anthropic_statusless_stream())]
+        #[case::openai("openai", OPENAI_MODEL, OPENAI_ROUTE, openai_statusless_stream())]
+        #[tokio::test]
+        async fn statusless_error_event_is_rejected_without_a_fake_http_200(
+            #[case] provider: &str,
+            #[case] model: &str,
+            #[case] route: &str,
+            #[case] body: String,
+        ) {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path(route))
+                .respond_with(sse_reply(body))
+                .mount(&server)
+                .await;
+            let mut req = provider_request(&server, provider, model);
+            req.retry = FAST;
+            let observer = RecordingObserver::default();
+
+            let err = provider_transport(provider)
+                .stream(req, &observer)
+                .await
+                .expect_err("the stream carried an error event");
+
+            let LlmError::Rejected(text) = &err else {
+                panic!("expected Rejected, got {err:?}");
+            };
+            assert!(text.contains("mystery_error"), "{text}");
+            assert!(!text.contains(LOOPBACK_KEY), "{text}");
+            assert!(
+                text.len() < MAX_REJECTED_EXCERPT_BYTES,
+                "the excerpt is not bounded: {}",
+                text.len()
+            );
+            let display = format!("{err} {err:?}");
+            assert!(
+                !display.contains("HTTP 200") && !display.contains("status 200"),
+                "{display}"
+            );
+            assert!(observer.texts().is_empty());
+            assert_eq!(
+                requests(&server).await,
+                1,
+                "a statusless event must not be retried"
+            );
+        }
+    }
 }
+// U7-TEST-REGION-END

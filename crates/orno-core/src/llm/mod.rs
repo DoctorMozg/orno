@@ -5,7 +5,8 @@
 //! `DummyTransport` is kept for tests and offline CI paths.
 
 pub mod dummy;
-pub mod genai;
+mod genai;
+pub mod providers;
 pub mod stream;
 
 use std::collections::BTreeMap;
@@ -16,26 +17,23 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use async_trait::async_trait;
+use reqwest::Url;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{AgentError, LlmError};
+use crate::events::Redactor;
 use crate::middleware::ResolvedMiddleware;
 use crate::middleware::cache::{PromptCacheSettings, ReportedUsage};
+use crate::middleware::privacy::{self, BlockReason, Boundary, Decision, Disposition, Payload};
 
 pub use dummy::DummyTransport;
 pub use dummy::ScriptedTransport;
-pub use genai::{GenAiTransport, GenAiTransportOptions, provider_api_key_env};
+pub(crate) use genai::has_legacy_effort_suffix;
+pub use genai::{GenAiTransport, GenAiTransportOptions};
+pub use providers::{KNOWN_PROVIDERS, ProviderDescriptor, ProviderProtocol, provider_api_key_env};
+pub(crate) use providers::{header_credentials, is_credential_header};
 pub use stream::{StreamDelta, StreamObserver};
-
-/// Every `provider` value an agent may name.
-pub const KNOWN_PROVIDERS: &[&str] = &["openai", "anthropic", "ollama", "openrouter"];
-
-pub(crate) fn is_provider_auth_header(provider: &str, name: &str) -> bool {
-    name.eq_ignore_ascii_case("authorization")
-        || name.eq_ignore_ascii_case("proxy-authorization")
-        || (provider == "anthropic" && name.eq_ignore_ascii_case("x-api-key"))
-}
 
 /// Requested reasoning effort, in increasing order. Each provider maps it
 /// onto the settings the configured model supports.
@@ -544,34 +542,132 @@ pub trait LlmTransport: Send + Sync {
 
     /// Prepare any outbound destinations before the agent records a request start.
     /// The returned future sends the prepared request when polled.
-    /// Network transports must override this method to enforce the destination
-    /// policy. The default delegates to an in-process transport.
+    /// Network transports must override this method and check every destination
+    /// they will reach against `policy`. The default delegates to an in-process transport.
     ///
     /// # Errors
     ///
-    /// Returns an error if preparation fails or privacy refuses a destination.
+    /// Returns an error if preparation fails or `policy` refuses a destination.
     async fn prepare_protected(
         &self,
         req: LlmRequest,
-        _middleware: &ResolvedMiddleware,
+        _policy: &DestinationPolicy,
     ) -> Result<PreparedCompletion<'_>, AgentError> {
         Ok(self.complete(req))
     }
 
     /// The effort `req` asks for and the level this transport sends for it;
     /// `None` when the request has no effort. Called after
-    /// [`prepare_protected`](Self::prepare_protected) for a protected call, so
-    /// a network transport must not reach a destination it did not prepare. The
-    /// default, for in-process transports, reports the endpoint default.
+    /// [`prepare_protected`](Self::prepare_protected) for a protected call, so a
+    /// network transport probes only when [`DestinationPolicy::allows_unprepared_probe`]
+    /// holds. The default, for in-process transports, reports the endpoint default.
     async fn resolve_effort(
         &self,
         req: &LlmRequest,
-        _middleware: &ResolvedMiddleware,
+        _policy: &DestinationPolicy,
     ) -> Option<EffortResolution> {
         req.effort.map(|requested| EffortResolution {
             requested,
             resolved: None,
         })
+    }
+
+    /// Bytes `req` occupies on this transport's wire, for context budgeting.
+    /// The default is the generic `OpenAI`-compatible estimate,
+    /// [`wire_input_bytes`](crate::middleware::budget::wire_input_bytes).
+    fn estimate_input_bytes(&self, req: &LlmRequest) -> usize {
+        crate::middleware::budget::wire_input_bytes(req)
+    }
+}
+
+/// What a transport may reach for one call: destination identity checks
+/// (scheme, userinfo, host and the privacy policy's identity rules) and
+/// whether an unprepared capability probe may run.
+#[derive(Debug, Clone, Default)]
+pub struct DestinationPolicy {
+    middleware: Arc<ResolvedMiddleware>,
+}
+
+impl DestinationPolicy {
+    /// No privacy rules: every well-formed http(s) destination passes and unprepared probes may run.
+    #[must_use]
+    pub fn unrestricted() -> Self {
+        Self::default()
+    }
+
+    /// The policy an agent's middleware implies; with `pii` set it checks
+    /// destinations through the privacy identity boundary and forbids unprepared probes.
+    #[must_use]
+    pub fn from_middleware(middleware: Arc<ResolvedMiddleware>) -> Self {
+        Self { middleware }
+    }
+
+    /// Whether a transport may probe an endpoint it did not prepare through `prepare_protected`.
+    #[must_use]
+    pub fn allows_unprepared_probe(&self) -> bool {
+        self.middleware.pii.is_none()
+    }
+
+    /// Refuse a destination that is not http(s), carries userinfo, has no host,
+    /// or whose URL or host the privacy policy blocks.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AgentError::PrivacyBlocked`], with [`BlockReason::Malformed`]
+    /// for a shape problem.
+    pub fn check_destination(&self, url: &str) -> Result<(), AgentError> {
+        let url = Url::parse(url).map_err(|_| malformed_destination())?;
+        self.check_url(&url, None)
+    }
+
+    /// [`Self::check_destination`] for a parsed URL, with `secrets` scrubbed
+    /// before the identity check so a URL carrying one is refused.
+    pub(crate) fn check_url(
+        &self,
+        url: &Url,
+        secrets: Option<&Redactor>,
+    ) -> Result<(), AgentError> {
+        check_url_shape(url)?;
+        let host = url.host_str().ok_or_else(malformed_destination)?;
+        self.check(Payload::Text(&mut url.to_string()), secrets)?;
+        self.check(Payload::Text(&mut host.to_owned()), secrets)
+    }
+
+    /// Run `payload` through the privacy identity boundary.
+    pub(crate) fn check(
+        &self,
+        payload: Payload<'_>,
+        secrets: Option<&Redactor>,
+    ) -> Result<(), AgentError> {
+        let decision = privacy::apply(payload, Boundary::Identity, &self.middleware, secrets);
+        if let Disposition::Blocked(reason) = decision.disposition {
+            tracing::warn!(privacy.reason = ?reason, privacy.rules = ?decision.rules, "privacy policy blocked provider destination");
+            return Err(AgentError::PrivacyBlocked { decision });
+        }
+        Ok(())
+    }
+}
+
+/// Refuse a URL that is not http(s), carries userinfo or has no host.
+pub(crate) fn check_url_shape(url: &Url) -> Result<(), AgentError> {
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.host_str().is_none_or(str::is_empty)
+    {
+        return Err(malformed_destination());
+    }
+    Ok(())
+}
+
+/// The refusal of a destination that cannot be safely checked.
+pub(crate) fn malformed_destination() -> AgentError {
+    tracing::warn!("provider destination could not be safely prepared");
+    AgentError::PrivacyBlocked {
+        decision: Decision {
+            disposition: Disposition::Blocked(BlockReason::Malformed),
+            rules: Vec::new(),
+        },
     }
 }
 
@@ -579,6 +675,7 @@ pub trait LlmTransport: Send + Sync {
 pub type PreparedCompletion<'a> =
     Pin<Box<dyn Future<Output = Result<LlmResponse, LlmError>> + Send + 'a>>;
 
+// U7-TEST-REGION-START
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -930,3 +1027,242 @@ mod tests {
         assert_eq!(serde_json::to_value(&message).expect("serializes"), wire);
     }
 }
+
+#[cfg(test)]
+mod provider_registry_tests {
+    use rstest::rstest;
+
+    use crate::llm::{
+        KNOWN_PROVIDERS, ProviderDescriptor, ProviderProtocol, is_credential_header,
+        provider_api_key_env,
+    };
+
+    #[rstest]
+    #[case("openai", ProviderProtocol::OpenAi, Some("OPENAI_API_KEY"))]
+    #[case("anthropic", ProviderProtocol::Anthropic, Some("ANTHROPIC_API_KEY"))]
+    #[case("ollama", ProviderProtocol::Ollama, None)]
+    #[case("openrouter", ProviderProtocol::OpenAi, Some("OPENROUTER_API_KEY"))]
+    fn builtin_descriptor_reproduces_the_provider_table(
+        #[case] name: &str,
+        #[case] protocol: ProviderProtocol,
+        #[case] key_env: Option<&str>,
+    ) {
+        let descriptor = ProviderDescriptor::builtin(name).expect("a built-in provider");
+
+        assert_eq!(descriptor.name(), name);
+        assert_eq!(descriptor.protocol(), Some(protocol));
+        assert_eq!(descriptor.key_env(), key_env);
+        assert!(descriptor.is_builtin());
+        assert_eq!(provider_api_key_env(name), key_env);
+    }
+
+    #[test]
+    fn builtins_keep_the_known_provider_order() {
+        let names: Vec<&str> = ProviderDescriptor::builtins()
+            .iter()
+            .map(ProviderDescriptor::name)
+            .collect();
+
+        assert_eq!(names, ["openai", "anthropic", "ollama", "openrouter"]);
+        assert_eq!(KNOWN_PROVIDERS, names.as_slice());
+    }
+
+    #[rstest]
+    #[case::custom("mycorp")]
+    #[case::typo("opneai")]
+    #[case::wrong_case("OpenAI")]
+    fn unknown_names_are_not_builtins(#[case] name: &str) {
+        assert!(ProviderDescriptor::builtin(name).is_none());
+        assert_eq!(provider_api_key_env(name), None);
+    }
+
+    #[test]
+    fn custom_descriptor_carries_no_builtin_decisions() {
+        let descriptor = ProviderDescriptor::custom("mycorp");
+
+        assert_eq!(descriptor.name(), "mycorp");
+        assert_eq!(descriptor.protocol(), None);
+        assert_eq!(descriptor.key_env(), None);
+        assert!(!descriptor.is_builtin());
+    }
+
+    #[rstest]
+    #[case("authorization")]
+    #[case("Authorization")]
+    #[case("PROXY-AUTHORIZATION")]
+    #[case("proxy-authorization")]
+    #[case("x-api-key")]
+    #[case("X-Api-Key")]
+    #[case("api-key")]
+    #[case("Api-Key")]
+    fn credential_headers_are_recognized_in_any_case(#[case] name: &str) {
+        assert!(is_credential_header(name), "{name}");
+    }
+
+    #[rstest]
+    #[case("content-type")]
+    #[case("x-request-id")]
+    #[case("x-api-key-id")]
+    #[case("anthropic-version")]
+    fn other_headers_are_not_credentials(#[case] name: &str) {
+        assert!(!is_credential_header(name), "{name}");
+    }
+}
+
+#[cfg(test)]
+mod destination_policy_tests {
+    use std::sync::Arc;
+
+    use async_trait::async_trait;
+    use rstest::rstest;
+    use serde_json::json;
+
+    use crate::error::{AgentError, LlmError};
+    use crate::llm::{
+        DestinationPolicy, Effort, EffortResolution, LlmRequest, LlmResponse, LlmTransport,
+        OrnoChatMessage, OrnoChatTool, OrnoChatToolCall,
+    };
+    use crate::middleware::ResolvedMiddleware;
+    use crate::middleware::budget::wire_input_bytes;
+    use crate::middleware::privacy::{BlockReason, Disposition};
+
+    fn blocking(pattern: &str) -> DestinationPolicy {
+        let config: crate::middleware::MiddlewareConfig = serde_json::from_value(json!({
+            "pii": {"recognizers": [
+                {"id": "route_fixture", "kind": "regex", "pattern": pattern, "action": "redact"}
+            ]}
+        }))
+        .unwrap();
+        DestinationPolicy::from_middleware(Arc::new(config.resolve(None)))
+    }
+
+    fn blocked_reason(result: Result<(), AgentError>) -> Disposition {
+        match result {
+            Err(AgentError::PrivacyBlocked { decision }) => decision.disposition,
+            other => panic!("expected PrivacyBlocked, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unrestricted_policy_allows_unprepared_probes() {
+        assert!(DestinationPolicy::unrestricted().allows_unprepared_probe());
+        assert!(DestinationPolicy::default().allows_unprepared_probe());
+        assert!(
+            DestinationPolicy::from_middleware(Arc::new(ResolvedMiddleware::default()))
+                .allows_unprepared_probe()
+        );
+    }
+
+    #[test]
+    fn pii_policy_forbids_unprepared_probes() {
+        assert!(!blocking("never-matching-fixture").allows_unprepared_probe());
+    }
+
+    #[rstest]
+    #[case::https("https://api.example/v1")]
+    #[case::http_with_port_and_query("http://127.0.0.1:8080/v1?api-version=2024-06-01")]
+    fn well_formed_destination_passes(#[case] url: &str) {
+        DestinationPolicy::unrestricted()
+            .check_destination(url)
+            .expect("a well-formed http(s) destination");
+        blocking("blocked\\.example")
+            .check_destination(url)
+            .expect("the policy does not match this host");
+    }
+
+    #[rstest]
+    #[case::ftp("ftp://api.example/v1")]
+    #[case::file("file:///etc/passwd")]
+    #[case::userinfo("https://user:pw@api.example/v1")]
+    #[case::user_only("https://user@api.example/v1")]
+    #[case::missing_host("http://")]
+    #[case::not_a_url("not a url")]
+    fn malformed_destination_is_refused(#[case] url: &str) {
+        assert_eq!(
+            blocked_reason(DestinationPolicy::unrestricted().check_destination(url)),
+            Disposition::Blocked(BlockReason::Malformed),
+            "{url}"
+        );
+    }
+
+    #[test]
+    fn host_blocked_by_the_privacy_policy_is_refused() {
+        let result = blocking("blocked\\.example").check_destination("https://blocked.example/v1");
+
+        assert_eq!(
+            blocked_reason(result),
+            Disposition::Blocked(BlockReason::Identity)
+        );
+    }
+
+    /// An embedder's transport that overrides only `complete`.
+    struct CustomTransport;
+
+    #[async_trait]
+    impl LlmTransport for CustomTransport {
+        async fn complete(&self, req: LlmRequest) -> Result<LlmResponse, LlmError> {
+            Ok(LlmResponse::text(format!("{} says hi", req.provider)))
+        }
+    }
+
+    fn rich_request(provider: &str) -> LlmRequest {
+        let mut request =
+            LlmRequest::from_prompt(provider, "house-model", "Task").with_tools(vec![
+                OrnoChatTool {
+                    name: "Read".into(),
+                    description: "read a file".into(),
+                    schema: json!({"type": "object"}),
+                },
+            ]);
+        request.system = Some(Arc::from("System"));
+        request.messages = Arc::new(vec![
+            OrnoChatMessage::tool_calls(
+                vec![OrnoChatToolCall {
+                    call_id: "c1".into(),
+                    fn_name: "Read".into(),
+                    fn_arguments: json!({"path": "a"}),
+                }],
+                Vec::new(),
+            ),
+            OrnoChatMessage::tool_result("c1", "contents"),
+        ]);
+        request
+    }
+
+    #[rstest]
+    #[case::custom("mycorp")]
+    #[case::anthropic_name("anthropic")]
+    fn custom_transport_estimate_defaults_to_the_generic_wire_estimate(#[case] provider: &str) {
+        let request = rich_request(provider);
+
+        assert_eq!(
+            CustomTransport.estimate_input_bytes(&request),
+            wire_input_bytes(&request)
+        );
+    }
+
+    #[tokio::test]
+    async fn custom_transport_defaults_serve_a_pii_policy() {
+        let policy = blocking("never-matching-fixture");
+        let mut request = rich_request("mycorp");
+        request.effort = Some(Effort::High);
+
+        let resolution = CustomTransport.resolve_effort(&request, &policy).await;
+        let reply = CustomTransport
+            .prepare_protected(request, &policy)
+            .await
+            .expect("an in-process transport has no destination")
+            .await
+            .expect("the completion runs");
+
+        assert_eq!(
+            resolution,
+            Some(EffortResolution {
+                requested: Effort::High,
+                resolved: None,
+            })
+        );
+        assert_eq!(reply.content, "mycorp says hi");
+    }
+}
+// U7-TEST-REGION-END
