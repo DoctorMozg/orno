@@ -2677,12 +2677,13 @@ mod reasoning_tests {
     const PROSE: &str = "Let me read the notes.";
     const ANSWER: &str = "Checking. Friday.";
 
-    // Each turn's text sits on both sides of a native block; it comes back joined in wire order.
+    // Each turn's text sits on both sides of two native blocks; it comes back joined in wire order.
     fn tool_turn_content() -> Value {
         json!([
             {"type": "thinking", "thinking": "read the notes first", "signature": "sig-tool"},
             {"type": "text", "text": "Let me "},
             server_tool_use(),
+            search_result(),
             {"type": "text", "text": "read the notes."},
             read_call_block(),
         ])
@@ -2692,6 +2693,7 @@ mod reasoning_tests {
         json!([
             {"type": "thinking", "thinking": "the notes say Friday", "signature": "sig-final"},
             {"type": "text", "text": "Checking. "},
+            server_tool_use(),
             search_result(),
             {"type": "text", "text": "Friday."},
         ])
@@ -2843,7 +2845,10 @@ mod reasoning_tests {
             }),
             "{reasoning:?}"
         );
-        assert_eq!(blocks.as_slice(), [raw(server_tool_use())]);
+        assert_eq!(
+            blocks.as_slice(),
+            [raw(server_tool_use()), raw(search_result())]
+        );
         let OrnoChatMessage::Assistant {
             reasoning,
             raw: blocks,
@@ -2860,7 +2865,10 @@ mod reasoning_tests {
             }),
             "{reasoning:?}"
         );
-        assert_eq!(blocks.as_slice(), [raw(search_result())]);
+        assert_eq!(
+            blocks.as_slice(),
+            [raw(server_tool_use()), raw(search_result())]
+        );
     }
 
     #[rstest]
@@ -2888,6 +2896,7 @@ mod reasoning_tests {
             rest,
             [
                 server_tool_use(),
+                search_result(),
                 json!({"type": "text", "text": PROSE}),
                 read_call_block()
             ]
@@ -2901,7 +2910,11 @@ mod reasoning_tests {
         );
         assert_eq!(
             rest,
-            [search_result(), json!({"type": "text", "text": ANSWER})]
+            [
+                server_tool_use(),
+                search_result(),
+                json!({"type": "text", "text": ANSWER})
+            ]
         );
     }
 
