@@ -609,44 +609,18 @@ fn is_idle_timeout(err: &AgentError) -> bool {
             .is_some_and(|io| io.kind() == std::io::ErrorKind::TimedOut))
 }
 
-#[rstest::rstest]
-#[case::stream_error(upstream_reset, is_upstream_reset)]
-#[case::idle_timeout(idle_timeout, is_idle_timeout)]
-#[tokio::test]
-async fn a_failed_stream_charges_its_last_usage_snapshot_once(
-    #[case] failure: fn() -> LlmError,
-    #[case] is_failure: fn(&AgentError) -> bool,
-) {
-    // Snapshots are cumulative per attempt: the later 100 + 20 replaces 40 + 0.
-    let transport = MeteredStreamTransport::new(vec![(
-        vec![
-            Step::Attempt,
-            Step::Usage(tokens(40, 0, 40)),
-            Step::Delta("part"),
-            Step::Usage(tokens(100, 20, 120)),
-        ],
-        End::Fail(failure()),
-    )]);
-    let sink = Arc::new(InMemorySink::new());
-    let (req, parent, observer) = metered_request();
+fn is_cancelled(err: &AgentError) -> bool {
+    matches!(err, AgentError::Cancelled)
+}
 
-    let err = agent_with_tools(transport.clone(), sink.clone(), Vec::new())
-        .run("run_test", "n", req)
-        .await
-        .result
-        .expect_err("the stream failed");
-
-    assert!(
-        is_failure(&err),
-        "the transport error stays the call's error: {err:?}"
-    );
-    assert_eq!(spend(&parent), (120, 120, 100, 20), "charged exactly once");
-    assert_eq!(
-        llm_lifecycle(&sink),
-        ["started", "failed"],
-        "one failure pairs the started request"
-    );
-    assert_eq!(observer.texts(), ["part"]);
+/// One attempt whose later 100 + 20 replaces its 40 + 0: snapshots are cumulative per attempt.
+fn cumulative_snapshots() -> Vec<Step> {
+    vec![
+        Step::Attempt,
+        Step::Usage(tokens(40, 0, 40)),
+        Step::Delta("part"),
+        Step::Usage(tokens(100, 20, 120)),
+    ]
 }
 
 /// A failed attempt of 100 + 20, then an in-flight attempt that reached 150 + 0.
@@ -659,45 +633,71 @@ fn retried_then_cut() -> Vec<Step> {
     ]
 }
 
+/// (weighted, raw, input, output) spend and cache reads.
+type Spend = ((u64, u64, u64, u64), u64);
+
+// Per million tokens: 100 * 10 + 20 * 20 is 0.0014 USD and 150 * 10 is 0.0015; the cache
+// hit's 3k fresh input * 10 + 9k reads * 1 + 3k output * 20 is 0.099.
+#[rstest::rstest]
+#[case::stream_error(
+    (cumulative_snapshots(), End::Fail(upstream_reset())), is_upstream_reset,
+    ((120, 120, 100, 20), 0), 0.0014, &["part"],
+)]
+#[case::idle_timeout(
+    (cumulative_snapshots(), End::Fail(idle_timeout())), is_idle_timeout,
+    ((120, 120, 100, 20), 0), 0.0014, &["part"],
+)]
+#[case::cancel(
+    (cumulative_snapshots(), End::Park), is_cancelled,
+    ((120, 120, 100, 20), 0), 0.0014, &["part"],
+)]
+#[case::stream_error_after_a_retry(
+    (retried_then_cut(), End::Fail(upstream_reset())), is_upstream_reset,
+    ((270, 270, 250, 20), 0), 0.0014 + 0.0015, &[],
+)]
+#[case::cancel_after_a_retry(
+    (retried_then_cut(), End::Park), is_cancelled,
+    ((270, 270, 250, 20), 0), 0.0014 + 0.0015, &[],
+)]
+#[case::cache_price(
+    (vec![Step::Attempt, Step::Usage(cache_hit_usage())], End::Fail(upstream_reset())),
+    is_upstream_reset, ((6_900, 15_000, 12_000, 3_000), 9_000), 0.03 + 0.009 + 0.06, &[],
+)]
 #[tokio::test]
-async fn a_failed_stream_charges_the_failed_attempt_and_the_in_flight_one_once() {
-    let transport =
-        MeteredStreamTransport::new(vec![(retried_then_cut(), End::Fail(upstream_reset()))]);
-    let sink = Arc::new(InMemorySink::new());
-    let (mut req, parent, _) = metered_request();
-    req.price = Some(CACHE_PRICE);
-
-    let err = agent_with_tools(transport, sink.clone(), Vec::new())
-        .run("run_test", "n", req)
-        .await
-        .result
-        .expect_err("the stream failed");
-
-    assert!(is_upstream_reset(&err), "{err:?}");
-    assert_eq!(spend(&parent), (270, 270, 250, 20), "120 + 150, once");
-    // (100 * 10 + 20 * 20) + 150 * 10 per million tokens.
-    assert_cost(&parent, 0.0014 + 0.0015);
-    assert_eq!(llm_lifecycle(&sink), ["started", "failed"]);
-}
-
-#[tokio::test]
-async fn cancel_charges_the_failed_attempt_and_the_in_flight_one_once() {
-    let transport = MeteredStreamTransport::new(vec![(retried_then_cut(), End::Park)]);
+async fn an_unfinished_stream_charges_each_attempts_last_snapshot_once(
+    #[case] script: (Vec<Step>, End),
+    #[case] is_outcome: fn(&AgentError) -> bool,
+    #[case] expected: Spend,
+    #[case] expected_usd: f64,
+    #[case] texts: &[&str],
+) {
+    let cancel = matches!(script.1, End::Park);
+    let transport = MeteredStreamTransport::new(vec![script]);
     let sink = Arc::new(InMemorySink::new());
     let agent = agent_with_tools(transport.clone(), sink.clone(), Vec::new());
-    let (mut req, parent, _) = metered_request();
+    let (mut req, parent, observer) = metered_request();
     req.price = Some(CACHE_PRICE);
 
-    let finished = cancel_once_parked(&agent, &transport, req).await;
+    let finished = if cancel {
+        cancel_once_parked(&agent, &transport, req).await
+    } else {
+        agent.run("run_test", "n", req).await
+    };
 
-    assert!(
-        matches!(finished.result, Err(AgentError::Cancelled)),
-        "{:?}",
-        finished.result
+    let err = finished.result.expect_err("the stream did not finish");
+    assert!(is_outcome(&err), "{err:?}");
+    assert_eq!(
+        (spend(&parent), parent.cache_read_tokens_used()),
+        expected,
+        "each attempt charged exactly once"
     );
-    assert_eq!(spend(&parent), (270, 270, 250, 20), "120 + 150, once");
-    assert_cost(&parent, 0.0014 + 0.0015);
-    assert_eq!(llm_lifecycle(&sink), ["started", "failed"]);
+    assert_cost(&parent, expected_usd);
+    assert_eq!(
+        llm_lifecycle(&sink),
+        ["started", "failed"],
+        "one failure pairs the started request"
+    );
+    assert_eq!(observer.texts(), texts);
 }
 
 /// Runs `req` until the transport parks, then cancels it cooperatively.
@@ -723,37 +723,19 @@ async fn cancel_once_parked(
         .expect("the run must end on cancel within DEADLINE")
 }
 
+// 120 tokens against a 100 cap; 100 * 10 + 20 * 20 per million tokens is 0.0014 USD against 0.001.
+#[rstest::rstest]
+#[case::tokens(BudgetScope::new(100, None, 0, None), BudgetKind::Tokens)]
+#[case::cost(BudgetScope::new(0, Some(0.001), 0, None), BudgetKind::Cost)]
 #[tokio::test]
-async fn a_failed_stream_partial_charge_can_breach_but_keeps_the_transport_error() {
+async fn a_failed_stream_partial_charge_can_breach_but_keeps_the_transport_error(
+    #[case] parent: Arc<BudgetScope>,
+    #[case] breached: BudgetKind,
+) {
     let transport = MeteredStreamTransport::new(vec![(
         vec![Step::Attempt, Step::Usage(tokens(100, 20, 120))],
         End::Fail(upstream_reset()),
     )]);
-    let parent = BudgetScope::new(100, None, 0, None);
-    let (req, _) = metered_request_under(&parent);
-
-    let err = agent_with_tools(transport, Arc::new(InMemorySink::new()), Vec::new())
-        .run("run_test", "n", req)
-        .await
-        .result
-        .expect_err("the stream failed");
-
-    assert!(
-        matches!(err, AgentError::Llm(LlmError::ApiError { status: 503, .. })),
-        "{err:?}"
-    );
-    assert_eq!(parent.tokens_used(), 120);
-    assert_eq!(parent.over_limit(), Some(BudgetKind::Tokens));
-}
-
-#[tokio::test]
-async fn a_failed_stream_partial_cost_can_breach_but_keeps_the_transport_error() {
-    // 100 * 10 + 20 * 20 per million tokens is 0.0014 USD against a 0.001 cap.
-    let transport = MeteredStreamTransport::new(vec![(
-        vec![Step::Attempt, Step::Usage(tokens(100, 20, 120))],
-        End::Fail(upstream_reset()),
-    )]);
-    let parent = BudgetScope::new(0, Some(0.001), 0, None);
     let (mut req, _) = metered_request_under(&parent);
     req.price = Some(CACHE_PRICE);
 
@@ -763,50 +745,32 @@ async fn a_failed_stream_partial_cost_can_breach_but_keeps_the_transport_error()
         .result
         .expect_err("the stream failed");
 
-    assert!(
-        matches!(err, AgentError::Llm(LlmError::ApiError { status: 503, .. })),
-        "{err:?}"
-    );
+    assert!(is_upstream_reset(&err), "{err:?}");
+    assert_eq!(parent.tokens_used(), 120);
     assert_cost(&parent, 0.0014);
-    assert_eq!(parent.over_limit(), Some(BudgetKind::Cost));
+    assert_eq!(parent.over_limit(), Some(breached));
 }
 
+// Attempt one spends 120 and fails. The winner's 230 is charged once, from the reply's
+// usage or, when the reply omits it, from the winner's last snapshot.
+#[rstest::rstest]
+#[case::reply_reports_usage(Some(tokens(200, 30, 230)))]
+#[case::reply_omits_usage(None)]
 #[tokio::test]
-async fn a_failed_stream_partial_charge_uses_the_cache_price() {
-    let transport = MeteredStreamTransport::new(vec![(
-        vec![Step::Attempt, Step::Usage(cache_hit_usage())],
-        End::Fail(upstream_reset()),
-    )]);
-    let (mut req, parent, _) = metered_request();
-    req.price = Some(CACHE_PRICE);
-
-    let err = agent_with_tools(transport, Arc::new(InMemorySink::new()), Vec::new())
-        .run("run_test", "n", req)
-        .await
-        .result
-        .expect_err("the stream failed");
-
-    assert!(matches!(err, AgentError::Llm(_)), "{err:?}");
-    assert_eq!(parent.tokens_used(), 6_900, "weighted partial spend");
-    assert_eq!(parent.raw_tokens_used(), 15_000, "raw partial spend");
-    assert_eq!(parent.cache_read_tokens_used(), 9_000);
-    // 3k fresh input * 10 + 9k reads * 1 + 3k output * 20, per million tokens.
-    assert_cost(&parent, 0.03 + 0.009 + 0.06);
-}
-
-#[tokio::test]
-async fn failed_retry_attempts_are_charged_and_the_winner_is_not_double_counted() {
-    // Attempt one spends 120 and fails; attempt two's 230 is the reply's usage.
+async fn failed_retry_attempts_are_charged_and_the_winner_is_not_double_counted(
+    #[case] reply_usage: Option<Usage>,
+) {
     let transport = MeteredStreamTransport::new(vec![(
         vec![
             Step::Attempt,
             Step::Usage(tokens(100, 20, 120)),
             Step::Attempt,
+            Step::Delta("Hello "),
             Step::Usage(tokens(150, 0, 150)),
+            Step::Delta("there"),
             Step::Usage(tokens(200, 30, 230)),
-            Step::Delta("done"),
         ],
-        reply_with("done", Some(tokens(200, 30, 230))),
+        reply_with("Hello there", reply_usage),
     )]);
     let sink = Arc::new(InMemorySink::new());
     let (mut req, parent, observer) = metered_request();
@@ -831,7 +795,9 @@ async fn failed_retry_attempts_are_charged_and_the_winner_is_not_double_counted(
     // Attempt one: 100 * 10 + 20 * 20; the reply: 200 * 10 + 30 * 20, per million tokens.
     assert_cost(&parent, 0.0014 + 0.0026);
     assert_eq!(llm_lifecycle(&sink), ["started", "received"]);
-    assert_eq!(observer.texts(), ["done"]);
+    // Usage snapshots between deltas leave the text untouched.
+    assert_eq!(observer.texts(), ["Hello ", "there"]);
+    assert_eq!(out.content, "Hello there");
 }
 
 #[expect(
@@ -878,64 +844,6 @@ async fn a_failed_attempt_is_charged_when_the_winning_reply_omits_usage() {
     assert!(logs.contains("provider returned no usage"), "{logs}");
 }
 
-#[tokio::test]
-async fn a_successful_stream_charges_only_its_reply() {
-    // The snapshot of the winning (only) attempt equals the reply's usage.
-    let transport = MeteredStreamTransport::new(vec![(
-        vec![
-            Step::Attempt,
-            Step::Usage(tokens(100, 20, 120)),
-            Step::Delta("hi"),
-        ],
-        reply_with("hi", Some(tokens(100, 20, 120))),
-    )]);
-    let (req, parent, _) = metered_request();
-
-    agent_with_tools(transport, Arc::new(InMemorySink::new()), Vec::new())
-        .run("run_test", "n", req)
-        .await
-        .result
-        .expect("the stream answers");
-
-    assert_eq!(
-        (
-            parent.tokens_used(),
-            parent.input_tokens_used(),
-            parent.output_tokens_used()
-        ),
-        (120, 100, 20)
-    );
-}
-
-#[tokio::test]
-async fn cancel_after_a_usage_snapshot_charges_it_once() {
-    let transport = MeteredStreamTransport::new(vec![(
-        vec![
-            Step::Attempt,
-            Step::Delta("partial"),
-            Step::Usage(tokens(100, 20, 120)),
-        ],
-        End::Park,
-    )]);
-    let sink = Arc::new(InMemorySink::new());
-    let agent = agent_with_tools(transport.clone(), sink.clone(), Vec::new());
-    let (mut req, parent, observer) = metered_request();
-    req.price = Some(CACHE_PRICE);
-
-    let finished = cancel_once_parked(&agent, &transport, req).await;
-
-    assert!(
-        matches!(finished.result, Err(AgentError::Cancelled)),
-        "{:?}",
-        finished.result
-    );
-    assert_eq!(spend(&parent), (120, 120, 100, 20), "charged exactly once");
-    // 100 * 10 + 20 * 20 per million tokens.
-    assert_cost(&parent, 0.0014);
-    assert_eq!(llm_lifecycle(&sink), ["started", "failed"]);
-    assert_eq!(observer.texts(), ["partial"]);
-}
-
 #[rstest::rstest]
 #[case::one_attempt(vec![Step::Attempt, Step::Delta("lost")])]
 #[case::two_attempts(vec![Step::Attempt, Step::Attempt])]
@@ -952,41 +860,8 @@ async fn a_failed_stream_without_usage_charges_nothing(#[case] steps: Vec<Step>)
         .expect_err("the stream failed");
 
     assert!(matches!(err, AgentError::Llm(_)), "{err:?}");
-    assert_eq!(
-        (
-            parent.tokens_used(),
-            parent.input_tokens_used(),
-            parent.output_tokens_used()
-        ),
-        (0, 0, 0)
-    );
+    assert_eq!(spend(&parent), (0, 0, 0, 0));
     assert_eq!(llm_lifecycle(&sink), ["started", "failed"]);
-}
-
-#[tokio::test]
-async fn usage_snapshots_leave_text_deltas_untouched() {
-    let transport = MeteredStreamTransport::new(vec![(
-        vec![
-            Step::Attempt,
-            Step::Delta("Hello "),
-            Step::Usage(tokens(10, 1, 11)),
-            Step::Delta("there"),
-            Step::Usage(tokens(10, 2, 12)),
-        ],
-        reply_with("Hello there", Some(tokens(10, 2, 12))),
-    )]);
-    let sink = Arc::new(InMemorySink::new());
-    let (req, _, observer) = metered_request();
-
-    let out = agent_with_tools(transport, sink.clone(), Vec::new())
-        .run("run_test", "n", req)
-        .await
-        .result
-        .expect("the stream answers");
-
-    assert_eq!(observer.texts(), ["Hello ", "there"]);
-    assert_eq!(out.content, "Hello there");
-    assert_eq!(llm_lifecycle(&sink), ["started", "received"]);
 }
 
 #[tokio::test]

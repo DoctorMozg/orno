@@ -80,16 +80,13 @@ impl UsageMeter {
         })
     }
 
-    /// Last usage of every attempt, `in_flight` deciding whether the latest one counts:
-    /// a successful reply's own usage replaces its attempt's snapshot.
-    fn spent(&self, in_flight: bool) -> Vec<Usage> {
+    /// Last usage of every finished attempt, and the latest attempt's last snapshot.
+    fn spent(&self) -> (Vec<Usage>, Option<Usage>) {
         let attempts = self.attempts.lock().unwrap_or_else(PoisonError::into_inner);
-        let finished = if in_flight {
-            attempts.len()
-        } else {
-            attempts.len().saturating_sub(1)
+        let Some((latest, finished)) = attempts.split_last() else {
+            return (Vec::new(), None);
         };
-        attempts[..finished].iter().flatten().cloned().collect()
+        (finished.iter().flatten().cloned().collect(), latest.clone())
     }
 }
 
@@ -1011,10 +1008,11 @@ impl LoopAgent {
         if let Some(Ok(response)) = outcome {
             return Ok(response);
         }
-        if let Some(meter) = meter
-            && let Err(breach) = Self::charge_spent(st, &meter.spent(true))
-        {
-            debug!(node.id = %st.node_id, error = %breach, "an unfinished stream's usage breached the budget");
+        if let Some((mut spent, latest)) = meter.map(UsageMeter::spent) {
+            spent.extend(latest);
+            if let Err(breach) = Self::charge_spent(st, &spent) {
+                debug!(node.id = %st.node_id, error = %breach, "an unfinished stream's usage breached the budget");
+            }
         }
         match outcome {
             Some(Err(err)) => Err(self.report_llm_error(st, err).await),
@@ -1105,15 +1103,21 @@ impl LoopAgent {
         Self::usage_cost(st, response.usage.as_ref()?)
     }
 
-    /// Charges the attempts a retry replaced, then the reply, whose usage
-    /// stands for the winning attempt's own snapshots.
+    /// Charges the attempts a retry replaced, then the reply's usage, which stands for the
+    /// winning attempt's snapshots; a reply without usage is charged that attempt's last one.
     fn charge_reply(
         st: &RunState<'_>,
         meter: Option<&UsageMeter>,
         response: &LlmResponse,
     ) -> Result<(), AgentError> {
-        let retried = meter.map(|meter| meter.spent(false)).unwrap_or_default();
-        Self::charge_spent(st, &retried).and(Self::charge_usage(st, response))
+        let (mut spent, winner) = meter.map(UsageMeter::spent).unwrap_or_default();
+        if response.usage.is_none()
+            && let Some(winner) = winner
+        {
+            spent.push(winner);
+            return Self::charge_spent(st, &spent);
+        }
+        Self::charge_spent(st, &spent).and(Self::charge_usage(st, response))
     }
 
     /// Charges each usage in turn, every one of them even after a breach.
