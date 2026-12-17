@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use assert_cmd::Command;
 use orno_core::llm::{EndpointOverride, GenAiTransport, LlmRequest, LlmTransport as _};
-use orno_core::middleware::budget::{ContextBudgetSettings, fit};
+use orno_core::middleware::budget::{ContextBudgetSettings, fit, wire_input_bytes};
 use serde_json::{Value, json};
 
 const MODEL: &str = "gpt-5-mini";
@@ -483,7 +483,8 @@ fn send_fitted_request_without_preexisting_cap() {
         completion_reserve: 31,
         tools: None,
     };
-    let fitted = fit(&req, &settings, &[], false).expect("request fits with no pre-fit cap");
+    let fitted = fit(&req, &settings, &[], false, &wire_input_bytes)
+        .expect("request fits with no pre-fit cap");
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
