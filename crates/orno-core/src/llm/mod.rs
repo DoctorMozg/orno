@@ -346,7 +346,7 @@ impl ImagePart {
 
 /// A tool available for the model to call on this request.
 /// Orno-owned — `genai::Tool` stays behind `GenAiTransport`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OrnoChatTool {
     /// Tool name the model will reference in `OrnoChatToolCall::fn_name`.
     pub name: String,
@@ -498,7 +498,7 @@ impl LlmResponse {
 }
 
 /// Token counts for one LLM call.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Usage {
     /// Tokens in the request. Reads the pre-3.0 name `prompt_tokens` so old tapes replay.
     #[serde(alias = "prompt_tokens")]

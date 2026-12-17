@@ -12,7 +12,6 @@ use crate::agent::loop_agent::wire_name;
 use crate::agent::output_schema::RESPOND_TOOL;
 use crate::error::AgentError;
 use crate::llm::{ImagePart, LlmRequest, OrnoChatMessage, OrnoChatTool, RawBlock, ReasoningPart};
-use crate::middleware::pipeline::HistoryShift;
 use crate::pipeline::checks::mcp_tool_parts;
 pub(crate) use crate::util::json_bytes::byte_len as json_bytes;
 
@@ -189,6 +188,7 @@ pub(crate) fn fit(
 ) -> Result<LlmRequest, ContextBudgetError> {
     let plan = FitPlan {
         cut: 0,
+        history_len: request.messages.len(),
         scale_milli: UNSCALED,
         batch: false,
         pinned: None,
@@ -226,14 +226,10 @@ impl Default for ContextFit {
 impl ContextFit {
     /// Fit one conversation turn. On overflow, old turns are evicted until the
     /// input is at three quarters of its budget, and later turns keep that cut.
-    /// The `pinned` message is protected like the task and sent first once older turns are cut.
-    /// `pinned` indexes a single `User` message of the live history: the seeded run's task.
-    /// `shift` maps live history indexes into `request.messages`, so the pin and the kept cut
-    /// follow messages a stage inserted or removed. Eviction groups by position, so each
-    /// `ToolCalls` message must be followed directly by its results.
+    /// The pin and cut index the existing history, excluding request-local appended messages.
     #[expect(
         clippy::too_many_arguments,
-        reason = "pinned is per turn; allowed/require_respond are shared with fit and fit_once"
+        reason = "the history boundary is per turn; the other inputs are shared with fit_once"
     )]
     pub(crate) fn fit_turn(
         &self,
@@ -241,25 +237,12 @@ impl ContextFit {
         settings: &ContextBudgetSettings,
         allowed: &[String],
         require_respond: bool,
-        (live, pinned, shift): (&[OrnoChatMessage], Option<usize>, HistoryShift),
+        (history_len, pinned): (usize, Option<usize>),
         input_bytes: InputBytes<'_>,
     ) -> Result<LlmRequest, AgentError> {
-        if !shift.is_simple() {
-            return Err(HistoryShift::unmappable());
-        }
-        let whole_unit = |messages: &[OrnoChatMessage], cut| {
-            !matches!(messages.get(cut), Some(OrnoChatMessage::ToolResult { .. }))
-        };
-        let saved_cut = self.evicted.load(Ordering::Relaxed);
-        let cut = shift
-            .staged_cut(saved_cut)
-            .filter(|&cut| whole_unit(&request.messages, cut))
-            .ok_or_else(HistoryShift::unmappable)?;
-        let pinned = pinned
-            .map(|pin| shift.staged_index(pin).ok_or_else(HistoryShift::unmappable))
-            .transpose()?;
         let plan = FitPlan {
-            cut,
+            cut: self.evicted.load(Ordering::Relaxed),
+            history_len,
             scale_milli: self.scale_milli.load(Ordering::Relaxed),
             batch: true,
             pinned,
@@ -267,11 +250,6 @@ impl ContextFit {
         };
         let (fitted, evicted) = fit_with(request, settings, allowed, require_respond, plan)
             .map_err(AgentError::ContextOverflow)?;
-        let evicted = shift
-            .input_cut(evicted)
-            .map(|cut| cut.max(saved_cut))
-            .filter(|&cut| whole_unit(live, cut))
-            .ok_or_else(HistoryShift::unmappable)?;
         self.evicted.store(evicted, Ordering::Relaxed);
         Ok(fitted)
     }
@@ -291,6 +269,7 @@ impl ContextFit {
     ) -> Result<LlmRequest, ContextBudgetError> {
         let plan = FitPlan {
             cut: 0,
+            history_len: request.messages.len(),
             scale_milli: self.scale_milli.load(Ordering::Relaxed),
             batch: false,
             pinned: None,
@@ -340,6 +319,7 @@ impl ContextFit {
 struct FitPlan<'a> {
     /// Leading messages already left out; always a unit boundary.
     cut: usize,
+    history_len: usize,
     scale_milli: u32,
     /// Evict down to the low watermark instead of just under the budget.
     batch: bool,
@@ -357,26 +337,26 @@ fn fit_with(
     plan: FitPlan<'_>,
 ) -> Result<(LlmRequest, usize), ContextBudgetError> {
     check_capacity(request, settings)?;
-    let ContextBudgetSettings {
-        window_tokens,
-        completion_reserve,
-        ..
-    } = *settings;
     let mut fitted = request.clone();
     fitted.tools = select_tools(request, settings, allowed, require_respond)?;
-    let available_input_tokens = window_tokens - completion_reserve;
+    let available_input_tokens = settings.window_tokens - settings.completion_reserve;
     let tokens = |bytes| scaled_tokens(bytes, plan.scale_milli);
     let units = UnitBytes::new(request, plan.input_bytes);
-    let cut = Some(plan.cut)
-        .filter(|&cut| cut < request.messages.len())
-        .unwrap_or(0);
-    let pinned = plan.pinned.filter(|&pin| pin < request.messages.len());
+    let history = &request.messages[..plan.history_len];
+    let cut = if plan.cut < history.len() {
+        plan.cut
+    } else {
+        history
+            .iter()
+            .rposition(|message| !matches!(message, OrnoChatMessage::ToolResult { .. }))
+            .unwrap_or(0)
+    };
+    let pinned = plan.pinned.filter(|&pin| pin < history.len());
     let pinned_bytes = pinned
         .filter(|&pin| pin < cut)
         .map_or(0, |pin| units.of(&request.messages[pin..=pin]));
-    let mut remaining_bytes = (plan.input_bytes)(&fitted)
-        .saturating_sub(units.of(&request.messages[..cut]))
-        + pinned_bytes;
+    let mut remaining_bytes =
+        (plan.input_bytes)(&fitted).saturating_sub(units.of(&history[..cut])) + pinned_bytes;
     let mut evicted = cut;
     if tokens(remaining_bytes) > available_input_tokens {
         let target = if plan.batch {
@@ -384,13 +364,10 @@ fn fit_with(
         } else {
             available_input_tokens
         };
-        (evicted, remaining_bytes) = evict_until(
-            &request.messages,
-            &units,
-            (cut, pinned),
-            remaining_bytes,
-            |bytes| tokens(bytes) <= target,
-        );
+        (evicted, remaining_bytes) =
+            evict_until(history, &units, (cut, pinned), remaining_bytes, |bytes| {
+                tokens(bytes) <= target
+            });
     }
     let estimated_input_tokens = tokens(remaining_bytes);
     if estimated_input_tokens > available_input_tokens {
@@ -403,8 +380,9 @@ fn fit_with(
         fitted.messages = Arc::new(kept_messages(&request.messages, pinned, evicted));
     }
     fitted.max_tokens = Some(
-        completion_reserve
-            .min(window_tokens - estimated_input_tokens)
+        settings
+            .completion_reserve
+            .min(settings.window_tokens - estimated_input_tokens)
             .min(request.max_tokens.unwrap_or(u32::MAX)),
     );
     tracing::debug!(
@@ -692,7 +670,7 @@ mod tests {
             settings,
             &[],
             false,
-            (&request.messages, pinned, HistoryShift::default()),
+            (request.messages.len(), pinned),
             &wire_input_bytes,
         )
     }
@@ -1085,82 +1063,30 @@ mod tests {
         );
     }
 
-    #[rstest]
-    #[case::edit_seed_and_insert_after_result(false)]
-    #[case::delete_seed_and_insert_after_result(true)]
-    fn mixed_stage_edits_refuse_before_fitting_the_pinned_task(#[case] delete_seed: bool) {
-        let mut live = seeded_with_task(turn(&["c1"], "result"));
-        Arc::make_mut(&mut live.messages).push(OrnoChatMessage::user("newer"));
-        let mut staged = live.clone();
-        let messages = Arc::make_mut(&mut staged.messages);
-        if delete_seed {
-            messages.remove(0);
-        } else {
-            messages[0] = OrnoChatMessage::user("changed seed");
-        }
-        messages.insert(messages.len() - 1, OrnoChatMessage::user("stage note"));
-
-        let fit = ContextFit::default();
-        let shift = HistoryShift::between(&live.messages, &staged.messages);
-        let budget = settings(generic_tokens(&staged) - 20);
-        assert!(matches!(
-            fit.fit_turn(
-                &staged,
-                &budget,
-                &[],
-                false,
-                (&live.messages, Some(1), shift),
-                &wire_input_bytes,
-            ),
-            Err(AgentError::HookAborted { hook, .. }) if hook == "middleware.request"
-        ));
-        assert_eq!(fit.evicted.load(Ordering::Relaxed), 0);
-    }
-
     #[test]
-    fn stages_cannot_map_a_cached_cut_into_a_tool_result() {
-        let live = seeded_with_task(turn(&["c1"], "result"));
-        let mut staged = live.clone();
-        Arc::make_mut(&mut staged.messages).remove(2);
+    fn appended_input_over_the_window_is_never_evicted() {
+        let mut request = seeded_with_task(turn(&["c1"], "result"));
+        let history_len = request.messages.len();
+        let appended = "fixed marker ".repeat(200);
+        Arc::make_mut(&mut request.messages).extend([
+            OrnoChatMessage::user(appended),
+            OrnoChatMessage::user("another marker"),
+        ]);
         let fit = ContextFit::default();
-        fit.evicted.store(2, Ordering::Relaxed);
-        let shift = HistoryShift::between(&live.messages, &staged.messages);
 
         assert!(matches!(
             fit.fit_turn(
-                &staged,
-                &settings(generic_tokens(&staged) + 16),
+                &request,
+                &settings(300),
                 &[],
                 false,
-                (&live.messages, Some(1), shift),
+                (history_len, Some(1)),
                 &wire_input_bytes,
             ),
-            Err(AgentError::HookAborted { hook, .. }) if hook == "middleware.request"
+            Err(AgentError::ContextOverflow(
+                ContextBudgetError::ProtectedInputOverflow { .. }
+            ))
         ));
-        assert_eq!(fit.evicted.load(Ordering::Relaxed), 2);
-    }
-
-    #[test]
-    fn stage_deletion_cannot_move_the_saved_cut_backward() {
-        let live = seeded_with_task(turn(&["c1"], "result"));
-        let staged = without_seed(&live);
-        let fit = ContextFit::default();
-        fit.evicted.store(1, Ordering::Relaxed);
-        let shift = HistoryShift::between(&live.messages, &staged.messages);
-
-        let fitted = fit
-            .fit_turn(
-                &staged,
-                &settings(generic_tokens(&staged) + 16),
-                &[],
-                false,
-                (&live.messages, Some(1), shift),
-                &wire_input_bytes,
-            )
-            .unwrap();
-
-        assert_eq!(fitted.messages, staged.messages);
-        assert_eq!(fit.evicted.load(Ordering::Relaxed), 1);
     }
 
     #[test]
@@ -1466,7 +1392,7 @@ mod tests {
                 &budget,
                 &[],
                 false,
-                (&request.messages, None, HistoryShift::default()),
+                (request.messages.len(), None),
                 &doubled,
             )
             .unwrap();

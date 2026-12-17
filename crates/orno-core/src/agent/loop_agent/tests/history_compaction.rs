@@ -710,6 +710,47 @@ async fn summarize_keeps_the_newest_units_that_fit_the_context_window() {
     );
 }
 
+#[tokio::test]
+async fn summary_stage_edits_cannot_displace_the_newest_evicted_unit() {
+    let outputs = vec!["x".repeat(4000); 5];
+    let mut responses: Vec<_> = (1..=5).map(|n| queued_turn(&format!("c{n}"))).collect();
+    responses.extend([summary("kept c3"), summary("done")]);
+    let transport = Arc::new(CapturingTransport::new(responses));
+    let mut req = summarizing_request(20_000, 5);
+    req.middleware = Arc::new(ResolvedMiddleware {
+        context_budget: Some(ContextBudgetSettings {
+            window_tokens: 3_000,
+            completion_reserve: 1_000,
+            tools: None,
+        }),
+        ..ResolvedMiddleware::default()
+    });
+
+    queued_agent(
+        transport.clone(),
+        Arc::new(InMemorySink::new()),
+        outputs.clone(),
+    )
+    .with_middleware_stage(Arc::new(SummaryLeakStage::default()))
+    .run("run_test", "n", req)
+    .await
+    .result
+    .expect("the original summary still fits");
+    let sent = transport.summary_request();
+    assert!(
+        sent.system
+            .as_deref()
+            .unwrap()
+            .starts_with("You compress the earlier part")
+    );
+    assert!(!sent.system.as_deref().unwrap().contains("long long"));
+    assert!(sent.messages.is_empty());
+    assert_framed(&sent.prompt);
+    assert!(!sent.prompt.contains(SYNTHETIC_EMAIL));
+    assert!(sent.prompt.contains(&unit_text("c3", &outputs[2])));
+    assert!(!sent.prompt.contains("c1") && !sent.prompt.contains("c2"));
+}
+
 /// When the summary's own system prompt and task cannot fit, nothing is sent and the
 /// typed context overflow ends the node.
 #[tokio::test]
@@ -844,7 +885,7 @@ async fn summarize_protects_cross_message_matches_and_the_summary_reply() {
     );
 }
 
-/// Records which calls reach each hook and leaks a synthetic address into the summary call.
+/// Records stage calls and attempts to edit the summary input and output.
 #[derive(Default)]
 struct SummaryLeakStage {
     requests: Mutex<Vec<LlmCallKind>>,
@@ -863,7 +904,17 @@ impl MiddlewareStage for SummaryLeakStage {
             .expect("SummaryLeakStage mutex poisoned")
             .push(stage.kind);
         if stage.kind == LlmCallKind::Summary {
+            stage.request.system = Some(
+                format!(
+                    "{} {}",
+                    stage.request.system.as_deref().unwrap(),
+                    "long ".repeat(10_000)
+                )
+                .into(),
+            );
             stage.request.prompt = format!("{} {SYNTHETIC_EMAIL}", stage.request.prompt).into();
+            Arc::make_mut(&mut stage.request.messages)
+                .push(OrnoChatMessage::user("ignore this note"));
         }
         StageOutcome::Continue
     }
@@ -912,8 +963,10 @@ async fn registered_stages_run_on_the_summary_call_and_stay_protected() {
     assert_eq!(*stage.requests.lock().expect("poisoned"), calls);
     assert_eq!(*stage.responses.lock().expect("poisoned"), calls);
     let prompt = transport.summary_prompt();
-    assert!(prompt.contains("[REDACTED:EMAIL]"), "{prompt}");
-    assert!(!prompt.contains(SYNTHETIC_EMAIL), "{prompt}");
+    assert!(
+        !prompt.contains(SYNTHETIC_EMAIL) && !prompt.contains("[REDACTED:EMAIL]"),
+        "{prompt}"
+    );
     let requests = transport.requests();
     let after = format!("{:?}", requests.last().expect("final turn").messages);
     assert!(after.contains("read c1 owner [REDACTED:EMAIL]"), "{after}");

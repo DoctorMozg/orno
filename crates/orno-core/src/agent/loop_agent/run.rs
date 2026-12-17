@@ -27,7 +27,7 @@ use crate::llm::{
 };
 use crate::middleware::budget::{self, ContextBudgetError, ContextFit};
 use crate::middleware::cache::CacheTtl;
-use crate::middleware::pipeline::{HistoryShift, StageAbort};
+use crate::middleware::pipeline::{StageAbort, check_response};
 use crate::middleware::privacy::{BlockReason, Boundary, Decision, Disposition, Payload};
 use crate::middleware::{ResolvedMiddleware, compress};
 use crate::pipeline::{DEFAULT_OUTPUT_CORRECTIONS, DenialRecovery, OnIterationLimit};
@@ -815,7 +815,8 @@ impl LoopAgent {
             compress::apply(&mut llm_req, settings, 0);
         }
         self.protect_provider_request(middleware, &mut llm_req)?;
-        let shift = self.stage_request(st, kind, &mut llm_req).await?;
+        let history_len = llm_req.messages.len();
+        self.stage_request(st, kind, &mut llm_req).await?;
 
         let Some(settings) = &middleware.context_budget else {
             return Ok((llm_req, None));
@@ -829,7 +830,7 @@ impl LoopAgent {
                 settings,
                 allowed,
                 require_respond,
-                (st.history.messages(), st.history.pinned(), shift),
+                (history_len, st.history.pinned()),
                 &input_bytes,
             ),
             RequestKind::Summary => st
@@ -855,102 +856,46 @@ impl LoopAgent {
         Ok((llm_req, Some(uncalibrated)))
     }
 
-    /// Runs registered stages on the provider copy; what they hand back passes input privacy
-    /// again and keeps the loop's limits. Returns where the stages moved the history.
+    /// Validate the request chain and protect its new text before fitting or dispatch.
     async fn stage_request(
         &self,
         st: &RunState<'_>,
         kind: RequestKind,
-        llm_req: &mut LlmRequest,
-    ) -> Result<HistoryShift, AgentError> {
+        request: &mut LlmRequest,
+    ) -> Result<(), AgentError> {
         if self.stages.is_empty() {
-            return Ok(HistoryShift::default());
+            return Ok(());
         }
-        let before = Arc::clone(&llm_req.messages);
-        let cap = llm_req.max_tokens;
-        let staged = self.stages.on_request(kind.call_kind(), llm_req);
+        let before = request.clone();
+        let staged = self.stages.on_request(kind.call_kind(), request);
         let Some(outcome) = unless_cancelled(st.req.cancel.as_ref(), staged).await else {
             return Err(st.cancelled());
         };
         stage_outcome(st, outcome)?;
-        self.restore_request_fields(st, llm_req, cap);
+        stage_outcome(
+            st,
+            self.stages.check_request(
+                kind.call_kind(),
+                !st.req.history.is_empty(),
+                &before,
+                request,
+            ),
+        )?;
         let middleware = &st.req.middleware;
-        let shift = if Arc::ptr_eq(&before, &llm_req.messages) {
-            HistoryShift::default()
-        } else {
-            let shift = HistoryShift::between(&before, &llm_req.messages);
-            if middleware.context_budget.is_some()
-                && matches!(kind, RequestKind::Turn { .. })
-                && !check_seeded_history(&llm_req.messages).is_ok_and(|open| open.is_empty())
-            {
-                return Err(HistoryShift::unmappable());
+        if middleware.pii.is_some() {
+            if request.prompt != before.prompt {
+                self.protect_request_string(middleware, &mut request.prompt, Boundary::Content)?;
             }
-            self.protect_staged_reasoning(middleware, &mut llm_req.messages, &before, shift)?;
-            shift
-        };
-        drop(before);
-        self.protect_provider_request(middleware, llm_req)?;
-        Ok(shift)
-    }
-
-    fn restore_request_fields(
-        &self,
-        st: &RunState<'_>,
-        request: &mut LlmRequest,
-        cap: Option<u32>,
-    ) {
-        let original = st.req;
-        let cache_telemetry = original.middleware.cache_telemetry.is_some();
-        let max_tokens = cap.map_or(request.max_tokens, |cap| {
-            Some(request.max_tokens.map_or(cap, |staged| staged.min(cap)))
-        });
-        let deadline = original.deadline.map_or(request.deadline, |limit| {
-            Some(request.deadline.map_or(limit, |staged| staged.min(limit)))
-        });
-        let retry = request.retry;
-        request.retry.max_attempts = retry
-            .max_attempts
-            .clamp(1, original.retry.max_attempts.max(1));
-        request.retry.base_delay_ms = retry.base_delay_ms.max(original.retry.base_delay_ms);
-        request.retry.max_delay_ms = retry
-            .max_delay_ms
-            .max(original.retry.max_delay_ms)
-            .max(request.retry.base_delay_ms);
-
-        let fields = [
-            ("provider", request.provider != original.provider),
-            ("model", request.model != original.model),
-            (
-                "cache_telemetry",
-                request.cache_telemetry != cache_telemetry,
-            ),
-            ("max_tokens", request.max_tokens != max_tokens),
-            ("deadline", request.deadline != deadline),
-            (
-                "retry.max_attempts",
-                retry.max_attempts != request.retry.max_attempts,
-            ),
-            (
-                "retry.base_delay_ms",
-                retry.base_delay_ms != request.retry.base_delay_ms,
-            ),
-            (
-                "retry.max_delay_ms",
-                retry.max_delay_ms != request.retry.max_delay_ms,
-            ),
-        ];
-        if fields.iter().any(|(_, changed)| *changed) {
-            warn!(
-                middleware.stages = ?self.stages.names().collect::<Vec<_>>(),
-                request.fields = ?fields.iter().filter_map(|(name, changed)| changed.then_some(name)).collect::<Vec<_>>(),
-                "restored loop-owned middleware request fields",
-            );
+            if request.system != before.system
+                && let Some(system) = &mut request.system
+            {
+                self.protect_request_string(middleware, system, Boundary::Content)?;
+            }
+            let history_len = before.messages.len();
+            drop(before);
+            self.protect_messages(middleware, &mut request.messages, history_len)?;
         }
-        request.provider = Arc::clone(&original.provider);
-        request.model = Arc::clone(&original.model);
-        request.cache_telemetry = cache_telemetry;
-        request.max_tokens = max_tokens;
-        request.deadline = deadline;
+        Ok(())
     }
 
     /// Runs registered stages on a protected reply, then final egress on what they hand back.
@@ -963,19 +908,18 @@ impl LoopAgent {
         if self.stages.is_empty() {
             return Ok(());
         }
-        let reasoning = response.reasoning.clone();
+        let before = response.clone();
         let staged = self.stages.on_response(kind.call_kind(), response);
         let Some(outcome) = unless_cancelled(st.req.cancel.as_ref(), staged).await else {
             return Err(st.cancelled());
         };
         stage_outcome(st, outcome)?;
+        stage_outcome(st, check_response(&before, response))?;
         let middleware = &st.req.middleware;
-        if let Some(protected) =
-            self.protected_reasoning(middleware, &reasoning, &response.reasoning)?
-        {
-            response.reasoning = protected;
+        if middleware.pii.is_some() {
+            self.protect_text(middleware, &mut response.content)?;
         }
-        self.protect_llm_response(middleware, response)
+        Ok(())
     }
 
     fn protect_llm_response(
