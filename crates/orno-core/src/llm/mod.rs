@@ -675,7 +675,6 @@ pub(crate) fn malformed_destination() -> AgentError {
 pub type PreparedCompletion<'a> =
     Pin<Box<dyn Future<Output = Result<LlmResponse, LlmError>> + Send + 'a>>;
 
-// U7-TEST-REGION-START
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1265,4 +1264,3 @@ mod destination_policy_tests {
         assert_eq!(reply.content, "mycorp says hi");
     }
 }
-// U7-TEST-REGION-END

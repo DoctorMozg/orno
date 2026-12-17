@@ -643,7 +643,6 @@ pub(crate) fn evictable_history_units(
     })
 }
 
-// U7-TEST-REGION-START
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -1377,4 +1376,3 @@ mod tests {
         assert!(estimate_input_tokens(&heavier, &doubled) + 16 <= budget.window_tokens);
     }
 }
-// U7-TEST-REGION-END
