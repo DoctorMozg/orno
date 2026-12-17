@@ -180,7 +180,11 @@ impl WebFetchHandler {
                     continue;
                 };
                 if matches!(decision.disposition, Disposition::Blocked(_)) {
-                    tracing::warn!(?decision, "WebFetch target blocked by privacy policy");
+                    tracing::warn!(
+                        privacy.disposition = ?decision.disposition,
+                        privacy.rule_count = decision.rules.len(),
+                        "WebFetch target blocked by privacy policy"
+                    );
                     return Err(decision);
                 }
             }

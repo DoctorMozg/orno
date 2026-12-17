@@ -1,0 +1,475 @@
+diff --git a/crates/orno-core/src/agent/loop_agent/mod.rs b/crates/orno-core/src/agent/loop_agent/mod.rs
+index 5b2b61a..e320f5b 100644
+--- a/crates/orno-core/src/agent/loop_agent/mod.rs
++++ b/crates/orno-core/src/agent/loop_agent/mod.rs
+@@ -199,10 +199,22 @@ impl LoopAgent {
+         if let Some(system) = &mut request.system {
+             self.protect_request_string(middleware, system, Boundary::Content)?;
+         }
+-        for message in Arc::make_mut(&mut request.messages) {
++        #[cfg(test)]
++        let shared = (Arc::as_ptr(&request.messages), Arc::as_ptr(&request.tools));
++        let messages = Arc::make_mut(&mut request.messages);
++        #[cfg(test)]
++        if !std::ptr::eq(shared.0, messages) {
++            crate::middleware::pipeline::counters::record(|c| c.message_clones += 1);
++        }
++        for message in messages {
+             self.protect_request_message(middleware, message)?;
+         }
+-        for tool in Arc::make_mut(&mut request.tools) {
++        let tools = Arc::make_mut(&mut request.tools);
++        #[cfg(test)]
++        if !std::ptr::eq(shared.1, tools) {
++            crate::middleware::pipeline::counters::record(|c| c.tool_clones += 1);
++        }
++        for tool in tools {
+             for text in [&mut tool.name, &mut tool.description] {
+                 self.apply_privacy(middleware, Payload::Text(text), Boundary::Identity)?;
+             }
+diff --git a/crates/orno-core/src/agent/loop_agent/policy.rs b/crates/orno-core/src/agent/loop_agent/policy.rs
+index ef57cee..4414781 100644
+--- a/crates/orno-core/src/agent/loop_agent/policy.rs
++++ b/crates/orno-core/src/agent/loop_agent/policy.rs
+@@ -511,6 +511,8 @@ impl LoopAgent {
+         // The handler's full declaration is authoritative even if tool selection
+         // omitted it from the provider request.
+         let wire_name = &call.tool_call.fn_name;
++        #[cfg(test)]
++        crate::middleware::pipeline::counters::record(|c| c.validator_compiles += 1);
+         let validator = jsonschema::validator_for(&call.handler.schema())
+             .map_err(|_| args_schema_error(wire_name, "tool has an invalid argument schema"))?;
+         let protected = protected_arguments(call.handler, args);
+diff --git a/crates/orno-core/src/agent/loop_agent/tests/arc_invariant.rs b/crates/orno-core/src/agent/loop_agent/tests/arc_invariant.rs
+index 98f36c0..45e5dc3 100644
+--- a/crates/orno-core/src/agent/loop_agent/tests/arc_invariant.rs
++++ b/crates/orno-core/src/agent/loop_agent/tests/arc_invariant.rs
+@@ -1,12 +1,17 @@
+-use super::helpers::{EchoTool, request};
+-use crate::agent::Agent;
++use super::helpers::{EchoTool, QueuedOutputTool, regex_rule, request, resolved_pii};
+ use crate::agent::loop_agent::{LoopAgent, LoopAgentConfig};
++use crate::agent::{Agent, AgentRequest};
+ use crate::error::LlmError;
+ use crate::events::{InMemorySink, Redactor};
++use crate::llm::dummy::ScriptedTransport;
+ use crate::llm::{LlmRequest, LlmResponse, LlmTransport, OrnoChatMessage, OrnoChatToolCall, Usage};
++use crate::middleware::ResolvedMiddleware;
++use crate::middleware::pipeline::counters;
++use crate::middleware::privacy::Recognizer;
+ use crate::tool::ToolEffect;
+ use async_trait::async_trait;
+ use std::sync::{Arc, Mutex};
++use std::time::{Duration, Instant};
+ 
+ /// Transport stub that retains an `Arc::clone` of every `LlmRequest.messages`
+ /// it receives. Forces the agent loop's `Arc::make_mut` calls onto the
+@@ -158,3 +163,250 @@ async fn transport_that_retains_arc_does_not_cause_deep_clone() {
+         "second-call clone must carry the new ToolCalls and ToolResult messages",
+     );
+ }
++
++const PATTERNS: [&str; 5] = [
++    r"ticket-[0-9]{6}",
++    r"acct-[A-Z]{4}-[0-9]{4}",
++    r"token_[0-9a-f]{16}",
++    r"badge#[0-9]{5}",
++    r"ref:[A-Z]{3}[0-9]{3}",
++];
++const FIXTURE_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
++const HOT_PATH_TURNS: u32 = 50;
++const HISTORY_PAIRS: usize = 20;
++const WARMUPS: usize = 3;
++const SAMPLES: usize = 10;
++
++fn pattern_rules(patterns: &[&str]) -> Vec<Recognizer> {
++    patterns
++        .iter()
++        .enumerate()
++        .map(|(index, pattern)| regex_rule(&format!("pattern_{index}"), pattern))
++        .collect()
++}
++
++fn regex_policy(patterns: &[&str]) -> Arc<ResolvedMiddleware> {
++    resolved_pii(&pattern_rules(patterns))
++}
++
++/// Seeded history and tool outputs. The protected and clean variants have identical
++/// lengths; only the clean one breaks every pattern's separator.
++struct HotPathFixture {
++    history: Vec<OrnoChatMessage>,
++    outputs: Vec<String>,
++}
++
++struct Rng(u64);
++
++impl Rng {
++    fn next(&mut self) -> u64 {
++        self.0 ^= self.0 << 13;
++        self.0 ^= self.0 >> 7;
++        self.0 ^= self.0 << 17;
++        self.0
++    }
++
++    fn words(&mut self, bytes: usize) -> String {
++        let mut out = String::with_capacity(bytes);
++        while out.len() < bytes {
++            let letter = b'a' + u8::try_from(self.next() % 26).expect("below 26");
++            out.push(if self.next().is_multiple_of(7) {
++                ' '
++            } else {
++                char::from(letter)
++            });
++        }
++        out
++    }
++}
++
++impl HotPathFixture {
++    fn build(protected: bool, history_pairs: usize, tool_turns: usize) -> Self {
++        let mut rng = Rng(FIXTURE_SEED);
++        let mut text = |bytes: usize| {
++            let n = rng.next();
++            let line = format!(
++                "ticket-{:06} acct-ABCD-{:04} token_{n:016x} badge#{:05} ref:XYZ{:03} ",
++                n % 1_000_000,
++                n % 10_000,
++                n % 100_000,
++                n % 1000,
++            );
++            let line = if protected {
++                line
++            } else {
++                [
++                    ("ticket-", "ticket~"),
++                    ("acct-", "acct~"),
++                    ("token_", "token~"),
++                ]
++                .into_iter()
++                .chain([("badge#", "badge~"), ("ref:", "ref~")])
++                .fold(line, |line, (from, to)| line.replace(from, to))
++            };
++            line + &rng.words(bytes)
++        };
++        let history = (0..history_pairs)
++            .flat_map(|_| {
++                [
++                    OrnoChatMessage::user(text(900)),
++                    OrnoChatMessage::assistant(text(900)),
++                ]
++            })
++            .collect();
++        let outputs = (0..tool_turns).map(|_| text(450)).collect();
++        Self { history, outputs }
++    }
++
++    fn digest(&self, hasher: &mut blake3::Hasher) {
++        let history = serde_json::to_vec(&self.history).expect("serializes");
++        hasher.update(&history);
++        for output in &self.outputs {
++            hasher.update(output.as_bytes());
++        }
++    }
++}
++
++/// `turns` model calls: tool calls on all but the last, then a plain answer.
++fn scripted_turns(turns: u32) -> Vec<LlmResponse> {
++    let mut responses: Vec<_> = (1..turns)
++        .map(|n| {
++            ScriptedTransport::tool_call_response(
++                format!("c{n}"),
++                QueuedOutputTool::NAME,
++                serde_json::json!({}),
++            )
++        })
++        .collect();
++    responses.push(ScriptedTransport::text_response("done"));
++    responses
++}
++
++fn fixture_agent(
++    transport: Arc<dyn LlmTransport>,
++    fixture: &HotPathFixture,
++    middleware: Arc<ResolvedMiddleware>,
++    turns: u32,
++) -> (LoopAgent, AgentRequest) {
++    let agent = LoopAgent::new(LoopAgentConfig {
++        transport,
++        sink: Arc::new(InMemorySink::new()),
++        redactor: Arc::new(Redactor::default()),
++        body_excerpt_max_bytes: 256,
++        tools: vec![Arc::new(QueuedOutputTool::new(fixture.outputs.clone()))],
++    });
++    let mut req = AgentRequest {
++        history: fixture.history.clone(),
++        middleware,
++        allowed_tools: vec![QueuedOutputTool::NAME.into()],
++        ..request()
++    };
++    req.policy.max_iterations = turns + 1;
++    req.policy.max_tool_calls = turns;
++    req.policy.max_total_tokens = 1_000_000;
++    (agent, req)
++}
++
++/// One full scripted run. Counts include policy resolution; the clock covers only `Agent::run`.
++async fn hot_path_sample(fixture: &HotPathFixture) -> (Duration, counters::Counts) {
++    counters::reset();
++    let middleware = regex_policy(&PATTERNS);
++    let transport = Arc::new(ScriptedTransport::new(scripted_turns(HOT_PATH_TURNS)));
++    let (agent, req) = fixture_agent(transport, fixture, middleware, HOT_PATH_TURNS);
++    let started = Instant::now();
++    let run = agent.run("run_hot_path", "n", req).await;
++    let elapsed = started.elapsed();
++    assert_eq!(run.result.expect("hot path run completes").content, "done");
++    (elapsed, counters::snapshot())
++}
++
++async fn measure(fixture: &HotPathFixture) -> (Vec<u128>, counters::Counts) {
++    let (_, counts) = hot_path_sample(fixture).await;
++    for _ in 1..WARMUPS {
++        assert_eq!(
++            hot_path_sample(fixture).await.1,
++            counts,
++            "counts are deterministic"
++        );
++    }
++    let mut samples = Vec::with_capacity(SAMPLES);
++    for _ in 0..SAMPLES {
++        let (elapsed, sample_counts) = hot_path_sample(fixture).await;
++        assert_eq!(sample_counts, counts, "counts are deterministic");
++        samples.push(elapsed.as_micros());
++    }
++    (samples, counts)
++}
++
++fn median(samples: &[u128]) -> u128 {
++    assert!(!samples.is_empty(), "a median needs samples");
++    let mut sorted = samples.to_vec();
++    sorted.sort_unstable();
++    let mid = sorted.len() / 2;
++    if sorted.len().is_multiple_of(2) {
++        u128::midpoint(sorted[mid - 1], sorted[mid])
++    } else {
++        sorted[mid]
++    }
++}
++
++fn joined(samples: &[u128]) -> String {
++    samples
++        .iter()
++        .map(u128::to_string)
++        .collect::<Vec<_>>()
++        .join(",")
++}
++
++/// Release-mode measurement compared against a baseline build; it reports and never judges timing.
++#[tokio::test]
++#[ignore = "release measurement: run with --ignored --exact --nocapture --test-threads=1"]
++#[expect(
++    clippy::print_stdout,
++    reason = "the measurement line is the test's output"
++)]
++async fn middleware_hot_path_measurement() {
++    let tool_turns = usize::try_from(HOT_PATH_TURNS - 1).expect("fits usize");
++    let clean = HotPathFixture::build(false, HISTORY_PAIRS, tool_turns);
++    let protected = HotPathFixture::build(true, HISTORY_PAIRS, tool_turns);
++    let mut hasher = blake3::Hasher::new();
++    hasher.update(PATTERNS.join("\n").as_bytes());
++    clean.digest(&mut hasher);
++    protected.digest(&mut hasher);
++
++    let (clean_samples, clean_counts): (Vec<u128>, _) = measure(&clean).await;
++    let (protected_samples, protected_counts): (Vec<u128>, _) = measure(&protected).await;
++
++    println!(
++        "\nmiddleware_hot_path_measurement: seed={FIXTURE_SEED:#x} fixture_blake3={} \
++         turns={HOT_PATH_TURNS} regexes={} warmups={WARMUPS} samples={SAMPLES} \
++         clean_median_us={} protected_median_us={} \
++         clean_message_clones={} protected_message_clones={} \
++         clean_tool_clones={} protected_tool_clones={} \
++         clean_regex_compiles={} protected_regex_compiles={} \
++         clean_validator_compiles={} protected_validator_compiles={} \
++         clean_samples_us={} protected_samples_us={}",
++        hasher.finalize().to_hex(),
++        PATTERNS.len(),
++        median(&clean_samples),
++        median(&protected_samples),
++        clean_counts.message_clones,
++        protected_counts.message_clones,
++        clean_counts.tool_clones,
++        protected_counts.tool_clones,
++        clean_counts.regex_compiles,
++        protected_counts.regex_compiles,
++        clean_counts.validator_compiles,
++        protected_counts.validator_compiles,
++        joined(&clean_samples),
++        joined(&protected_samples),
++    );
++    assert!(
++        protected_counts.regex_compiles > 0,
++        "regex compilation is counted"
++    );
++    assert!(
++        protected_counts.validator_compiles > 0,
++        "validator compilation is counted"
++    );
++}
+diff --git a/crates/orno-core/src/agent/loop_agent/tests/helpers.rs b/crates/orno-core/src/agent/loop_agent/tests/helpers.rs
+index 4164bf1..3140891 100644
+--- a/crates/orno-core/src/agent/loop_agent/tests/helpers.rs
++++ b/crates/orno-core/src/agent/loop_agent/tests/helpers.rs
+@@ -5,6 +5,9 @@ use crate::error::ToolError;
+ use crate::events::{EventSink, Redactor};
+ use crate::llm::LlmTransport;
+ use crate::llm::{Effort, LlmRequest, LlmResponse, OrnoChatMessage};
++use crate::middleware::MiddlewareConfig;
++use crate::middleware::ResolvedMiddleware;
++use crate::middleware::privacy::{PrivacyAction, Recognizer};
+ use crate::pipeline::{AgentPolicy, OnHistoryOverflow, RetryPolicy};
+ use crate::tool::ToolHandler;
+ use crate::tool::net_guard::HostResolver;
+@@ -394,6 +397,65 @@ impl ToolHandler for LongOutputTool {
+     }
+ }
+ 
++/// Returns its scripted outputs in call order, so each turn's result can differ.
++pub(super) struct QueuedOutputTool {
++    outputs: Mutex<VecDeque<String>>,
++}
++
++impl QueuedOutputTool {
++    pub(super) const NAME: &'static str = "QueuedOutputTool";
++
++    pub(super) fn new(outputs: Vec<String>) -> Self {
++        Self {
++            outputs: Mutex::new(outputs.into()),
++        }
++    }
++}
++
++#[async_trait]
++impl ToolHandler for QueuedOutputTool {
++    fn name(&self) -> &str {
++        Self::NAME
++    }
++    fn description(&self) -> &str {
++        "Returns the next scripted output."
++    }
++    fn schema(&self) -> serde_json::Value {
++        serde_json::json!({})
++    }
++    fn effect(&self) -> ToolEffect {
++        ToolEffect::ReadOnly
++    }
++    async fn invoke(
++        &self,
++        _inv: ToolInvocation<'_>,
++        _args: serde_json::Value,
++    ) -> Result<String, ToolError> {
++        Ok(self
++            .outputs
++            .lock()
++            .expect("QueuedOutputTool mutex poisoned")
++            .pop_front()
++            .expect("QueuedOutputTool ran out of scripted outputs"))
++    }
++}
++
++pub(super) fn regex_rule(id: &str, pattern: &str) -> Recognizer {
++    Recognizer::Regex {
++        id: id.into(),
++        action: PrivacyAction::Redact,
++        pattern: pattern.into(),
++    }
++}
++
++/// Resolved through the declaration path a pipeline uses, so compilation happens where it would.
++pub(super) fn resolved_pii(recognizers: &[Recognizer]) -> Arc<ResolvedMiddleware> {
++    let config: MiddlewareConfig =
++        serde_json::from_value(serde_json::json!({"pii": {"recognizers": recognizers}}))
++            .expect("valid pii declaration");
++    Arc::new(config.resolve(None))
++}
++
+ /// Resolver that answers every hostname with one fixed public address,
+ /// so gate tests never touch real DNS.
+ #[derive(Debug)]
+diff --git a/crates/orno-core/src/middleware/mod.rs b/crates/orno-core/src/middleware/mod.rs
+index 56dd21f..d9fcf51 100644
+--- a/crates/orno-core/src/middleware/mod.rs
++++ b/crates/orno-core/src/middleware/mod.rs
+@@ -4,6 +4,8 @@ pub mod budget;
+ pub mod cache;
+ pub mod command;
+ pub mod compress;
++#[cfg(test)]
++pub(crate) mod pipeline;
+ pub mod privacy;
+ 
+ use std::borrow::Cow;
+diff --git a/crates/orno-core/src/middleware/pipeline.rs b/crates/orno-core/src/middleware/pipeline.rs
+new file mode 100644
+index 0000000..7ddca6b
+--- /dev/null
++++ b/crates/orno-core/src/middleware/pipeline.rs
+@@ -0,0 +1,32 @@
++//! Test-only counters for the middleware hot-path measurement.
++
++pub(crate) mod counters {
++    use std::cell::Cell;
++
++    /// Work the privacy middleware did on this thread since the last `reset`.
++    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
++    pub(crate) struct Counts {
++        pub(crate) regex_compiles: u64,
++        pub(crate) validator_compiles: u64,
++        pub(crate) message_clones: u64,
++        pub(crate) tool_clones: u64,
++    }
++
++    thread_local! {
++        static COUNTS: Cell<Counts> = Cell::new(Counts::default());
++    }
++
++    pub(crate) fn reset() {
++        COUNTS.set(Counts::default());
++    }
++
++    pub(crate) fn snapshot() -> Counts {
++        COUNTS.get()
++    }
++
++    pub(crate) fn record(update: impl FnOnce(&mut Counts)) {
++        let mut counts = COUNTS.get();
++        update(&mut counts);
++        COUNTS.set(counts);
++    }
++}
+diff --git a/crates/orno-core/src/middleware/privacy.rs b/crates/orno-core/src/middleware/privacy.rs
+index af7ce54..feb352c 100644
+--- a/crates/orno-core/src/middleware/privacy.rs
++++ b/crates/orno-core/src/middleware/privacy.rs
+@@ -135,12 +135,16 @@ impl PiiSettings {
+                 Recognizer::Luhn { action, .. } => (*action, TextPattern::Luhn),
+                 Recognizer::Regex {
+                     action, pattern, ..
+-                } => match compile_regex(pattern) {
+-                    Ok(regex) => (*action, TextPattern::Custom(regex)),
+-                    Err(reason) => {
+-                        errors.push(format!("{site}.pattern {reason}"));
+-                        continue;
+-                    },
++                } => {
++                    #[cfg(test)]
++                    super::pipeline::counters::record(|c| c.regex_compiles += 1);
++                    match compile_regex(pattern) {
++                        Ok(regex) => (*action, TextPattern::Custom(regex)),
++                        Err(reason) => {
++                            errors.push(format!("{site}.pattern {reason}"));
++                            continue;
++                        },
++                    }
+                 },
+             };
+             compiled.push(TextRule {

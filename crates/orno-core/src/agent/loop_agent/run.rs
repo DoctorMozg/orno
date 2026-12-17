@@ -27,6 +27,7 @@ use crate::llm::{
 };
 use crate::middleware::budget::{self, ContextBudgetError, ContextFit};
 use crate::middleware::cache::CacheTtl;
+use crate::middleware::pipeline::StageAbort;
 use crate::middleware::privacy::{BlockReason, Boundary, Decision, Disposition, Payload};
 use crate::middleware::{ResolvedMiddleware, compress};
 use crate::pipeline::{DEFAULT_OUTPUT_CORRECTIONS, DenialRecovery, OnIterationLimit};
@@ -37,7 +38,7 @@ use crate::tool::{StateHandle, ToolInvocation};
 
 use super::history::History;
 use super::hooks::{AssistantTurn, HookAbort, HookContext, LlmCallKind};
-use super::policy::{Denial, ToolCall, ToolFeedback};
+use super::policy::{ArgumentValidators, Denial, ToolCall, ToolFeedback};
 use super::turns::{OpenBatch, check_seeded_history, opening_turns};
 use super::{LoopAgent, SUBAGENT_PREFIX, wire_name};
 
@@ -188,6 +189,24 @@ fn hook_outcome(
     })
 }
 
+/// Turns a middleware stage's refusal into the run's terminal error.
+fn stage_outcome<T>(st: &RunState<'_>, outcome: Result<T, StageAbort>) -> Result<T, AgentError> {
+    outcome.map_err(|abort| {
+        warn!(
+            node.id = %st.node_id,
+            agent.depth = st.req.depth,
+            middleware.stage = %abort.stage,
+            // Stage-supplied text, unredacted: only its size reaches the logs.
+            stage.reason_len = abort.reason.len(),
+            "middleware stage aborted the model call",
+        );
+        AgentError::HookAborted {
+            hook: abort.stage,
+            reason: abort.reason,
+        }
+    })
+}
+
 /// Awaits a hook answer; a cancel already set or arriving while it is pending ends the call.
 async fn await_hook(
     st: &RunState<'_>,
@@ -222,6 +241,7 @@ pub(super) struct RunState<'a> {
     iteration: u32,
     /// The effort the last conversation turn resolved to; `send_llm` only borrows the state.
     last_effort: Mutex<Option<EffortResolution>>,
+    validators: ArgumentValidators,
 }
 
 impl RunState<'_> {
@@ -514,6 +534,7 @@ impl LoopAgent {
             output,
             iteration: 0,
             last_effort: Mutex::new(None),
+            validators: ArgumentValidators::default(),
         };
         st.open_conversation();
         Ok(st)
@@ -775,7 +796,7 @@ impl LoopAgent {
     }
 
     /// Returns the provider copy and, under `context_budget`, its uncalibrated estimate.
-    fn prepare_llm_request(
+    async fn prepare_llm_request(
         &self,
         st: &RunState<'_>,
         mut llm_req: LlmRequest,
@@ -793,6 +814,7 @@ impl LoopAgent {
             compress::apply(&mut llm_req, settings, 0);
         }
         self.protect_provider_request(middleware, &mut llm_req)?;
+        self.stage_request(st, kind, &mut llm_req).await?;
 
         let Some(settings) = &middleware.context_budget else {
             return Ok((llm_req, None));
@@ -815,8 +837,7 @@ impl LoopAgent {
             },
         }
         .map_err(AgentError::ContextOverflow)?;
-        self.protect_provider_request(middleware, &mut llm_req)?;
-
+        // Fitting only drops whole messages and schemas from the protected copy, so it stays protected.
         let estimated_input_tokens = st.context.estimate(&llm_req, &input_bytes);
         let available_input_tokens = settings.window_tokens - settings.completion_reserve;
         if estimated_input_tokens > available_input_tokens {
@@ -832,6 +853,43 @@ impl LoopAgent {
             .map(|cap| cap.min(settings.window_tokens - estimated_input_tokens));
         let uncalibrated = budget::estimate_input_tokens(&llm_req, &input_bytes);
         Ok((llm_req, Some(uncalibrated)))
+    }
+
+    /// Runs registered stages on the provider copy; what they hand back passes input privacy again.
+    async fn stage_request(
+        &self,
+        st: &RunState<'_>,
+        kind: RequestKind,
+        llm_req: &mut LlmRequest,
+    ) -> Result<(), AgentError> {
+        if self.stages.is_empty() {
+            return Ok(());
+        }
+        let staged = self.stages.on_request(kind.call_kind(), llm_req);
+        let Some(outcome) = unless_cancelled(st.req.cancel.as_ref(), staged).await else {
+            return Err(st.cancelled());
+        };
+        stage_outcome(st, outcome)?;
+        // Stages may edit anything in place, so whatever they hand back is checked again.
+        self.protect_provider_request(&st.req.middleware, llm_req)
+    }
+
+    /// Runs registered stages on a protected reply, then final egress on what they hand back.
+    async fn stage_response(
+        &self,
+        st: &RunState<'_>,
+        kind: RequestKind,
+        response: &mut LlmResponse,
+    ) -> Result<(), AgentError> {
+        if self.stages.is_empty() {
+            return Ok(());
+        }
+        let staged = self.stages.on_response(kind.call_kind(), response);
+        let Some(outcome) = unless_cancelled(st.req.cancel.as_ref(), staged).await else {
+            return Err(st.cancelled());
+        };
+        stage_outcome(st, outcome)?;
+        self.protect_llm_response(&st.req.middleware, response)
     }
 
     fn protect_llm_response(
@@ -871,7 +929,7 @@ impl LoopAgent {
         kind: RequestKind,
     ) -> Result<LlmResponse, AgentError> {
         let req = st.req;
-        let (llm_req, estimated_input_tokens) = self.prepare_llm_request(st, llm_req, kind)?;
+        let (llm_req, estimated_input_tokens) = self.prepare_llm_request(st, llm_req, kind).await?;
         self.hook_before_llm_call(st, kind).await?;
         let prompt_excerpt = self.prompt_excerpt(req, &llm_req)?;
         let system_excerpt = llm_req.system.as_deref().map(|s| self.excerpt_for_wire(s));
@@ -923,6 +981,7 @@ impl LoopAgent {
             .await;
         protection?;
         charged?;
+        self.stage_response(st, kind, &mut response).await?;
         reject_empty_reply(kind, &response)?;
         Ok(response)
     }
@@ -1564,6 +1623,7 @@ impl LoopAgent {
             policy: &st.req.policy,
             middleware: &st.req.middleware,
             model_cap: st.model_output_cap(),
+            validators: &st.validators,
         };
         self.invoke_with_parse_retry(&call, inv, parse_retries_used)
             .await

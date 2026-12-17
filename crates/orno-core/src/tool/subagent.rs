@@ -592,7 +592,8 @@ impl ToolHandler for SubagentHandler {
                     );
                     if matches!(decision.disposition, Disposition::Blocked(_)) {
                         warn!(
-                            ?decision,
+                            privacy.disposition = ?decision.disposition,
+                            privacy.rule_count = decision.rules.len(),
                             "child diagnostic blocked by parent privacy policy"
                         );
                         rendered.clear();

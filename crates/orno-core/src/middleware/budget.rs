@@ -1,7 +1,6 @@
 //! Fit provider requests within a context window and completion reserve.
 
 use std::collections::BTreeSet;
-use std::io::{self, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
@@ -13,6 +12,7 @@ use crate::agent::loop_agent::wire_name;
 use crate::agent::output_schema::RESPOND_TOOL;
 use crate::llm::{ImagePart, LlmRequest, OrnoChatMessage, OrnoChatTool, RawBlock, ReasoningPart};
 use crate::pipeline::checks::mcp_tool_parts;
+pub(crate) use crate::util::json_bytes::byte_len as json_bytes;
 
 /// A per-request context window and the capacity reserved for completion.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -91,7 +91,7 @@ impl ContextBudgetSettings {
 
 /// Match an exact declaration or a concrete MCP tool selected by a server wildcard.
 #[must_use]
-pub fn selects_tool(selection: &str, tool: &str) -> bool {
+pub(crate) fn selects_tool(selection: &str, tool: &str) -> bool {
     if !selection.starts_with("mcp.") {
         return selection == tool;
     }
@@ -130,7 +130,7 @@ pub enum ContextBudgetError {
 /// concrete authorized declaration names after MCP expansion. Keep it and the
 /// original dispatch mappings for authorization and validation during dispatch.
 /// Set `require_respond` on requests that use the synthetic output contract.
-pub fn select_tools(
+pub(crate) fn select_tools(
     request: &LlmRequest,
     settings: &ContextBudgetSettings,
     allowed: &[String],
@@ -171,13 +171,14 @@ pub fn select_tools(
 }
 
 /// Request bytes on a transport's wire; see `LlmTransport::estimate_input_bytes`.
-pub type InputBytes<'a> = &'a dyn Fn(&LlmRequest) -> usize;
+pub(crate) type InputBytes<'a> = &'a dyn Fn(&LlmRequest) -> usize;
 
 /// Fit a request copy while protecting its system prompt, task, selected
 /// schemas and newest history unit. Successful requests carry a positive
 /// completion cap and fit within the window according to [`estimate_input_tokens`]
 /// over `input_bytes`, which also measures each evicted unit.
-pub fn fit(
+#[cfg(test)]
+pub(crate) fn fit(
     request: &LlmRequest,
     settings: &ContextBudgetSettings,
     allowed: &[String],
@@ -204,7 +205,7 @@ const MAX_SCALE_MILLI: u32 = 4000;
 /// overflows it evicts old turns in a batch and keeps that cut, so the
 /// prefix the provider cached stays identical for several turns.
 #[derive(Debug)]
-pub struct ContextFit {
+pub(crate) struct ContextFit {
     /// Leading history messages left out of every later turn.
     evicted: AtomicUsize,
     /// Provider tokens per estimated token, in thousandths.
@@ -493,7 +494,7 @@ fn check_capacity(
 /// bytes `input_bytes` reports for the provider-shaped model input. This is a
 /// byte proxy for context use; [`ContextFit`] scales it by what the provider reports.
 #[must_use]
-pub fn estimate_input_tokens(request: &LlmRequest, input_bytes: InputBytes<'_>) -> u32 {
+pub(crate) fn estimate_input_tokens(request: &LlmRequest, input_bytes: InputBytes<'_>) -> u32 {
     tokens(input_bytes(request))
 }
 
@@ -593,26 +594,6 @@ pub(crate) fn raw_bytes(raw: &[RawBlock]) -> usize {
 
 pub(crate) fn reasoning_bytes(reasoning: &[ReasoningPart]) -> usize {
     reasoning.iter().map(ReasoningPart::byte_len).sum()
-}
-
-pub(crate) fn json_bytes(input: &(impl Serialize + ?Sized)) -> usize {
-    #[derive(Default)]
-    struct ByteCount(usize);
-
-    impl Write for ByteCount {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            self.0 += bytes.len();
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
-    let mut counter = ByteCount::default();
-    serde_json::to_writer(&mut counter, input).expect("infallible serialization of model input");
-    counter.0
 }
 
 /// Oldest-first history units with their start index, shared with byte-based

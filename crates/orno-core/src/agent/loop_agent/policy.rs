@@ -3,6 +3,10 @@
 //! Effect-based denials are non-terminal: the denial string goes back
 //! to the model as a `ToolResult` and the loop continues.
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use jsonschema::Validator;
 use serde_json::Value;
 
 use crate::error::{AgentError, RecoverableKind, ToolError};
@@ -71,6 +75,36 @@ pub(super) struct ToolCall<'a> {
     pub(super) policy: &'a AgentPolicy,
     pub(super) middleware: &'a ResolvedMiddleware,
     pub(super) model_cap: usize,
+    pub(super) validators: &'a ArgumentValidators,
+}
+
+/// Each tool's argument validator, built on its first checked call and kept for the run.
+#[derive(Default)]
+pub(super) struct ArgumentValidators(Mutex<HashMap<String, Arc<Validator>>>);
+
+impl ArgumentValidators {
+    fn for_tool(&self, handler: &dyn ToolHandler) -> Option<Arc<Validator>> {
+        let name = handler.name();
+        if let Some(validator) = self.cached(name) {
+            return Some(validator);
+        }
+        #[cfg(test)]
+        crate::middleware::pipeline::counters::record(|c| c.validator_compiles += 1);
+        let validator = Arc::new(jsonschema::validator_for(&handler.schema()).ok()?);
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(name.to_owned(), Arc::clone(&validator));
+        Some(validator)
+    }
+
+    fn cached(&self, name: &str) -> Option<Arc<Validator>> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(name)
+            .cloned()
+    }
 }
 
 /// One refused call, as the `ToolDenied` event reports it.
@@ -511,8 +545,10 @@ impl LoopAgent {
         // The handler's full declaration is authoritative even if tool selection
         // omitted it from the provider request.
         let wire_name = &call.tool_call.fn_name;
-        let validator = jsonschema::validator_for(&call.handler.schema())
-            .map_err(|_| args_schema_error(wire_name, "tool has an invalid argument schema"))?;
+        let validator = call
+            .validators
+            .for_tool(call.handler)
+            .ok_or_else(|| args_schema_error(wire_name, "tool has an invalid argument schema"))?;
         let protected = protected_arguments(call.handler, args);
         let is_valid = |value: &Value| validator.is_valid(value);
         if pii {
