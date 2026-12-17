@@ -796,18 +796,54 @@ fn reasoning_to_genai(part: &ReasoningPart) -> ContentPart {
     }
 }
 
-/// Reasoning leads, the order providers produced it in; each genai adapter
-/// drops what its provider does not accept.
+/// Reasoning leads, the order providers produced it in, when it may go to
+/// `target_provider`; each genai adapter drops what its provider does not accept.
 fn reasoning_and_raw_to_genai(
     reasoning: &[ReasoningPart],
     raw: &[RawBlock],
     target_provider: &str,
 ) -> Vec<ContentPart> {
+    let reasoning = if reasoning_goes_to(reasoning, target_provider) {
+        reasoning
+    } else {
+        tracing::debug!(
+            llm.provider = %target_provider,
+            skipped = reasoning.len(),
+            "reasoning from another provider left out of the request",
+        );
+        &[]
+    };
     reasoning
         .iter()
         .map(reasoning_to_genai)
         .chain(raw_to_genai(raw, target_provider))
         .collect()
+}
+
+/// Whether a turn's reasoning may go to `target_provider`, judged by its opaque parts:
+/// signatures and thinking blocks are Anthropic's, `reasoning.*` details `OpenRouter`'s.
+fn reasoning_goes_to(reasoning: &[ReasoningPart], target_provider: &str) -> bool {
+    let from_anthropic = reasoning.iter().any(|part| match part {
+        ReasoningPart::Signature { .. } => true,
+        ReasoningPart::Block { data } => {
+            block_type(data).is_some_and(|typ| matches!(typ, "thinking" | "redacted_thinking"))
+        },
+        ReasoningPart::Text { .. } => false,
+    });
+    if from_anthropic {
+        return ProviderDescriptor::builtin(target_provider).and_then(ProviderDescriptor::protocol)
+            == Some(ProviderProtocol::Anthropic);
+    }
+    let from_openrouter = reasoning.iter().any(|part| {
+        matches!(part, ReasoningPart::Block { data }
+            if block_type(data).is_some_and(|typ| typ.starts_with("reasoning.")))
+    });
+    // Plain text alone names no provider, so it goes along as it always has.
+    !from_openrouter || target_provider == "openrouter"
+}
+
+fn block_type(data: &Value) -> Option<&str> {
+    data.get("type").and_then(Value::as_str)
 }
 
 /// Anthropic rejects an empty text block inside a content array, so empty text adds no part.

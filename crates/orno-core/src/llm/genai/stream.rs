@@ -403,8 +403,16 @@ impl NativeBlocks {
         let Some(block) = block.filter(|block| !is_modeled_block(block)) else {
             return;
         };
+        // A second start on an index makes both starts ambiguous; one already done stays as it was.
+        if self.open.contains_key(&index) {
+            self.drop_open(index);
+            self.left_out += 1;
+            return;
+        }
         let size = block.to_string().len();
-        if self.open.len() + self.done.len() >= MAX_STREAMED_BLOCKS
+        if !is_typed_object(block)
+            || self.done.contains_key(&index)
+            || self.open.len() + self.done.len() >= MAX_STREAMED_BLOCKS
             || self.bytes + size > MAX_STREAMED_BLOCK_BYTES
         {
             self.left_out += 1;
@@ -447,7 +455,7 @@ impl NativeBlocks {
             return;
         };
         if !input_json.is_empty() {
-            let Ok(input) = serde_json::from_str::<Value>(&input_json) else {
+            let Ok(input @ Value::Object(_)) = serde_json::from_str::<Value>(&input_json) else {
                 self.left_out += 1;
                 return;
             };
@@ -460,6 +468,11 @@ impl NativeBlocks {
         self.open.remove(&index);
         self.left_out += 1;
     }
+}
+
+/// A content block shape the stop frame can fill in: an object with a string `type`.
+fn is_typed_object(block: &Value) -> bool {
+    block.is_object() && block.get("type").is_some_and(Value::is_string)
 }
 
 /// Blocks genai's Anthropic streamer turns into text, reasoning or tool calls itself.
@@ -715,6 +728,10 @@ mod tests {
     use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
     use crate::error::LlmError;
+    use crate::llm::genai::test_support::{
+        block_delta, block_start, block_stop, message_end, message_start, sse, text_block,
+        thinking_block, tool_block,
+    };
     use crate::llm::stream::tests::RecordingObserver;
     use crate::llm::{
         Effort, EndpointOverride, GenAiTransport, LlmRequest, LlmResponse, LlmTransport,
@@ -753,85 +770,6 @@ mod tests {
 
     fn request(server: &MockServer) -> LlmRequest {
         provider_request(server, "anthropic", MODEL)
-    }
-
-    fn sse(frames: &[(&str, Value)]) -> String {
-        frames
-            .iter()
-            .fold(String::new(), |mut body, (event, data)| {
-                writeln!(body, "event: {event}\ndata: {data}\n").unwrap();
-                body
-            })
-    }
-
-    fn message_start(usage: Value) -> (&'static str, Value) {
-        let mut message = json!({
-            "id": "msg_1", "type": "message", "role": "assistant", "model": "claude",
-            "content": [], "stop_reason": null, "stop_sequence": null,
-        });
-        message["usage"] = usage;
-        (
-            "message_start",
-            json!({"type": "message_start", "message": message}),
-        )
-    }
-
-    fn block_start(index: u32, block: Value) -> (&'static str, Value) {
-        let mut data = json!({"type": "content_block_start", "index": index});
-        data["content_block"] = block;
-        ("content_block_start", data)
-    }
-
-    fn block_delta(index: u32, delta: Value) -> (&'static str, Value) {
-        let mut data = json!({"type": "content_block_delta", "index": index});
-        data["delta"] = delta;
-        ("content_block_delta", data)
-    }
-
-    fn block_stop(index: u32) -> (&'static str, Value) {
-        let data = json!({"type": "content_block_stop", "index": index});
-        ("content_block_stop", data)
-    }
-
-    fn text_block(index: u32, chunks: &[&str]) -> Vec<(&'static str, Value)> {
-        let mut frames = vec![block_start(index, json!({"type": "text", "text": ""}))];
-        frames.extend(
-            chunks
-                .iter()
-                .map(|chunk| block_delta(index, json!({"type": "text_delta", "text": chunk}))),
-        );
-        frames.push(block_stop(index));
-        frames
-    }
-
-    fn tool_block(
-        index: u32,
-        id: &str,
-        name: &str,
-        partials: &[&str],
-    ) -> Vec<(&'static str, Value)> {
-        let block = json!({"type": "tool_use", "id": id, "name": name, "input": {}});
-        let mut frames = vec![block_start(index, block)];
-        frames.extend(partials.iter().map(|partial| {
-            block_delta(
-                index,
-                json!({"type": "input_json_delta", "partial_json": partial}),
-            )
-        }));
-        frames.push(block_stop(index));
-        frames
-    }
-
-    fn message_end(stop_reason: &str, usage: Value) -> Vec<(&'static str, Value)> {
-        let mut delta = json!({
-            "type": "message_delta",
-            "delta": {"stop_reason": stop_reason, "stop_sequence": null},
-        });
-        delta["usage"] = usage;
-        vec![
-            ("message_delta", delta),
-            ("message_stop", json!({"type": "message_stop"})),
-        ]
     }
 
     fn text_stream(chunks: &[&str], start_usage: Value, end_usage: Value) -> String {
@@ -1095,23 +1033,7 @@ mod tests {
         let mut frames = vec![message_start(
             json!({"input_tokens": 5, "output_tokens": 1}),
         )];
-        frames.push(block_start(
-            0,
-            json!({"type": "thinking", "thinking": "", "signature": ""}),
-        ));
-        frames.push(block_delta(
-            0,
-            json!({"type": "thinking_delta", "thinking": "read it "}),
-        ));
-        frames.push(block_delta(
-            0,
-            json!({"type": "thinking_delta", "thinking": "first"}),
-        ));
-        frames.push(block_delta(
-            0,
-            json!({"type": "signature_delta", "signature": "sig"}),
-        ));
-        frames.push(block_stop(0));
+        frames.extend(thinking_block(0, &["read it ", "first"], "sig"));
         frames.push(block_start(
             1,
             json!({"type": "redacted_thinking", "data": "opaque-blob"}),
@@ -1177,23 +1099,7 @@ mod tests {
         let mut frames = vec![message_start(
             json!({"input_tokens": 5, "output_tokens": 1}),
         )];
-        frames.push(block_start(
-            0,
-            json!({"type": "thinking", "thinking": "", "signature": ""}),
-        ));
-        frames.push(block_delta(
-            0,
-            json!({"type": "thinking_delta", "thinking": "search "}),
-        ));
-        frames.push(block_delta(
-            0,
-            json!({"type": "thinking_delta", "thinking": "first"}),
-        ));
-        frames.push(block_delta(
-            0,
-            json!({"type": "signature_delta", "signature": "sig"}),
-        ));
-        frames.push(block_stop(0));
+        frames.extend(thinking_block(0, &["search ", "first"], "sig"));
         frames.push(block_start(
             1,
             json!({"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": {}}),
@@ -1329,6 +1235,65 @@ mod tests {
             [tagged(search_call_block()), tagged(search_result_block())]
         );
         assert_eq!(stream_reply.raw_blocks, complete_reply.raw_blocks);
+    }
+
+    fn search_call_start(id: &str) -> Value {
+        json!({"type": "server_tool_use", "id": id, "name": "web_search", "input": {}})
+    }
+
+    fn query_delta(partial: &str) -> Value {
+        json!({"type": "input_json_delta", "partial_json": partial})
+    }
+
+    // Bad frames lose only their own block: text, usage and the blocks around them come through.
+    #[rstest]
+    #[case::start_that_is_not_an_object(
+        vec![block_start(1, json!(["server_tool_use"])), block_delta(1, query_delta("{}")), block_stop(1)],
+        Vec::new(),
+    )]
+    #[case::start_without_a_type(
+        vec![block_start(1, json!({"id": "srvtoolu_2", "input": {}})), block_stop(1)],
+        Vec::new(),
+    )]
+    #[case::input_that_is_not_an_object(
+        vec![block_start(1, search_call_start("srvtoolu_2")), block_delta(1, query_delta("[\"q\"]")), block_stop(1)],
+        Vec::new(),
+    )]
+    #[case::second_start_on_an_open_block(
+        vec![block_start(1, search_call_start("srvtoolu_2")), block_start(1, search_call_start("srvtoolu_3")), block_stop(1)],
+        Vec::new(),
+    )]
+    #[case::second_completion_of_a_done_block(
+        vec![
+            block_start(1, search_call_start("srvtoolu_2")), block_stop(1),
+            block_start(1, search_call_start("srvtoolu_3")), block_stop(1),
+        ],
+        vec![search_call_start("srvtoolu_2")],
+    )]
+    #[tokio::test]
+    async fn a_malformed_streamed_block_is_left_out(
+        #[case] bad: Vec<(&'static str, Value)>,
+        #[case] kept: Vec<Value>,
+    ) {
+        let mut frames = vec![message_start(
+            json!({"input_tokens": 5, "output_tokens": 1}),
+        )];
+        frames.push(block_start(0, search_result_block()));
+        frames.push(block_stop(0));
+        frames.extend(bad);
+        frames.extend(text_block(2, &["Found ", "it."]));
+        frames.extend(message_end("end_turn", json!({"output_tokens": 4})));
+
+        let (response, texts) = streamed(sse(&frames)).await;
+
+        assert_eq!(texts, ["Found ", "it."]);
+        assert_eq!(response.content, "Found it.");
+        let expected: Vec<_> = std::iter::once(search_result_block())
+            .chain(kept)
+            .map(tagged)
+            .collect();
+        assert_eq!(response.raw_blocks, expected);
+        assert_eq!(usage_counts(&response), Some((5, 4, 9, None, None, None)));
     }
     // Streamed native block preservation tests end.
 

@@ -474,6 +474,8 @@ fn cache_markers(provider: &str) -> CacheMarkers {
 /// off the calls themselves, not `stop_reason`: Ollama reports
 /// `done_reason: "stop"` on tool-call turns too. Raw blocks carry `req`'s
 /// provider and model, not the reply's, since echoing matches on the request.
+/// Text parts are joined as they are, the way the streamer joins text deltas,
+/// so prose split by a native block reads the same in both modes.
 fn chat_response_to_llm_response(
     mut response: ChatResponse,
     req: &LlmRequest,
@@ -498,7 +500,7 @@ fn chat_response_to_llm_response(
 
     if !response.tool_calls().is_empty() {
         // Models often explain a tool call in prose; keep it.
-        reply.content = response.first_text().unwrap_or_default().to_string();
+        reply.content = response.texts().concat();
         reply.tool_calls = response
             .into_tool_calls()
             .into_iter()
@@ -513,7 +515,7 @@ fn chat_response_to_llm_response(
 
     // An empty reply is still billed, so it reaches the loop, which charges
     // it before deciding whether to correct the model or fail.
-    reply.content = response.into_first_text().unwrap_or_default();
+    reply.content = response.into_texts().concat();
     Ok(reply)
 }
 
@@ -2044,6 +2046,10 @@ mod env_key_fallback_option_tests {
 
 #[cfg(test)]
 mod reasoning_tests {
+    use super::test_support::{
+        block_delta, block_start, block_stop, message_end, message_start, sse, text_block,
+        thinking_block,
+    };
     use super::*;
     use crate::llm::{ImagePart, OrnoChatMessage, OrnoChatToolCall, RawBlock, ReasoningPart};
     use rstest::rstest;
@@ -2686,56 +2692,34 @@ mod reasoning_tests {
 
     /// The SSE frames Anthropic streams for a reply made of `content` blocks.
     fn anthropic_sse(content: &Value, stop_reason: &str) -> String {
-        let mut frames = vec![json!({"type": "message_start", "message": {
-            "id": "msg_1", "type": "message", "role": "assistant", "model": "claude-sonnet-4-6-20260101",
-            "content": [], "stop_reason": null, "stop_sequence": null,
-            "usage": {"input_tokens": 5, "output_tokens": 1},
-        }})];
-        for (index, block) in content.as_array().unwrap().iter().enumerate() {
-            let (start, deltas) = match block["type"].as_str().unwrap() {
-                "thinking" => (
-                    json!({"type": "thinking", "thinking": "", "signature": ""}),
-                    vec![
-                        json!({"type": "thinking_delta", "thinking": block["thinking"]}),
-                        json!({"type": "signature_delta", "signature": block["signature"]}),
-                    ],
-                ),
-                "text" => (
-                    json!({"type": "text", "text": ""}),
-                    vec![json!({"type": "text_delta", "text": block["text"]})],
-                ),
+        let mut frames = vec![message_start(
+            json!({"input_tokens": 5, "output_tokens": 1}),
+        )];
+        for (index, block) in (0..).zip(content.as_array().unwrap()) {
+            let text = |key: &str| block[key].as_str().unwrap().to_owned();
+            match block["type"].as_str().unwrap() {
+                "thinking" => frames.extend(thinking_block(
+                    index,
+                    &[&text("thinking")],
+                    &text("signature"),
+                )),
+                "text" => frames.extend(text_block(index, &[&text("text")])),
                 "tool_use" | "server_tool_use" => {
                     let mut start = block.clone();
                     start["input"] = json!({});
                     let partial = block["input"].to_string();
-                    (
-                        start,
-                        vec![json!({"type": "input_json_delta", "partial_json": partial})],
-                    )
+                    frames.push(block_start(index, start));
+                    frames.push(block_delta(
+                        index,
+                        json!({"type": "input_json_delta", "partial_json": partial}),
+                    ));
+                    frames.push(block_stop(index));
                 },
-                _ => (block.clone(), Vec::new()),
-            };
-            frames.push(
-                json!({"type": "content_block_start", "index": index, "content_block": start}),
-            );
-            for delta in deltas {
-                frames.push(json!({"type": "content_block_delta", "index": index, "delta": delta}));
+                _ => frames.extend([block_start(index, block.clone()), block_stop(index)]),
             }
-            frames.push(json!({"type": "content_block_stop", "index": index}));
         }
-        frames.push(json!({"type": "message_delta",
-            "delta": {"stop_reason": stop_reason, "stop_sequence": null},
-            "usage": {"output_tokens": 2}}));
-        frames.push(json!({"type": "message_stop"}));
-        let mut body = String::new();
-        for frame in &frames {
-            body.push_str("event: ");
-            body.push_str(frame["type"].as_str().unwrap());
-            body.push_str("\ndata: ");
-            body.push_str(&frame.to_string());
-            body.push_str("\n\n");
-        }
-        body
+        frames.extend(message_end(stop_reason, json!({"output_tokens": 2})));
+        sse(&frames)
     }
 
     /// One Anthropic reply of `content`, completed or streamed, as the transport returns it.
@@ -2916,7 +2900,9 @@ mod reasoning_tests {
     #[case::completed(false)]
     #[case::streamed(true)]
     #[tokio::test]
-    async fn another_provider_gets_the_prose_without_raw_blocks(#[case] streamed: bool) {
+    async fn another_provider_gets_the_prose_without_reasoning_or_raw_blocks(
+        #[case] streamed: bool,
+    ) {
         let history = reasoned_history(streamed).await;
 
         let assistants = sent_assistants("openai", "gpt-5", history).await;
@@ -2930,9 +2916,82 @@ mod reasoning_tests {
             "server_tool_use",
             "web_search_tool_result",
             "EqgfCioIARgB",
+            "reasoning_content",
+            "reasoning_details",
+            "read the notes first",
+            "the notes say Friday",
         ] {
             assert!(!sent.contains(trace), "{trace} leaked into {sent}");
         }
+    }
+
+    #[rstest]
+    #[case::another_provider("openai", "gpt-5", None)]
+    #[case::same_provider_other_model("openrouter", "openai/gpt-5", Some(openrouter_details()))]
+    #[tokio::test]
+    async fn openrouter_final_reasoning_goes_back_only_to_openrouter(
+        #[case] provider: &str,
+        #[case] model: &str,
+        #[case] details: Option<Value>,
+    ) {
+        let reply = json!({"role": "assistant", "content": "plain", "reasoning_details": openrouter_details()});
+        let server = server_answering(openai_call(&reply)).await;
+        let (transport, req) =
+            transport_and_request(&server, "openrouter", "deepseek/deepseek-v4.1-flash");
+        let answer = transport.complete(req).await.expect("mock answers");
+        let history = vec![
+            OrnoChatMessage::user("q"),
+            OrnoChatMessage::Assistant {
+                content: answer.content,
+                reasoning: answer.reasoning,
+                raw: answer.raw_blocks,
+            },
+            OrnoChatMessage::user("next"),
+        ];
+
+        let assistant = sent_assistant(provider, model, history).await;
+
+        assert_eq!(assistant["content"], "plain", "{assistant}");
+        assert_eq!(
+            assistant.get("reasoning_details"),
+            details.as_ref(),
+            "{assistant}"
+        );
+        if details.is_none() {
+            assert!(assistant.get("reasoning_content").is_none(), "{assistant}");
+        }
+    }
+
+    // genai keeps each Anthropic text block as its own part; the streamer joins their deltas.
+    #[rstest]
+    #[case::completed_final(false, "end_turn")]
+    #[case::streamed_final(true, "end_turn")]
+    #[case::completed_tool_turn(false, "tool_use")]
+    #[case::streamed_tool_turn(true, "tool_use")]
+    #[tokio::test]
+    async fn text_split_by_a_native_block_comes_back_whole(
+        #[case] streamed: bool,
+        #[case] stop_reason: &str,
+    ) {
+        let mut content = vec![
+            json!({"type": "text", "text": "Checking. "}),
+            server_tool_use(),
+            search_result(),
+            json!({"type": "text", "text": "Friday."}),
+        ];
+        let tool_turn = stop_reason == "tool_use";
+        if tool_turn {
+            content.push(read_call_block());
+        }
+
+        let reply = anthropic_reply_via(streamed, &Value::Array(content), stop_reason).await;
+
+        assert_eq!(reply.content, "Checking. Friday.");
+        assert_eq!(reply.tool_calls.len(), usize::from(tool_turn));
+        assert_eq!(
+            reply.raw_blocks,
+            [raw(server_tool_use()), raw(search_result())]
+        );
     }
     // Conversation content echo tests end.
 }
@@ -2940,6 +2999,7 @@ mod reasoning_tests {
 #[cfg(test)]
 pub(super) mod test_support {
     use std::collections::BTreeMap;
+    use std::fmt::Write as _;
     use std::sync::Arc;
 
     use serde_json::{Value, json};
@@ -3023,6 +3083,107 @@ pub(super) mod test_support {
             "message": "You have reached your specified workspace API usage limits.",
             "error_code": "enforced_spend_limit_reached",
         }})
+    }
+
+    /// Anthropic SSE frames as the wire carries them.
+    pub(super) fn sse(frames: &[(&str, Value)]) -> String {
+        frames
+            .iter()
+            .fold(String::new(), |mut body, (event, data)| {
+                writeln!(body, "event: {event}\ndata: {data}\n").unwrap();
+                body
+            })
+    }
+
+    pub(super) fn message_start(usage: Value) -> (&'static str, Value) {
+        let mut message = json!({
+            "id": "msg_1", "type": "message", "role": "assistant", "model": "claude",
+            "content": [], "stop_reason": null, "stop_sequence": null,
+        });
+        message["usage"] = usage;
+        (
+            "message_start",
+            json!({"type": "message_start", "message": message}),
+        )
+    }
+
+    pub(super) fn block_start(index: u32, block: Value) -> (&'static str, Value) {
+        let mut data = json!({"type": "content_block_start", "index": index});
+        data["content_block"] = block;
+        ("content_block_start", data)
+    }
+
+    pub(super) fn block_delta(index: u32, delta: Value) -> (&'static str, Value) {
+        let mut data = json!({"type": "content_block_delta", "index": index});
+        data["delta"] = delta;
+        ("content_block_delta", data)
+    }
+
+    pub(super) fn block_stop(index: u32) -> (&'static str, Value) {
+        let data = json!({"type": "content_block_stop", "index": index});
+        ("content_block_stop", data)
+    }
+
+    pub(super) fn text_block(index: u32, chunks: &[&str]) -> Vec<(&'static str, Value)> {
+        let mut frames = vec![block_start(index, json!({"type": "text", "text": ""}))];
+        frames.extend(
+            chunks
+                .iter()
+                .map(|chunk| block_delta(index, json!({"type": "text_delta", "text": chunk}))),
+        );
+        frames.push(block_stop(index));
+        frames
+    }
+
+    pub(super) fn tool_block(
+        index: u32,
+        id: &str,
+        name: &str,
+        partials: &[&str],
+    ) -> Vec<(&'static str, Value)> {
+        let block = json!({"type": "tool_use", "id": id, "name": name, "input": {}});
+        let mut frames = vec![block_start(index, block)];
+        frames.extend(partials.iter().map(|partial| {
+            block_delta(
+                index,
+                json!({"type": "input_json_delta", "partial_json": partial}),
+            )
+        }));
+        frames.push(block_stop(index));
+        frames
+    }
+
+    pub(super) fn message_end(stop_reason: &str, usage: Value) -> Vec<(&'static str, Value)> {
+        let mut delta = json!({
+            "type": "message_delta",
+            "delta": {"stop_reason": stop_reason, "stop_sequence": null},
+        });
+        delta["usage"] = usage;
+        vec![
+            ("message_delta", delta),
+            ("message_stop", json!({"type": "message_stop"})),
+        ]
+    }
+
+    /// A signed thinking block streamed as `chunks`, then its signature.
+    pub(super) fn thinking_block(
+        index: u32,
+        chunks: &[&str],
+        signature: &str,
+    ) -> Vec<(&'static str, Value)> {
+        let start = json!({"type": "thinking", "thinking": "", "signature": ""});
+        let mut frames = vec![block_start(index, start)];
+        frames.extend(
+            chunks.iter().map(|chunk| {
+                block_delta(index, json!({"type": "thinking_delta", "thinking": chunk}))
+            }),
+        );
+        frames.push(block_delta(
+            index,
+            json!({"type": "signature_delta", "signature": signature}),
+        ));
+        frames.push(block_stop(index));
+        frames
     }
 
     pub(super) fn is_auth_failed(err: &LlmError) -> bool {

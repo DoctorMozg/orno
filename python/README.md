@@ -357,9 +357,11 @@ enough text to redact a known secret split across chunks.
 Only top-level conversation turns stream. The worker skips streaming for
 subagents, history-compaction summaries and calls under `pii` middleware.
 SDK runs always execute live. CLI replay of JavaScript pipelines reads
-recorded results without streaming. Streamed turns keep the provider blocks
-the provider finished streaming, the same `raw` blocks a non-streamed turn
-returns, with the same privacy filtering; a block cut off mid-stream is left out.
+recorded results without streaming. Streamed Anthropic turns keep the provider
+blocks the provider finished streaming, the same `raw` blocks a non-streamed
+turn returns, with the same privacy filtering. A turn keeps at most 64 blocks
+and 4 MiB of block data per attempt; blocks past either bound, and a block
+still open when the stream ends, are left out.
 
 ## Middleware
 
