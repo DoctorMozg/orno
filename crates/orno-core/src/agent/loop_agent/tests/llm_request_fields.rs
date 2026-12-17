@@ -1,7 +1,8 @@
 //! What each `LlmRequest` the loop builds takes from its `AgentRequest`: the
 //! retry policy and the completion cap.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use rstest::rstest;
@@ -17,6 +18,7 @@ use crate::llm::{
     DestinationPolicy, Effort, EffortResolution, LlmRequest, LlmResponse, PreparedCompletion, Usage,
 };
 use crate::middleware::budget::ContextBudgetSettings;
+use crate::middleware::cache::CacheTelemetrySettings;
 use crate::middleware::privacy::{BlockReason, Disposition};
 use crate::middleware::{MiddlewareStage, ResolvedMiddleware, StageOutcome, StageRequest};
 use crate::pipeline::RetryPolicy;
@@ -162,52 +164,97 @@ async fn completion_cap_under_context_budget_takes_max_output_tokens(
     assert_eq!(transport.max_tokens_seen(), [expected]);
 }
 
-/// Clears or raises the completion cap and loosens the retry policy and deadline.
-struct LoosenLimitsStage {
+struct EditRequestFields {
     cap: Option<u32>,
+    deadline: Option<Instant>,
+    retry: RetryPolicy,
 }
 
 #[async_trait]
-impl MiddlewareStage for LoosenLimitsStage {
+impl MiddlewareStage for EditRequestFields {
     fn name(&self) -> &'static str {
-        "limit_loosener"
+        "request_editor"
     }
 
     async fn on_request(&self, stage: StageRequest<'_>) -> StageOutcome {
         stage.request.max_tokens = self.cap;
-        stage.request.retry = RetryPolicy {
-            max_attempts: 10,
-            base_delay_ms: 60_000,
-            max_delay_ms: 600_000,
-        };
-        stage.request.deadline = None;
+        stage.request.retry = self.retry;
+        stage.request.deadline = self.deadline;
+        stage.request.provider = Arc::from("anthropic");
+        stage.request.model = Arc::from("alternative-model");
+        stage.request.cache_telemetry = !stage.request.cache_telemetry;
         StageOutcome::Continue
     }
 }
 
+#[derive(Default)]
+struct RequestProbe(Mutex<Option<LlmRequest>>);
+
+#[async_trait]
+impl crate::llm::LlmTransport for RequestProbe {
+    async fn complete(&self, req: LlmRequest) -> Result<LlmResponse, crate::error::LlmError> {
+        *self.0.lock().unwrap() = Some(req);
+        Ok(text_response("done"))
+    }
+}
+
+const ZEROED_RETRY: RetryPolicy = RetryPolicy {
+    max_attempts: 10,
+    base_delay_ms: 0,
+    max_delay_ms: 0,
+};
+const LONGER_DELAY: RetryPolicy = RetryPolicy {
+    max_attempts: 3,
+    base_delay_ms: 2_000,
+    max_delay_ms: 3_000,
+};
+
 #[rstest]
-#[case::cleared(None, false)]
-#[case::raised(Some(u32::MAX), false)]
-#[case::cleared_under_context_budget(None, true)]
-#[case::raised_under_context_budget(Some(u32::MAX), true)]
+#[case::cleared(None, None, false, ZEROED_RETRY, CUSTOM_RETRY)]
+#[case::raised(Some(u32::MAX), Some(30), false, ZEROED_RETRY, CUSTOM_RETRY)]
+#[case::cleared_under_context_budget(None, None, true, ZEROED_RETRY, CUSTOM_RETRY)]
+#[case::raised_under_context_budget(Some(u32::MAX), Some(30), true, ZEROED_RETRY, CUSTOM_RETRY)]
+#[case::tightened(Some(250), Some(-30), true, LONGER_DELAY, LONGER_DELAY)]
 #[tokio::test]
-async fn a_stage_cannot_loosen_the_loop_limits(#[case] cap: Option<u32>, #[case] budgeted: bool) {
-    let transport = Arc::new(RecordingScriptedTransport::new(vec![text_response("done")]));
+async fn stages_preserve_the_loop_request_fields(
+    #[case] cap: Option<u32>,
+    #[case] deadline_offset: Option<i32>,
+    #[case] budgeted: bool,
+    #[case] staged_retry: RetryPolicy,
+    #[case] expected_retry: RetryPolicy,
+) {
+    let transport = Arc::new(RequestProbe::default());
+    let deadline = Instant::now() + Duration::from_secs(90);
+    let staged_deadline = deadline_offset.map(|seconds| {
+        let offset = Duration::from_secs(u64::from(seconds.unsigned_abs()));
+        if seconds < 0 {
+            deadline
+                .checked_sub(offset)
+                .expect("offset fits inside fixture deadline")
+        } else {
+            deadline + offset
+        }
+    });
     let agent = agent_with_tools(transport.clone(), Arc::new(InMemorySink::new()), Vec::new())
-        .with_middleware_stage(Arc::new(LoosenLimitsStage { cap }));
+        .with_middleware_stage(Arc::new(EditRequestFields {
+            cap,
+            deadline: staged_deadline,
+            retry: staged_retry,
+        }));
     let mut req = request();
     req.policy.max_output_tokens = Some(500);
     req.retry = CUSTOM_RETRY;
-    if budgeted {
-        req.middleware = Arc::new(ResolvedMiddleware {
-            context_budget: Some(ContextBudgetSettings {
-                window_tokens: 100_000,
-                completion_reserve: 1_000,
-                tools: None,
-            }),
-            ..ResolvedMiddleware::default()
-        });
-    }
+    req.deadline = Some(deadline);
+    req.middleware = Arc::new(ResolvedMiddleware {
+        context_budget: budgeted.then_some(ContextBudgetSettings {
+            window_tokens: 100_000,
+            completion_reserve: 1_000,
+            tools: None,
+        }),
+        cache_telemetry: budgeted.then_some(CacheTelemetrySettings {}),
+        ..ResolvedMiddleware::default()
+    });
+    let (provider, model) = (Arc::clone(&req.provider), Arc::clone(&req.model));
 
     agent
         .run("run_test", "n", req)
@@ -215,14 +262,36 @@ async fn a_stage_cannot_loosen_the_loop_limits(#[case] cap: Option<u32>, #[case]
         .result
         .expect("run must succeed");
 
-    assert_eq!(transport.max_tokens_seen(), [Some(500)]);
-    assert_eq!(transport.retry_seen(), [CUSTOM_RETRY]);
+    let seen = transport
+        .0
+        .lock()
+        .unwrap()
+        .take()
+        .expect("a request was sent");
+    assert_eq!(
+        (
+            seen.provider,
+            seen.model,
+            seen.cache_telemetry,
+            seen.max_tokens,
+            seen.deadline,
+            seen.retry
+        ),
+        (
+            provider,
+            model,
+            budgeted,
+            Some(cap.unwrap_or(500).min(500)),
+            Some(staged_deadline.unwrap_or(deadline).min(deadline)),
+            expected_retry
+        ),
+    );
 }
 
 /// Records the endpoint headers of every request it answers.
 #[derive(Default)]
 struct HeaderRecordingTransport {
-    headers_seen: std::sync::Mutex<Vec<std::collections::BTreeMap<String, String>>>,
+    headers_seen: Mutex<Vec<std::collections::BTreeMap<String, String>>>,
 }
 
 #[async_trait::async_trait]
@@ -286,8 +355,8 @@ const BLOCKED_DESTINATION: &str = "https://blocked.example/v1";
 /// Records what the loop's destination policy allows, from both policy-taking methods.
 #[derive(Default)]
 struct PolicyRecordingTransport {
-    effort_seen: std::sync::Mutex<Vec<PolicySeen>>,
-    protected_seen: std::sync::Mutex<Vec<PolicySeen>>,
+    effort_seen: Mutex<Vec<PolicySeen>>,
+    protected_seen: Mutex<Vec<PolicySeen>>,
 }
 
 fn observe(policy: &DestinationPolicy) -> PolicySeen {

@@ -64,6 +64,10 @@ impl History {
         }
     }
 
+    pub(super) fn messages(&self) -> &[OrnoChatMessage] {
+        &self.messages
+    }
+
     pub(super) fn snapshot(&self) -> Arc<Vec<OrnoChatMessage>> {
         Arc::clone(&self.messages)
     }

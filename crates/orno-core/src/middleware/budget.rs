@@ -10,6 +10,7 @@ use serde_json::json;
 
 use crate::agent::loop_agent::wire_name;
 use crate::agent::output_schema::RESPOND_TOOL;
+use crate::error::AgentError;
 use crate::llm::{ImagePart, LlmRequest, OrnoChatMessage, OrnoChatTool, RawBlock, ReasoningPart};
 use crate::middleware::pipeline::HistoryShift;
 use crate::pipeline::checks::mcp_tool_parts;
@@ -240,19 +241,38 @@ impl ContextFit {
         settings: &ContextBudgetSettings,
         allowed: &[String],
         require_respond: bool,
-        (pinned, shift): (Option<usize>, HistoryShift),
+        (live, pinned, shift): (&[OrnoChatMessage], Option<usize>, HistoryShift),
         input_bytes: InputBytes<'_>,
-    ) -> Result<LlmRequest, ContextBudgetError> {
+    ) -> Result<LlmRequest, AgentError> {
+        if !shift.is_simple() {
+            return Err(HistoryShift::unmappable());
+        }
+        let whole_unit = |messages: &[OrnoChatMessage], cut| {
+            !matches!(messages.get(cut), Some(OrnoChatMessage::ToolResult { .. }))
+        };
+        let saved_cut = self.evicted.load(Ordering::Relaxed);
+        let cut = shift
+            .staged_cut(saved_cut)
+            .filter(|&cut| whole_unit(&request.messages, cut))
+            .ok_or_else(HistoryShift::unmappable)?;
+        let pinned = pinned
+            .map(|pin| shift.staged_index(pin).ok_or_else(HistoryShift::unmappable))
+            .transpose()?;
         let plan = FitPlan {
-            cut: shift.staged_cut(self.evicted.load(Ordering::Relaxed)),
+            cut,
             scale_milli: self.scale_milli.load(Ordering::Relaxed),
             batch: true,
-            pinned: pinned.and_then(|pin| shift.staged_index(pin)),
+            pinned,
             input_bytes,
         };
-        let (fitted, evicted) = fit_with(request, settings, allowed, require_respond, plan)?;
-        self.evicted
-            .store(shift.input_cut(evicted), Ordering::Relaxed);
+        let (fitted, evicted) = fit_with(request, settings, allowed, require_respond, plan)
+            .map_err(AgentError::ContextOverflow)?;
+        let evicted = shift
+            .input_cut(evicted)
+            .map(|cut| cut.max(saved_cut))
+            .filter(|&cut| whole_unit(live, cut))
+            .ok_or_else(HistoryShift::unmappable)?;
+        self.evicted.store(evicted, Ordering::Relaxed);
         Ok(fitted)
     }
 
@@ -666,13 +686,13 @@ mod tests {
         request: &LlmRequest,
         settings: &ContextBudgetSettings,
         pinned: Option<usize>,
-    ) -> Result<LlmRequest, ContextBudgetError> {
+    ) -> Result<LlmRequest, AgentError> {
         fit.fit_turn(
             request,
             settings,
             &[],
             false,
-            (pinned, HistoryShift::default()),
+            (&request.messages, pinned, HistoryShift::default()),
             &wire_input_bytes,
         )
     }
@@ -1065,6 +1085,84 @@ mod tests {
         );
     }
 
+    #[rstest]
+    #[case::edit_seed_and_insert_after_result(false)]
+    #[case::delete_seed_and_insert_after_result(true)]
+    fn mixed_stage_edits_refuse_before_fitting_the_pinned_task(#[case] delete_seed: bool) {
+        let mut live = seeded_with_task(turn(&["c1"], "result"));
+        Arc::make_mut(&mut live.messages).push(OrnoChatMessage::user("newer"));
+        let mut staged = live.clone();
+        let messages = Arc::make_mut(&mut staged.messages);
+        if delete_seed {
+            messages.remove(0);
+        } else {
+            messages[0] = OrnoChatMessage::user("changed seed");
+        }
+        messages.insert(messages.len() - 1, OrnoChatMessage::user("stage note"));
+
+        let fit = ContextFit::default();
+        let shift = HistoryShift::between(&live.messages, &staged.messages);
+        let budget = settings(generic_tokens(&staged) - 20);
+        assert!(matches!(
+            fit.fit_turn(
+                &staged,
+                &budget,
+                &[],
+                false,
+                (&live.messages, Some(1), shift),
+                &wire_input_bytes,
+            ),
+            Err(AgentError::HookAborted { hook, .. }) if hook == "middleware.request"
+        ));
+        assert_eq!(fit.evicted.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn stages_cannot_map_a_cached_cut_into_a_tool_result() {
+        let live = seeded_with_task(turn(&["c1"], "result"));
+        let mut staged = live.clone();
+        Arc::make_mut(&mut staged.messages).remove(2);
+        let fit = ContextFit::default();
+        fit.evicted.store(2, Ordering::Relaxed);
+        let shift = HistoryShift::between(&live.messages, &staged.messages);
+
+        assert!(matches!(
+            fit.fit_turn(
+                &staged,
+                &settings(generic_tokens(&staged) + 16),
+                &[],
+                false,
+                (&live.messages, Some(1), shift),
+                &wire_input_bytes,
+            ),
+            Err(AgentError::HookAborted { hook, .. }) if hook == "middleware.request"
+        ));
+        assert_eq!(fit.evicted.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn stage_deletion_cannot_move_the_saved_cut_backward() {
+        let live = seeded_with_task(turn(&["c1"], "result"));
+        let staged = without_seed(&live);
+        let fit = ContextFit::default();
+        fit.evicted.store(1, Ordering::Relaxed);
+        let shift = HistoryShift::between(&live.messages, &staged.messages);
+
+        let fitted = fit
+            .fit_turn(
+                &staged,
+                &settings(generic_tokens(&staged) + 16),
+                &[],
+                false,
+                (&live.messages, Some(1), shift),
+                &wire_input_bytes,
+            )
+            .unwrap();
+
+        assert_eq!(fitted.messages, staged.messages);
+        assert_eq!(fit.evicted.load(Ordering::Relaxed), 1);
+    }
+
     #[test]
     fn pinned_message_and_newest_turn_over_the_window_overflow() {
         let request = seeded_with_task(turn(&["c1"], "result"));
@@ -1072,13 +1170,14 @@ mod tests {
         // One token short of the task plus the newest turn.
         let budget = settings(protected_tokens + 15);
 
-        assert_eq!(
-            generic_fit_turn(&ContextFit::default(), &request, &budget, Some(1)).unwrap_err(),
-            ContextBudgetError::ProtectedInputOverflow {
-                estimated_input_tokens: protected_tokens,
-                available_input_tokens: protected_tokens - 1,
-            },
-        );
+        assert!(matches!(
+            generic_fit_turn(&ContextFit::default(), &request, &budget, Some(1)),
+            Err(AgentError::ContextOverflow(ContextBudgetError::ProtectedInputOverflow {
+                estimated_input_tokens,
+                available_input_tokens,
+            })) if estimated_input_tokens == protected_tokens
+                && available_input_tokens == protected_tokens - 1
+        ));
         let unpinned = generic_fit_turn(&ContextFit::default(), &request, &budget, None)
             .expect("without the pin the task can be evicted");
         assert!(
@@ -1367,7 +1466,7 @@ mod tests {
                 &budget,
                 &[],
                 false,
-                (None, HistoryShift::default()),
+                (&request.messages, None, HistoryShift::default()),
                 &doubled,
             )
             .unwrap();

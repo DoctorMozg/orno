@@ -552,25 +552,26 @@ Built-in middleware still applies around the chain:
   and text, and tool declarations. Provider reasoning in earlier assistant
   messages is not scanned: it goes back verbatim, since the provider wrote it
   and may have signed it.
-- After the chain, the same checks run again on everything the stages hand back,
-  before `context_budget` and dispatch. Reasoning a stage added or changed is
-  scanned like other input; provider reasoning the stages left as it was is not.
-  A stage that adds a match under a `block` rule, or writes one into a tool
-  declaration, ends the call with `AgentError::PrivacyBlocked` before anything
-  is sent.
-- A stage may lower the completion cap, the retry policy and the deadline the
-  loop set on a request, but not raise or clear them: the loop puts its own
-  limit back where a stage loosened it.
-- A stage edits the request copy only. The loop's own history is unchanged, and
-  context fitting keeps the seeded task and its saved cut on the right messages
-  when a stage inserts or removes one.
-- Before the chain, replies pass the response privacy check, which scans the
-  reply text, the finish reason, tool-call names and ids, and raw blocks. It
-  does not scan tool-call arguments or reasoning, so reply stages see them as
-  the provider sent them. Arguments are checked when the tool call is
-  dispatched, and reasoning goes back verbatim on later requests. After the chain, final egress runs the same check on the stage's
-  result before the reply reaches `AgentOutput.content`, the transcript, or the
-  next request.
+- After the request chain, the same checks run before context fitting and
+  dispatch. They scan reasoning parts the stages add or change and keep the
+  provider's unchanged parts verbatim. A match under a `block` rule, or in a
+  tool declaration, ends the call with `AgentError::PrivacyBlocked`.
+- The loop restores its provider, model and resolved cache telemetry setting
+  after the request chain. Stages can lower the completion cap and retry
+  attempt limit, move the deadline earlier, and lengthen retry delays. The loop
+  logs the field names whenever it restores a value.
+- Context fitting maps the pinned task and saved cut across a single contiguous
+  insertion or removal, or a one-message replacement outside the pin. If it
+  cannot locate the pin or map a cut at a whole tool-batch boundary, or if the
+  history has mixed edits, it ends the call with `AgentError::HookAborted`
+  (`middleware.request`) before dispatch.
+- Before the reply chain, response privacy checks the text, finish reason,
+  tool-call names and ids, and raw blocks. Tool arguments are checked when the
+  tool call is dispatched. After the chain, final egress checks the same reply
+  fields, and input privacy checks every reasoning part the stages add or
+  change before it enters the history. Both chains preserve untouched signed
+  reasoning groups byte-for-byte. Editing one ends the call with
+  `AgentError::HookAborted` (`middleware.reasoning`).
 - `StageOutcome::Abort { reason }` ends the call with
   `AgentError::HookAborted { hook, reason }`, where `hook` is the stage's
   `name()`. Later stages do not run. An abort on a request sends nothing. An
