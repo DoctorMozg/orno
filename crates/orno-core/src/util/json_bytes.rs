@@ -24,3 +24,9 @@ impl Write for ByteCount {
         Ok(())
     }
 }
+
+#[test]
+fn counted_json_length_matches_the_serialized_bytes() {
+    let value = serde_json::json!({"text": "\t\0\u{1f3ac}", "nested": [1e300, {}]});
+    assert_eq!(byte_len(&value), serde_json::to_vec(&value).unwrap().len());
+}

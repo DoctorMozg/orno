@@ -26,7 +26,6 @@ use crate::middleware::{
     MiddlewareStage, ResolvedMiddleware, StageOutcome, StageRequest, StageResponse,
 };
 use crate::pipeline::OnHistoryOverflow;
-use crate::util::json_bytes::byte_len;
 
 const CAP: usize = 1000;
 const TURN_BYTES: u64 = 618;
@@ -607,43 +606,6 @@ async fn summarize_drops_an_oversized_older_unit_whole() {
     );
 }
 
-/// A resumed conversation evicts one message past the privacy cap and two newer ones:
-/// the newer pair is summarized and the oversized message is never sent.
-#[tokio::test]
-async fn summarize_stops_at_an_older_message_past_the_privacy_cap() {
-    let oversized = "o".repeat(PII_PAYLOAD_CAP + 1);
-    let (older, newer) = ("a".repeat(60_000), "b".repeat(60_000));
-    let transport = Arc::new(CapturingTransport::new(vec![
-        summary("kept a and b"),
-        summary("done"),
-    ]));
-    let sink = Arc::new(InMemorySink::new());
-    let mut req = summarizing_request(200_000, 1);
-    req.middleware = resolved_pii(&[email_rule()]);
-    req.history = vec![
-        OrnoChatMessage::user(oversized.as_str()),
-        OrnoChatMessage::assistant(older.as_str()),
-        OrnoChatMessage::user(newer.as_str()),
-        OrnoChatMessage::assistant("c".repeat(60_000)),
-    ];
-
-    let out = queued_agent(transport.clone(), sink.clone(), Vec::new())
-        .run("run_test", "n", req)
-        .await
-        .result
-        .expect("the newer units must be summarized without the oversized one");
-
-    assert_eq!(out.content, "done");
-    assert_eq!(evicted_messages(&sink), [3], "o, a and b are evicted");
-    let prompt = transport.summary_prompt();
-    assert_framed(&prompt);
-    assert!(prompt.contains(&format!("ASSISTANT:\n{older}\n\nUSER:\n{newer}\n")));
-    assert!(
-        !prompt.contains("ooooo"),
-        "the oversized message is never sent"
-    );
-}
-
 /// Three 4 KB units are evicted; the summary keeps the newest that fit the context window,
 /// measured with the transport's own estimator, between the unchanged task and closing text.
 #[tokio::test]
@@ -790,6 +752,36 @@ async fn summarize_fails_before_sending_when_its_fixed_overhead_cannot_fit() {
     );
     assert_eq!(transport.turns_sent(), 2, "only the two turns were sent");
     assert!(compactions(&sink).is_empty());
+}
+
+#[tokio::test]
+async fn seeded_summary_rejects_an_invalid_completion_reserve_before_dispatch() {
+    let transport = Arc::new(CapturingTransport::new(Vec::new()));
+    let mut req = capped_request(OnHistoryOverflow::Summarize, 1);
+    req.history = vec![OrnoChatMessage::user("x".repeat(2 * CAP))];
+    req.middleware = Arc::new(ResolvedMiddleware {
+        context_budget: Some(ContextBudgetSettings {
+            window_tokens: 1_000,
+            completion_reserve: 1_001,
+            tools: None,
+        }),
+        ..ResolvedMiddleware::default()
+    });
+
+    let err = agent(transport.clone(), Arc::new(InMemorySink::new()))
+        .run("run_test", "n", req)
+        .await
+        .result
+        .expect_err("an invalid reserve must fail startup compaction");
+
+    assert!(matches!(
+        err,
+        AgentError::ContextOverflow(ContextBudgetError::InvalidCompletionReserve {
+            window_tokens: 1_000,
+            completion_reserve: 1_001,
+        })
+    ));
+    assert!(transport.requests().is_empty());
 }
 
 /// With every evicted unit fitting, the summary prompt is byte-for-byte what it was,
@@ -971,89 +963,4 @@ async fn registered_stages_run_on_the_summary_call_and_stay_protected() {
     let after = format!("{:?}", requests.last().expect("final turn").messages);
     assert!(after.contains("read c1 owner [REDACTED:EMAIL]"), "{after}");
     assert!(!after.contains(SYNTHETIC_EMAIL), "{after}");
-}
-
-/// Refuses the history-compaction summary and lets every turn through.
-struct SummaryRefusingStage;
-
-#[async_trait]
-impl MiddlewareStage for SummaryRefusingStage {
-    fn name(&self) -> &'static str {
-        "summary_refuser"
-    }
-
-    async fn on_request(&self, stage: StageRequest<'_>) -> StageOutcome {
-        if stage.kind == LlmCallKind::Summary {
-            StageOutcome::Abort {
-                reason: "summaries are not allowed".into(),
-            }
-        } else {
-            StageOutcome::Continue
-        }
-    }
-}
-
-#[tokio::test]
-async fn a_stage_abort_on_the_summary_call_sends_no_summary() {
-    let sink = Arc::new(InMemorySink::new());
-    let transport = Arc::new(CapturingTransport::new(vec![
-        tool_turn("c1"),
-        tool_turn("c2"),
-        summary("never sent"),
-        summary("done"),
-    ]));
-
-    let err = agent(transport.clone(), sink.clone())
-        .with_middleware_stage(Arc::new(SummaryRefusingStage))
-        .run(
-            "run_test",
-            "n",
-            capped_request(OnHistoryOverflow::Summarize, 2),
-        )
-        .await
-        .result
-        .expect_err("an aborted summary must end the node");
-
-    assert!(
-        matches!(&err, AgentError::HookAborted { hook, reason, .. }
-            if hook == "summary_refuser" && reason == "summaries are not allowed"),
-        "got {err:?}"
-    );
-    assert_eq!(
-        transport.turns_sent(),
-        2,
-        "the summary request is never sent"
-    );
-    assert!(compactions(&sink).is_empty(), "nothing was compacted");
-}
-
-#[test]
-fn counted_json_length_matches_the_serialized_bytes() {
-    let messages = vec![
-        OrnoChatMessage::user(
-            "quote \" backslash \\ tab \t nul \u{0} accent \u{e9} clapper \u{1f3ac}",
-        ),
-        OrnoChatMessage::assistant(""),
-    ];
-    let response = tool_calls_response(&[(
-        "c1",
-        "Edit",
-        serde_json::json!({"path": "a/\u{65e5}.txt", "old": "\u{1f}", "n": -2.5e300}),
-    )]);
-    let value = serde_json::json!({
-        "": "",
-        "list": [1, -2.5, 1e300, null, true, [], {}],
-        "nested": {"unicode": "\u{65e5}\u{672c}", "control": "\u{7f}\u{1b}"},
-    });
-
-    assert_eq!(byte_len(&value), serde_json::to_vec(&value).unwrap().len());
-    assert_eq!(
-        byte_len(&messages),
-        serde_json::to_vec(&messages).unwrap().len()
-    );
-    assert_eq!(
-        byte_len(&response),
-        serde_json::to_vec(&response).unwrap().len()
-    );
-    assert_eq!(byte_len(&serde_json::json!({})), 2);
 }

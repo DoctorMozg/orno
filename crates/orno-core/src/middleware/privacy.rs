@@ -138,13 +138,7 @@ impl PiiSettings {
 
     /// Compiles the rules now, so the first payload does not pay for it.
     pub(super) fn precompile(&self) {
-        let set = self.rule_set();
-        if set.rules.is_none() {
-            tracing::warn!(
-                privacy.recognizer_count = self.recognizers.len(),
-                "privacy policy does not validate; every checked payload will be blocked",
-            );
-        }
+        drop(self.rule_set());
     }
 
     /// The compiled rules, from the cache while it still matches the rules.
@@ -162,10 +156,7 @@ impl PiiSettings {
             recognizers: self.recognizers.clone(),
             rules: errors.is_empty().then(|| rules.into()),
         });
-        if self.compiled.0.set(Arc::clone(&set)).is_err() {
-            // The cache holds rules from before an edit to this copy, so it cannot serve it.
-            tracing::debug!("privacy rules changed after compilation; compiling for this call");
-        }
+        drop(self.compiled.0.set(Arc::clone(&set)));
         set
     }
 
