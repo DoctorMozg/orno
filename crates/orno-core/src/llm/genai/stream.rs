@@ -382,7 +382,7 @@ struct OpenBlock {
 struct NativeBlocks {
     open: BTreeMap<u64, OpenBlock>,
     done: BTreeMap<u64, Value>,
-    /// Indices refused this attempt; they never open again. Counts toward the block cap.
+    /// Indices refused this attempt; they never open again. Bounded apart from the block cap.
     closed: BTreeSet<u64>,
     bytes: usize,
     left_out: usize,
@@ -413,7 +413,7 @@ impl NativeBlocks {
             self.left_out += 1;
             return;
         }
-        let Some(block) = block else {
+        let Some(block) = block.filter(|block| is_typed_object(block)) else {
             self.refuse(index);
             return;
         };
@@ -421,12 +421,11 @@ impl NativeBlocks {
             return;
         }
         let size = block.to_string().len();
-        if !is_typed_object(block) {
+        if self.open.len() + self.done.len() >= MAX_STREAMED_BLOCKS
+            || self.closed.len() >= MAX_STREAMED_BLOCKS
+            || self.bytes + size > MAX_STREAMED_BLOCK_BYTES
+        {
             self.refuse(index);
-            return;
-        }
-        if self.tracked() >= MAX_STREAMED_BLOCKS || self.bytes + size > MAX_STREAMED_BLOCK_BYTES {
-            self.left_out += 1;
             return;
         }
         self.bytes += size;
@@ -480,17 +479,13 @@ impl NativeBlocks {
         self.refuse(index);
     }
 
-    /// Leaves `index` out and closes it. Past the cap it stays unrecorded, but then
-    /// no start is admitted again: nothing this attempt lowers `tracked`.
+    /// Leaves `index` out and closes it. Once `closed` is full a refusal goes unrecorded,
+    /// but `start` then admits nothing, so that index cannot open again either.
     fn refuse(&mut self, index: u64) {
         self.left_out += 1;
-        if self.tracked() < MAX_STREAMED_BLOCKS {
+        if self.closed.len() < MAX_STREAMED_BLOCKS {
             self.closed.insert(index);
         }
-    }
-
-    fn tracked(&self) -> usize {
-        self.open.len() + self.done.len() + self.closed.len()
     }
 
     /// Blocks left out by the end of the attempt, the ones still open included.
@@ -768,7 +763,7 @@ mod tests {
     };
     use crate::middleware::cache::{PromptCacheSettings, ReportedUsage};
 
-    use super::NativeBlocks;
+    use super::{MAX_STREAMED_BLOCK_BYTES, NativeBlocks};
 
     const MODEL: &str = "claude-sonnet-4-6";
     const ENDPOINT_HEADER: (&str, &str) = ("x-orno-team", "qa");
@@ -1333,6 +1328,58 @@ mod tests {
             blocks.record(data);
         }
         assert_eq!(blocks.left_out_at_end(), left_out);
+    }
+
+    fn recorded(frames: &[(&str, Value)]) -> (usize, usize) {
+        let mut blocks = NativeBlocks::default();
+        for (_, data) in frames {
+            blocks.record(data);
+        }
+        (blocks.done.len(), blocks.left_out_at_end())
+    }
+
+    // A start the byte cap refuses closes its index, so a smaller restart there stays out.
+    #[rstest]
+    #[case::exact_fit(MAX_STREAMED_BLOCK_BYTES, false, (1, 0))]
+    #[case::one_byte_over_then_a_smaller_start(MAX_STREAMED_BLOCK_BYTES + 1, true, (0, 2))]
+    fn the_byte_cap_closes_the_index_it_refuses(
+        #[case] size: usize,
+        #[case] restart: bool,
+        #[case] kept_and_left_out: (usize, usize),
+    ) {
+        let empty = json!({"type": "server_tool_use", "pad": ""})
+            .to_string()
+            .len();
+        let big = json!({"type": "server_tool_use", "pad": "x".repeat(size - empty)});
+        let mut frames = vec![block_start(1, big)];
+        if restart {
+            frames.push(block_start(1, search_call_start("srvtoolu_2")));
+        }
+        frames.push(block_stop(1));
+        assert_eq!(recorded(&frames), kept_and_left_out);
+    }
+
+    // Refused indices have their own bound: a bad start costs no valid block its place, and
+    // once that bound fills no start is admitted, so an unrecorded refusal stays out too.
+    #[test]
+    fn refused_indices_are_bounded_apart_from_the_block_cap() {
+        let valid = |index| {
+            [
+                block_start(index, search_call_start("srvtoolu")),
+                block_stop(index),
+            ]
+        };
+        let mut frames = vec![block_start(0, json!(["server_tool_use"]))];
+        frames.extend((1..=64).flat_map(valid));
+        assert_eq!(recorded(&frames), (64, 1));
+        frames.extend(valid(65));
+        assert_eq!(recorded(&frames), (64, 2));
+
+        let mut frames: Vec<_> = (0..=64)
+            .map(|index| block_start(index, json!([])))
+            .collect();
+        frames.extend(valid(64));
+        assert_eq!(recorded(&frames), (0, 66));
     }
     // Streamed native block preservation tests end.
 

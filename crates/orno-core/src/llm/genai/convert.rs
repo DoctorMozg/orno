@@ -835,9 +835,9 @@ fn reasoning_and_raw_to_genai(
 }
 
 /// Whether a turn's reasoning may go to `target_provider`. Anthropic's format goes to
-/// any Anthropic-protocol target. Details go back to the provider the turn's raw blocks
-/// name; without raw blocks, to `OpenRouter` or to an `OpenAI`-protocol target with its
-/// own base URL, since a gateway there returns them too.
+/// any Anthropic-protocol target. Details go only to `OpenRouter` or to an `OpenAI`-protocol
+/// target with its own base URL, since a gateway there returns them too; raw blocks
+/// naming another provider keep them back even there.
 fn reasoning_goes_to(
     reasoning: &[ReasoningPart],
     raw: &[RawBlock],
@@ -857,12 +857,11 @@ fn reasoning_goes_to(
         // Plain text alone names no provider, so it goes along as it always has.
         None => true,
         Some(ReasoningFormat::Anthropic) => protocol == Some(ProviderProtocol::Anthropic),
-        Some(ReasoningFormat::Details) if !raw.is_empty() => {
-            raw.iter().any(|block| block.provider == target_provider)
-        },
         Some(ReasoningFormat::Details) => {
-            target_provider == "openrouter"
-                || (custom_endpoint && protocol == Some(ProviderProtocol::OpenAi))
+            let accepts_details = target_provider == "openrouter"
+                || (custom_endpoint && protocol == Some(ProviderProtocol::OpenAi));
+            accepts_details
+                && (raw.is_empty() || raw.iter().any(|block| block.provider == target_provider))
         },
     }
 }
@@ -1529,26 +1528,32 @@ mod tests {
         assert_eq!(genai_msg.role, genai::chat::ChatRole::User);
     }
 
-    // Stock OpenAI never returns `reasoning_details`; a gateway behind its own base URL does.
-    #[rstest::rstest]
-    #[case::stock_openai(false, 0)]
-    #[case::openai_behind_its_own_base_url(true, 1)]
-    fn stock_openai_gets_no_reasoning_details(#[case] custom_endpoint: bool, #[case] sent: usize) {
-        let msg = OrnoChatMessage::Assistant {
-            content: "plain".into(),
-            reasoning: vec![ReasoningPart::Block {
-                data: json!({"type": "reasoning.encrypted", "data": "gAAAAB", "index": 0}),
-            }],
-            raw: Vec::new(),
+    // Stock OpenAI never returns `reasoning_details`, even for a turn whose raw blocks it tagged.
+    #[test]
+    fn stock_openai_gets_no_reasoning_details() {
+        let details_sent = |raw: Vec<RawBlock>| {
+            let msg = OrnoChatMessage::Assistant {
+                content: "plain".into(),
+                reasoning: vec![ReasoningPart::Block {
+                    data: json!({"type": "reasoning.encrypted", "data": "gAAAAB", "index": 0}),
+                }],
+                raw,
+            };
+            let genai_msg = orno_msg_to_genai(&msg, "openai", false);
+            genai_msg
+                .content
+                .parts()
+                .iter()
+                .filter(|part| matches!(part, ContentPart::Custom(c) if reasoning_format(&c.data).is_some()))
+                .count()
         };
-
-        let genai_msg = orno_msg_to_genai(&msg, "openai", custom_endpoint);
-
-        let parts = genai_msg.content.parts();
-        let details = parts
-            .iter()
-            .filter(|part| matches!(part, ContentPart::Custom(_)));
-        assert_eq!(details.count(), sent);
+        let tagged = RawBlock {
+            provider: "openai".into(),
+            model: "gpt-5".into(),
+            data: json!({"type": "web_search_call", "id": "ws_1"}),
+        };
+        assert_eq!(details_sent(Vec::new()), 0);
+        assert_eq!(details_sent(vec![tagged]), 0);
     }
 
     #[test]
