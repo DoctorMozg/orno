@@ -494,6 +494,37 @@ async fn a_stage_abort_on_the_reply_keeps_it_out_of_the_turn() {
     assert_eq!(excerpts, [format!("{DRAFT} for [REDACTED:EMAIL]")]);
 }
 
+struct AppendBlockedText;
+
+#[async_trait]
+impl MiddlewareStage for AppendBlockedText {
+    fn name(&self) -> &'static str {
+        "append_blocked_text"
+    }
+
+    async fn on_request(&self, stage: StageRequest<'_>) -> StageOutcome {
+        Arc::make_mut(&mut stage.request.messages).push(OrnoChatMessage::user(SYNTHETIC_EMAIL));
+        StageOutcome::Continue
+    }
+}
+
+#[tokio::test]
+async fn input_privacy_blocks_an_appended_message_before_dispatch() {
+    let transport = FakeTransport::replying("done");
+    let run = run_with_stages(
+        transport.clone(),
+        vec![Arc::new(AppendBlockedText)],
+        request("Plan three shots.", pii("block")),
+    )
+    .await;
+
+    assert!(
+        matches!(run.result, Err(AgentError::PrivacyBlocked { decision })
+        if decision.disposition == Disposition::Blocked(BlockReason::Rule))
+    );
+    assert!(transport.requests().is_empty());
+}
+
 /// Adds a history message and system text carrying synthetic personal data.
 struct InjectingStage;
 

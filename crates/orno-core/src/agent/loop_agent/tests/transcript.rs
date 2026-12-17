@@ -2,7 +2,7 @@
 //! the conversation, on success and on failure.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use rstest::rstest;
@@ -560,7 +560,7 @@ impl MiddlewareStage for NoteBeforeTaskStage {
     }
 }
 
-/// A stage's note shifts the task's place in the provider copy; the pin follows it.
+/// The pin survives fitting, and editing its prefix is refused before fitting.
 #[rstest]
 #[case::no_stage(false)]
 #[case::stage_inserts_before_the_task(true)]
@@ -579,11 +579,141 @@ async fn pinned_task_survives_context_budget_fitting(#[case] staged: bool) {
         .run("run_test", "n", budgeted_pinned_task_request())
         .await;
 
+    if staged {
+        assert!(
+            matches!(&run.result, Err(AgentError::HookAborted { hook, .. })
+            if hook == "middleware.request"),
+            "{:?}",
+            run.result
+        );
+        assert!(transport.messages_seen().is_empty());
+        return;
+    }
     run.result.expect("the run must finish");
     assert_eq!(
         turns(&transport.messages_seen()[1]),
         pinned_task_then_turn(&"p".repeat(BUDGET_TASK_LEN), &"a".repeat(OUTPUT)),
     );
+}
+
+const MARKERS: [&str; 2] = ["first workflow marker", "second workflow marker"];
+
+#[derive(Default)]
+struct AppendNotesStage(Mutex<Vec<Arc<Vec<OrnoChatMessage>>>>);
+
+#[async_trait]
+impl MiddlewareStage for AppendNotesStage {
+    fn name(&self) -> &'static str {
+        "append_task_notes"
+    }
+
+    async fn on_request(&self, stage: StageRequest<'_>) -> StageOutcome {
+        let mut seen = self.0.lock().unwrap();
+        seen.push(stage.request.messages.clone());
+        // The next turn has room again, so only the saved cut keeps old messages out.
+        if seen.len() == 3 {
+            stage.request.system = Some("s".repeat(10_400).into());
+        }
+        Arc::make_mut(&mut stage.request.messages).extend(MARKERS.map(OrnoChatMessage::user));
+        StageOutcome::Continue
+    }
+}
+
+#[tokio::test]
+async fn markers_stay_after_the_newest_batch_when_the_cut_crosses_the_pin() {
+    const OUTPUT: usize = 2_000;
+    let transport = scripted(vec![
+        long_call("c1"),
+        long_call("c2"),
+        long_call("c3"),
+        text_response("done"),
+    ]);
+    let stage = Arc::new(AppendNotesStage::default());
+    let agent = long_output_agent(transport.clone(), OUTPUT).with_middleware_stage(stage.clone());
+    let mut req = budgeted_pinned_task_request();
+    req.policy.max_iterations = 4;
+    req.policy.max_tool_calls = 3;
+    let task = OrnoChatMessage::user(req.initial_prompt.to_string());
+
+    let run = agent.run("run_test", "n", req).await;
+
+    run.result.expect("every turn fits");
+    let sent = transport.messages_seen();
+    assert_eq!(sent.len(), 4);
+    let markers = MARKERS.map(OrnoChatMessage::user);
+    let batch = |id: &str| {
+        [
+            OrnoChatMessage::tool_calls(long_call(id).tool_calls, Vec::new()),
+            OrnoChatMessage::tool_result(id, "a".repeat(OUTPUT)),
+        ]
+    };
+    let older = batch("c1");
+    assert!(sent[1].ends_with(&[older.clone(), markers.clone()].concat()));
+    assert_eq!(
+        sent[2],
+        [vec![task.clone()], batch("c2").to_vec(), markers.to_vec()].concat()
+    );
+    assert_eq!(
+        sent[3],
+        [
+            vec![task],
+            batch("c2").to_vec(),
+            batch("c3").to_vec(),
+            markers.to_vec()
+        ]
+        .concat()
+    );
+    let live = stage.0.lock().unwrap();
+    assert_eq!(sent[0], [live[0].as_slice(), markers.as_slice()].concat());
+    assert!(
+        live[2].contains(&older[0]),
+        "the old batch is still in live history"
+    );
+    assert!(!sent[2].contains(&older[0]), "the older batch was evicted");
+    assert!(
+        !sent[3].contains(&older[0]),
+        "the older batch must stay evicted"
+    );
+    for messages in live
+        .iter()
+        .map(AsRef::as_ref)
+        .chain(std::iter::once(&run.transcript))
+    {
+        assert!(markers.iter().all(|marker| !messages.contains(marker)));
+    }
+}
+
+struct EditSeededPrompt;
+
+#[async_trait]
+impl MiddlewareStage for EditSeededPrompt {
+    fn name(&self) -> &'static str {
+        "edit_seeded_prompt"
+    }
+
+    async fn on_request(&self, stage: StageRequest<'_>) -> StageOutcome {
+        stage.request.prompt = Arc::from("out of order");
+        StageOutcome::Continue
+    }
+}
+
+#[tokio::test]
+async fn a_seeded_prompt_edit_is_reset_without_moving_the_task() {
+    let transport = scripted(vec![text_response("done")]);
+    let history = vec![
+        OrnoChatMessage::user("seed"),
+        OrnoChatMessage::assistant("earlier reply"),
+    ];
+    let req = seeded_request(history.clone());
+    let task = OrnoChatMessage::user(req.initial_prompt.to_string());
+    let run = agent_with_tools(transport.clone(), Arc::new(InMemorySink::new()), Vec::new())
+        .with_middleware_stage(Arc::new(EditSeededPrompt))
+        .run("run_test", "n", req)
+        .await;
+
+    run.result.expect("the original prompt is sent");
+    assert_eq!(transport.prompts_seen(), [""]);
+    assert_eq!(transport.messages_seen()[0], [history, vec![task]].concat());
 }
 
 #[tokio::test]
@@ -1386,7 +1516,7 @@ type SeenRequest = (String, String, Vec<OrnoChatMessage>);
 /// An embedder's transport serving only its own provider name.
 #[derive(Default)]
 struct MycorpTransport {
-    seen: std::sync::Mutex<Vec<SeenRequest>>,
+    seen: Mutex<Vec<SeenRequest>>,
 }
 
 #[async_trait::async_trait]
@@ -1433,7 +1563,7 @@ async fn seeded_history_reaches_a_custom_provider_transport_with_one_new_user_tu
 /// A transport whose wire format costs `surcharge` extra bytes per message.
 struct SurchargedTransport {
     surcharge: usize,
-    seen: std::sync::Mutex<Vec<Vec<OrnoChatMessage>>>,
+    seen: Mutex<Vec<Vec<OrnoChatMessage>>>,
 }
 
 #[async_trait::async_trait]
@@ -1452,7 +1582,7 @@ impl LlmTransport for SurchargedTransport {
 async fn first_request_under_budget(surcharge: usize) -> Vec<String> {
     let transport = Arc::new(SurchargedTransport {
         surcharge,
-        seen: std::sync::Mutex::new(Vec::new()),
+        seen: Mutex::new(Vec::new()),
     });
     let agent = echo_agent(transport.clone(), Arc::new(InMemorySink::new()));
     let mut req = seeded_request(

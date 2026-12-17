@@ -1,16 +1,14 @@
 //! Embedder middleware stages and the pipeline that runs them between the built-in phases.
 //!
 //! The agent loop runs the built-in phases of [`super::STAGE_ORDER`]. A request reaches
-//! registered stages after `request_privacy`, and what they hand back passes the identity and
-//! input privacy checks again before `context_budget` and dispatch. A reply reaches them after
-//! the response privacy check, and `final_egress` checks what they hand back before release.
+//! registered stages after `request_privacy`. Permitted edits pass input privacy before
+//! `context_budget` and dispatch. Reply text edits pass `final_egress` before release.
 
 use std::sync::Arc;
 
 use async_trait::async_trait;
 
 use crate::agent::LlmCallKind;
-use crate::error::AgentError;
 use crate::llm::{LlmRequest, LlmResponse, OrnoChatMessage};
 
 /// A stage an embedder adds to every model call of a `LoopAgent`, summaries included.
@@ -19,23 +17,26 @@ pub trait MiddlewareStage: Send + Sync {
     /// Short label for logs and for `AgentError::HookAborted::hook`.
     fn name(&self) -> &str;
 
-    /// Rewrites the provider copy of a model request; the loop's own history is untouched.
+    /// Edits prompts, appends plain user text, or tightens limits within the [stage boundary](StageRequest).
+    /// History edits fail with `HookAborted` (`middleware.request`) before dispatch.
     async fn on_request(&self, _stage: StageRequest<'_>) -> StageOutcome {
         StageOutcome::Continue
     }
 
-    /// Rewrites a model reply before final egress releases it.
+    /// Edits reply text before final egress. Other edits fail with `HookAborted`
+    /// (`middleware.response`) before tool dispatch.
     async fn on_response(&self, _stage: StageResponse<'_>) -> StageOutcome {
         StageOutcome::Continue
     }
 }
 
-/// The request a stage may rewrite, after the built-in input checks.
+/// The protected provider request. Stages can change system text, unseeded turn prompts,
+/// append plain user text, and tighten limits. Summaries allow only tighter limits.
 #[derive(Debug)]
 pub struct StageRequest<'a> {
     /// Whether this is a conversation turn or the history summary.
     pub kind: LlmCallKind,
-    /// The provider copy; the built-in checks run again on whatever the stage leaves here.
+    /// The provider copy. After the chain, the loop restores other fields and checks text edits.
     pub request: &'a mut LlmRequest,
 }
 
@@ -61,7 +62,7 @@ pub enum StageOutcome {
     },
 }
 
-/// A stage's refusal, named after the stage.
+/// A refusal with the hook name carried into the error.
 #[derive(Debug)]
 pub(crate) struct StageAbort {
     pub(crate) stage: String,
@@ -122,82 +123,142 @@ impl MiddlewarePipeline {
         }
         Ok(())
     }
+
+    /// Settles the entire request chain against the protected request it received.
+    pub(crate) fn check_request(
+        &self,
+        kind: LlmCallKind,
+        seeded: bool,
+        before: &LlmRequest,
+        request: &mut LlmRequest,
+    ) -> Result<(), StageAbort> {
+        self.restore_fields(before, request);
+        self.restore_limits(before, request);
+        if kind == LlmCallKind::Summary {
+            self.restore("system", &mut request.system, &before.system);
+            self.restore("prompt", &mut request.prompt, &before.prompt);
+            self.restore("messages", &mut request.messages, &before.messages);
+            return Ok(());
+        }
+        if seeded {
+            self.restore("prompt", &mut request.prompt, &before.prompt);
+        }
+
+        if Arc::ptr_eq(&before.messages, &request.messages) {
+            return Ok(());
+        }
+        if let Some((prefix, appended)) = request.messages.split_at_checked(before.messages.len())
+            && prefix == before.messages.as_slice()
+            && appended.iter().all(|message| {
+                matches!(message, OrnoChatMessage::User { images, .. } if images.is_empty())
+            })
+        {
+            return Ok(());
+        }
+        Err(StageAbort {
+            stage: "middleware.request".into(),
+            reason: "stages must preserve history and may append only user text".into(),
+        })
+    }
+
+    fn restore_fields(&self, before: &LlmRequest, req: &mut LlmRequest) {
+        self.restore("provider", &mut req.provider, &before.provider);
+        self.restore("model", &mut req.model, &before.model);
+        self.restore("endpoint", &mut req.endpoint, &before.endpoint);
+        if !Arc::ptr_eq(&req.tools, &before.tools) {
+            self.restore("tools", &mut req.tools, &before.tools);
+        }
+        self.restore("effort", &mut req.effort, &before.effort);
+        if req.temperature.map(f32::to_bits) != before.temperature.map(f32::to_bits) {
+            self.log_reset("temperature");
+            req.temperature = before.temperature;
+        }
+        self.restore("prompt_cache", &mut req.prompt_cache, &before.prompt_cache);
+        self.restore(
+            "cache_telemetry",
+            &mut req.cache_telemetry,
+            &before.cache_telemetry,
+        );
+    }
+
+    fn restore_limits(&self, before: &LlmRequest, req: &mut LlmRequest) {
+        if req
+            .max_tokens
+            .is_none_or(|cap| cap == 0 || before.max_tokens.is_some_and(|old| cap > old))
+        {
+            self.restore("max_tokens", &mut req.max_tokens, &before.max_tokens);
+        }
+        if before
+            .deadline
+            .is_some_and(|old| req.deadline.is_none_or(|new| new > old))
+        {
+            self.restore("deadline", &mut req.deadline, &before.deadline);
+        }
+        let limits = before.retry;
+        let retry = &mut req.retry;
+        if retry.max_attempts == 0 || retry.max_attempts > limits.max_attempts {
+            self.restore(
+                "retry.max_attempts",
+                &mut retry.max_attempts,
+                &limits.max_attempts,
+            );
+        }
+        if retry.base_delay_ms < limits.base_delay_ms {
+            self.restore(
+                "retry.base_delay_ms",
+                &mut retry.base_delay_ms,
+                &limits.base_delay_ms,
+            );
+        }
+        if retry.max_delay_ms < limits.max_delay_ms {
+            self.restore(
+                "retry.max_delay_ms",
+                &mut retry.max_delay_ms,
+                &limits.max_delay_ms,
+            );
+        }
+        retry.max_delay_ms = retry.max_delay_ms.max(retry.base_delay_ms);
+    }
+
+    fn restore<T: PartialEq + Clone>(&self, field: &str, current: &mut T, before: &T) {
+        if *current != *before {
+            self.log_reset(field);
+            current.clone_from(before);
+        }
+    }
+
+    fn log_reset(&self, field: &str) {
+        tracing::warn!(
+            middleware.stages = ?self.names().collect::<Vec<_>>(),
+            request.field = field,
+            "restored loop-owned middleware request field",
+        );
+    }
 }
 
-/// The changed history window between an equal prefix and suffix.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct HistoryShift {
-    start: usize,
-    input_end: usize,
-    staged_end: usize,
-}
-
-impl HistoryShift {
-    pub(crate) fn between(before: &[OrnoChatMessage], after: &[OrnoChatMessage]) -> Self {
-        let start = before.iter().zip(after).take_while(|(a, b)| a == b).count();
-        let suffix = before[start..]
-            .iter()
-            .rev()
-            .zip(after[start..].iter().rev())
-            .take_while(|(a, b)| a == b)
-            .count();
-        Self {
-            start,
-            input_end: before.len() - suffix,
-            staged_end: after.len() - suffix,
-        }
+pub(crate) fn check_response(before: &LlmResponse, after: &LlmResponse) -> Result<(), StageAbort> {
+    let LlmResponse {
+        content: _,
+        finish_reason,
+        usage,
+        reported_usage,
+        tool_calls,
+        reasoning,
+        raw_blocks,
+    } = before;
+    if *finish_reason == after.finish_reason
+        && *usage == after.usage
+        && *reported_usage == after.reported_usage
+        && *tool_calls == after.tool_calls
+        && *reasoning == after.reasoning
+        && *raw_blocks == after.raw_blocks
+    {
+        return Ok(());
     }
-
-    pub(crate) fn is_simple(self) -> bool {
-        self.start == self.input_end
-            || self.start == self.staged_end
-            || (self.input_end == self.start + 1 && self.staged_end == self.start + 1)
-    }
-
-    pub(crate) fn unmappable() -> AgentError {
-        AgentError::HookAborted {
-            hook: "middleware.request".into(),
-            reason: "stage history edits prevent safe context fitting".into(),
-        }
-    }
-
-    fn inverse(self) -> Self {
-        Self {
-            start: self.start,
-            input_end: self.staged_end,
-            staged_end: self.input_end,
-        }
-    }
-
-    pub(crate) fn staged_index(self, index: usize) -> Option<usize> {
-        if index < self.start {
-            Some(index)
-        } else {
-            index
-                .checked_sub(self.input_end)
-                .map(|offset| self.staged_end + offset)
-        }
-    }
-
-    pub(crate) fn staged_cut(self, cut: usize) -> Option<usize> {
-        if cut <= self.start {
-            Some(cut)
-        } else {
-            self.staged_index(cut)
-        }
-    }
-
-    pub(crate) fn input_cut(self, cut: usize) -> Option<usize> {
-        self.inverse().staged_cut(cut)
-    }
-
-    pub(crate) fn input_index(self, index: usize) -> Option<usize> {
-        self.inverse().staged_index(index)
-    }
-
-    pub(crate) fn changed_input(self, input: &[OrnoChatMessage]) -> &[OrnoChatMessage] {
-        &input[self.start..self.input_end]
-    }
+    Err(StageAbort {
+        stage: "middleware.response".into(),
+        reason: "stages may change only reply text".into(),
+    })
 }
 
 fn settle(stage: &dyn MiddlewareStage, outcome: StageOutcome) -> Result<(), StageAbort> {
@@ -239,37 +300,5 @@ pub(crate) mod counters {
         let mut counts = COUNTS.get();
         update(&mut counts);
         COUNTS.set(counts);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::HistoryShift;
-    use crate::llm::OrnoChatMessage;
-
-    #[test]
-    fn history_shift_maps_indexes_and_cuts_across_an_insert() {
-        let before = ["a", "b", "c"].map(OrnoChatMessage::user);
-        let mut after = before.to_vec();
-        after.insert(1, OrnoChatMessage::user("note"));
-
-        let shift = HistoryShift::between(&before, &after);
-
-        assert_eq!(
-            [0, 1, 2].map(|i| shift.staged_index(i)),
-            [Some(0), Some(2), Some(3)]
-        );
-        assert_eq!(
-            [0, 1, 2, 3].map(|i| shift.input_index(i)),
-            [Some(0), None, Some(1), Some(2)]
-        );
-        assert_eq!(
-            [0, 1, 2, 3].map(|cut| shift.staged_cut(cut)),
-            [Some(0), Some(1), Some(3), Some(4)]
-        );
-        assert_eq!(
-            [0, 1, 2, 3, 4].map(|cut| shift.input_cut(cut)),
-            [Some(0), Some(1), Some(1), Some(2), Some(3)]
-        );
     }
 }

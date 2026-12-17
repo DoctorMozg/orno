@@ -1,6 +1,7 @@
 //! What each `LlmRequest` the loop builds takes from its `AgentRequest`: the
 //! retry policy and the completion cap.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -8,14 +9,15 @@ use async_trait::async_trait;
 use rstest::rstest;
 
 use super::helpers::{
-    EchoTool, RecordingScriptedTransport, agent_with_tools, request, text_response,
-    tool_calls_response,
+    CapturingTransport, EchoTool, RecordingScriptedTransport, agent_with_tools, request,
+    text_response, tool_calls_response,
 };
 use crate::agent::Agent;
 use crate::error::AgentError;
 use crate::events::InMemorySink;
 use crate::llm::{
-    DestinationPolicy, Effort, EffortResolution, LlmRequest, LlmResponse, PreparedCompletion, Usage,
+    DestinationPolicy, Effort, EffortResolution, EndpointOverride, LlmRequest, LlmResponse,
+    PreparedCompletion, Usage,
 };
 use crate::middleware::budget::ContextBudgetSettings;
 use crate::middleware::cache::CacheTelemetrySettings;
@@ -183,18 +185,18 @@ impl MiddlewareStage for EditRequestFields {
         stage.request.provider = Arc::from("anthropic");
         stage.request.model = Arc::from("alternative-model");
         stage.request.cache_telemetry = !stage.request.cache_telemetry;
+        stage.request.tools = Arc::default();
+        stage.request.temperature = Some(0.5);
+        Arc::make_mut(
+            stage
+                .request
+                .endpoint
+                .as_mut()
+                .expect("override in fixture"),
+        )
+        .headers
+        .insert("x-owner".into(), "edited".into());
         StageOutcome::Continue
-    }
-}
-
-#[derive(Default)]
-struct RequestProbe(Mutex<Option<LlmRequest>>);
-
-#[async_trait]
-impl crate::llm::LlmTransport for RequestProbe {
-    async fn complete(&self, req: LlmRequest) -> Result<LlmResponse, crate::error::LlmError> {
-        *self.0.lock().unwrap() = Some(req);
-        Ok(text_response("done"))
     }
 }
 
@@ -209,12 +211,23 @@ const LONGER_DELAY: RetryPolicy = RetryPolicy {
     max_delay_ms: 3_000,
 };
 
+const CROSSED_DELAYS: RetryPolicy = RetryPolicy {
+    max_attempts: 3,
+    base_delay_ms: 2_000,
+    max_delay_ms: 1,
+};
+const VALID_DELAYS: RetryPolicy = RetryPolicy {
+    max_delay_ms: CROSSED_DELAYS.base_delay_ms,
+    ..CROSSED_DELAYS
+};
+
 #[rstest]
 #[case::cleared(None, None, false, ZEROED_RETRY, CUSTOM_RETRY)]
 #[case::raised(Some(u32::MAX), Some(30), false, ZEROED_RETRY, CUSTOM_RETRY)]
 #[case::cleared_under_context_budget(None, None, true, ZEROED_RETRY, CUSTOM_RETRY)]
 #[case::raised_under_context_budget(Some(u32::MAX), Some(30), true, ZEROED_RETRY, CUSTOM_RETRY)]
 #[case::tightened(Some(250), Some(-30), true, LONGER_DELAY, LONGER_DELAY)]
+#[case::crossed_delays(Some(0), None, false, CROSSED_DELAYS, VALID_DELAYS)]
 #[tokio::test]
 async fn stages_preserve_the_loop_request_fields(
     #[case] cap: Option<u32>,
@@ -223,7 +236,7 @@ async fn stages_preserve_the_loop_request_fields(
     #[case] staged_retry: RetryPolicy,
     #[case] expected_retry: RetryPolicy,
 ) {
-    let transport = Arc::new(RequestProbe::default());
+    let transport = Arc::new(CapturingTransport::new(vec![text_response("done")]));
     let deadline = Instant::now() + Duration::from_secs(90);
     let staged_deadline = deadline_offset.map(|seconds| {
         let offset = Duration::from_secs(u64::from(seconds.unsigned_abs()));
@@ -235,14 +248,23 @@ async fn stages_preserve_the_loop_request_fields(
             deadline + offset
         }
     });
-    let agent = agent_with_tools(transport.clone(), Arc::new(InMemorySink::new()), Vec::new())
-        .with_middleware_stage(Arc::new(EditRequestFields {
-            cap,
-            deadline: staged_deadline,
-            retry: staged_retry,
-        }));
+    let agent = agent_with_tools(
+        transport.clone(),
+        Arc::new(InMemorySink::new()),
+        vec![Arc::new(EchoTool::new(ToolEffect::ReadOnly, "ok"))],
+    )
+    .with_middleware_stage(Arc::new(EditRequestFields {
+        cap,
+        deadline: staged_deadline,
+        retry: staged_retry,
+    }));
     let mut req = request();
     req.policy.max_output_tokens = Some(500);
+    req.allowed_tools = vec!["EchoTool".into()];
+    req.endpoint = Some(Arc::new(EndpointOverride {
+        base_url: None,
+        headers: BTreeMap::from([("x-owner".into(), "user@example.test".into())]),
+    }));
     req.retry = CUSTOM_RETRY;
     req.deadline = Some(deadline);
     req.middleware = Arc::new(ResolvedMiddleware {
@@ -252,6 +274,9 @@ async fn stages_preserve_the_loop_request_fields(
             tools: None,
         }),
         cache_telemetry: budgeted.then_some(CacheTelemetrySettings {}),
+        pii: super::helpers::resolved_pii(&[super::helpers::email_rule()])
+            .pii
+            .clone(),
         ..ResolvedMiddleware::default()
     });
     let (provider, model) = (Arc::clone(&req.provider), Arc::clone(&req.model));
@@ -262,26 +287,31 @@ async fn stages_preserve_the_loop_request_fields(
         .result
         .expect("run must succeed");
 
-    let seen = transport
-        .0
-        .lock()
-        .unwrap()
-        .take()
-        .expect("a request was sent");
+    let sent = transport.requests();
+    let [seen] = sent.as_slice() else {
+        panic!("expected exactly one request");
+    };
+    assert_eq!(seen.tools.len(), 1);
+    assert_eq!(seen.tools[0].name, "EchoTool");
+    assert_eq!(
+        seen.endpoint.as_ref().unwrap().headers["x-owner"],
+        "[REDACTED:EMAIL]"
+    );
+    assert_eq!(seen.temperature, None);
     assert_eq!(
         (
-            seen.provider,
-            seen.model,
+            &seen.provider,
+            &seen.model,
             seen.cache_telemetry,
             seen.max_tokens,
             seen.deadline,
             seen.retry
         ),
         (
-            provider,
-            model,
+            &provider,
+            &model,
             budgeted,
-            Some(cap.unwrap_or(500).min(500)),
+            Some(cap.filter(|&cap| cap > 0).unwrap_or(500).min(500)),
             Some(staged_deadline.unwrap_or(deadline).min(deadline)),
             expected_retry
         ),
@@ -291,7 +321,7 @@ async fn stages_preserve_the_loop_request_fields(
 /// Records the endpoint headers of every request it answers.
 #[derive(Default)]
 struct HeaderRecordingTransport {
-    headers_seen: Mutex<Vec<std::collections::BTreeMap<String, String>>>,
+    headers_seen: Mutex<Vec<BTreeMap<String, String>>>,
 }
 
 #[async_trait::async_trait]
@@ -324,9 +354,9 @@ async fn credential_header_reaches_the_transport_verbatim_under_pii(
     let agent = agent_with_tools(transport.clone(), Arc::new(InMemorySink::new()), Vec::new());
     let mut req = request();
     req.provider = Arc::from(provider);
-    req.endpoint = Some(Arc::new(crate::llm::EndpointOverride {
+    req.endpoint = Some(Arc::new(EndpointOverride {
         base_url: Some("https://gateway.example/v1".into()),
-        headers: std::collections::BTreeMap::from([(header.to_string(), TENANT_KEY.to_string())]),
+        headers: BTreeMap::from([(header.to_string(), TENANT_KEY.to_string())]),
     }));
     let config: crate::middleware::MiddlewareConfig = serde_json::from_value(serde_json::json!({
         "pii": {"recognizers": [

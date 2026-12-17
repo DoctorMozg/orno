@@ -533,66 +533,6 @@ fn anthropic_breakpoint(req: &LlmRequest) -> Option<CacheControl> {
     })
 }
 
-// Genai drops every signed pair when a stage adds unsigned text. Keep its canonical
-// signature-first pairs as native blocks; Anthropic has no wire type for unsigned thinking.
-fn preserve_signed_thinking(message: &mut ChatMessage) {
-    use genai::chat::ContentPart;
-
-    let parts = message.content.parts();
-    let is_signature = |part: &ContentPart| matches!(part, ContentPart::ThoughtSignature(_));
-    let signatures = parts.iter().filter(|part| is_signature(part)).count();
-    let text_parts = parts
-        .iter()
-        .filter(|part| matches!(part, ContentPart::ReasoningContent(_)))
-        .count();
-    if signatures == 0
-        || text_parts <= signatures
-        || !parts
-            .iter()
-            .find(|part| {
-                matches!(
-                    part,
-                    ContentPart::ThoughtSignature(_) | ContentPart::ReasoningContent(_)
-                )
-            })
-            .is_some_and(is_signature)
-        || parts
-            .windows(2)
-            .filter(|pair| {
-                matches!(
-                    pair,
-                    [
-                        ContentPart::ThoughtSignature(_),
-                        ContentPart::ReasoningContent(_)
-                    ]
-                )
-            })
-            .count()
-            != signatures
-    {
-        return;
-    }
-
-    let mut parts = std::mem::take(&mut message.content)
-        .into_parts()
-        .into_iter();
-    while let Some(part) = parts.next() {
-        match part {
-            ContentPart::ThoughtSignature(signature) => {
-                let Some(ContentPart::ReasoningContent(thinking)) = parts.next() else {
-                    unreachable!("signatures were checked for adjacent thinking text");
-                };
-                message.content.push(ContentPart::from_custom(
-                    serde_json::json!({"type": "thinking", "thinking": thinking, "signature": signature}),
-                    None,
-                ));
-            },
-            ContentPart::ReasoningContent(_) => {},
-            other => message.content.push(other),
-        }
-    }
-}
-
 fn build_chat(req: &LlmRequest) -> ChatRequest {
     let breakpoint = anthropic_breakpoint(req);
     // Anthropic rejects an empty text block, so an empty system prompt stays on the
@@ -621,13 +561,8 @@ fn build_chat(req: &LlmRequest) -> ChatRequest {
         .endpoint
         .as_ref()
         .is_some_and(|endpoint| endpoint.base_url.is_some());
-    let anthropic = protocol_of(&req.provider) == Some(ProviderProtocol::Anthropic);
     for msg in req.messages.iter() {
-        let mut message = orno_msg_to_genai(msg, &req.provider, custom_endpoint);
-        if anthropic {
-            preserve_signed_thinking(&mut message);
-        }
-        chat = chat.append_message(message);
+        chat = chat.append_message(orno_msg_to_genai(msg, &req.provider, custom_endpoint));
     }
     if !req.tools.is_empty() {
         let mut tools: Vec<Tool> = req.tools.iter().map(orno_tool_to_genai).collect();
@@ -2578,27 +2513,19 @@ mod reasoning_tests {
         }
     }
 
-    #[rstest]
-    #[case::provider_reasoning(false)]
-    #[case::extra_unsigned_reasoning(true)]
     #[tokio::test]
-    async fn tool_call_turn_sends_reasoning_then_raw_blocks_then_calls(
-        #[case] append_unsigned: bool,
-    ) {
-        let mut reasoning = vec![
-            ReasoningPart::Signature {
-                signature: "sig".into(),
-            },
-            ReasoningPart::Text {
-                text: "search first".into(),
-            },
-        ];
-        if append_unsigned {
-            reasoning.push(ReasoningPart::Text {
-                text: "unsigned stage note".into(),
-            });
-        }
-        let history = searched_tool_call_history(reasoning, vec![raw(server_tool_use())]);
+    async fn tool_call_turn_sends_reasoning_then_raw_blocks_then_calls() {
+        let history = searched_tool_call_history(
+            vec![
+                ReasoningPart::Signature {
+                    signature: "sig".into(),
+                },
+                ReasoningPart::Text {
+                    text: "search first".into(),
+                },
+            ],
+            vec![raw(server_tool_use())],
+        );
 
         let assistant = sent_assistant("anthropic", MODEL, history).await;
 
@@ -2610,6 +2537,73 @@ mod reasoning_tests {
                 read_call_block(),
             ]),
         );
+    }
+
+    struct AppendWireMarker;
+
+    #[async_trait::async_trait]
+    impl crate::middleware::MiddlewareStage for AppendWireMarker {
+        fn name(&self) -> &'static str {
+            "append_wire_marker"
+        }
+
+        async fn on_request(
+            &self,
+            stage: crate::middleware::StageRequest<'_>,
+        ) -> crate::middleware::StageOutcome {
+            Arc::make_mut(&mut stage.request.messages).push(OrnoChatMessage::user("wire marker"));
+            crate::middleware::StageOutcome::Continue
+        }
+    }
+
+    #[tokio::test]
+    async fn appended_stage_text_follows_unchanged_signed_seeded_thinking() {
+        use crate::agent::loop_agent::tests::helpers;
+        use crate::agent::{Agent, LoopAgent};
+
+        let server = server_answering(plain("anthropic")).await;
+        let (transport, template) = transport_and_request(&server, "anthropic", MODEL);
+        let mut req = helpers::request();
+        req.provider = template.provider;
+        req.model = template.model;
+        req.endpoint = template.endpoint;
+        req.history = vec![
+            OrnoChatMessage::user("earlier task"),
+            OrnoChatMessage::Assistant {
+                content: "earlier answer".into(),
+                reasoning: vec![
+                    ReasoningPart::Signature {
+                        signature: "original signature".into(),
+                    },
+                    ReasoningPart::Text {
+                        text: "original thought".into(),
+                    },
+                ],
+                raw: Vec::new(),
+            },
+        ];
+        LoopAgent::with_defaults(
+            Arc::new(transport),
+            Arc::new(crate::events::InMemorySink::new()),
+        )
+        .with_middleware_stage(Arc::new(AppendWireMarker))
+        .run("run_test", "n", req)
+        .await
+        .result
+        .expect("mock answers");
+
+        let seen = server.received_requests().await.unwrap();
+        assert_eq!(seen.len(), 1);
+        let body: Value = serde_json::from_slice(&seen[0].body).unwrap();
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(
+            messages[1]["content"][0],
+            json!({
+                "type": "thinking", "thinking": "original thought", "signature": "original signature"
+            })
+        );
+        assert_eq!(messages.last().unwrap()["role"], "user");
+        assert_eq!(messages.last().unwrap()["content"], "wire marker");
     }
 
     const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
