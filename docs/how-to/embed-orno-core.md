@@ -619,7 +619,7 @@ req.stream = Some(Arc::new(ToUi(tx)));
 
 ## Keep raw blocks and send images
 
-**Raw blocks.** Provider content orno does not model, such as Anthropic's `server_tool_use`, comes back as `RawBlock { provider, model, data }` on `OrnoChatMessage::Assistant { raw, .. }` and `ToolCalls { raw, .. }`. Store them with the history. They are sent back only on requests to the same `provider`. A streamed reply carries every block that finished streaming; a block cut off mid-stream is left out.
+**Raw blocks.** Provider content orno does not model, such as Anthropic's `server_tool_use`, comes back as `RawBlock { provider, model, data }` on `OrnoChatMessage::Assistant { raw, .. }` and `ToolCalls { raw, .. }`. Store them with the history. They are sent back only on requests to the same `provider`. A streamed reply carries the blocks that finished streaming, rebuilt for Anthropic only: at most 64 blocks and 4 MiB of block data per attempt, so blocks past either bound are left out, as is a block still open when the stream ends.
 
 **Images in a user turn.** `initial_prompt` is text only. To send an image with the task, put a `User` message with images last in the history and leave the prompt empty. That pushed message is not in `run.transcript`, so store it yourself, before you call `agent.run`:
 

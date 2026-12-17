@@ -120,16 +120,30 @@ def _with_raw(position: int, raw: JsonValue) -> list[JsonValue]:
     return transcript
 
 
+TOOL_REASONING: list[JsonValue] = [
+    {"type": "text", "text": "I should open the notes"},
+    {"type": "signature", "signature": "sig-tool"},
+]
+FINAL_REASONING: list[JsonValue] = [
+    {"type": "text", "text": "the notes say Friday"},
+    {"type": "signature", "signature": "sig-final"},
+]
+PROSE = "Let me read the notes first."
+ANSWER = "Готово ✓ — ship on Friday"
+
+
+@pytest.fixture
+def dispatch() -> _FakeDispatch:
+    return _FakeDispatch()
+
+
+@pytest.fixture
+def ctx(dispatch: _FakeDispatch) -> RunContext:
+    base = PlanContext(env={}, run=RunInfo(id="run_sdk_test"))
+    return create_run_context(base, PLAN, dispatch)
+
+
 class TestTranscriptRaw:
-    @pytest.fixture
-    def dispatch(self) -> _FakeDispatch:
-        return _FakeDispatch()
-
-    @pytest.fixture
-    def ctx(self, dispatch: _FakeDispatch) -> RunContext:
-        base = PlanContext(env={}, run=RunInfo(id="run_sdk_test"))
-        return create_run_context(base, PLAN, dispatch)
-
     def _ask(
         self, ctx: RunContext, prompt: str, history: list[ChatMessage] | None = None
     ) -> AgentResult:
@@ -154,7 +168,7 @@ class TestTranscriptRaw:
         assert isinstance(payload, dict)
         assert payload["history"] == _raw_transcript()
 
-    def test_typed_raw_blocks_are_sent_as_history(
+    def test_typed_raw_blocks_reasoning_and_prose_are_sent_as_history(
         self, ctx: RunContext, dispatch: _FakeDispatch
     ) -> None:
         block: RawBlock = {
@@ -165,11 +179,14 @@ class TestTranscriptRaw:
         calls: ToolCallsMessage = {
             "role": "tool_calls",
             "calls": [{"call_id": "c1", "fn_name": "Read", "fn_arguments": {}}],
+            "content": PROSE,
+            "reasoning": TOOL_REASONING,
             "raw": [block],
         }
         answer: AssistantMessage = {
             "role": "assistant",
-            "content": "Friday.",
+            "content": ANSWER,
+            "reasoning": FINAL_REASONING,
             "raw": [block],
         }
         dispatch.transcripts.append([])
@@ -224,18 +241,6 @@ class TestTranscriptRaw:
             self._ask(ctx, "When do we ship?")
 
 
-TOOL_REASONING: list[JsonValue] = [
-    {"type": "text", "text": "I should open the notes"},
-    {"type": "signature", "signature": "sig-tool"},
-]
-FINAL_REASONING: list[JsonValue] = [
-    {"type": "text", "text": "the notes say Friday"},
-    {"type": "signature", "signature": "sig-final"},
-]
-PROSE = "Let me read the notes first."
-ANSWER = "Готово ✓ — ship on Friday"
-
-
 def _reasoned_transcript() -> list[JsonValue]:
     transcript = _raw_transcript()
     calls = transcript[1]
@@ -248,15 +253,6 @@ def _reasoned_transcript() -> list[JsonValue]:
 
 
 class TestTranscriptContent:
-    @pytest.fixture
-    def dispatch(self) -> _FakeDispatch:
-        return _FakeDispatch()
-
-    @pytest.fixture
-    def ctx(self, dispatch: _FakeDispatch) -> RunContext:
-        base = PlanContext(env={}, run=RunInfo(id="run_sdk_test"))
-        return create_run_context(base, PLAN, dispatch)
-
     def test_decoded_transcript_keeps_reasoning_and_tool_turn_prose(
         self, ctx: RunContext, dispatch: _FakeDispatch
     ) -> None:
@@ -269,38 +265,6 @@ class TestTranscriptContent:
                 assert message.get("reasoning") == TOOL_REASONING
             elif message["role"] == "assistant":
                 assert message.get("reasoning") == FINAL_REASONING
-
-    def test_typed_reasoning_and_prose_are_sent_as_history(
-        self, ctx: RunContext, dispatch: _FakeDispatch
-    ) -> None:
-        calls: ToolCallsMessage = {
-            "role": "tool_calls",
-            "calls": [{"call_id": "c1", "fn_name": "Read", "fn_arguments": {}}],
-            "content": PROSE,
-            "reasoning": TOOL_REASONING,
-        }
-        answer: AssistantMessage = {
-            "role": "assistant",
-            "content": ANSWER,
-            "reasoning": FINAL_REASONING,
-        }
-        dispatch.transcripts.append([])
-        asyncio.run(
-            ctx.agent["review"](
-                "and then?",
-                history=[
-                    calls,
-                    {"role": "tool_result", "call_id": "c1", "content": "ok"},
-                    answer,
-                ],
-            )
-        )
-        payload = dispatch.payload(0)
-        assert isinstance(payload, dict)
-        history = payload["history"]
-        assert isinstance(history, list)
-        assert history[0] == calls
-        assert history[2] == answer
 
     @pytest.mark.parametrize(
         ("position", "key", "value"),
@@ -508,17 +472,21 @@ def test_real_worker_transcript_round_trip(streaming_worker: Path) -> None:
         mode = "streamed" if streamed else "completed"
         trip = _round_trip(streaming_worker / mode, streamed=streamed)
         transcript: JsonValue = json.loads(json.dumps(list(trip.first.transcript)))
+        assert isinstance(transcript, list)
 
         assert trip.first.text == ANSWER
-        for message in trip.first.transcript:
-            if message["role"] == "tool_calls":
-                assert message.get("content") == PROSE, mode
-                assert message.get("reasoning") == TOOL_REASONING, mode
-                assert message.get("raw") == [SEARCH_CALL], mode
-            elif message["role"] == "assistant":
-                assert message["content"] == ANSWER, mode
-                assert message.get("reasoning") == FINAL_REASONING, mode
-                assert message.get("raw") == [SEARCH_RESULT], mode
+        calls = _message(transcript, "tool_calls")
+        answer = _message(transcript, "assistant")
+        assert (calls.get("content"), calls.get("reasoning"), calls.get("raw")) == (
+            PROSE,
+            TOOL_REASONING,
+            [SEARCH_CALL],
+        ), mode
+        assert (answer["content"], answer.get("reasoning"), answer.get("raw")) == (
+            ANSWER,
+            FINAL_REASONING,
+            [SEARCH_RESULT],
+        ), mode
 
         same = trip.request_for(f"Same provider, {mode}?")
         assert (same["provider"], same["model"], same["prompt"]) == (
@@ -526,17 +494,8 @@ def test_real_worker_transcript_round_trip(streaming_worker: Path) -> None:
             "claude-opus-4-1",
             "",
         )
-        messages = same["messages"]
-        assert isinstance(messages, list) and isinstance(transcript, list)
-        assert messages[:-1] == transcript, mode
-        assert messages[-1] == {"role": "user", "content": f"Same provider, {mode}?"}
-        calls = _message(messages, "tool_calls")
-        assert calls.get("content") == PROSE, mode
-        assert calls.get("reasoning") == TOOL_REASONING, mode
-        assert calls.get("raw") == [SEARCH_CALL], mode
-        answer = _message(messages, "assistant")
-        assert answer.get("reasoning") == FINAL_REASONING, mode
-        assert answer.get("raw") == [SEARCH_RESULT], mode
+        follow_up: JsonValue = {"role": "user", "content": f"Same provider, {mode}?"}
+        assert same["messages"] == [*transcript, follow_up], mode
 
         other = trip.request_for(f"Other provider, {mode}?")
         assert (other["provider"], other["model"], other["prompt"]) == (

@@ -1554,57 +1554,13 @@ fn expected_transcript() -> Value {
     ])
 }
 
-/// Provider, model, prompt and messages of one request.
-type SeenCall = (String, String, String, Vec<OrnoChatMessage>);
-type SeenLog = Arc<std::sync::Mutex<Vec<SeenCall>>>;
-
-fn log_call(seen: &SeenLog, req: &crate::llm::LlmRequest) {
-    seen.lock().unwrap().push((
-        req.provider.to_string(),
-        req.model.to_string(),
-        req.prompt.to_string(),
-        (*req.messages).clone(),
-    ));
-}
-
-/// The built-in scripted transport, both entry points, with each request logged first.
-struct LoggedScripted {
-    inner: crate::llm::ScriptedTransport,
-    seen: SeenLog,
-}
-
-#[async_trait::async_trait]
-impl LlmTransport for LoggedScripted {
-    async fn complete(&self, req: crate::llm::LlmRequest) -> Result<LlmResponse, LlmError> {
-        log_call(&self.seen, &req);
-        self.inner.complete(req).await
-    }
-
-    async fn stream(
-        &self,
-        req: crate::llm::LlmRequest,
-        observer: &dyn crate::llm::StreamObserver,
-    ) -> Result<LlmResponse, LlmError> {
-        log_call(&self.seen, &req);
-        self.inner.stream(req, observer).await
-    }
-}
-
 /// An embedder's own transport: `complete` only, so `stream` is the trait default.
-struct HouseTransport {
-    replies: std::sync::Mutex<std::collections::VecDeque<LlmResponse>>,
-    seen: SeenLog,
-}
+struct HouseTransport(crate::llm::ScriptedTransport);
 
 #[async_trait::async_trait]
 impl LlmTransport for HouseTransport {
     async fn complete(&self, req: crate::llm::LlmRequest) -> Result<LlmResponse, LlmError> {
-        log_call(&self.seen, &req);
-        self.replies
-            .lock()
-            .unwrap()
-            .pop_front()
-            .ok_or_else(|| LlmError::Rejected("no more house replies".into()))
+        self.0.complete(req).await
     }
 }
 
@@ -1614,22 +1570,28 @@ enum Provider {
     House,
 }
 
+/// The transport and the directory its request sink writes to.
 fn content_transport(
     provider: Provider,
     script: Vec<LlmResponse>,
-) -> (Arc<dyn LlmTransport>, SeenLog) {
-    let seen = SeenLog::default();
+) -> (Arc<dyn LlmTransport>, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let scripted = crate::llm::ScriptedTransport::new(script)
+        .with_request_sink(dir.path().join("requests.jsonl"));
     let transport: Arc<dyn LlmTransport> = match provider {
-        Provider::Scripted => Arc::new(LoggedScripted {
-            inner: crate::llm::ScriptedTransport::new(script),
-            seen: seen.clone(),
-        }),
-        Provider::House => Arc::new(HouseTransport {
-            replies: std::sync::Mutex::new(script.into()),
-            seen: seen.clone(),
-        }),
+        Provider::Scripted => Arc::new(scripted),
+        Provider::House => Arc::new(HouseTransport(scripted)),
     };
-    (transport, seen)
+    (transport, dir)
+}
+
+/// Every request the transport received, in order.
+fn seen_requests(dir: &tempfile::TempDir) -> Vec<crate::llm::LlmRequest> {
+    std::fs::read_to_string(dir.path().join("requests.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
 }
 
 fn content_request(provider: Provider) -> AgentRequest {
@@ -1654,7 +1616,7 @@ async fn transcript_keeps_reasoning_tool_turn_prose_and_raw_blocks(
     #[values(Provider::Scripted, Provider::House)] provider: Provider,
     #[values(false, true)] streamed: bool,
 ) {
-    let (transport, seen) = content_transport(provider, conversation_script());
+    let (transport, sink) = content_transport(provider, conversation_script());
     let agent = echo_agent(transport, Arc::new(InMemorySink::new()));
     let mut req = content_request(provider);
     let observer = streamed.then(|| observe(&mut req));
@@ -1666,10 +1628,9 @@ async fn transcript_keeps_reasoning_tool_turn_prose_and_raw_blocks(
         serde_json::to_value(&run.transcript).unwrap(),
         expected_transcript()
     );
-    let seen = seen.lock().unwrap().clone();
-    let (_, _, _, second) = &seen[1];
+    let seen = seen_requests(&sink);
     assert_eq!(
-        serde_json::to_value(&second[0]).unwrap(),
+        serde_json::to_value(&seen[1].messages[0]).unwrap(),
         expected_transcript()[1],
         "the next request carries the tool turn's prose, reasoning and raw blocks"
     );
@@ -1690,7 +1651,7 @@ async fn resumed_call_sends_history_then_one_new_user_turn(
 ) {
     let mut script = conversation_script();
     script.push(text_response("Ok, noted."));
-    let (transport, seen) = content_transport(provider, script);
+    let (transport, sink) = content_transport(provider, script);
     let agent = echo_agent(transport, Arc::new(InMemorySink::new()));
     let mut first_req = content_request(provider);
     let mut second_req = content_request(provider);
@@ -1710,9 +1671,9 @@ async fn resumed_call_sends_history_then_one_new_user_turn(
     let second = agent.run("run_test", "n", second_req).await;
 
     second.result.expect("the resumed call must finish");
-    let seen = seen.lock().unwrap().clone();
+    let seen = seen_requests(&sink);
     assert_eq!(seen.len(), 3, "two turns, then one resumed request");
-    let (_, _, prompt, messages) = &seen[2];
+    let (prompt, messages) = (&*seen[2].prompt, &*seen[2].messages);
     assert_eq!(
         prompt, "",
         "the new turn travels in messages when history is supplied"
