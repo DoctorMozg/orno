@@ -4913,6 +4913,354 @@ pub(in crate::commands::run) mod tests {
         );
     }
 
+    /// Answers once released with 12k prompt (`cache_reads` of them cached) and 3k completion tokens.
+    struct CacheHitTransport {
+        cache_reads: u32,
+        started: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl orno_core::llm::LlmTransport for CacheHitTransport {
+        async fn complete(
+            &self,
+            _req: orno_core::llm::LlmRequest,
+        ) -> Result<orno_core::llm::LlmResponse, orno_core::error::LlmError> {
+            self.started.notify_one();
+            self.release.notified().await;
+            Ok(orno_core::llm::LlmResponse {
+                content: "sibling reply".into(),
+                finish_reason: Some("stop".into()),
+                usage: Some(orno_core::llm::Usage {
+                    input_tokens: 12_000,
+                    output_tokens: 3_000,
+                    total_tokens: 15_000,
+                    cache_read_tokens: Some(self.cache_reads),
+                    ..Default::default()
+                }),
+                ..orno_core::llm::LlmResponse::default()
+            })
+        }
+    }
+
+    /// Runs the sibling `helper#2` through the real agent loop and executor, so its
+    /// usage is weighted and charged by production code, then holds it open.
+    struct WeightedSibling {
+        transport: Arc<CacheHitTransport>,
+        breaches: bool,
+        run_budget: std::sync::Mutex<Option<Arc<orno_core::agent::BudgetScope>>>,
+        result: std::sync::Mutex<
+            Option<Result<orno_core::node::NodeResponse, orno_core::error::NodeError>>,
+        >,
+        charged: tokio::sync::Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl orno_core::node::NodeExecutor for WeightedSibling {
+        async fn execute(
+            &self,
+            run_id: &str,
+            id: &str,
+            request: orno_core::node::NodeRequest,
+        ) -> Result<orno_core::node::NodeResponse, orno_core::error::NodeError> {
+            if id != "helper#2" {
+                return SettlementFixture.execute(run_id, id, request).await;
+            }
+            let orno_core::node::NodeRequest::Agent(agent) = &request else {
+                panic!("expected the sibling agent");
+            };
+            *self.run_budget.lock().unwrap() = agent.parent_budget.clone();
+            let transport: Arc<dyn orno_core::llm::LlmTransport> = self.transport.clone();
+            let agent = orno_core::agent::LoopAgent::with_defaults(
+                transport,
+                Arc::new(InMemorySink::new()),
+            );
+            let executor = orno_core::node::AgentExecutor::from_agent(Arc::new(agent));
+            let result = executor.execute(run_id, id, request).await;
+            // Checked by the test after the wake-up, so a wrong result fails with its own message.
+            *self.result.lock().unwrap() = Some(result);
+            self.charged.notify_one();
+            // Held open so only the run budget, not this call's settlement, ends the run.
+            std::future::pending().await
+        }
+    }
+
+    impl WeightedSibling {
+        fn assert_charged(&self) {
+            let result = self.result.lock().unwrap().take();
+            let result = result.expect("the sibling recorded its result");
+            if self.breaches {
+                let Err(orno_core::error::NodeError::Execution { source, .. }) = result else {
+                    panic!("the sibling must breach the run token budget: {result:?}");
+                };
+                assert!(
+                    matches!(
+                        source.downcast_ref::<orno_core::AgentError>(),
+                        Some(orno_core::AgentError::BudgetExceeded {
+                            kind: BudgetKind::Tokens
+                        })
+                    ),
+                    "{source:?}"
+                );
+            } else {
+                assert!(result.is_ok(), "the weighted spend fits: {result:?}");
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum WeightedOutcome {
+        /// The sibling stays within the cap; the candidate gets its reply.
+        Admitted,
+        /// The sibling breaches the cap; the candidate's reply is withheld or kept per boundary.
+        Breached,
+    }
+
+    // 12k prompt + 3k completion is 15k raw against the 10k run cap; 9k cache
+    // reads at a tenth of the input price weigh 900, so the sibling spends 6.9k.
+    #[tokio::test]
+    async fn sdk_settlement_weighted_token_charge_governs_admission_within_cap() {
+        assert_weighted_settlement(
+            9_000,
+            BudgetBoundary::BeforeCommit,
+            WeightedOutcome::Admitted,
+            6_900,
+        )
+        .await;
+    }
+
+    // 3k cache reads weigh 300: 12.3k breaches before the candidate is admitted.
+    #[tokio::test]
+    async fn sdk_settlement_weighted_token_charge_governs_admission_breached_before_admission() {
+        assert_weighted_settlement(
+            3_000,
+            BudgetBoundary::BeforeCommit,
+            WeightedOutcome::Breached,
+            12_300,
+        )
+        .await;
+    }
+
+    // The same breach after admission leaves the admitted outcome and reply fixed.
+    #[tokio::test]
+    async fn sdk_settlement_weighted_token_charge_governs_admission_admitted_before_breach() {
+        assert_weighted_settlement(
+            3_000,
+            BudgetBoundary::AfterAdmission,
+            WeightedOutcome::Breached,
+            12_300,
+        )
+        .await;
+    }
+
+    struct WeightedSetup {
+        out: SdkOut,
+        captured: CapturedFrames,
+        first_flush: oneshot::Receiver<()>,
+        resume: std::sync::mpsc::Sender<()>,
+        sink: Arc<super::SdkEventSink>,
+        redactor: Arc<Redactor>,
+        sibling: Arc<WeightedSibling>,
+        events: mpsc::UnboundedSender<ScriptEvent>,
+        incoming: UnboundedReceiver<ScriptEvent>,
+        candidates: UnboundedReceiver<super::ExternalSettlement>,
+        in_flight: InFlight,
+        runner: ScriptRunner,
+        inputs: ScriptRunInputs,
+    }
+
+    /// The streamed candidate `helper#1` and the queued cache-hit sibling `helper#2`.
+    fn weighted_setup(cache_reads: u32, outcome: WeightedOutcome) -> WeightedSetup {
+        let (out, captured, first_flush, resume) = PausedSettlementWriter::start();
+        let sink = super::event_sink(out.clone());
+        let redactor = Arc::new(Redactor::default());
+        let sibling = Arc::new(WeightedSibling {
+            transport: Arc::new(CacheHitTransport {
+                cache_reads,
+                started: tokio::sync::Notify::new(),
+                release: tokio::sync::Notify::new(),
+            }),
+            breaches: outcome == WeightedOutcome::Breached,
+            run_budget: std::sync::Mutex::new(None),
+            result: std::sync::Mutex::new(None),
+            charged: tokio::sync::Notify::new(),
+        });
+        let (runner, inputs) =
+            weighted_settlement_runner(sink.clone(), redactor.clone(), sibling.clone());
+        let (events, incoming) = mpsc::unbounded_channel();
+        let (settlement, candidates) = mpsc::unbounded_channel();
+        redactor.register("longer-seed-that-keeps-the-fixture-delta-buffered-until-settlement");
+        let (call, in_flight) = prepare_settlement_call(&out, &redactor, true, settlement.clone());
+        events.send(ScriptEvent::Call(call)).expect("send call");
+        queue_budget_sibling(&events, settlement);
+        WeightedSetup {
+            out,
+            captured,
+            first_flush,
+            resume,
+            sink,
+            redactor,
+            sibling,
+            events,
+            incoming,
+            candidates,
+            in_flight,
+            runner,
+            inputs,
+        }
+    }
+
+    async fn assert_weighted_settlement(
+        cache_reads: u32,
+        boundary: BudgetBoundary,
+        outcome: WeightedOutcome,
+        weighted: u64,
+    ) {
+        let WeightedSetup {
+            out,
+            captured,
+            first_flush,
+            resume,
+            sink,
+            redactor,
+            sibling,
+            events,
+            incoming,
+            mut candidates,
+            in_flight,
+            runner,
+            inputs,
+        } = weighted_setup(cache_reads, outcome);
+        let mut run = std::pin::pin!(
+            runner.run_with(inputs, |_| { Ok(super::ScriptRun::external(incoming)) })
+        );
+        let candidate = beside(run.as_mut(), "run", candidates.recv())
+            .await
+            .expect("completed call");
+        assert_eq!(candidate.reply().id, 41);
+        assert!(candidate.reply().ok);
+        beside(run.as_mut(), "run", sibling.transport.started.notified()).await;
+        tokio::time::timeout(STEP_BOUND, first_flush)
+            .await
+            .expect("writer starts")
+            .expect("first flush held");
+        let charge = async {
+            sibling.transport.release.notify_one();
+            tokio::time::timeout(STEP_BOUND, sibling.charged.notified())
+                .await
+                .expect("sibling charges its usage");
+        };
+        let admission = BudgetAdmission {
+            sink: &sink,
+            redactor: &redactor,
+            in_flight,
+            candidate,
+        };
+        commit_around_budget(boundary, admission, charge).await;
+        sibling.assert_charged();
+        let run_budget = sibling.run_budget.lock().unwrap().clone();
+        let run_budget = run_budget.expect("the sibling shares the run budget");
+        assert_eq!(
+            run_budget.tokens_used(),
+            weighted,
+            "the run's weighted spend"
+        );
+        resume.send(()).expect("resume writer");
+        let frames = || drain_captured_frames(&out, &captured);
+        assert_weighted_end(run, &events, frames, outcome, boundary).await;
+    }
+
+    async fn assert_weighted_end(
+        run: impl Future<Output = super::ScriptRunOutcome>,
+        events: &mpsc::UnboundedSender<ScriptEvent>,
+        frames: impl FnOnce() -> Vec<Value>,
+        outcome: WeightedOutcome,
+        boundary: BudgetBoundary,
+    ) {
+        if outcome == WeightedOutcome::Admitted {
+            events
+                .send(ScriptEvent::Finished(Ok(None)))
+                .expect("finish after the admitted reply");
+            let finished = tokio::time::timeout(STEP_BOUND, run)
+                .await
+                .expect("finish run");
+            assert!(finished.error.is_none(), "{finished:?}");
+            assert_weighted_admission_frames(&frames());
+        } else {
+            assert_run_budget_result(run, BudgetKind::Tokens).await;
+            assert_settlement_budget_frames(
+                &frames(),
+                BudgetKind::Tokens,
+                boundary == BudgetBoundary::AfterAdmission,
+            );
+        }
+    }
+
+    fn weighted_settlement_runner(
+        sink: Arc<dyn orno_core::events::EventSink>,
+        redactor: Arc<Redactor>,
+        executor: Arc<dyn orno_core::node::NodeExecutor>,
+    ) -> (ScriptRunner, ScriptRunInputs) {
+        let plan = json!({
+            "budget": {"max_agent_calls": 2, "timeout_secs": 10, "max_total_tokens": 10_000},
+            "agents": {"helper": {"model": "m", "provider": "openai", "allowed_tools": [],
+                "price": {"input_usd_per_mtok": 10.0, "output_usd_per_mtok": 20.0,
+                    "cache_read_usd_per_mtok": 1.0},
+                "policy": {"max_iterations": 1, "max_total_tokens": 1_000_000, "max_tool_calls": 0,
+                    "max_subagent_depth": 0, "allow_mutations": false, "allow_network": false}}}
+        });
+        let inputs = ScriptRunInputs {
+            run_id: "run_test".into(),
+            spec: Arc::new(serde_json::from_value(plan.clone()).expect("run plan")),
+            env: BTreeMap::new(),
+            clock_ms: 0.0,
+            plan_value: plan,
+            tape: ScriptTape::default(),
+            started_at: tokio::time::Instant::now(),
+        };
+        let mut registry = NodeRegistry::new();
+        registry.register("agent", executor);
+        let runner = ScriptRunner::new(sink, Arc::new(registry), redactor, RunnerConfig::default());
+        (runner, inputs)
+    }
+
+    fn assert_weighted_admission_frames(frames: &[Value]) {
+        let terminal: Vec<_> = frames
+            .iter()
+            .filter(|frame| {
+                let event = &frame["event"]["event"];
+                matches!(frame["type"].as_str(), Some("reply" | "delta"))
+                    || event["type"] == "run_finished"
+                    || (event["type"] == "node_finished" && event["node_id"] == "helper#1")
+            })
+            .collect();
+        let [node, tail, reply, summary] = terminal.as_slice() else {
+            panic!("expected node, tail, reply and run summary: {terminal:?}");
+        };
+        let node = &node["event"]["event"];
+        assert_eq!(node["type"], "node_finished");
+        assert_eq!(node["ok"], true);
+        assert_eq!(tail["type"], "delta");
+        assert_eq!(tail["id"], 41);
+        assert_eq!(tail["text"], LATE_SETTLEMENT_TOKEN);
+        assert_eq!(reply["type"], "reply");
+        assert_eq!(reply["id"], 41);
+        assert_eq!(reply["ok"], true);
+        assert_eq!(reply["value"]["text"], "fixture reply");
+        let summary = &summary["event"]["event"];
+        assert_eq!(summary["type"], "run_finished");
+        assert!(
+            summary.get("error").is_none(),
+            "the run must not breach on raw tokens: {summary}"
+        );
+        assert!(
+            !summary["failed_nodes"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("helper#1"))
+        );
+    }
+
     async fn assert_settlement_registration(stream: bool, after_admission: bool) {
         let (out, captured, first_flush, resume) = PausedSettlementWriter::start();
         let sink = super::event_sink(out.clone());

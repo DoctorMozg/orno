@@ -507,6 +507,16 @@ pub struct Usage {
     pub cache_write_1h_tokens: Option<u32>,
 }
 
+impl Usage {
+    /// The provider total, widened to at least the prompt/completion split so
+    /// a short or missing total cannot under-report; never below `input_tokens`.
+    #[must_use]
+    pub fn raw_total_tokens(&self) -> u64 {
+        u64::from(self.total_tokens)
+            .max(u64::from(self.input_tokens) + u64::from(self.output_tokens))
+    }
+}
+
 /// Every LLM call goes through this trait; implementations wrap a
 /// provider SDK or decorate another transport.
 #[async_trait]

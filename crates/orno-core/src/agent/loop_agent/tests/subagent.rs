@@ -1,3 +1,4 @@
+use super::cost_budget::{CACHE_PRICE, cache_hit, response_total_tokens};
 use super::helpers::{
     AlwaysInvalid, DottedEchoTool, RecordingScriptedTransport, request, text_response,
     tool_calls_response,
@@ -844,6 +845,58 @@ async fn child_cache_counts_roll_up_to_the_root_agent_output() {
     assert_eq!(
         (out.input_tokens, out.output_tokens, out.total_tokens),
         (100, 5, 105)
+    );
+}
+
+#[tokio::test]
+async fn subagent_completion_reports_weighted_spend_and_the_parent_rolls_up_raw() {
+    // Only the child's reply reports usage: 15k raw, 6.9k at the cache price.
+    let sink = Arc::new(InMemorySink::new());
+    let transport = Arc::new(RecordingScriptedTransport::new(vec![
+        tool_calls_response(&[("c1", "subagent_child", serde_json::json!({"prompt": "go"}))]),
+        cache_hit(text_response("child done")),
+        text_response("root done"),
+    ]));
+    let mut child = child_agent_config();
+    child.price = Some(CACHE_PRICE);
+    child.policy.max_total_tokens = 10_000;
+    let agent = agent_with_subagents(transport, sink.clone(), vec![("child", child)], Vec::new());
+    let mut req = request();
+    req.policy.max_iterations = 3;
+    req.policy.max_subagent_depth = 1;
+    req.policy.max_total_tokens = 10_000;
+    req.allowed_tools = vec!["subagent.child".into()];
+    req.price = Some(CACHE_PRICE);
+
+    let out = agent
+        .run("run_test", "n", req)
+        .await
+        .result
+        .expect("6.9k weighted fits both 10k caps");
+
+    let events = sink.snapshot();
+    let completed: Vec<u64> = events
+        .iter()
+        .filter_map(|e| match &e.event {
+            Event::SubagentCompleted { total_tokens, .. } => Some(*total_tokens),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        completed,
+        vec![6_900],
+        "subagent_completed.total_tokens is the child's weighted spend"
+    );
+    assert_eq!(
+        response_total_tokens(&sink),
+        vec![15_000],
+        "the child's llm_response_received keeps the raw total"
+    );
+    assert_eq!(out.content, "root done");
+    assert_eq!(out.total_tokens, 15_000, "parent rollup of the raw total");
+    assert_eq!(
+        out.budget_tokens, 6_900,
+        "parent rollup of the weighted spend"
     );
 }
 

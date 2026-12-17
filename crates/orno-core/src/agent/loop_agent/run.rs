@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
 use serde_json::{Map, Value};
@@ -23,7 +23,7 @@ use crate::events::redactor::Keep;
 use crate::events::{BudgetKind, Event, LlmFailure, ToolDenialCode};
 use crate::llm::{
     DestinationPolicy, EffortResolution, LlmRequest, LlmResponse, OrnoChatMessage, OrnoChatTool,
-    OrnoChatToolCall, PreparedCompletion,
+    OrnoChatToolCall, PreparedCompletion, StreamDelta, StreamObserver, Usage,
 };
 use crate::middleware::budget::{self, ContextBudgetError, ContextFit};
 use crate::middleware::cache::CacheTtl;
@@ -61,6 +61,58 @@ fn final_state(buf: &Mutex<Value>) -> Option<Value> {
     match &*guard {
         Value::Object(m) if m.is_empty() => None,
         other => Some(other.clone()),
+    }
+}
+
+/// Forwards a streamed turn's text deltas and keeps each attempt's last usage
+/// snapshot, so spend the reply never reports (failed attempts, a cut stream) is charged.
+struct UsageMeter {
+    forward: Arc<dyn StreamObserver>,
+    attempts: Mutex<Vec<Option<Usage>>>,
+}
+
+impl UsageMeter {
+    /// A meter for a request that has an observer to stream to.
+    fn for_stream(forward: Option<&Arc<dyn StreamObserver>>) -> Option<Self> {
+        forward.map(|forward| Self {
+            forward: Arc::clone(forward),
+            attempts: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// Last usage of every attempt, `in_flight` deciding whether the latest one counts:
+    /// a successful reply's own usage replaces its attempt's snapshot.
+    fn spent(&self, in_flight: bool) -> Vec<Usage> {
+        let attempts = self.attempts.lock().unwrap_or_else(PoisonError::into_inner);
+        let finished = if in_flight {
+            attempts.len()
+        } else {
+            attempts.len().saturating_sub(1)
+        };
+        attempts[..finished].iter().flatten().cloned().collect()
+    }
+}
+
+impl StreamObserver for UsageMeter {
+    fn on_delta(&self, delta: &StreamDelta) {
+        self.forward.on_delta(delta);
+    }
+
+    fn on_attempt(&self) {
+        self.attempts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(None);
+    }
+
+    fn on_usage(&self, usage: &Usage) {
+        let mut attempts = self.attempts.lock().unwrap_or_else(PoisonError::into_inner);
+        if attempts.is_empty() {
+            attempts.push(None);
+        }
+        if let Some(last) = attempts.last_mut() {
+            *last = Some(usage.clone());
+        }
     }
 }
 
@@ -825,7 +877,9 @@ impl LoopAgent {
         let prompt_excerpt = self.prompt_excerpt(req, &llm_req)?;
         let system_excerpt = llm_req.system.as_deref().map(|s| self.excerpt_for_wire(s));
         let effort_req = llm_req.effort.is_some().then(|| llm_req.clone());
-        let completion = self.prepare_completion(st, llm_req, kind).await?;
+        let owned_meter = UsageMeter::for_stream(req.stream.as_ref());
+        let meter = owned_meter.as_ref();
+        let completion = self.prepare_completion(st, llm_req, kind, meter).await?;
         let effort = self.resolve_effort(st, effort_req.as_ref(), kind).await?;
         self.config
             .sink
@@ -840,13 +894,13 @@ impl LoopAgent {
             })
             .await;
 
-        let mut response = self.await_completion(st, completion).await?;
+        let mut response = self.await_completion(st, completion, meter).await?;
 
         if let (Some(estimated), Some(usage)) = (estimated_input_tokens, &response.usage) {
             st.context.observe(estimated, usage.input_tokens);
         }
         // A received reply can be billable even when privacy blocks its payload.
-        let charged = Self::charge_usage(st, &response);
+        let charged = Self::charge_reply(st, meter, &response);
         let protection = self.protect_llm_response(&req.middleware, &mut response);
         let (finish_reason, content_excerpt) = if protection.is_ok() {
             (
@@ -856,22 +910,13 @@ impl LoopAgent {
         } else {
             (None, String::new())
         };
-        let mut usage = response.usage.clone();
-        if req.middleware.pii.is_some()
-            && let Some(usage) = &mut usage
-        {
-            // Cache counts reveal whether a prompt shares a prefix with earlier ones.
-            usage.cache_read_tokens = None;
-            usage.cache_write_tokens = None;
-            usage.cache_write_1h_tokens = None;
-        }
         self.config
             .sink
             .record(Event::LlmResponseReceived {
                 run_id: st.run_id.to_string(),
                 node_id: st.node_id.to_string(),
                 finish_reason,
-                usage,
+                usage: Self::event_usage(req, &response),
                 reported_usage: req.middleware.cache_telemetry.and(response.reported_usage),
                 cost_usd: Self::response_cost(st, &response),
                 content_excerpt,
@@ -908,12 +953,14 @@ impl LoopAgent {
         Ok(effort)
     }
 
-    /// Starts the model call; a turn streams to the request's observer unless `pii` is set.
+    /// Starts the model call; a turn streams through `meter` to the request's
+    /// observer unless `pii` is set.
     async fn prepare_completion<'a>(
         &'a self,
         st: &'a RunState<'_>,
         llm_req: LlmRequest,
         kind: RequestKind,
+        meter: Option<&'a UsageMeter>,
     ) -> Result<PreparedCompletion<'a>, AgentError> {
         let req = st.req;
         let transport = &self.config.transport;
@@ -930,10 +977,8 @@ impl LoopAgent {
                 .await
                 .unwrap_or_else(|| Err(st.cancelled()));
         }
-        Ok(match (&req.stream, kind) {
-            (Some(observer), RequestKind::Turn { .. }) => {
-                transport.stream(llm_req, observer.as_ref())
-            },
+        Ok(match (meter, kind) {
+            (Some(meter), RequestKind::Turn { .. }) => transport.stream(llm_req, meter),
             _ => transport.complete(llm_req),
         })
     }
@@ -953,16 +998,27 @@ impl LoopAgent {
         Ok(self.excerpt_for_wire(&prompt))
     }
 
-    /// Every exit but a reply pairs the started request with `LlmRequestFailed`.
+    /// Every exit but a reply pairs the started request with `LlmRequestFailed`
+    /// and charges what the stream reported. A breach there shows through
+    /// `over_limit`; the call keeps its transport or cancel error.
     async fn await_completion(
         &self,
         st: &RunState<'_>,
         completion: impl Future<Output = Result<LlmResponse, LlmError>> + Send,
+        meter: Option<&UsageMeter>,
     ) -> Result<LlmResponse, AgentError> {
-        match unless_cancelled(st.req.cancel.as_ref(), completion).await {
-            Some(Ok(response)) => Ok(response),
+        let outcome = unless_cancelled(st.req.cancel.as_ref(), completion).await;
+        if let Some(Ok(response)) = outcome {
+            return Ok(response);
+        }
+        if let Some(meter) = meter
+            && let Err(breach) = Self::charge_spent(st, &meter.spent(true))
+        {
+            debug!(node.id = %st.node_id, error = %breach, "an unfinished stream's usage breached the budget");
+        }
+        match outcome {
             Some(Err(err)) => Err(self.report_llm_error(st, err).await),
-            None => Err(self.report_llm_cancel(st).await),
+            _ => Err(self.report_llm_cancel(st).await),
         }
     }
 
@@ -1018,10 +1074,10 @@ impl LoopAgent {
         AgentError::from(error)
     }
 
-    /// `None` without a price or without reported usage. Writes reported
-    /// without a TTL split are priced at the agent's `prompt_cache` TTL.
-    fn response_cost(st: &RunState<'_>, response: &LlmResponse) -> Option<f64> {
-        let (price, usage) = st.req.price.zip(response.usage.as_ref())?;
+    /// `None` without a price. Writes reported without a TTL split are priced
+    /// at the agent's `prompt_cache` TTL.
+    fn usage_cost(st: &RunState<'_>, usage: &Usage) -> Option<f64> {
+        let price = st.req.price?;
         let ttl = st
             .req
             .middleware
@@ -1031,39 +1087,82 @@ impl LoopAgent {
         Some(price.cost_usd_with_write_ttl(usage, ttl))
     }
 
+    /// The reply's usage as events carry it: without cache counts under `pii`.
+    fn event_usage(req: &AgentRequest, response: &LlmResponse) -> Option<Usage> {
+        let mut usage = response.usage.clone();
+        if req.middleware.pii.is_some()
+            && let Some(usage) = &mut usage
+        {
+            // Cache counts reveal whether a prompt shares a prefix with earlier ones.
+            usage.cache_read_tokens = None;
+            usage.cache_write_tokens = None;
+            usage.cache_write_1h_tokens = None;
+        }
+        usage
+    }
+
+    fn response_cost(st: &RunState<'_>, response: &LlmResponse) -> Option<f64> {
+        Self::usage_cost(st, response.usage.as_ref()?)
+    }
+
+    /// Charges the attempts a retry replaced, then the reply, whose usage
+    /// stands for the winning attempt's own snapshots.
+    fn charge_reply(
+        st: &RunState<'_>,
+        meter: Option<&UsageMeter>,
+        response: &LlmResponse,
+    ) -> Result<(), AgentError> {
+        let retried = meter.map(|meter| meter.spent(false)).unwrap_or_default();
+        Self::charge_spent(st, &retried).and(Self::charge_usage(st, response))
+    }
+
+    /// Charges each usage in turn, every one of them even after a breach.
+    fn charge_spent(st: &RunState<'_>, spent: &[Usage]) -> Result<(), AgentError> {
+        let mut charged = Ok(());
+        for usage in spent {
+            charged = charged.and(Self::charge_spend(st, usage));
+        }
+        charged
+    }
+
+    fn charge_spend(st: &RunState<'_>, usage: &Usage) -> Result<(), AgentError> {
+        st.budget.record_split(
+            u64::from(usage.input_tokens),
+            u64::from(usage.output_tokens),
+        );
+        // Cache counts reveal shared prompt prefixes; skipping them here keeps a
+        // pii call's counts out of every scope up the chain, not just its own.
+        if st.req.middleware.pii.is_none() {
+            st.budget.record_cache(
+                u64::from(usage.cache_read_tokens.unwrap_or(0)),
+                u64::from(usage.cache_write_tokens.unwrap_or(0)),
+            );
+        }
+        st.budget.record_raw_tokens(usage.raw_total_tokens());
+        let charged = st
+            .req
+            .price
+            .map_or(usage.raw_total_tokens(), |price| price.budget_tokens(usage));
+        let token_charge = st.budget.charge_tokens(charged);
+        let cost_charge = Self::usage_cost(st, usage).map(|cost| st.budget.charge_cost(cost));
+        if cost_charge.is_none()
+            && let Some(remaining) = st.budget.cost_remaining_usd()
+        {
+            warn!(
+                budget.cost_remaining_usd = remaining,
+                llm.provider = %st.req.provider,
+                llm.model = %st.req.model,
+                "agent has no price; cost budget enforcement is degraded for this response",
+            );
+        }
+        token_charge
+            .and(cost_charge.unwrap_or(Ok(())))
+            .map_err(|kind| AgentError::BudgetExceeded { kind })
+    }
+
     fn charge_usage(st: &RunState<'_>, response: &LlmResponse) -> Result<(), AgentError> {
         if let Some(usage) = &response.usage {
-            st.budget.record_split(
-                u64::from(usage.input_tokens),
-                u64::from(usage.output_tokens),
-            );
-            // Cache counts reveal shared prompt prefixes; skipping them here keeps a
-            // pii call's counts out of every scope up the chain, not just its own.
-            if st.req.middleware.pii.is_none() {
-                st.budget.record_cache(
-                    u64::from(usage.cache_read_tokens.unwrap_or(0)),
-                    u64::from(usage.cache_write_tokens.unwrap_or(0)),
-                );
-            }
-            let charged = st.req.price.map_or(u64::from(usage.total_tokens), |price| {
-                price.budget_tokens(usage)
-            });
-            let token_charge = st.budget.charge_tokens(charged);
-            let cost_charge =
-                Self::response_cost(st, response).map(|cost| st.budget.charge_cost(cost));
-            if cost_charge.is_none()
-                && let Some(remaining) = st.budget.cost_remaining_usd()
-            {
-                warn!(
-                    budget.cost_remaining_usd = remaining,
-                    llm.provider = %st.req.provider,
-                    llm.model = %st.req.model,
-                    "agent has no price; cost budget enforcement is degraded for this response",
-                );
-            }
-            token_charge
-                .and(cost_charge.unwrap_or(Ok(())))
-                .map_err(|kind| AgentError::BudgetExceeded { kind })?;
+            Self::charge_spend(st, usage)?;
         } else if st.budget.tokens_remaining().is_some() || st.budget.cost_remaining_usd().is_some()
         {
             // Checks the whole chain: an uncapped child still spends its
@@ -1115,7 +1214,8 @@ impl LoopAgent {
             finish_reason: response.finish_reason,
             usage,
             iterations: iteration,
-            total_tokens: st.budget.tokens_used(),
+            total_tokens: st.budget.raw_tokens_used(),
+            budget_tokens: st.budget.tokens_used(),
             input_tokens: st.budget.input_tokens_used(),
             output_tokens: st.budget.output_tokens_used(),
             cache_read_tokens: cache(st.budget.cache_read_tokens_used()),

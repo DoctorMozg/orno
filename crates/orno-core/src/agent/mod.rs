@@ -182,11 +182,14 @@ pub struct AgentOutput {
     /// event stream.
     #[serde(default)]
     pub iterations: u32,
-    /// Cumulative token usage summed across every LLM turn in this
-    /// run. Zero when the transport did not report usage. Carried for
-    /// the same subagent-observability reason as `iterations`.
+    /// Cumulative raw provider token totals across every LLM turn in this
+    /// run and its subagents. Zero when the transport did not report usage.
     #[serde(default)]
     pub total_tokens: u64,
+    /// Tokens charged against `max_total_tokens` across this run and its
+    /// subagents: `total_tokens` with cache reads at the agent's cache price.
+    #[serde(default)]
+    pub budget_tokens: u64,
     /// Prompt tokens across this run and its subagents; part of `total_tokens`.
     #[serde(default)]
     pub input_tokens: u64,
@@ -254,6 +257,7 @@ mod tests {
             usage: None,
             iterations: 0,
             total_tokens: 15,
+            budget_tokens: 15,
             input_tokens: 10,
             output_tokens: 5,
             cache_read_tokens,
@@ -300,5 +304,17 @@ mod tests {
         );
         let back: AgentOutput = serde_json::from_value(wire).expect("round-trips");
         assert_eq!((back.cache_read_tokens, back.cache_write_tokens), (4, 2));
+    }
+
+    #[test]
+    fn legacy_agent_output_without_budget_tokens_reads_as_zero() {
+        let legacy = json!({
+            "content": "done", "finish_reason": null, "usage": null,
+            "iterations": 0, "total_tokens": 15, "input_tokens": 10, "output_tokens": 5,
+        });
+
+        let back: AgentOutput = serde_json::from_value(legacy).expect("a legacy output reads");
+
+        assert_eq!((back.total_tokens, back.budget_tokens), (15, 0));
     }
 }
