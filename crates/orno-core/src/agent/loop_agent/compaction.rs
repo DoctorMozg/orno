@@ -177,12 +177,20 @@ fn summary_prompt(task: &str, evicted: &[OrnoChatMessage]) -> String {
                 let _ = writeln!(out, "USER:\n{content}\n");
                 write_images(&mut out, images);
             },
-            OrnoChatMessage::Assistant { content, raw } => {
+            OrnoChatMessage::Assistant { content, raw, .. } => {
                 write_raw_blocks(&mut out, raw);
                 let _ = writeln!(out, "ASSISTANT:\n{content}\n");
             },
-            OrnoChatMessage::ToolCalls { calls, raw, .. } => {
+            OrnoChatMessage::ToolCalls {
+                calls,
+                content,
+                raw,
+                ..
+            } => {
                 write_raw_blocks(&mut out, raw);
+                if !content.is_empty() {
+                    let _ = writeln!(out, "ASSISTANT:\n{content}\n");
+                }
                 for c in calls {
                     let _ = writeln!(
                         out,
@@ -253,12 +261,14 @@ mod tests {
                     fn_name: "Read".into(),
                     fn_arguments: json!({"path": "a"}),
                 }],
+                content: String::new(),
                 reasoning: Vec::new(),
                 raw: vec![raw(json!({"type": "server_tool_use", "id": "srvtoolu_1"}))],
             },
             OrnoChatMessage::tool_result("c1", "file a"),
             OrnoChatMessage::Assistant {
                 content: "Found it.".into(),
+                reasoning: Vec::new(),
                 raw: vec![raw(
                     json!({"type": "web_search_tool_result", "tool_use_id": "srvtoolu_1"}),
                 )],

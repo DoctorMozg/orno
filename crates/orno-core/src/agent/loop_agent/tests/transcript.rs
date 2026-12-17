@@ -1489,3 +1489,354 @@ async fn context_budget_measures_with_the_transport_estimate() {
     );
     assert_eq!(surcharged.last().map(String::as_str), Some("user: say hi"));
 }
+
+const PROSE: &str = "Let me check the notes first.";
+const ANSWER: &str = "Готово ✓ — ship on Friday";
+const FOLLOW_UP: &str = "And the week after?";
+
+fn tool_reasoning() -> Vec<ReasoningPart> {
+    vec![thought("I should open the notes"), signature("sig-tool")]
+}
+
+fn final_reasoning() -> Vec<ReasoningPart> {
+    vec![thought("the notes say Friday"), signature("sig-final")]
+}
+
+fn anthropic_block(data: Value) -> crate::llm::RawBlock {
+    crate::llm::RawBlock {
+        provider: "anthropic".into(),
+        model: "claude-sonnet-4-6".into(),
+        data,
+    }
+}
+
+fn search_call_block() -> crate::llm::RawBlock {
+    anthropic_block(json!({
+        "type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": {"query": "q"},
+    }))
+}
+
+fn search_result_block() -> crate::llm::RawBlock {
+    anthropic_block(
+        json!({"type": "web_search_tool_result", "tool_use_id": "srvtoolu_1", "content": []}),
+    )
+}
+
+/// A tool turn with prose, reasoning and a raw block, then a reasoned UTF-8 answer.
+fn conversation_script() -> Vec<LlmResponse> {
+    let mut tool = tool_calls_response(&[echo("c1")]);
+    tool.content = PROSE.into();
+    tool.reasoning = tool_reasoning();
+    tool.raw_blocks = vec![search_call_block()];
+    let mut answer = text_response(ANSWER);
+    answer.reasoning = final_reasoning();
+    answer.raw_blocks = vec![search_result_block()];
+    vec![tool, answer]
+}
+
+fn expected_transcript() -> Value {
+    json!([
+        {"role": "user", "content": "say hi"},
+        {
+            "role": "tool_calls",
+            "calls": [{"call_id": "c1", "fn_name": "EchoTool", "fn_arguments": {}}],
+            "content": PROSE,
+            "reasoning": tool_reasoning(),
+            "raw": [search_call_block()],
+        },
+        {"role": "tool_result", "call_id": "c1", "content": "echoed"},
+        {
+            "role": "assistant",
+            "content": ANSWER,
+            "reasoning": final_reasoning(),
+            "raw": [search_result_block()],
+        },
+    ])
+}
+
+/// Provider, model, prompt and messages of one request.
+type SeenCall = (String, String, String, Vec<OrnoChatMessage>);
+type SeenLog = Arc<std::sync::Mutex<Vec<SeenCall>>>;
+
+fn log_call(seen: &SeenLog, req: &crate::llm::LlmRequest) {
+    seen.lock().unwrap().push((
+        req.provider.to_string(),
+        req.model.to_string(),
+        req.prompt.to_string(),
+        (*req.messages).clone(),
+    ));
+}
+
+/// The built-in scripted transport, both entry points, with each request logged first.
+struct LoggedScripted {
+    inner: crate::llm::ScriptedTransport,
+    seen: SeenLog,
+}
+
+#[async_trait::async_trait]
+impl LlmTransport for LoggedScripted {
+    async fn complete(&self, req: crate::llm::LlmRequest) -> Result<LlmResponse, LlmError> {
+        log_call(&self.seen, &req);
+        self.inner.complete(req).await
+    }
+
+    async fn stream(
+        &self,
+        req: crate::llm::LlmRequest,
+        observer: &dyn crate::llm::StreamObserver,
+    ) -> Result<LlmResponse, LlmError> {
+        log_call(&self.seen, &req);
+        self.inner.stream(req, observer).await
+    }
+}
+
+/// An embedder's own transport: `complete` only, so `stream` is the trait default.
+struct HouseTransport {
+    replies: std::sync::Mutex<std::collections::VecDeque<LlmResponse>>,
+    seen: SeenLog,
+}
+
+#[async_trait::async_trait]
+impl LlmTransport for HouseTransport {
+    async fn complete(&self, req: crate::llm::LlmRequest) -> Result<LlmResponse, LlmError> {
+        log_call(&self.seen, &req);
+        self.replies
+            .lock()
+            .unwrap()
+            .pop_front()
+            .ok_or_else(|| LlmError::Rejected("no more house replies".into()))
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Provider {
+    Scripted,
+    House,
+}
+
+fn content_transport(
+    provider: Provider,
+    script: Vec<LlmResponse>,
+) -> (Arc<dyn LlmTransport>, SeenLog) {
+    let seen = SeenLog::default();
+    let transport: Arc<dyn LlmTransport> = match provider {
+        Provider::Scripted => Arc::new(LoggedScripted {
+            inner: crate::llm::ScriptedTransport::new(script),
+            seen: seen.clone(),
+        }),
+        Provider::House => Arc::new(HouseTransport {
+            replies: std::sync::Mutex::new(script.into()),
+            seen: seen.clone(),
+        }),
+    };
+    (transport, seen)
+}
+
+fn content_request(provider: Provider) -> AgentRequest {
+    let mut req = echo_request(3, 1);
+    if matches!(provider, Provider::House) {
+        req.provider = Arc::from("mycorp");
+        req.model = Arc::from("house-model");
+    }
+    req
+}
+
+fn observe(req: &mut AgentRequest) -> Arc<crate::llm::stream::tests::RecordingObserver> {
+    let observer = Arc::new(crate::llm::stream::tests::RecordingObserver::default());
+    let as_dyn: Arc<dyn crate::llm::StreamObserver> = observer.clone();
+    req.stream = Some(as_dyn);
+    observer
+}
+
+#[rstest]
+#[tokio::test]
+async fn transcript_keeps_reasoning_tool_turn_prose_and_raw_blocks(
+    #[values(Provider::Scripted, Provider::House)] provider: Provider,
+    #[values(false, true)] streamed: bool,
+) {
+    let (transport, seen) = content_transport(provider, conversation_script());
+    let agent = echo_agent(transport, Arc::new(InMemorySink::new()));
+    let mut req = content_request(provider);
+    let observer = streamed.then(|| observe(&mut req));
+
+    let run = agent.run("run_test", "n", req).await;
+
+    assert_eq!(run.result.expect("the run must finish").content, ANSWER);
+    assert_eq!(
+        serde_json::to_value(&run.transcript).unwrap(),
+        expected_transcript()
+    );
+    let seen = seen.lock().unwrap().clone();
+    let (_, _, _, second) = &seen[1];
+    assert_eq!(
+        serde_json::to_value(&second[0]).unwrap(),
+        expected_transcript()[1],
+        "the next request carries the tool turn's prose, reasoning and raw blocks"
+    );
+    if let (Some(observer), Provider::Scripted) = (observer, provider) {
+        assert_eq!(observer.texts().concat(), format!("{PROSE}{ANSWER}"));
+        assert_eq!(
+            observer.reasoning().concat(),
+            "I should open the notesthe notes say Friday"
+        );
+    }
+}
+
+#[rstest]
+#[tokio::test]
+async fn resumed_call_sends_history_then_one_new_user_turn(
+    #[values(Provider::Scripted, Provider::House)] provider: Provider,
+    #[values(false, true)] streamed: bool,
+) {
+    let mut script = conversation_script();
+    script.push(text_response("Ok, noted."));
+    let (transport, seen) = content_transport(provider, script);
+    let agent = echo_agent(transport, Arc::new(InMemorySink::new()));
+    let mut first_req = content_request(provider);
+    let mut second_req = content_request(provider);
+    if streamed {
+        observe(&mut first_req);
+        observe(&mut second_req);
+    }
+
+    let first = agent.run("run_test", "n", first_req).await;
+    first.result.expect("the first call must finish");
+    assert_eq!(
+        serde_json::to_value(&first.transcript).unwrap(),
+        expected_transcript()
+    );
+    second_req.history = first.transcript.clone();
+    second_req.initial_prompt = Arc::from(FOLLOW_UP);
+    let second = agent.run("run_test", "n", second_req).await;
+
+    second.result.expect("the resumed call must finish");
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 3, "two turns, then one resumed request");
+    let (_, _, prompt, messages) = &seen[2];
+    assert_eq!(
+        prompt, "",
+        "the new turn travels in messages when history is supplied"
+    );
+    let mut expected = serde_json::to_value(&first.transcript).unwrap();
+    expected
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role": "user", "content": FOLLOW_UP}));
+    assert_eq!(serde_json::to_value(messages).unwrap(), expected);
+    let follow_ups = messages
+        .iter()
+        .filter(|m| matches!(m, OrnoChatMessage::User { content, .. } if content == FOLLOW_UP))
+        .count();
+    assert_eq!(follow_ups, 1);
+    assert_eq!(
+        serde_json::to_value(&second.transcript).unwrap(),
+        json!([
+            {"role": "user", "content": FOLLOW_UP},
+            {"role": "assistant", "content": "Ok, noted."},
+        ])
+    );
+}
+
+fn final_reasoning_in(transcript: &[OrnoChatMessage]) -> Vec<ReasoningPart> {
+    transcript
+        .iter()
+        .find_map(|m| match m {
+            OrnoChatMessage::Assistant { reasoning, .. } => Some(reasoning.clone()),
+            _ => None,
+        })
+        .expect("the transcript must record the answer")
+}
+
+fn tool_turn_prose_in(messages: &[OrnoChatMessage]) -> String {
+    messages
+        .iter()
+        .find_map(|m| match m {
+            OrnoChatMessage::ToolCalls { content, .. } => Some(content.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no tool-call turn in {messages:?}"))
+}
+
+#[rstest]
+#[case::redact(PrivacyAction::Redact)]
+#[case::block(PrivacyAction::Block)]
+#[tokio::test]
+async fn final_reasoning_changed_by_privacy_is_dropped_from_the_transcript(
+    #[case] action: PrivacyAction,
+) {
+    let transport = scripted(vec![with_email_reasoning(text_response("done"))]);
+    let agent = echo_agent(transport, Arc::new(InMemorySink::new()));
+    let mut req = request();
+    req.middleware = email_privacy(action);
+
+    let run = agent.run("run_test", "n", req).await;
+
+    run.result
+        .expect("reasoning the policy would change must not fail the run");
+    assert_eq!(
+        final_reasoning_in(&run.transcript),
+        reasoning_without_email()
+    );
+}
+
+#[tokio::test]
+async fn tool_turn_prose_is_redacted_in_the_transcript_and_the_next_request() {
+    let mut tool = tool_calls_response(&[echo("c1")]);
+    tool.content = "mail bob@example.com first".into();
+    let transport = scripted(vec![tool, text_response("done")]);
+    let agent = echo_agent(transport.clone(), Arc::new(InMemorySink::new()));
+    let mut req = echo_request(2, 1);
+    req.middleware = email_privacy(PrivacyAction::Redact);
+
+    let run = agent.run("run_test", "n", req).await;
+
+    run.result.expect("redacted prose must not fail the run");
+    assert_eq!(
+        tool_turn_prose_in(&run.transcript),
+        "mail [REDACTED:EMAIL] first"
+    );
+    assert_eq!(
+        tool_turn_prose_in(&transport.messages_seen()[1]),
+        "mail [REDACTED:EMAIL] first"
+    );
+}
+
+#[rstest]
+#[case::redact(PrivacyAction::Redact)]
+#[case::block(PrivacyAction::Block)]
+#[tokio::test]
+async fn seeded_tool_turn_prose_is_protected_on_the_provider_copy(#[case] action: PrivacyAction) {
+    let transport = scripted(vec![text_response("done")]);
+    let agent = echo_agent(transport.clone(), Arc::new(InMemorySink::new()));
+    let mut req = seeded_request(vec![
+        OrnoChatMessage::user("task"),
+        OrnoChatMessage::ToolCalls {
+            calls: vec![echo_call("c1")],
+            content: "mail bob@example.com".into(),
+            reasoning: Vec::new(),
+            raw: Vec::new(),
+        },
+        OrnoChatMessage::tool_result("c1", "echoed"),
+    ]);
+    req.middleware = email_privacy(action);
+
+    let run = agent.run("run_test", "n", req).await;
+
+    match action {
+        PrivacyAction::Redact => {
+            run.result.expect("redacted prose must not fail the run");
+            assert_eq!(
+                tool_turn_prose_in(&transport.messages_seen()[0]),
+                "mail [REDACTED:EMAIL]"
+            );
+        },
+        PrivacyAction::Block => {
+            assert!(
+                matches!(run.result, Err(AgentError::PrivacyBlocked { .. })),
+                "{:?}",
+                run.result
+            );
+            assert!(transport.messages_seen().is_empty());
+        },
+    }
+}

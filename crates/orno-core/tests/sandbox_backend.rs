@@ -16,7 +16,7 @@ use orno_core::SandboxError;
 use orno_core::agent::loop_agent::{LoopAgent, LoopAgentConfig};
 use orno_core::agent::{Agent, AgentRequest, AgentRun};
 use orno_core::events::{InMemorySink, Redactor, ToolDenialCode};
-use orno_core::llm::{OrnoChatMessage, ScriptedTransport};
+use orno_core::llm::{LlmResponse, OrnoChatMessage, OrnoChatToolCall, ScriptedTransport, Usage};
 #[cfg(feature = "sandbox")]
 use orno_core::node::NodeRequest;
 use orno_core::node::{
@@ -76,13 +76,29 @@ fn sandbox(root: &Path) -> SandboxSpec {
 async fn bash(backend: Option<Arc<dyn SandboxBackend>>, sandbox: Option<SandboxSpec>) -> AgentRun {
     let redactor = Arc::new(Redactor::default());
     let tools = builtin_handlers(&redactor, 2048, backend);
+    let usage = || {
+        Some(Usage {
+            input_tokens: 10,
+            output_tokens: 5,
+            total_tokens: 15,
+            ..Default::default()
+        })
+    };
     let transport = Arc::new(ScriptedTransport::new(vec![
-        ScriptedTransport::tool_call_response(
-            "first",
-            "Bash",
-            json!({ "command": "echo real-shell" }),
-        ),
-        ScriptedTransport::text_response("done"),
+        LlmResponse {
+            finish_reason: Some("tool_calls".to_string()),
+            usage: usage(),
+            ..LlmResponse::tool_calls(vec![OrnoChatToolCall {
+                call_id: "first".into(),
+                fn_name: "Bash".into(),
+                fn_arguments: json!({ "command": "echo real-shell" }),
+            }])
+        },
+        LlmResponse {
+            finish_reason: Some("stop".to_string()),
+            usage: usage(),
+            ..LlmResponse::text("done")
+        },
     ]));
     let agent = LoopAgent::new(LoopAgentConfig {
         transport,

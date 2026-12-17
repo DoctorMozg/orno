@@ -796,6 +796,25 @@ fn reasoning_to_genai(part: &ReasoningPart) -> ContentPart {
     }
 }
 
+/// Reasoning leads, the order providers produced it in; each genai adapter
+/// drops what its provider does not accept.
+fn reasoning_and_raw_to_genai(
+    reasoning: &[ReasoningPart],
+    raw: &[RawBlock],
+    target_provider: &str,
+) -> Vec<ContentPart> {
+    reasoning
+        .iter()
+        .map(reasoning_to_genai)
+        .chain(raw_to_genai(raw, target_provider))
+        .collect()
+}
+
+/// Anthropic rejects an empty text block inside a content array, so empty text adds no part.
+fn text_to_genai(content: &str) -> Option<ContentPart> {
+    (!content.is_empty()).then(|| ContentPart::Text(content.to_owned()))
+}
+
 /// The raw blocks `target_provider` produced, as custom parts; blocks from
 /// any other provider would be foreign content there, so they stay behind.
 fn raw_to_genai(raw: &[RawBlock], target_provider: &str) -> Vec<ContentPart> {
@@ -872,8 +891,8 @@ fn anthropic_tool_result(call_id: &str, content: &str, images: &[ImagePart]) -> 
 
 /// Translate an orno-owned message variant into the genai counterpart for
 /// a request to `target_provider`. Kept private so `genai::ChatMessage` never
-/// appears in a public signature. `ToolCalls` collapses to a single assistant
-/// turn of its reasoning, raw blocks and calls; `ToolResult` becomes a
+/// appears in a public signature. An assistant turn carries its reasoning, raw
+/// blocks, text, then any calls, in that order; `ToolResult` becomes a
 /// `Tool`-role message carrying a `ToolResponse`, or for Anthropic with images
 /// the raw `tool_result` block. Other providers' tool-result images are left
 /// out here; [`check_tool_result_images`] refuses such a request first.
@@ -891,19 +910,21 @@ pub(super) fn orno_msg_to_genai(msg: &OrnoChatMessage, target_provider: &str) ->
                 .collect();
             ChatMessage::user(MessageContent::from_parts(parts))
         },
-        OrnoChatMessage::Assistant { content, raw } => {
-            let mut parts = raw_to_genai(raw, target_provider);
+        OrnoChatMessage::Assistant {
+            content,
+            reasoning,
+            raw,
+        } => {
+            let mut parts = reasoning_and_raw_to_genai(reasoning, raw, target_provider);
             if parts.is_empty() {
                 return ChatMessage::assistant(content.clone());
             }
-            // Anthropic rejects an empty text block inside a content array.
-            if !content.is_empty() {
-                parts.push(ContentPart::Text(content.clone()));
-            }
+            parts.extend(text_to_genai(content));
             ChatMessage::assistant(MessageContent::from_parts(parts))
         },
         OrnoChatMessage::ToolCalls {
             calls,
+            content,
             reasoning,
             raw,
         } => {
@@ -915,14 +936,9 @@ pub(super) fn orno_msg_to_genai(msg: &OrnoChatMessage, target_provider: &str) ->
                     thought_signatures: None,
                 })
             });
-            // Reasoning leads the calls, the order providers produced it in;
-            // each genai adapter drops what its provider does not accept.
-            let parts: Vec<ContentPart> = reasoning
-                .iter()
-                .map(reasoning_to_genai)
-                .chain(raw_to_genai(raw, target_provider))
-                .chain(genai_calls)
-                .collect();
+            let mut parts = reasoning_and_raw_to_genai(reasoning, raw, target_provider);
+            parts.extend(text_to_genai(content));
+            parts.extend(genai_calls);
             ChatMessage::assistant(MessageContent::from_parts(parts))
         },
         OrnoChatMessage::ToolResult {
@@ -975,11 +991,14 @@ fn anthropic_message_bytes(message: &OrnoChatMessage) -> usize {
     match message {
         OrnoChatMessage::ToolCalls {
             calls,
+            content,
             reasoning,
             raw,
         } => {
-            let calls: Vec<Value> = calls
-                .iter()
+            let text = (!content.is_empty()).then(|| json!({"type": "text", "text": content}));
+            let blocks: Vec<Value> = text
+                .into_iter()
+                .chain(calls.iter()
                 .map(|call| {
                     let input = if call.fn_arguments.is_null() {
                         json!({})
@@ -987,11 +1006,11 @@ fn anthropic_message_bytes(message: &OrnoChatMessage) -> usize {
                         call.fn_arguments.clone()
                     };
                     json!({"type": "tool_use", "id": call.call_id, "name": call.fn_name, "input": input})
-                })
+                }))
                 .collect();
             reasoning_bytes(reasoning)
                 + raw_bytes(raw)
-                + json_bytes(&json!({"role": "assistant", "content": calls}))
+                + json_bytes(&json!({"role": "assistant", "content": blocks}))
         },
         OrnoChatMessage::ToolResult {
             call_id,

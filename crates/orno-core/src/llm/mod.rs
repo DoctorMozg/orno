@@ -371,14 +371,20 @@ pub enum OrnoChatMessage {
     Assistant {
         /// The assistant's message text.
         content: String,
+        /// Reasoning the provider returned with this reply, sent back with it.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        reasoning: Vec<ReasoningPart>,
         /// Provider blocks orno does not model that came with this turn.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         raw: Vec<RawBlock>,
     },
-    /// An assistant turn whose entire content is tool calls (no text).
+    /// An assistant turn that issues tool calls, with any text that came with them.
     ToolCalls {
         /// The tool calls the assistant issued on this turn.
         calls: Vec<OrnoChatToolCall>,
+        /// Text the assistant wrote alongside the calls; empty when there was none.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        content: String,
         /// Reasoning the provider returned with these calls, sent back with them.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         reasoning: Vec<ReasoningPart>,
@@ -413,6 +419,7 @@ impl OrnoChatMessage {
     pub fn assistant(content: impl Into<String>) -> Self {
         Self::Assistant {
             content: content.into(),
+            reasoning: Vec::new(),
             raw: Vec::new(),
         }
     }
@@ -432,6 +439,7 @@ impl OrnoChatMessage {
     pub fn tool_calls(calls: Vec<OrnoChatToolCall>, reasoning: Vec<ReasoningPart>) -> Self {
         Self::ToolCalls {
             calls,
+            content: String::new(),
             reasoning,
             raw: Vec::new(),
         }
@@ -455,11 +463,11 @@ pub struct LlmResponse {
     /// Tool calls the model issued on this turn; empty for a plain-text reply.
     #[serde(default)]
     pub tool_calls: Vec<OrnoChatToolCall>,
-    /// Reasoning that came with `tool_calls`, to send back with them.
+    /// Reasoning that came with the reply, to send back with it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reasoning: Vec<ReasoningPart>,
-    /// Provider blocks orno does not model, in reply order. Streamed turns
-    /// carry none, since the stream parser skips such blocks.
+    /// Provider blocks orno does not model, in reply order. A streamed reply
+    /// carries only the blocks whose stream completed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub raw_blocks: Vec<RawBlock>,
 }
@@ -535,8 +543,7 @@ pub trait LlmTransport: Send + Sync {
     /// A transport that streams hands every delta to `observer` before this
     /// returns, and its deltas concatenate to the reply's `content`. The
     /// default calls `complete` and emits none, so the returned reply, not the
-    /// deltas, is authoritative. A streamed reply never carries provider
-    /// blocks the transport does not know, since the stream parser skips them.
+    /// deltas, is authoritative.
     ///
     /// # Errors
     ///
@@ -900,7 +907,7 @@ mod tests {
                 .expect("deserializes");
 
         assert!(
-            matches!(&message, OrnoChatMessage::Assistant { content, raw } if content == "x" && raw.is_empty()),
+            matches!(&message, OrnoChatMessage::Assistant { content, raw, .. } if content == "x" && raw.is_empty()),
             "{message:?}"
         );
     }
@@ -1035,6 +1042,115 @@ mod tests {
         assert_eq!(images[0].data, PNG);
         assert_eq!(serde_json::to_value(&message).expect("serializes"), wire);
     }
+
+    // Conversation content field tests begin.
+    fn signed_thinking() -> Vec<ReasoningPart> {
+        vec![
+            ReasoningPart::Text {
+                text: "the notes say Friday".into(),
+            },
+            ReasoningPart::Signature {
+                signature: "sig-final".into(),
+            },
+        ]
+    }
+
+    #[rstest::rstest]
+    #[case::assistant_reasoning(serde_json::json!({
+        "role": "assistant", "content": "Friday.",
+        "reasoning": [
+            {"type": "text", "text": "the notes say Friday"},
+            {"type": "signature", "signature": "sig-final"},
+        ],
+        "raw": [serde_json::to_value(server_tool_use()).unwrap()],
+    }))]
+    #[case::tool_turn_prose(serde_json::json!({
+        "role": "tool_calls",
+        "calls": [{"call_id": "c1", "fn_name": "Read", "fn_arguments": {"path": "a"}}],
+        "content": "Let me read the notes first.",
+        "reasoning": [
+            {"type": "text", "text": "the notes say Friday"},
+            {"type": "signature", "signature": "sig-final"},
+        ],
+        "raw": [serde_json::to_value(server_tool_use()).unwrap()],
+    }))]
+    fn reasoning_and_tool_turn_prose_round_trip(#[case] wire: serde_json::Value) {
+        let message: OrnoChatMessage = serde_json::from_value(wire.clone()).expect("deserializes");
+
+        match &message {
+            OrnoChatMessage::Assistant {
+                content,
+                reasoning,
+                raw,
+            } => {
+                assert_eq!(content, "Friday.");
+                assert_eq!(reasoning, &signed_thinking());
+                assert_eq!(raw.as_slice(), [server_tool_use()]);
+            },
+            OrnoChatMessage::ToolCalls {
+                calls,
+                content,
+                reasoning,
+                raw,
+            } => {
+                assert_eq!(calls.len(), 1, "{calls:?}");
+                assert_eq!(content, "Let me read the notes first.");
+                assert_eq!(reasoning, &signed_thinking());
+                assert_eq!(raw.as_slice(), [server_tool_use()]);
+            },
+            other => panic!("unexpected variant {other:?}"),
+        }
+        assert_eq!(serde_json::to_value(&message).expect("serializes"), wire);
+    }
+
+    #[test]
+    fn legacy_messages_without_reasoning_or_prose_deserialize_empty() {
+        let assistant: OrnoChatMessage =
+            serde_json::from_value(serde_json::json!({"role": "assistant", "content": "x"}))
+                .expect("deserializes");
+        let calls: OrnoChatMessage = serde_json::from_value(serde_json::json!({
+            "role": "tool_calls",
+            "calls": [{"call_id": "c1", "fn_name": "Read", "fn_arguments": {"path": "a"}}],
+            "reasoning": [{"type": "signature", "signature": "sig"}],
+        }))
+        .expect("deserializes");
+
+        assert!(
+            matches!(&assistant, OrnoChatMessage::Assistant { content, reasoning, raw }
+                if content == "x" && reasoning.is_empty() && raw.is_empty()),
+            "{assistant:?}"
+        );
+        assert!(
+            matches!(&calls, OrnoChatMessage::ToolCalls { content, reasoning, raw, .. }
+                if content.is_empty() && reasoning.len() == 1 && raw.is_empty()),
+            "{calls:?}"
+        );
+    }
+
+    #[test]
+    fn empty_reasoning_and_prose_keep_the_legacy_wire_shape() {
+        let assistant = OrnoChatMessage::Assistant {
+            content: "x".into(),
+            reasoning: Vec::new(),
+            raw: Vec::new(),
+        };
+        let calls = OrnoChatMessage::ToolCalls {
+            calls: vec![read_call()],
+            content: String::new(),
+            reasoning: Vec::new(),
+            raw: Vec::new(),
+        };
+
+        assert_eq!(
+            serde_json::to_string(&assistant).expect("serializes"),
+            r#"{"role":"assistant","content":"x"}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&calls).expect("serializes"),
+            r#"{"role":"tool_calls","calls":[{"call_id":"c1","fn_name":"Read","fn_arguments":{"path":"a"}}]}"#
+        );
+    }
+    // Conversation content field tests end.
 }
 
 #[cfg(test)]

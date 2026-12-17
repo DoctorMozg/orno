@@ -313,7 +313,8 @@ impl LoopAgent {
                 Self::refuse_images(images)?;
                 self.protect_text(middleware, content)?;
             },
-            OrnoChatMessage::Assistant { content, raw } => {
+            // Reasoning goes back verbatim: the provider wrote it and may have signed it.
+            OrnoChatMessage::Assistant { content, raw, .. } => {
                 self.protect_text(middleware, content)?;
                 self.protect_raw_blocks(middleware, raw)?;
             },
@@ -326,7 +327,13 @@ impl LoopAgent {
                 self.apply_privacy(middleware, Payload::Text(call_id), Boundary::Identity)?;
                 self.protect_text(middleware, content)?;
             },
-            OrnoChatMessage::ToolCalls { calls, raw, .. } => {
+            OrnoChatMessage::ToolCalls {
+                calls,
+                content,
+                raw,
+                ..
+            } => {
+                self.protect_text(middleware, content)?;
                 self.protect_raw_blocks(middleware, raw)?;
                 for call in calls {
                     for text in [&mut call.call_id, &mut call.fn_name] {

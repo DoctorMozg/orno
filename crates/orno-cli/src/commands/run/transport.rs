@@ -68,6 +68,9 @@ fn try_test_transport() -> Result<Option<Arc<dyn LlmTransport>>> {
             if let Ok(gate) = std::env::var("ORNO_TEST_SCRIPTED_STREAM_GATE") {
                 transport = transport.with_stream_gate(gate);
             }
+            if let Some(path) = std::env::var_os("ORNO_TEST_SCRIPTED_REQUESTS") {
+                transport = transport.with_request_sink(path.into());
+            }
             Ok(Some(Arc::new(transport)))
         },
         _ => Ok(None),

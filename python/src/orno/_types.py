@@ -382,8 +382,11 @@ class RawBlock(TypedDict):
 
 
 class AssistantMessage(TypedDict):
+    """reasoning is the provider's, sent back with the reply."""
+
     role: Literal["assistant"]
     content: str
+    reasoning: NotRequired[list[JsonValue]]
     raw: NotRequired[list[RawBlock]]
 
 
@@ -394,10 +397,11 @@ class ChatToolCall(TypedDict):
 
 
 class ToolCallsMessage(TypedDict):
-    """Each call needs its tool_result right after; reasoning is the provider's."""
+    """Each call needs its tool_result right after; content is prose sent with the calls."""
 
     role: Literal["tool_calls"]
     calls: list[ChatToolCall]
+    content: NotRequired[str]
     reasoning: NotRequired[list[JsonValue]]
     raw: NotRequired[list[RawBlock]]
 

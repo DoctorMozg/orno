@@ -492,13 +492,13 @@ fn chat_response_to_llm_response(
         usage: convert_usage(&response.usage),
         reported_usage,
         raw_blocks: raw_from_genai(&response, &req.provider, &req.model),
+        reasoning: reasoning_from_genai(&response),
         ..LlmResponse::default()
     };
 
     if !response.tool_calls().is_empty() {
         // Models often explain a tool call in prose; keep it.
         reply.content = response.first_text().unwrap_or_default().to_string();
-        reply.reasoning = reasoning_from_genai(&response);
         reply.tool_calls = response
             .into_tool_calls()
             .into_iter()
@@ -2287,6 +2287,7 @@ mod reasoning_tests {
             OrnoChatMessage::user("search for q"),
             OrnoChatMessage::Assistant {
                 content: "Found it.".into(),
+                reasoning: Vec::new(),
                 raw,
             },
             OrnoChatMessage::user("thanks"),
@@ -2308,6 +2309,7 @@ mod reasoning_tests {
                     fn_name: "Read".into(),
                     fn_arguments: json!({"path": "a"}),
                 }],
+                content: String::new(),
                 reasoning,
                 raw,
             },
@@ -2385,6 +2387,7 @@ mod reasoning_tests {
         ])
     }
 
+    // Final reply reasoning details test begins.
     // genai keeps `reasoning_details` entries as custom parts, the same way it keeps unknown blocks.
     #[rstest]
     #[case::tool_call_turn(
@@ -2393,7 +2396,7 @@ mod reasoning_tests {
     )]
     #[case::final_turn(
         json!({"role": "assistant", "content": "plain", "reasoning_details": openrouter_details()}),
-        json!([]),
+        openrouter_details(),
     )]
     #[tokio::test]
     async fn openrouter_reasoning_details_stay_out_of_raw_blocks(
@@ -2417,6 +2420,7 @@ mod reasoning_tests {
             .collect();
         assert_eq!(Value::Array(kept), reasoning_blocks);
     }
+    // Final reply reasoning details test ends.
 
     #[tokio::test]
     async fn raw_blocks_go_back_to_their_own_provider_before_the_text() {
@@ -2658,6 +2662,279 @@ mod reasoning_tests {
             "no request may reach the provider"
         );
     }
+
+    // Conversation content echo tests begin.
+    const PROSE: &str = "Let me read the notes.";
+    const ANSWER: &str = "Friday.";
+
+    fn tool_turn_content() -> Value {
+        json!([
+            {"type": "thinking", "thinking": "read the notes first", "signature": "sig-tool"},
+            server_tool_use(),
+            {"type": "text", "text": PROSE},
+            read_call_block(),
+        ])
+    }
+
+    fn final_turn_content() -> Value {
+        json!([
+            {"type": "thinking", "thinking": "the notes say Friday", "signature": "sig-final"},
+            search_result(),
+            {"type": "text", "text": ANSWER},
+        ])
+    }
+
+    /// The SSE frames Anthropic streams for a reply made of `content` blocks.
+    fn anthropic_sse(content: &Value, stop_reason: &str) -> String {
+        let mut frames = vec![json!({"type": "message_start", "message": {
+            "id": "msg_1", "type": "message", "role": "assistant", "model": "claude-sonnet-4-6-20260101",
+            "content": [], "stop_reason": null, "stop_sequence": null,
+            "usage": {"input_tokens": 5, "output_tokens": 1},
+        }})];
+        for (index, block) in content.as_array().unwrap().iter().enumerate() {
+            let (start, deltas) = match block["type"].as_str().unwrap() {
+                "thinking" => (
+                    json!({"type": "thinking", "thinking": "", "signature": ""}),
+                    vec![
+                        json!({"type": "thinking_delta", "thinking": block["thinking"]}),
+                        json!({"type": "signature_delta", "signature": block["signature"]}),
+                    ],
+                ),
+                "text" => (
+                    json!({"type": "text", "text": ""}),
+                    vec![json!({"type": "text_delta", "text": block["text"]})],
+                ),
+                "tool_use" | "server_tool_use" => {
+                    let mut start = block.clone();
+                    start["input"] = json!({});
+                    let partial = block["input"].to_string();
+                    (
+                        start,
+                        vec![json!({"type": "input_json_delta", "partial_json": partial})],
+                    )
+                },
+                _ => (block.clone(), Vec::new()),
+            };
+            frames.push(
+                json!({"type": "content_block_start", "index": index, "content_block": start}),
+            );
+            for delta in deltas {
+                frames.push(json!({"type": "content_block_delta", "index": index, "delta": delta}));
+            }
+            frames.push(json!({"type": "content_block_stop", "index": index}));
+        }
+        frames.push(json!({"type": "message_delta",
+            "delta": {"stop_reason": stop_reason, "stop_sequence": null},
+            "usage": {"output_tokens": 2}}));
+        frames.push(json!({"type": "message_stop"}));
+        let mut body = String::new();
+        for frame in &frames {
+            body.push_str("event: ");
+            body.push_str(frame["type"].as_str().unwrap());
+            body.push_str("\ndata: ");
+            body.push_str(&frame.to_string());
+            body.push_str("\n\n");
+        }
+        body
+    }
+
+    /// One Anthropic reply of `content`, completed or streamed, as the transport returns it.
+    async fn anthropic_reply_via(
+        streamed: bool,
+        content: &Value,
+        stop_reason: &str,
+    ) -> LlmResponse {
+        let server = MockServer::start().await;
+        let template = if streamed {
+            ResponseTemplate::new(200)
+                .set_body_raw(anthropic_sse(content, stop_reason), "text/event-stream")
+        } else {
+            ResponseTemplate::new(200).set_body_json(anthropic_reply(content, stop_reason))
+        };
+        Mock::given(method("POST"))
+            .respond_with(template)
+            .expect(1)
+            .mount(&server)
+            .await;
+        let (transport, req) = transport_and_request(&server, "anthropic", MODEL);
+        let reply = if streamed {
+            transport
+                .stream(
+                    req,
+                    &crate::llm::stream::tests::RecordingObserver::default(),
+                )
+                .await
+        } else {
+            transport.complete(req).await
+        };
+        reply.expect("mock answers")
+    }
+
+    /// The conversation a tool turn and a final answer leave, built from the replies as received.
+    async fn reasoned_history(streamed: bool) -> Vec<OrnoChatMessage> {
+        let tool = anthropic_reply_via(streamed, &tool_turn_content(), "tool_use").await;
+        let answer = anthropic_reply_via(streamed, &final_turn_content(), "end_turn").await;
+        assert_eq!(tool.content, PROSE, "streamed={streamed}");
+        assert_eq!(answer.content, ANSWER, "streamed={streamed}");
+        vec![
+            OrnoChatMessage::user("When do we ship?"),
+            OrnoChatMessage::ToolCalls {
+                calls: tool.tool_calls,
+                content: tool.content,
+                reasoning: tool.reasoning,
+                raw: tool.raw_blocks,
+            },
+            OrnoChatMessage::tool_result("c1", "ship on Friday"),
+            OrnoChatMessage::Assistant {
+                content: answer.content,
+                reasoning: answer.reasoning,
+                raw: answer.raw_blocks,
+            },
+            OrnoChatMessage::user("And the week after?"),
+        ]
+    }
+
+    /// Every assistant message in the body of the first request `provider` receives for `history`.
+    async fn sent_assistants(
+        provider: &str,
+        model: &str,
+        history: Vec<OrnoChatMessage>,
+    ) -> Vec<Value> {
+        let server = server_answering(plain(provider)).await;
+        let (transport, mut req) = transport_and_request(&server, provider, model);
+        req.prompt = "".into();
+        req.messages = Arc::new(history);
+        transport.complete(req).await.expect("mock answers");
+        let seen = server.received_requests().await.unwrap();
+        let body: Value = serde_json::from_slice(&seen[0].body).unwrap();
+        body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["role"] == "assistant")
+            .cloned()
+            .collect()
+    }
+
+    fn thinking_and_rest(content: &Value) -> (Vec<Value>, Vec<Value>) {
+        content
+            .as_array()
+            .unwrap_or_else(|| panic!("content blocks expected, got {content}"))
+            .iter()
+            .cloned()
+            .partition(|block| block["type"] == "thinking")
+    }
+
+    #[rstest]
+    #[case::completed(false)]
+    #[case::streamed(true)]
+    #[tokio::test]
+    async fn replies_keep_reasoning_prose_and_raw_blocks_tagged_with_the_request_model(
+        #[case] streamed: bool,
+    ) {
+        let history = reasoned_history(streamed).await;
+
+        let OrnoChatMessage::ToolCalls {
+            content,
+            reasoning,
+            raw: blocks,
+            ..
+        } = &history[1]
+        else {
+            panic!("{:?}", history[1]);
+        };
+        assert_eq!(content, PROSE);
+        assert!(
+            reasoning.contains(&ReasoningPart::Text {
+                text: "read the notes first".into()
+            }),
+            "{reasoning:?}"
+        );
+        assert_eq!(blocks.as_slice(), [raw(server_tool_use())]);
+        let OrnoChatMessage::Assistant {
+            reasoning,
+            raw: blocks,
+            ..
+        } = &history[3]
+        else {
+            panic!("{:?}", history[3]);
+        };
+        assert!(
+            reasoning.contains(&ReasoningPart::Text {
+                text: "the notes say Friday".into()
+            }) && reasoning.contains(&ReasoningPart::Signature {
+                signature: "sig-final".into()
+            }),
+            "{reasoning:?}"
+        );
+        assert_eq!(blocks.as_slice(), [raw(search_result())]);
+    }
+
+    #[rstest]
+    #[case::completed(false)]
+    #[case::streamed(true)]
+    #[tokio::test]
+    async fn same_provider_other_model_gets_reasoning_prose_and_raw_blocks_back(
+        #[case] streamed: bool,
+    ) {
+        let history = reasoned_history(streamed).await;
+
+        let assistants = sent_assistants("anthropic", "claude-opus-4-1", history).await;
+
+        let [tool_turn, answer] = assistants.as_slice() else {
+            panic!("two assistant turns expected: {assistants:?}");
+        };
+        let (thinking, rest) = thinking_and_rest(&tool_turn["content"]);
+        assert_eq!(
+            thinking,
+            [
+                json!({"type": "thinking", "thinking": "read the notes first", "signature": "sig-tool"})
+            ]
+        );
+        assert_eq!(
+            rest,
+            [
+                server_tool_use(),
+                json!({"type": "text", "text": PROSE}),
+                read_call_block()
+            ]
+        );
+        let (thinking, rest) = thinking_and_rest(&answer["content"]);
+        assert_eq!(
+            thinking,
+            [
+                json!({"type": "thinking", "thinking": "the notes say Friday", "signature": "sig-final"})
+            ]
+        );
+        assert_eq!(
+            rest,
+            [search_result(), json!({"type": "text", "text": ANSWER})]
+        );
+    }
+
+    #[rstest]
+    #[case::completed(false)]
+    #[case::streamed(true)]
+    #[tokio::test]
+    async fn another_provider_gets_the_prose_without_raw_blocks(#[case] streamed: bool) {
+        let history = reasoned_history(streamed).await;
+
+        let assistants = sent_assistants("openai", "gpt-5", history).await;
+
+        let sent = Value::Array(assistants).to_string();
+        for kept in [PROSE, ANSWER, "Read"] {
+            assert!(sent.contains(kept), "{kept} missing from {sent}");
+        }
+        for trace in [
+            "srvtoolu_1",
+            "server_tool_use",
+            "web_search_tool_result",
+            "EqgfCioIARgB",
+        ] {
+            assert!(!sent.contains(trace), "{trace} leaked into {sent}");
+        }
+    }
+    // Conversation content echo tests end.
 }
 
 #[cfg(test)]

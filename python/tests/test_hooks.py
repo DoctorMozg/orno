@@ -893,7 +893,7 @@ class TestRealWorkerHooks:
         asyncio.run(scenario())
 
 
-def test_real_worker_combines_hooks_and_deltas_with_nonstreamed_raw_control(
+def test_real_worker_combines_hooks_and_deltas_and_keeps_raw_blocks(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     binary = os.environ.get("ORNO_STREAMING_BINARY")
@@ -911,6 +911,7 @@ def test_real_worker_combines_hooks_and_deltas_with_nonstreamed_raw_control(
                     "content": text,
                     "finish_reason": "stop",
                     "raw_blocks": [RAW],
+                    "reasoning": [REASONING],
                     "usage": {"input_tokens": 1, "output_tokens": 4, "total_tokens": 5},
                 }
             ]
@@ -956,13 +957,16 @@ def test_real_worker_combines_hooks_and_deltas_with_nonstreamed_raw_control(
         assert "".join(delta["text"] for delta in received) == streamed.text == text
         [assistant] = [msg for msg in streamed.transcript if msg["role"] == "assistant"]
         assert assistant["content"] == text
-        assert "raw" not in assistant
+        assert assistant.get("raw") == [RAW]
+        assert assistant.get("reasoning") == [REASONING]
+        assert all("look up the user" not in delta["text"] for delta in received)
 
         plain = await execute(None)
         assert seen == [expected_hook, expected_hook]
         assert plain.text == text
         [assistant] = [msg for msg in plain.transcript if msg["role"] == "assistant"]
-        assert assistant["raw"] == [RAW]
+        assert assistant.get("raw") == [RAW]
+        assert assistant.get("reasoning") == [REASONING]
 
     asyncio.run(scenario())
 

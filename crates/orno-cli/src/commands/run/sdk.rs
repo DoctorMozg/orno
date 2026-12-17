@@ -5737,6 +5737,93 @@ pub(in crate::commands::run) mod tests {
         assert_eq!(frames[0]["value"]["node_id"], "privacy-refusal:41");
     }
 
+    // Reasoning delta filtering tests begin.
+    /// Feeds `deltas` to a streamed agent call's SDK observer, settles it, and returns the frames.
+    fn sdk_frames_for(deltas: &[orno_core::llm::StreamDelta]) -> Vec<Value> {
+        use orno_core::llm::StreamObserver;
+
+        let captured = CapturedFrames::default();
+        let out = SdkOut::new(captured.clone(), 4096).expect("start writer");
+        let redactor = Arc::new(Redactor::default());
+        let call = prepare_test_agent(&out, &redactor, true);
+        let observer = call
+            .agent
+            .as_ref()
+            .unwrap()
+            .deltas
+            .as_ref()
+            .expect("stream observer");
+        for delta in deltas {
+            observer.on_delta(delta);
+        }
+        let mut in_flight = InFlight::default();
+        in_flight.calls.insert(41, call);
+        in_flight
+            .queue_reply(
+                &out,
+                &redactor,
+                ExternalReply {
+                    id: 41,
+                    ok: true,
+                    value: json!({"text": "visible answer", "state": {}}),
+                },
+            )
+            .expect("reply");
+        drain_captured_frames(&out, &captured)
+    }
+
+    fn joined_delta_text(frames: &[Value]) -> String {
+        frames
+            .iter()
+            .filter(|frame| frame["type"] == "delta")
+            .inspect(|frame| assert_eq!(frame["kind"], "text", "{frame}"))
+            .map(|frame| frame["text"].as_str().expect("delta text").to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn sdk_deltas_ignore_reasoning() {
+        use orno_core::llm::StreamDelta;
+
+        let frames = sdk_frames_for(&[
+            StreamDelta::Reasoning {
+                text: "hidden chain of thought".into(),
+            },
+            StreamDelta::Text {
+                text: "visible ".into(),
+            },
+            StreamDelta::Reasoning {
+                text: "more hidden thought".into(),
+            },
+            StreamDelta::Text {
+                text: "answer".into(),
+            },
+        ]);
+
+        assert_eq!(joined_delta_text(&frames), "visible answer");
+        let wire = Value::Array(frames.clone()).to_string();
+        assert!(!wire.contains("hidden"), "{wire}");
+        assert_eq!(frames.last().unwrap()["type"], "reply");
+    }
+
+    #[test]
+    fn sdk_deltas_forward_text_only_streams_unchanged() {
+        use orno_core::llm::StreamDelta;
+
+        let frames = sdk_frames_for(&[
+            StreamDelta::Text {
+                text: "visible ".into(),
+            },
+            StreamDelta::Text {
+                text: "answer".into(),
+            },
+        ]);
+
+        assert_eq!(joined_delta_text(&frames), "visible answer");
+        assert_eq!(frames.last().unwrap()["type"], "reply");
+    }
+    // Reasoning delta filtering tests end.
+
     pub(in crate::commands::run) fn drain_captured_frames(
         out: &SdkOut,
         captured: &CapturedFrames,
