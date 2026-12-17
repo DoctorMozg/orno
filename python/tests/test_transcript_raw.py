@@ -459,12 +459,10 @@ def _round_trip(workdir: Path, *, streamed: bool, reasoned: bool = True) -> _Rou
     return _RoundTrip(first, deltas, capture)
 
 
-def _message(messages: JsonValue, role: str) -> dict[str, JsonValue]:
-    assert isinstance(messages, list), messages
-    for message in messages:
-        if isinstance(message, dict) and message.get("role") == role:
-            return message
-    raise AssertionError(f"no {role} message in {messages!r}")
+def _only(messages: list[JsonValue], role: str) -> dict[str, JsonValue]:
+    """The one decoded message with `role`; a replayed duplicate fails the unpacking."""
+    [message] = [m for m in messages if isinstance(m, dict) and m.get("role") == role]
+    return message
 
 
 def test_real_worker_transcript_round_trip(streaming_worker: Path) -> None:
@@ -475,8 +473,8 @@ def test_real_worker_transcript_round_trip(streaming_worker: Path) -> None:
         assert isinstance(transcript, list)
 
         assert trip.first.text == ANSWER
-        calls = _message(transcript, "tool_calls")
-        answer = _message(transcript, "assistant")
+        calls = _only(transcript, "tool_calls")
+        answer = _only(transcript, "assistant")
         assert (calls.get("content"), calls.get("reasoning"), calls.get("raw")) == (
             PROSE,
             TOOL_REASONING,
@@ -516,8 +514,10 @@ def test_real_worker_transcript_round_trip(streaming_worker: Path) -> None:
 def test_real_worker_omits_empty_conversation_fields(streaming_worker: Path) -> None:
     trip = _round_trip(streaming_worker / "plain", streamed=True, reasoned=False)
 
-    calls = _message(json.loads(json.dumps(list(trip.first.transcript))), "tool_calls")
-    answer = _message(json.loads(json.dumps(list(trip.first.transcript))), "assistant")
+    transcript: JsonValue = json.loads(json.dumps(list(trip.first.transcript)))
+    assert isinstance(transcript, list)
+    calls = _only(transcript, "tool_calls")
+    answer = _only(transcript, "assistant")
     assert {"content", "reasoning", "raw"}.isdisjoint(calls), calls
     assert {"reasoning", "raw"}.isdisjoint(answer), answer
     assert "".join(delta["text"] for delta in trip.deltas) == ANSWER

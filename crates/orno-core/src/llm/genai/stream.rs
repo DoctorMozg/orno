@@ -2,7 +2,7 @@
 //! policy and reply conversion, with reply text forwarded as it arrives.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -333,7 +333,7 @@ impl AttemptFrames {
                 .lock()
                 .expect("block sink lock is never held across a panic"),
         );
-        let left_out = blocks.left_out + blocks.open.len();
+        let left_out = blocks.left_out_at_end();
         if left_out > 0 {
             tracing::warn!(
                 llm.provider = model_iden.adapter_kind.as_lower_str(),
@@ -382,6 +382,8 @@ struct OpenBlock {
 struct NativeBlocks {
     open: BTreeMap<u64, OpenBlock>,
     done: BTreeMap<u64, Value>,
+    /// Indices refused this attempt; they never open again. Counts toward the block cap.
+    closed: BTreeSet<u64>,
     bytes: usize,
     left_out: usize,
 }
@@ -399,22 +401,31 @@ impl NativeBlocks {
         }
     }
 
+    /// Every refused start counts once, and so does an open block a repeated start drops.
     fn start(&mut self, index: u64, block: Option<&Value>) {
-        let Some(block) = block.filter(|block| !is_modeled_block(block)) else {
-            return;
-        };
-        // A second start on an index makes both starts ambiguous; one already done stays as it was.
+        // A repeated start makes its index ambiguous whatever its type; a done block stays as it was.
         if self.open.contains_key(&index) {
             self.drop_open(index);
             self.left_out += 1;
             return;
         }
+        if self.done.contains_key(&index) || self.closed.contains(&index) {
+            self.left_out += 1;
+            return;
+        }
+        let Some(block) = block else {
+            self.refuse(index);
+            return;
+        };
+        if is_modeled_block(block) {
+            return;
+        }
         let size = block.to_string().len();
-        if !is_typed_object(block)
-            || self.done.contains_key(&index)
-            || self.open.len() + self.done.len() >= MAX_STREAMED_BLOCKS
-            || self.bytes + size > MAX_STREAMED_BLOCK_BYTES
-        {
+        if !is_typed_object(block) {
+            self.refuse(index);
+            return;
+        }
+        if self.tracked() >= MAX_STREAMED_BLOCKS || self.bytes + size > MAX_STREAMED_BLOCK_BYTES {
             self.left_out += 1;
             return;
         }
@@ -456,7 +467,7 @@ impl NativeBlocks {
         };
         if !input_json.is_empty() {
             let Ok(input @ Value::Object(_)) = serde_json::from_str::<Value>(&input_json) else {
-                self.left_out += 1;
+                self.refuse(index);
                 return;
             };
             block["input"] = input;
@@ -466,7 +477,25 @@ impl NativeBlocks {
 
     fn drop_open(&mut self, index: u64) {
         self.open.remove(&index);
+        self.refuse(index);
+    }
+
+    /// Leaves `index` out and closes it. Past the cap it stays unrecorded, but then
+    /// no start is admitted again: nothing this attempt lowers `tracked`.
+    fn refuse(&mut self, index: u64) {
         self.left_out += 1;
+        if self.tracked() < MAX_STREAMED_BLOCKS {
+            self.closed.insert(index);
+        }
+    }
+
+    fn tracked(&self) -> usize {
+        self.open.len() + self.done.len() + self.closed.len()
+    }
+
+    /// Blocks left out by the end of the attempt, the ones still open included.
+    fn left_out_at_end(&self) -> usize {
+        self.left_out + self.open.len()
     }
 }
 
@@ -738,6 +767,8 @@ mod tests {
         OrnoChatTool, ReasoningPart, StreamDelta, StreamObserver, Usage,
     };
     use crate::middleware::cache::{PromptCacheSettings, ReportedUsage};
+
+    use super::NativeBlocks;
 
     const MODEL: &str = "claude-sonnet-4-6";
     const ENDPOINT_HEADER: (&str, &str) = ("x-orno-team", "qa");
@@ -1165,33 +1196,6 @@ mod tests {
         server.verify().await;
     }
 
-    // A block the stream started but never closed is incomplete, so it cannot be echoed.
-    #[tokio::test]
-    async fn a_streamed_block_without_its_stop_frame_is_left_out() {
-        let mut frames = vec![message_start(
-            json!({"input_tokens": 5, "output_tokens": 1}),
-        )];
-        frames.push(block_start(0, search_result_block()));
-        frames.push(block_stop(0));
-        frames.push(block_start(
-            1,
-            json!({"type": "server_tool_use", "id": "srvtoolu_2", "name": "web_search", "input": {}}),
-        ));
-        frames.push(block_delta(
-            1,
-            json!({"type": "input_json_delta", "partial_json": "{\"query\": \"unfinished"}),
-        ));
-        frames.extend(text_block(2, &["Found ", "it."]));
-        frames.extend(message_end("end_turn", json!({"output_tokens": 4})));
-
-        let (response, texts) = streamed(sse(&frames)).await;
-
-        assert_eq!(texts, ["Found ", "it."]);
-        assert_eq!(response.content, "Found it.");
-        assert_eq!(response.raw_blocks, [tagged(search_result_block())]);
-        assert_eq!(usage_counts(&response), Some((5, 4, 9, None, None, None)));
-    }
-
     // Block 2 opens and closes while block 1 is still streaming its input, so stop order is 2, 1.
     #[tokio::test]
     async fn interleaved_streamed_blocks_come_back_in_index_order() {
@@ -1245,23 +1249,51 @@ mod tests {
         json!({"type": "input_json_delta", "partial_json": partial})
     }
 
-    // Bad frames lose only their own block: text, usage and the blocks around them come through.
+    // Bad or unfinished frames lose only their own block: text, usage and the blocks around
+    // them come through. A repeated start counts once, as does the open block it drops.
     #[rstest]
+    #[case::input_without_its_stop_frame(
+        vec![block_start(1, search_call_start("srvtoolu_2")), block_delta(1, query_delta("{\"query\": \"unfinished"))],
+        Vec::new(),
+        1,
+    )]
     #[case::start_that_is_not_an_object(
         vec![block_start(1, json!(["server_tool_use"])), block_delta(1, query_delta("{}")), block_stop(1)],
         Vec::new(),
+        1,
     )]
     #[case::start_without_a_type(
         vec![block_start(1, json!({"id": "srvtoolu_2", "input": {}})), block_stop(1)],
         Vec::new(),
+        1,
+    )]
+    #[case::start_without_a_block(
+        vec![("content_block_start", json!({"type": "content_block_start", "index": 1})), block_stop(1)],
+        Vec::new(),
+        1,
     )]
     #[case::input_that_is_not_an_object(
         vec![block_start(1, search_call_start("srvtoolu_2")), block_delta(1, query_delta("[\"q\"]")), block_stop(1)],
         Vec::new(),
+        1,
     )]
     #[case::second_start_on_an_open_block(
         vec![block_start(1, search_call_start("srvtoolu_2")), block_start(1, search_call_start("srvtoolu_3")), block_stop(1)],
         Vec::new(),
+        2,
+    )]
+    #[case::third_start_on_one_index(
+        vec![
+            block_start(1, search_call_start("srvtoolu_2")), block_start(1, search_call_start("srvtoolu_3")),
+            block_start(1, search_call_start("srvtoolu_4")), block_stop(1),
+        ],
+        Vec::new(),
+        3,
+    )]
+    #[case::modeled_start_on_an_open_native_block(
+        vec![block_start(1, search_call_start("srvtoolu_2")), block_start(1, json!({"type": "text", "text": ""})), block_stop(1)],
+        Vec::new(),
+        2,
     )]
     #[case::second_completion_of_a_done_block(
         vec![
@@ -1269,11 +1301,13 @@ mod tests {
             block_start(1, search_call_start("srvtoolu_3")), block_stop(1),
         ],
         vec![search_call_start("srvtoolu_2")],
+        1,
     )]
     #[tokio::test]
-    async fn a_malformed_streamed_block_is_left_out(
+    async fn a_malformed_or_unfinished_streamed_block_is_left_out(
         #[case] bad: Vec<(&'static str, Value)>,
         #[case] kept: Vec<Value>,
+        #[case] left_out: usize,
     ) {
         let mut frames = vec![message_start(
             json!({"input_tokens": 5, "output_tokens": 1}),
@@ -1294,6 +1328,11 @@ mod tests {
             .collect();
         assert_eq!(response.raw_blocks, expected);
         assert_eq!(usage_counts(&response), Some((5, 4, 9, None, None, None)));
+        let mut blocks = NativeBlocks::default();
+        for (_, data) in &frames {
+            blocks.record(data);
+        }
+        assert_eq!(blocks.left_out_at_end(), left_out);
     }
     // Streamed native block preservation tests end.
 
