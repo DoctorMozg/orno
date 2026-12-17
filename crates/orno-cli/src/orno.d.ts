@@ -120,9 +120,10 @@ interface RawBlock {
 type ChatMessage =
   /** `images` are sent after the text. */
   | { role: "user"; content: string; images?: ImagePart[] }
-  | { role: "assistant"; content: string; raw?: RawBlock[] }
-  /** Each call needs its `tool_result` right after; `reasoning` is the provider's, and the parts privacy rules and secret redaction keep go back as is. */
-  | { role: "tool_calls"; calls: ChatToolCall[]; reasoning?: unknown[]; raw?: RawBlock[] }
+  /** `reasoning` is the provider's, kept as for `tool_calls`. */
+  | { role: "assistant"; content: string; reasoning?: unknown[]; raw?: RawBlock[] }
+  /** Each call needs its `tool_result` right after; `content` is prose sent with the calls; `reasoning` is the provider's, and the parts privacy rules and secret redaction keep go back as is. */
+  | { role: "tool_calls"; calls: ChatToolCall[]; content?: string; reasoning?: unknown[]; raw?: RawBlock[] }
   /** `images` are what the tool returned, sent after the text. */
   | { role: "tool_result"; call_id: string; content: string; images?: ImagePart[] };
 

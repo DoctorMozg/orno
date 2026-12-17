@@ -504,13 +504,14 @@ const streamingBinary = process.env.ORNO_STREAMING_BINARY;
 const skip = streamingBinary ? false : "set ORNO_STREAMING_BINARY to a worker built with --features test-transport";
 const answerText = "Hello brave new world";
 const raw = [{ provider: "anthropic", model: "m", data: { type: "server_tool_use", id: "server-1" } }];
+const hookReasoning = [{ type: "text", text: "look up the user" }, { type: "signature", signature: "sig-hook" }];
 
-test("the real worker allows streaming through a hook and keeps raw only on the unstreamed control",
+test("the real worker allows streaming through a hook and keeps raw blocks and reasoning on both calls",
   { skip, timeout: 30_000 }, async (t) => {
     const cwd = tempDir(t);
     const tape = join(cwd, "responses.json");
     const turn = {
-      content: answerText, finish_reason: "stop", raw_blocks: raw,
+      content: answerText, finish_reason: "stop", raw_blocks: raw, reasoning: hookReasoning,
       usage: { input_tokens: 1, output_tokens: 4, total_tokens: 5 },
     };
     writeFileSync(tape, JSON.stringify([turn, turn]));
@@ -544,11 +545,12 @@ test("the real worker allows streaming through a hook and keeps raw only on the 
     assert.ok(deltas.length > 1);
     assert.ok(deltas.every((delta) => delta.kind === "text" && delta.nodeId === "helper#1"));
     assert.equal(deltas.map((delta) => delta.text).join(""), streamed.text);
+    assert.ok(deltas.every((delta) => !delta.text.includes("look up the user")));
     assert.deepEqual(streamed.transcript.find((message) => message.role === "assistant"), {
-      role: "assistant", content: answerText,
+      role: "assistant", content: answerText, reasoning: hookReasoning, raw,
     });
     assert.deepEqual(unstreamed.transcript.find((message) => message.role === "assistant"), {
-      role: "assistant", content: answerText, raw,
+      role: "assistant", content: answerText, reasoning: hookReasoning, raw,
     });
     assert.deepEqual(seen, [1, 2].map((n) => ({
       context: { nodeId: `helper#${n}`, agentName: "helper", depth: 0, iteration: 0 }, kind: "turn",

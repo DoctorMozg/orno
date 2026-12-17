@@ -548,11 +548,14 @@ pub(crate) fn message_bytes(message: &OrnoChatMessage) -> usize {
         OrnoChatMessage::User { content, images } => {
             text_message_bytes("user", content) + images_bytes(images)
         },
-        OrnoChatMessage::Assistant { content, raw } => {
-            text_message_bytes("assistant", content) + raw_bytes(raw)
-        },
+        OrnoChatMessage::Assistant {
+            content,
+            reasoning,
+            raw,
+        } => text_message_bytes("assistant", content) + reasoning_bytes(reasoning) + raw_bytes(raw),
         OrnoChatMessage::ToolCalls {
             calls,
+            content,
             reasoning,
             raw,
         } => {
@@ -566,7 +569,7 @@ pub(crate) fn message_bytes(message: &OrnoChatMessage) -> usize {
                 .collect();
             reasoning_bytes(reasoning)
                 + raw_bytes(raw)
-                + json_bytes(&json!({"role": "assistant", "content": "", "tool_calls": calls}))
+                + json_bytes(&json!({"role": "assistant", "content": content, "tool_calls": calls}))
         },
         OrnoChatMessage::ToolResult {
             call_id,
@@ -1375,4 +1378,77 @@ mod tests {
         assert!(heavier.messages.len() < generic.messages.len());
         assert!(estimate_input_tokens(&heavier, &doubled) + 16 <= budget.window_tokens);
     }
+
+    // Conversation content sizing tests begin.
+    const PROSE: &str = "Let me read the notes before answering.";
+
+    fn thinking() -> Vec<ReasoningPart> {
+        vec![
+            ReasoningPart::Text {
+                text: "the notes say Friday, so answer Friday".into(),
+            },
+            ReasoningPart::Signature {
+                signature: "sig-final".into(),
+            },
+        ]
+    }
+
+    fn history_bytes(message: OrnoChatMessage) -> usize {
+        let mut request = LlmRequest::from_prompt("openai", "fake-model", "");
+        request.messages = Arc::new(vec![message]);
+        wire_input_bytes(&request)
+    }
+
+    fn prose_calls() -> Vec<OrnoChatToolCall> {
+        vec![OrnoChatToolCall {
+            call_id: "c1".into(),
+            fn_name: "Read".into(),
+            fn_arguments: json!({"path": "notes.txt"}),
+        }]
+    }
+
+    #[test]
+    fn assistant_reasoning_counts_toward_the_wire_estimate() {
+        let plain = history_bytes(OrnoChatMessage::Assistant {
+            content: "Friday.".into(),
+            reasoning: Vec::new(),
+            raw: Vec::new(),
+        });
+        let reasoned = history_bytes(OrnoChatMessage::Assistant {
+            content: "Friday.".into(),
+            reasoning: thinking(),
+            raw: Vec::new(),
+        });
+
+        let reasoning: usize = thinking().iter().map(ReasoningPart::byte_len).sum();
+        assert_eq!(
+            reasoned,
+            plain + reasoning,
+            "{reasoned} must count exactly the {reasoning} reasoning bytes over {plain}"
+        );
+    }
+
+    #[test]
+    fn tool_turn_prose_counts_toward_the_wire_estimate() {
+        let silent = history_bytes(OrnoChatMessage::ToolCalls {
+            calls: prose_calls(),
+            content: String::new(),
+            reasoning: Vec::new(),
+            raw: Vec::new(),
+        });
+        let explained = history_bytes(OrnoChatMessage::ToolCalls {
+            calls: prose_calls(),
+            content: PROSE.into(),
+            reasoning: Vec::new(),
+            raw: Vec::new(),
+        });
+
+        assert_eq!(
+            explained,
+            silent + PROSE.len(),
+            "{explained} must count exactly the {} prose bytes over {silent}",
+            PROSE.len()
+        );
+    }
+    // Conversation content sizing tests end.
 }

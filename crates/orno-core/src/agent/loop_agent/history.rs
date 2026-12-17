@@ -10,18 +10,26 @@ use crate::middleware::budget::evictable_history_units;
 fn estimated_message_bytes(msg: &OrnoChatMessage) -> usize {
     match msg {
         OrnoChatMessage::User { content, images } => content.len() + images_bytes(images),
-        OrnoChatMessage::Assistant { content, raw } => {
-            content.len() + raw.iter().map(RawBlock::byte_len).sum::<usize>()
-        },
-        OrnoChatMessage::ToolCalls {
-            calls,
+        OrnoChatMessage::Assistant {
+            content,
             reasoning,
             raw,
         } => {
-            calls
-                .iter()
-                .map(|c| c.fn_name.len() + c.fn_arguments.to_string().len())
-                .sum::<usize>()
+            content.len()
+                + reasoning.iter().map(ReasoningPart::byte_len).sum::<usize>()
+                + raw.iter().map(RawBlock::byte_len).sum::<usize>()
+        },
+        OrnoChatMessage::ToolCalls {
+            calls,
+            content,
+            reasoning,
+            raw,
+        } => {
+            content.len()
+                + calls
+                    .iter()
+                    .map(|c| c.fn_name.len() + c.fn_arguments.to_string().len())
+                    .sum::<usize>()
                 + reasoning.iter().map(ReasoningPart::byte_len).sum::<usize>()
                 + raw.iter().map(RawBlock::byte_len).sum::<usize>()
         },

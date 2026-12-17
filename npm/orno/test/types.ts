@@ -140,6 +140,37 @@ void run(middlewarePlan, async (ctx) => {
 });
 
 void run(middlewarePlan, async (ctx) => {
+  const thinking = [{ type: "text", text: "the notes say Friday" }, { type: "signature", signature: "sig" }];
+  const reasoned: ChatMessage[] = [
+    {
+      role: "tool_calls",
+      calls: [{ call_id: "c1", fn_name: "Read", fn_arguments: { path: "notes.txt" } }],
+      content: "Let me read the notes first.",
+      reasoning: thinking,
+    },
+    { role: "tool_result", call_id: "c1", content: "ship on Friday" },
+    { role: "assistant", content: "Friday.", reasoning: thinking },
+  ];
+  const answer = await ctx.agent.review("and then?", { history: reasoned });
+  for (const message of answer.transcript ?? []) {
+    if (message.role === "assistant") {
+      const kept: unknown[] | undefined = message.reasoning;
+      void kept;
+    } else if (message.role === "tool_calls") {
+      const prose: string | undefined = message.content;
+      void prose;
+    }
+  }
+  // @ts-expect-error A tool turn's prose is text.
+  const numeric: ChatMessage = { role: "tool_calls", calls: [], content: 42 };
+  void numeric;
+  // @ts-expect-error Only assistant and tool_calls turns carry provider reasoning.
+  const userReasoning: ChatMessage = { role: "user", content: "x", reasoning: thinking };
+  void userReasoning;
+  return answer.text;
+});
+
+void run(middlewarePlan, async (ctx) => {
   const review = await ctx.agent.review("Summarize findings", { input: { title: "Example" } });
   return review.text;
 }, { onEvent({ event }): void {

@@ -528,9 +528,13 @@ impl LoopAgent {
         iteration: u32,
     ) -> Result<Option<AgentOutput>, AgentError> {
         let raw = std::mem::take(&mut response.raw_blocks);
+        let reasoning = std::mem::take(&mut response.reasoning);
+        let transcript_reasoning =
+            self.transcript_reasoning(&st.req.middleware, st.node_id, &reasoning)?;
         let Some(contract) = st.output.as_mut() else {
             st.transcript.push(OrnoChatMessage::Assistant {
                 content: response.content.clone(),
+                reasoning: transcript_reasoning,
                 raw,
             });
             return Ok(Some(Self::finish(st, response, iteration, None)));
@@ -542,12 +546,9 @@ impl LoopAgent {
                     empty = response.content.is_empty(),
                     "agent finished without calling `Respond`, which output_schema requires",
                 );
-                // Raw blocks alone still make a turn: the provider expects them back.
-                if !response.content.is_empty() || !raw.is_empty() {
-                    st.push_turn(OrnoChatMessage::Assistant {
-                        content: response.content,
-                        raw,
-                    });
+                // Reasoning or raw blocks alone still make a turn: the provider expects them back.
+                if !response.content.is_empty() || !reasoning.is_empty() || !raw.is_empty() {
+                    st.push_reply(response.content, reasoning, transcript_reasoning, raw);
                 }
                 let mut content = missing_respond_feedback();
                 self.protect_text(&st.req.middleware, &mut content)?;
@@ -596,6 +597,7 @@ impl LoopAgent {
         };
         let hooked = self.hook_before_dispatch(st, &turn).await;
         let mut batch = OpenBatch::new(
+            response.content.clone(),
             reasoning,
             transcript_reasoning,
             raw,

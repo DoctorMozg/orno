@@ -354,3 +354,85 @@ async fn provider_usage_calibrates_the_next_context_fit(
         assert_eq!(transport.prompts_seen().len(), 1, "no second paid request");
     }
 }
+
+const PROSE_LEN: usize = 300;
+const CORRECTION_REASONING_LEN: usize = 400;
+
+#[tokio::test]
+async fn tool_turn_prose_counts_toward_the_history_cap() {
+    let sink = Arc::new(InMemorySink::new());
+    let mut explained = tool_turn("c1");
+    explained.content = "p".repeat(PROSE_LEN);
+    let transport = Arc::new(RecordingScriptedTransport::new(vec![
+        explained,
+        tool_turn("c2"),
+        summary("done"),
+    ]));
+
+    agent(transport, sink.clone())
+        .run(
+            "run_test",
+            "n",
+            capped_request(OnHistoryOverflow::Truncate, 2),
+        )
+        .await
+        .result
+        .expect("loop must complete");
+
+    let prose = PROSE_LEN as u64;
+    assert_eq!(
+        compactions(&sink),
+        vec![(
+            "truncate".to_string(),
+            2,
+            2 * TURN_BYTES + prose,
+            TURN_BYTES
+        )],
+    );
+}
+
+// Under the cap without the reasoning (1 + 77 + 618 bytes), over it with the 400 reasoning bytes.
+#[tokio::test]
+async fn correction_turn_reasoning_counts_toward_the_history_cap() {
+    let sink = Arc::new(InMemorySink::new());
+    let mut correction = summary("x");
+    correction.reasoning = vec![crate::llm::ReasoningPart::Text {
+        text: "r".repeat(CORRECTION_REASONING_LEN),
+    }];
+    let respond = ScriptedTransport::tool_call_response(
+        "c2",
+        "Respond",
+        serde_json::json!({"verdict": "ok"}),
+    );
+    let transport = Arc::new(RecordingScriptedTransport::new(vec![
+        correction,
+        tool_turn("c1"),
+        respond,
+    ]));
+    let mut req = capped_request(OnHistoryOverflow::Truncate, 2);
+    req.policy.max_iterations = 6;
+    req.policy.max_tool_calls = 6;
+    req.output_schema = Some(serde_json::json!({
+        "type": "object",
+        "properties": {"verdict": {"type": "string"}},
+        "required": ["verdict"],
+    }));
+
+    agent(transport, sink.clone())
+        .run("run_test", "n", req)
+        .await
+        .result
+        .expect("the Respond call must finish the run");
+
+    let feedback = crate::agent::output_schema::missing_respond_feedback().len() as u64;
+    let correction_bytes = 1 + CORRECTION_REASONING_LEN as u64;
+    assert_eq!(
+        compactions(&sink),
+        vec![(
+            "truncate".to_string(),
+            1,
+            correction_bytes + feedback + TURN_BYTES,
+            feedback + TURN_BYTES
+        )],
+    );
+}

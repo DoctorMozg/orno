@@ -2,6 +2,7 @@
 //! policy and reply conversion, with reply text forwarded as it arrives.
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -29,7 +30,7 @@ use super::{build_chat, chat_model, chat_response_to_llm_response};
 use crate::error::LlmError;
 use crate::events::Redactor;
 use crate::events::redactor::Keep;
-use crate::llm::{LlmRequest, LlmResponse, StreamDelta, StreamObserver, Usage};
+use crate::llm::{LlmRequest, LlmResponse, RawBlock, StreamDelta, StreamObserver, Usage};
 
 /// Ollama reports usage as top-level fields of its final `done` line.
 const OLLAMA_USAGE_KEYS: [&str; 3] = [
@@ -37,6 +38,12 @@ const OLLAMA_USAGE_KEYS: [&str; 3] = [
     "eval_count",
     "prompt_eval_cached_count",
 ];
+
+/// Most native blocks one streamed attempt keeps; later ones are left out.
+const MAX_STREAMED_BLOCKS: usize = 64;
+
+/// Most bytes the native blocks of one streamed attempt may hold; a block past it is left out.
+const MAX_STREAMED_BLOCK_BYTES: usize = 4 * 1024 * 1024;
 
 /// Longest silence between two stream events; reasoning models can go quiet for minutes mid-reply.
 const LLM_STREAM_IDLE_TIMEOUT: Duration = Duration::from_mins(5);
@@ -119,9 +126,7 @@ async fn exec_chat_stream_with_timeouts(
             &mut forwarded,
         );
         let err = match call.await? {
-            Ok((model_iden, end, raw_usage)) => {
-                return stream_end_to_llm_response(req, model_iden, end, raw_usage);
-            },
+            Ok(attempt) => return stream_end_to_llm_response(req, attempt),
             Err(err) => unbox_stream_error(err),
         };
         if forwarded {
@@ -140,7 +145,17 @@ async fn exec_chat_stream_with_timeouts(
     }
 }
 
-/// One streamed attempt, up to its end event, with the wire usage it carried.
+/// What a streamed attempt that reached its end event leaves behind.
+struct StreamedAttempt {
+    model_iden: ModelIden,
+    end: StreamEnd,
+    /// The wire usage merged from the attempt's frames.
+    raw_usage: Option<Value>,
+    /// Completed native blocks genai's streamer skips, in index order.
+    blocks: Vec<Value>,
+}
+
+/// One streamed attempt, up to its end event, with the wire usage and native blocks it carried.
 /// The outer error is a missed wait; `forwarded` turns true once the observer has seen a
 /// delta. Each attempt gets its own usage sink, so a failed attempt's usage never reaches the reply.
 #[expect(
@@ -155,11 +170,11 @@ async fn stream_once(
     timeouts: StreamTimeouts,
     observer: &dyn StreamObserver,
     forwarded: &mut bool,
-) -> Result<Result<(ModelIden, StreamEnd, Option<Value>), genai::Error>, LlmError> {
-    let usage = Arc::new(UsageFrames::default());
+) -> Result<Result<StreamedAttempt, genai::Error>, LlmError> {
+    let frames = Arc::new(AttemptFrames::default());
     let options = options
         .clone()
-        .with_raw_frame_sink_arc(Arc::clone(&usage) as Arc<dyn ChatFrameSink>);
+        .with_raw_frame_sink_arc(Arc::clone(&frames) as Arc<dyn ChatFrameSink>);
     let started = Instant::now();
     // genai's streamers log raw SSE payloads, error bodies included, so every
     // SDK call and poll runs without a subscriber.
@@ -177,12 +192,17 @@ async fn stream_once(
     let model_iden = response.model_iden;
     let mut stream = UsageReporting {
         inner: response.stream,
-        frames: &usage,
+        frames: &frames.usage,
         adapter: model_iden.adapter_kind,
         observer,
     };
     let end = read_stream(&mut stream, remaining, observer, forwarded, &model_iden).await?;
-    Ok(end.map(|end| (model_iden, end, usage.take_body())))
+    Ok(end.map(|end| StreamedAttempt {
+        raw_usage: frames.usage.take_body(),
+        blocks: frames.take_blocks(&model_iden),
+        model_iden,
+        end,
+    }))
 }
 
 /// Drive an opened stream to its End event. The outer error is a missed wait; the inner one
@@ -227,6 +247,12 @@ where
                     text: chunk.content,
                 });
             },
+            Some(Ok(ChatStreamEvent::ReasoningChunk(chunk))) if !chunk.content.is_empty() => {
+                *forwarded = true;
+                observer.on_delta(&StreamDelta::Reasoning {
+                    text: chunk.content,
+                });
+            },
             Some(Ok(ChatStreamEvent::End(end))) => return Ok(Ok(end)),
             Some(Ok(_)) => {},
             Some(Err(err)) => return Ok(Err(err)),
@@ -260,10 +286,14 @@ fn missed_wait(model_iden: &ModelIden, limit: Duration, awaited: &str) -> LlmErr
 /// stands in for the raw body, so `reported_usage` comes from the same converter.
 fn stream_end_to_llm_response(
     req: &LlmRequest,
-    model_iden: ModelIden,
-    end: StreamEnd,
-    raw_usage: Option<Value>,
+    attempt: StreamedAttempt,
 ) -> Result<LlmResponse, LlmError> {
+    let StreamedAttempt {
+        model_iden,
+        end,
+        raw_usage,
+        blocks,
+    } = attempt;
     let response = ChatResponse {
         content: end.captured_content.unwrap_or_default(),
         reasoning_content: end.captured_reasoning_content,
@@ -275,9 +305,169 @@ fn stream_end_to_llm_response(
         response_id: end.captured_response_id,
     };
     let mut reply = chat_response_to_llm_response(response, req)?;
-    // Raw blocks are a non-stream contract: streamers keep no unknown block whole enough to echo.
-    reply.raw_blocks.clear();
+    // The streamer skips blocks it does not model; the frames rebuilt them, tagged as `complete` does.
+    reply.raw_blocks = blocks
+        .into_iter()
+        .map(|data| RawBlock {
+            provider: req.provider.to_string(),
+            model: req.model.to_string(),
+            data,
+        })
+        .collect();
     Ok(reply)
+}
+
+/// The frame sink of one streamed attempt: its usage, and the native blocks it rebuilds.
+#[derive(Default)]
+struct AttemptFrames {
+    usage: UsageFrames,
+    blocks: Mutex<NativeBlocks>,
+}
+
+impl AttemptFrames {
+    /// The completed blocks in index order. Logged here, as frames arrive without a subscriber.
+    fn take_blocks(&self, model_iden: &ModelIden) -> Vec<Value> {
+        let blocks = std::mem::take(
+            &mut *self
+                .blocks
+                .lock()
+                .expect("block sink lock is never held across a panic"),
+        );
+        let left_out = blocks.left_out + blocks.open.len();
+        if left_out > 0 {
+            tracing::warn!(
+                llm.provider = model_iden.adapter_kind.as_lower_str(),
+                llm.model = %model_iden.model_name,
+                left_out,
+                kept = blocks.done.len(),
+                "streamed native blocks that were unfinished, malformed or over the cap were left out",
+            );
+        }
+        blocks.done.into_values().collect()
+    }
+}
+
+impl ChatFrameSink for AttemptFrames {
+    fn on_frame(&self, ctx: &FrameCtx, frame: RawFrameRef<'_>) {
+        self.usage.on_frame(ctx, frame);
+        if ctx.model_iden.adapter_kind != AdapterKind::Anthropic
+            || !frame.data.contains("content_block_")
+        {
+            return;
+        }
+        let mut blocks = self
+            .blocks
+            .lock()
+            .expect("block sink lock is never held across a panic");
+        // Text and thinking deltas dominate a stream; skip their parse while no block is open.
+        if blocks.open.is_empty() && !frame.data.contains("content_block_start") {
+            return;
+        }
+        if let Some(value) = frame.json() {
+            blocks.record(&value);
+        }
+    }
+}
+
+/// An Anthropic content block that has started streaming but not stopped yet.
+struct OpenBlock {
+    block: Value,
+    /// `input_json_delta` fragments, joined; parsed into `input` at the stop frame.
+    input_json: String,
+}
+
+/// Rebuilds the Anthropic content blocks genai's streamer does not model, such
+/// as server tool use, from `content_block_*` frames keyed by their index.
+#[derive(Default)]
+struct NativeBlocks {
+    open: BTreeMap<u64, OpenBlock>,
+    done: BTreeMap<u64, Value>,
+    bytes: usize,
+    left_out: usize,
+}
+
+impl NativeBlocks {
+    fn record(&mut self, frame: &Value) {
+        let Some(index) = frame.get("index").and_then(Value::as_u64) else {
+            return;
+        };
+        match frame.get("type").and_then(Value::as_str) {
+            Some("content_block_start") => self.start(index, frame.get("content_block")),
+            Some("content_block_delta") => self.delta(index, frame.get("delta")),
+            Some("content_block_stop") => self.stop(index),
+            _ => {},
+        }
+    }
+
+    fn start(&mut self, index: u64, block: Option<&Value>) {
+        let Some(block) = block.filter(|block| !is_modeled_block(block)) else {
+            return;
+        };
+        let size = block.to_string().len();
+        if self.open.len() + self.done.len() >= MAX_STREAMED_BLOCKS
+            || self.bytes + size > MAX_STREAMED_BLOCK_BYTES
+        {
+            self.left_out += 1;
+            return;
+        }
+        self.bytes += size;
+        self.open.insert(
+            index,
+            OpenBlock {
+                block: block.clone(),
+                input_json: String::new(),
+            },
+        );
+    }
+
+    fn delta(&mut self, index: u64, delta: Option<&Value>) {
+        let Some(open) = self.open.get_mut(&index) else {
+            return;
+        };
+        let partial = delta
+            .filter(|delta| delta.get("type").and_then(Value::as_str) == Some("input_json_delta"))
+            .and_then(|delta| delta.get("partial_json"))
+            .and_then(Value::as_str);
+        // Any other delta kind would change the block in a way this cannot rebuild.
+        match partial {
+            Some(partial) if self.bytes + partial.len() <= MAX_STREAMED_BLOCK_BYTES => {
+                self.bytes += partial.len();
+                open.input_json.push_str(partial);
+            },
+            _ => self.drop_open(index),
+        }
+    }
+
+    fn stop(&mut self, index: u64) {
+        let Some(OpenBlock {
+            mut block,
+            input_json,
+        }) = self.open.remove(&index)
+        else {
+            return;
+        };
+        if !input_json.is_empty() {
+            let Ok(input) = serde_json::from_str::<Value>(&input_json) else {
+                self.left_out += 1;
+                return;
+            };
+            block["input"] = input;
+        }
+        self.done.insert(index, block);
+    }
+
+    fn drop_open(&mut self, index: u64) {
+        self.open.remove(&index);
+        self.left_out += 1;
+    }
+}
+
+/// Blocks genai's Anthropic streamer turns into text, reasoning or tool calls itself.
+fn is_modeled_block(block: &Value) -> bool {
+    matches!(
+        block.get("type").and_then(Value::as_str),
+        Some("text" | "thinking" | "redacted_thinking" | "tool_use")
+    )
 }
 
 /// Wire usage from a stream's frames, merged into the body shape
@@ -960,26 +1150,131 @@ mod tests {
         );
     }
 
-    // genai's streamer drops server-tool blocks, so a streamed turn has nothing to keep or echo.
-    #[tokio::test]
-    async fn streamed_server_tool_blocks_leave_raw_blocks_empty() {
+    // Streamed native block preservation tests begin.
+    fn search_call_block() -> Value {
+        json!({"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": {"query": "q"}})
+    }
+
+    fn search_result_block() -> Value {
+        json!({
+            "type": "web_search_tool_result",
+            "tool_use_id": "srvtoolu_1",
+            "content": [{"type": "web_search_result", "url": "https://example.com/q",
+                "title": "Q", "encrypted_content": "EqgfCioIARgB"}],
+        })
+    }
+
+    fn tagged(data: Value) -> crate::llm::RawBlock {
+        crate::llm::RawBlock {
+            provider: "anthropic".into(),
+            model: MODEL.into(),
+            data,
+        }
+    }
+
+    /// Signed thinking, a server search split over input deltas, its result, then the answer.
+    fn searched_answer_stream() -> String {
         let mut frames = vec![message_start(
             json!({"input_tokens": 5, "output_tokens": 1}),
         )];
         frames.push(block_start(
             0,
-            json!({"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": {}}),
+            json!({"type": "thinking", "thinking": "", "signature": ""}),
         ));
         frames.push(block_delta(
             0,
-            json!({"type": "input_json_delta", "partial_json": "{\"query\": \"q\"}"}),
+            json!({"type": "thinking_delta", "thinking": "search "}),
+        ));
+        frames.push(block_delta(
+            0,
+            json!({"type": "thinking_delta", "thinking": "first"}),
+        ));
+        frames.push(block_delta(
+            0,
+            json!({"type": "signature_delta", "signature": "sig"}),
         ));
         frames.push(block_stop(0));
         frames.push(block_start(
             1,
-            json!({"type": "web_search_tool_result", "tool_use_id": "srvtoolu_1", "content": []}),
+            json!({"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": {}}),
+        ));
+        frames.push(block_delta(
+            1,
+            json!({"type": "input_json_delta", "partial_json": "{\"query\": "}),
+        ));
+        frames.push(block_delta(
+            1,
+            json!({"type": "input_json_delta", "partial_json": "\"q\"}"}),
         ));
         frames.push(block_stop(1));
+        frames.push(block_start(2, search_result_block()));
+        frames.push(block_stop(2));
+        frames.extend(text_block(3, &["Found ", "it."]));
+        frames.extend(message_end("end_turn", json!({"output_tokens": 4})));
+        sse(&frames)
+    }
+
+    #[tokio::test]
+    async fn streamed_server_tool_blocks_match_the_complete_reply() {
+        let equivalent = json!({
+            "id": "msg_1", "type": "message", "role": "assistant", "model": "claude",
+            "content": [
+                {"type": "thinking", "thinking": "search first", "signature": "sig"},
+                search_call_block(),
+                search_result_block(),
+                {"type": "text", "text": "Found it."},
+            ],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 5, "output_tokens": 4},
+        });
+        let server = MockServer::start().await;
+        mount_stream(&server, searched_answer_stream(), 1).await;
+
+        let (result, observer) = metered_stream(&server, "anthropic", MODEL).await;
+        let stream_reply = result.expect("the mock streams a full message");
+        let complete_reply = completed(equivalent).await;
+
+        assert_eq!(
+            stream_reply.raw_blocks,
+            [tagged(search_call_block()), tagged(search_result_block())]
+        );
+        assert_eq!(stream_reply.raw_blocks, complete_reply.raw_blocks);
+        assert!(
+            complete_reply.reasoning.contains(&ReasoningPart::Text {
+                text: "search first".into()
+            }) && complete_reply
+                .reasoning
+                .contains(&ReasoningPart::Signature {
+                    signature: "sig".into()
+                }),
+            "a final reply keeps its signed thinking: {:?}",
+            complete_reply.reasoning
+        );
+        assert_eq!(stream_reply.reasoning, complete_reply.reasoning);
+        assert_eq!(stream_reply.content, "Found it.");
+        assert_eq!(observer.deltas.texts(), ["Found ", "it."]);
+        assert_eq!(observer.deltas.reasoning().concat(), "search first");
+        assert_eq!(observer.last_usage_per_attempt(), [Some((5, 4, 9))]);
+        assert_eq!(usage_counts(&stream_reply), usage_counts(&complete_reply));
+        server.verify().await;
+    }
+
+    // A block the stream started but never closed is incomplete, so it cannot be echoed.
+    #[tokio::test]
+    async fn a_streamed_block_without_its_stop_frame_is_left_out() {
+        let mut frames = vec![message_start(
+            json!({"input_tokens": 5, "output_tokens": 1}),
+        )];
+        frames.push(block_start(0, search_result_block()));
+        frames.push(block_stop(0));
+        frames.push(block_start(
+            1,
+            json!({"type": "server_tool_use", "id": "srvtoolu_2", "name": "web_search", "input": {}}),
+        ));
+        frames.push(block_delta(
+            1,
+            json!({"type": "input_json_delta", "partial_json": "{\"query\": \"unfinished"}),
+        ));
         frames.extend(text_block(2, &["Found ", "it."]));
         frames.extend(message_end("end_turn", json!({"output_tokens": 4})));
 
@@ -987,8 +1282,55 @@ mod tests {
 
         assert_eq!(texts, ["Found ", "it."]);
         assert_eq!(response.content, "Found it.");
-        assert!(response.raw_blocks.is_empty(), "{:?}", response.raw_blocks);
+        assert_eq!(response.raw_blocks, [tagged(search_result_block())]);
+        assert_eq!(usage_counts(&response), Some((5, 4, 9, None, None, None)));
     }
+
+    // Block 2 opens and closes while block 1 is still streaming its input, so stop order is 2, 1.
+    #[tokio::test]
+    async fn interleaved_streamed_blocks_come_back_in_index_order() {
+        let mut frames = vec![message_start(
+            json!({"input_tokens": 5, "output_tokens": 1}),
+        )];
+        frames.extend(text_block(0, &["Found ", "it."]));
+        frames.push(block_start(
+            1,
+            json!({"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": {}}),
+        ));
+        frames.push(block_delta(
+            1,
+            json!({"type": "input_json_delta", "partial_json": "{\"query\": "}),
+        ));
+        frames.push(block_start(2, search_result_block()));
+        frames.push(block_stop(2));
+        frames.push(block_delta(
+            1,
+            json!({"type": "input_json_delta", "partial_json": "\"q\"}"}),
+        ));
+        frames.push(block_stop(1));
+        frames.extend(message_end("end_turn", json!({"output_tokens": 4})));
+        let equivalent = json!({
+            "id": "msg_1", "type": "message", "role": "assistant", "model": "claude",
+            "content": [
+                {"type": "text", "text": "Found it."},
+                search_call_block(),
+                search_result_block(),
+            ],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 5, "output_tokens": 4},
+        });
+
+        let (stream_reply, texts) = streamed(sse(&frames)).await;
+        let complete_reply = completed(equivalent).await;
+
+        assert_eq!(texts, ["Found ", "it."]);
+        assert_eq!(
+            stream_reply.raw_blocks,
+            [tagged(search_call_block()), tagged(search_result_block())]
+        );
+        assert_eq!(stream_reply.raw_blocks, complete_reply.raw_blocks);
+    }
+    // Streamed native block preservation tests end.
 
     // Explicit zeros and an absent write are the shapes genai's normalized stream usage gets wrong.
     #[rstest]

@@ -104,7 +104,9 @@ fn assistant_raw(messages: &[OrnoChatMessage], content: &str) -> Vec<RawBlock> {
     messages
         .iter()
         .find_map(|m| match m {
-            OrnoChatMessage::Assistant { content: c, raw } if c == content => Some(raw.clone()),
+            OrnoChatMessage::Assistant {
+                content: c, raw, ..
+            } if c == content => Some(raw.clone()),
             _ => None,
         })
         .unwrap_or_else(|| panic!("no assistant turn {content:?} in {messages:?}"))
@@ -222,6 +224,7 @@ fn seeded_request(block: RawBlock) -> AgentRequest {
         OrnoChatMessage::user("search for q"),
         OrnoChatMessage::Assistant {
             content: "Found it.".into(),
+            reasoning: Vec::new(),
             raw: vec![block],
         },
     ];
@@ -349,6 +352,7 @@ async fn seeded_tool_call_raw_block_is_protected_on_the_provider_copy(
                 fn_name: "EchoTool".into(),
                 fn_arguments: json!({}),
             }],
+            content: String::new(),
             reasoning: Vec::new(),
             raw: vec![search_result(EMAIL)],
         },
