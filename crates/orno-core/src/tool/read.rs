@@ -1,8 +1,10 @@
 //! `Read` tool — read a file, or a window of its lines. Read-only effect.
 
 use std::borrow::Cow;
+use std::cmp::Reverse;
 use std::fmt::Write as _;
 use std::io::{BufRead as _, BufReader, Read as _};
+use std::ops::Range;
 use std::path::Path;
 
 use async_trait::async_trait;
@@ -16,7 +18,8 @@ use super::path_guard::{Access, denied, jail_file_with_trace};
 use super::{ToolEffect, ToolHandler, ToolInvocation, protect_jail_diagnostic};
 use crate::error::ToolError;
 use crate::events::ToolDenialCode;
-use crate::middleware::privacy::{self, BlockReason, Boundary, Decision, Disposition};
+use crate::events::redactor::RedactionSnapshot;
+use crate::middleware::privacy::{self, BlockReason, Decision, Disposition, ReadSpan};
 
 /// Room kept free under the loop's output cap for the continuation marker.
 const MARKER_RESERVE_BYTES: usize = 256;
@@ -105,15 +108,22 @@ impl ToolHandler for ReadHandler {
             .await
             .map_err(|e| protect_jail_diagnostic(&inv, e))?;
         inv.check_effect_identity(&resolved.to_string_lossy())?;
-        let scan_limit = if inv.pii_policy().is_some() {
-            Some(privacy::MAX_PAYLOAD_BYTES as u64)
+        let scan = if inv.pii_policy().is_some() {
+            Scan::Configured
+        } else if let Some(redactor) = inv.redactor.filter(|_| protected) {
+            Scan::Credentials(credential_context(redactor.max_secret_len())?)
         } else {
-            protected.then_some(MAX_FILE_BYTES)
+            Scan::Plain
         };
-        let page = run_blocking("Read", move || read_window(&resolved, window, scan_limit))
+        let page = run_blocking("Read", move || read_window(&resolved, window, scan))
             .await
             .map_err(|e| protect_jail_diagnostic(&inv, e))?;
-        render(page, window, &inv)
+        match inv.redactor {
+            Some(redactor) => {
+                redactor.with_snapshot(|snapshot| render(page, window, &inv, Some(snapshot)))
+            },
+            None => render(page, window, &inv, None),
+        }
     }
 }
 
@@ -133,7 +143,7 @@ fn byte_budget(output_cap: Option<usize>) -> usize {
     })
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum WindowEnd {
     Eof,
     More,
@@ -143,14 +153,26 @@ enum WindowEnd {
 enum ReadPage {
     PastEof(u64),
     Lines { bytes: Vec<u8>, end: WindowEnd },
-    Protected { bytes: Vec<u8>, line_count: usize },
+    Configured(Vec<u8>),
+    Credentials(CredentialPage),
 }
 
-fn read_window(
-    path: &Path,
-    window: Window,
-    scan_limit: Option<u64>,
-) -> Result<ReadPage, ToolError> {
+#[derive(Clone, Copy)]
+enum Scan {
+    Plain,
+    Configured,
+    Credentials(usize),
+}
+
+struct CredentialPage {
+    bytes: Vec<u8>,
+    selected: Range<usize>,
+    start_of_file: bool,
+    end_of_file: bool,
+    end: WindowEnd,
+}
+
+fn read_window(path: &Path, window: Window, scan: Scan) -> Result<ReadPage, ToolError> {
     let io_failure = |e: std::io::Error| ToolError::from_io("Read", &path.display().to_string(), e);
     let file = open_nofollow("Read", path)?;
     if !file.metadata().map_err(io_failure)?.is_file() {
@@ -160,30 +182,110 @@ fn read_window(
         ));
     }
     let mut bytes = Vec::new();
-    if let Some(limit) = scan_limit {
+    if matches!(scan, Scan::Configured) {
         // Rules can need context on either side of the requested window.
+        let limit = privacy::MAX_PAYLOAD_BYTES as u64;
         file.take(limit + 1)
             .read_to_end(&mut bytes)
             .map_err(io_failure)?;
         if bytes.len() as u64 > limit {
-            return Err(scan_limit_error());
+            return Err(protection_error(BlockReason::Limit));
         }
         let line_count = bytes.split_inclusive(|&byte| byte == b'\n').count();
         if window.first_line - 1 > line_count as u64 {
             return Ok(past_eof(None, window, line_count as u64));
         }
-        return Ok(ReadPage::Protected { bytes, line_count });
+        return Ok(ReadPage::Configured(bytes));
     }
 
     let mut reader = BufReader::new(file);
+    let mut skipped_bytes = 0;
     for skipped in 1..window.first_line {
-        if reader.skip_until(b'\n').map_err(io_failure)? == 0 {
-            return Ok(past_eof(Some(path), window, skipped - 1));
+        let size = reader.skip_until(b'\n').map_err(io_failure)?;
+        if size == 0 {
+            let trace_path = matches!(scan, Scan::Plain).then_some(path);
+            return Ok(past_eof(trace_path, window, skipped - 1));
         }
+        skipped_bytes += size as u64;
+    }
+
+    if let Scan::Credentials(context) = scan {
+        return read_credentials(&mut reader, window, skipped_bytes, context)
+            .map(ReadPage::Credentials)
+            .map_err(io_failure);
     }
 
     let end = collect_lines(&mut reader, window, &mut bytes).map_err(io_failure)?;
     Ok(ReadPage::Lines { bytes, end })
+}
+
+fn credential_context(longest_pattern: usize) -> Result<usize, ToolError> {
+    let overlap = longest_pattern.saturating_sub(1);
+    if overlap > byte_budget(None) {
+        return Err(protection_error(BlockReason::Limit));
+    }
+    Ok(overlap + 3)
+}
+
+fn read_credentials(
+    reader: &mut BufReader<std::fs::File>,
+    window: Window,
+    skipped_bytes: u64,
+    context: usize,
+) -> std::io::Result<CredentialPage> {
+    let left = context.min(usize::try_from(skipped_bytes).unwrap_or(usize::MAX));
+    reader.seek_relative(-i64::try_from(left).expect("bounded credential context"))?;
+    let mut bytes = vec![0; left];
+    reader.read_exact(&mut bytes)?;
+
+    // Room for the safe suffix revealed by replacing a match near the byte cap.
+    let mut page = reader.take((window.max_bytes + context + 1) as u64);
+    let mut lines = 0;
+    let mut last_newline = left;
+    while window.max_lines.is_none_or(|max| lines < max) {
+        if page.read_until(b'\n', &mut bytes)? == 0 {
+            break;
+        }
+        lines += 1;
+        if bytes.last() == Some(&b'\n') {
+            last_newline = bytes.len();
+        }
+    }
+    let page_end = bytes.len();
+    let more = !reader.fill_buf()?.is_empty();
+    reader.take(context as u64).read_to_end(&mut bytes)?;
+    let end_of_file = reader.fill_buf()?.is_empty();
+    let (right, end) = if !more {
+        (page_end, WindowEnd::Eof)
+    } else if last_newline == page_end || last_newline > left {
+        (last_newline, WindowEnd::More)
+    } else {
+        // The scan boundary may split a scalar, so keep that scalar in context.
+        (
+            utf8_prefix_boundary(&bytes, page_end),
+            WindowEnd::LineTruncated,
+        )
+    };
+    Ok(CredentialPage {
+        bytes,
+        selected: left..right,
+        start_of_file: skipped_bytes == left as u64,
+        end_of_file,
+        end,
+    })
+}
+
+fn utf8_prefix_boundary(bytes: &[u8], end: usize) -> usize {
+    let continues = |byte: u8| byte & 0xc0 == 0x80;
+    if bytes.get(end).copied().is_some_and(continues)
+        && let Some(start) = (end.saturating_sub(3)..end)
+            .rev()
+            .find(|&i| !continues(bytes[i]))
+        && std::str::from_utf8(&bytes[start..end]).is_err_and(|error| error.error_len().is_none())
+    {
+        return start;
+    }
+    end
 }
 
 fn past_eof(path: Option<&Path>, window: Window, lines: u64) -> ReadPage {
@@ -234,81 +336,184 @@ fn collect_lines(
     })
 }
 
-fn scan_limit_error() -> ToolError {
+fn protection_error(reason: BlockReason) -> ToolError {
     ToolError::PrivacyBlocked {
         decision: Decision {
-            disposition: Disposition::Blocked(BlockReason::Limit),
+            disposition: Disposition::Blocked(reason),
             rules: Vec::new(),
         },
     }
 }
 
-fn protect_text<'a>(text: &'a str, inv: &ToolInvocation<'_>) -> Result<Cow<'a, str>, ToolError> {
-    if let Some(policy) = inv.pii_policy() {
-        let (decision, protected) =
-            privacy::evaluate_text(text, Boundary::Content, policy, inv.redactor);
-        if matches!(decision.disposition, Disposition::Blocked(_)) {
-            return Err(ToolError::PrivacyBlocked { decision });
-        }
-        Ok(protected.map_or(Cow::Borrowed(text), Cow::Owned))
-    } else if let Some(redactor) = inv.redactor {
-        Ok(redactor.redact(text))
-    } else {
-        Ok(Cow::Borrowed(text))
-    }
-}
-
-fn render(page: ReadPage, window: Window, inv: &ToolInvocation<'_>) -> Result<String, ToolError> {
-    match page {
-        ReadPage::PastEof(lines) => Ok(format!(
+fn render(
+    page: ReadPage,
+    window: Window,
+    inv: &ToolInvocation<'_>,
+    secrets: Option<&RedactionSnapshot<'_>>,
+) -> Result<String, ToolError> {
+    let output = match page {
+        ReadPage::PastEof(lines) => format!(
             "[offset {} is past the end of the file, which has {lines} lines]",
             window.first_line,
-        )),
-        ReadPage::Protected { bytes, line_count } => {
-            let original = String::from_utf8_lossy(&bytes);
-            let protected = protect_text(&original, inv)?;
-            Ok(render_protected(&original, &protected, line_count, window))
+        ),
+        ReadPage::Configured(bytes) => {
+            let policy = inv.pii_policy().expect("configured Read scan");
+            return render_configured(&String::from_utf8_lossy(&bytes), window, policy, secrets);
         },
-        // A credential may have been registered while the window was being read.
-        ReadPage::Lines { .. } if inv.has_identity_protection() => Err(scan_limit_error()),
+        ReadPage::Credentials(page) => {
+            render_credentials(&page, window, secrets.expect("credential Read scan"))?
+        },
+        // Registration can activate protection after the scan mode was selected.
+        ReadPage::Lines { .. } if secrets.is_some_and(|secrets| secrets.max_secret_len() > 0) => {
+            return Err(protection_error(BlockReason::Limit));
+        },
         ReadPage::Lines { bytes, end } => {
             let lines = bytes
                 .split_inclusive(|&byte| byte == b'\n')
                 .map(String::from_utf8_lossy);
-            Ok(render_lines(lines, window, end))
+            render_lines(lines, window, end)
         },
+    };
+    if let Some(secrets) = secrets
+        && let Cow::Owned(mut safe) = secrets.redact_read_output(&output)
+    {
+        // A marker or page join may itself match a newly protected value.
+        safe.truncate(
+            safe.floor_char_boundary((window.max_bytes + MARKER_RESERVE_BYTES).min(safe.len())),
+        );
+        return Ok(safe);
     }
+    Ok(output)
 }
 
-fn render_protected(original: &str, protected: &str, line_count: usize, window: Window) -> String {
-    let start = usize::try_from(window.first_line - 1).unwrap_or(usize::MAX);
-    let source_lines = original.split_inclusive('\n');
-    let safe_lines = protected.split_inclusive('\n');
-    let safe_count = safe_lines.clone().count();
-    if safe_count == line_count {
-        return render_lines(safe_lines.skip(start), window, WindowEnd::Eof);
+fn render_configured(
+    text: &str,
+    window: Window,
+    policy: &crate::middleware::ResolvedMiddleware,
+    secrets: Option<&RedactionSnapshot<'_>>,
+) -> Result<String, ToolError> {
+    let (mut decision, spans) = privacy::evaluate_read_text(text, policy, secrets);
+    if matches!(decision.disposition, Disposition::Blocked(_)) {
+        return Err(ToolError::PrivacyBlocked { decision });
     }
+    let spans = merge_read_spans(spans.unwrap_or_default());
+    let lines = || protected_lines(text, 0..text.len(), &spans, secrets);
+    if !spans.is_empty() {
+        let mut replacement = String::new();
+        for line in lines() {
+            if line.len() > privacy::MAX_PAYLOAD_BYTES - replacement.len() {
+                return Err(protection_error(BlockReason::Limit));
+            }
+            replacement.push_str(&line);
+        }
+        if let Err(reason) = privacy::check_read_replacement(&replacement, policy) {
+            if reason == BlockReason::Limit {
+                return Err(protection_error(reason));
+            }
+            decision.disposition = Disposition::Blocked(reason);
+            return Err(ToolError::PrivacyBlocked { decision });
+        }
+    }
+    let start = usize::try_from(window.first_line - 1).unwrap_or(usize::MAX);
+    let output = render_lines(lines().skip(start), window, WindowEnd::Eof);
+    if secrets.is_some_and(|secrets| secrets.has_read_match(&output)) {
+        // A newly formed cross-line or pagination join affects this page alone.
+        decision.disposition = Disposition::Blocked(BlockReason::Unstable);
+        return Err(ToolError::PrivacyBlocked { decision });
+    }
+    Ok(output)
+}
 
-    // When redaction consumes a newline, only matching whole lines at either end
-    // can be mapped back to their source offsets without guessing.
-    let prefix = source_lines
-        .clone()
-        .zip(safe_lines.clone())
-        .take_while(|(source, safe)| source == safe)
-        .count();
-    let suffix = source_lines
-        .rev()
-        .zip(safe_lines.clone().rev())
-        .take(line_count.min(safe_count) - prefix)
-        .take_while(|(source, safe)| source == safe)
-        .count();
-    let omitted = std::iter::repeat_n("[protected line omitted]\n", line_count - prefix - suffix);
-    let lines = safe_lines
-        .clone()
-        .take(prefix)
-        .chain(omitted)
-        .chain(safe_lines.skip(safe_count - suffix));
-    render_lines(lines.skip(start), window, WindowEnd::Eof)
+fn render_credentials(
+    page: &CredentialPage,
+    window: Window,
+    secrets: &RedactionSnapshot<'_>,
+) -> Result<String, ToolError> {
+    let context = credential_context(secrets.max_secret_len())?;
+    if (!page.start_of_file && page.selected.start < context)
+        || (!page.end_of_file && page.bytes.len() - page.selected.end < context)
+    {
+        return Err(protection_error(BlockReason::Limit));
+    }
+    let text = String::from_utf8_lossy(&page.bytes);
+    let start = String::from_utf8_lossy(&page.bytes[..page.selected.start]).len();
+    let end = start + String::from_utf8_lossy(&page.bytes[page.selected.clone()]).len();
+    let spans: Vec<_> = secrets
+        .read_spans(&text)
+        .into_iter()
+        .map(ReadSpan::credential)
+        .collect();
+    Ok(render_lines(
+        protected_lines(&text, start..end, &spans, Some(secrets)),
+        window,
+        page.end,
+    ))
+}
+
+fn merge_read_spans(mut spans: Vec<ReadSpan>) -> Vec<ReadSpan> {
+    // An exact tie keeps the configured marker, which was collected first.
+    spans.sort_by_key(|span| (span.range.start, Reverse(span.range.end)));
+    let mut merged: Vec<ReadSpan> = Vec::new();
+    for span in spans {
+        if let Some(last) = merged.last_mut()
+            && span.range.start < last.range.end
+        {
+            last.range.end = last.range.end.max(span.range.end);
+        } else {
+            merged.push(span);
+        }
+    }
+    merged
+}
+
+fn protected_lines<'a>(
+    source: &'a str,
+    selected: Range<usize>,
+    spans: &'a [ReadSpan],
+    secrets: Option<&'a RedactionSnapshot<'_>>,
+) -> impl Iterator<Item = Cow<'a, str>> {
+    let mut start = selected.start;
+    source[selected].split_inclusive('\n').map(move |line| {
+        let end = start + line.len();
+        let first = spans.partition_point(|span| span.range.end <= start);
+        let past_last = spans.partition_point(|span| span.range.start < end);
+        let protected = protect_line(line, start, &spans[first..past_last], secrets);
+        start = end;
+        protected
+    })
+}
+
+fn protect_line<'a>(
+    line: &'a str,
+    start: usize,
+    spans: &[ReadSpan],
+    secrets: Option<&RedactionSnapshot<'_>>,
+) -> Cow<'a, str> {
+    if spans.is_empty() {
+        return Cow::Borrowed(line);
+    }
+    // Keep logical delimiters in their original positions even when a match crosses them.
+    let body = line.strip_suffix('\n').unwrap_or(line);
+    let body_end = start + body.len();
+    let mut candidate = String::new();
+    let mut copied = 0;
+    for span in spans {
+        if span.range.start >= start {
+            candidate.push_str(&body[copied..span.range.start - start]);
+            candidate.push_str(span.marker);
+        }
+        copied = span.range.end.min(body_end) - start;
+    }
+    candidate.push_str(&body[copied..]);
+    if let Some(secrets) = secrets
+        && let Cow::Owned(safe) = secrets.redact_read_output(&candidate)
+    {
+        candidate = safe;
+    }
+    if body.len() < line.len() {
+        candidate.push('\n');
+    }
+    Cow::Owned(candidate)
 }
 
 fn render_lines(
@@ -361,7 +566,6 @@ fn render_lines(
     };
     output
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1270,4 +1474,322 @@ mod tests {
         }
     }
     // U12 contiguous protection tests end.
+    // U12 protected Read repair tests begin.
+
+    async fn u12_protected_read_page(
+        invocation: ToolInvocation<'_>,
+        offset: u64,
+        limit: u64,
+    ) -> Result<String, ToolError> {
+        ReadHandler
+            .invoke(
+                invocation,
+                json!({ "path": "ordinary.txt", "offset": offset, "limit": limit }),
+            )
+            .await
+    }
+
+    // U12 protected Read repair candidate-only tests begin.
+    #[tokio::test]
+    async fn u12_protected_read_combines_line_and_contiguous_recognizers() {
+        let contents = concat!(
+            "preface\nactivity-label\n",
+            "sample entry for the fixture inventory\nrecord-label\n",
+            "reference-card\nafterword\nreference-card\nappendix\n",
+        );
+        let tmp = tempfile::TempDir::new().unwrap();
+        std::fs::write(tmp.path().join("ordinary.txt"), contents).unwrap();
+        let roots = [Root::ro(tmp.path())];
+        let middleware = read_privacy_for(
+            r"^activity-label|sample entry for the fixture inventory\nrecord-label|reference-card",
+        );
+        let (decision, _) = privacy::evaluate_read_text(contents, &middleware, None);
+        assert_eq!(decision.disposition, Disposition::Redacted);
+        assert_eq!(
+            decision.rules,
+            [privacy::RuleCount {
+                rule_id: "read_fixture".to_owned(),
+                entity: privacy::EntityType::Regex,
+                count: 4,
+            }]
+        );
+
+        let inv = ToolInvocation {
+            middleware: Some(&middleware),
+            output_cap: Some(MARKER_RESERVE_BYTES + "[protected line omitted]\n".len()),
+            ..ToolInvocation::for_test_with_roots("call-1", &roots)
+        };
+        let line_page = u12_protected_read_page(inv.clone(), 2, 1).await.unwrap();
+        assert_eq!(
+            line_page,
+            "[REDACTED:REGEX]\n[showing lines 2-2; the file continues, read on with offset=3]"
+        );
+        let contiguous_page = u12_protected_read_page(inv.clone(), 3, 1).await.unwrap();
+        let (body, marker) = contiguous_page.rsplit_once('\n').unwrap();
+        assert!(matches!(
+            body,
+            "[REDACTED:REGEX]" | "[protected line omitted]"
+        ));
+        assert_eq!(
+            marker,
+            "[showing lines 3-3; the file continues, read on with offset=4]"
+        );
+        let shared_page = u12_protected_read_page(inv.clone(), 5, 1).await.unwrap();
+        assert_eq!(
+            shared_page,
+            "[REDACTED:REGEX]\n[showing lines 5-5; the file continues, read on with offset=6]"
+        );
+        let repeated_page = u12_protected_read_page(inv, 7, 1).await.unwrap();
+        assert_eq!(
+            repeated_page,
+            "[REDACTED:REGEX]\n[showing lines 7-7; the file continues, read on with offset=8]"
+        );
+    }
+
+    #[test]
+    fn u12_protected_read_rejects_unsupported_credential_context() {
+        let unsupported = usize::try_from(MAX_FILE_BYTES).unwrap() * 2 + 1;
+        let err = credential_context(unsupported).unwrap_err();
+        let ToolError::PrivacyBlocked { decision } = err else {
+            panic!("expected a typed protection limit, got {err:?}");
+        };
+        assert_eq!(
+            decision.disposition,
+            Disposition::Blocked(BlockReason::Limit)
+        );
+        assert!(credential_context("synthetic-label".len()).is_ok());
+    }
+    // U12 protected Read repair candidate-only tests end.
+
+    #[tokio::test]
+    async fn u12_protected_read_preserves_configured_block_rule() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        std::fs::write(
+            tmp.path().join("ordinary.txt"),
+            "preface\ncatalog-label\nafterword\n",
+        )
+        .unwrap();
+        let roots = [Root::ro(tmp.path())];
+        let config: crate::middleware::MiddlewareConfig = serde_json::from_value(json!({
+            "pii": {"recognizers": [{
+                "id": "catalog_rule",
+                "kind": "regex",
+                "pattern": "catalog-label",
+                "action": "block"
+            }]}
+        }))
+        .unwrap();
+        let middleware = config.resolve(None);
+        let inv = ToolInvocation {
+            middleware: Some(&middleware),
+            ..ToolInvocation::for_test_with_roots("call-1", &roots)
+        };
+
+        let err = u12_protected_read_page(inv, 2, 1).await.unwrap_err();
+        let ToolError::PrivacyBlocked { decision } = err else {
+            panic!("expected configured rule to block Read, got {err:?}");
+        };
+        assert_eq!(
+            decision.disposition,
+            Disposition::Blocked(BlockReason::Rule)
+        );
+        assert_eq!(
+            decision.rules,
+            [privacy::RuleCount {
+                rule_id: "catalog_rule".to_owned(),
+                entity: privacy::EntityType::Regex,
+                count: 1,
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn u12_protected_read_keeps_separately_paged_and_joined_source_lines() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        std::fs::write(
+            tmp.path().join("ordinary.txt"),
+            concat!(
+                "first\nstamp-top\nstamp-bottom\nlabel index\n",
+                "étiquette catalogue\nbadge-top\nbadge-bottom\nlast\n",
+            ),
+        )
+        .unwrap();
+        let roots = [Root::ro(tmp.path())];
+        let middleware = read_privacy_for(r"stamp-top\nstamp-bottom|badge-top\nbadge-bottom");
+        let inv = ToolInvocation {
+            middleware: Some(&middleware),
+            ..ToolInvocation::for_test_with_roots("call-1", &roots)
+        };
+
+        let first = u12_protected_read_page(inv.clone(), 4, 1).await.unwrap();
+        assert_eq!(
+            first,
+            "label index\n[showing lines 4-4; the file continues, read on with offset=5]"
+        );
+        let second = u12_protected_read_page(inv.clone(), 5, 1).await.unwrap();
+        assert_eq!(
+            second,
+            "étiquette catalogue\n[showing lines 5-5; the file continues, read on with offset=6]"
+        );
+        let joined = u12_protected_read_page(inv.clone(), 4, 2).await.unwrap();
+        assert_eq!(
+            joined,
+            "label index\nétiquette catalogue\n[showing lines 4-5; the file continues, read on with offset=6]"
+        );
+        for offset in [2, 6] {
+            let affected = u12_protected_read_page(inv.clone(), offset, 1)
+                .await
+                .unwrap();
+            let (body, _) = affected.rsplit_once('\n').unwrap();
+            assert!(matches!(
+                body,
+                "[REDACTED:REGEX]" | "[protected line omitted]"
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn u12_protected_read_composes_disjoint_policies_and_retains_safe_pages() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        std::fs::write(
+            tmp.path().join("ordinary.txt"),
+            "north gate\ntag:ticket-label\nmiddle note\nlabel:token-sample\nsouth gate\n",
+        )
+        .unwrap();
+        let roots = [Root::ro(tmp.path())];
+        let middleware = read_privacy_for("ticket-label");
+        let redactor = read_redactor_for("token-sample");
+        let inv = ToolInvocation {
+            middleware: Some(&middleware),
+            redactor: Some(&redactor),
+            ..ToolInvocation::for_test_with_roots("call-1", &roots)
+        };
+
+        let middle = u12_protected_read_page(inv.clone(), 3, 1).await.unwrap();
+        assert_eq!(
+            middle,
+            "middle note\n[showing lines 3-3; the file continues, read on with offset=4]"
+        );
+        let joined = u12_protected_read_page(inv, 1, 5).await.unwrap();
+        assert_eq!(
+            joined,
+            "north gate\ntag:[REDACTED:REGEX]\nmiddle note\nlabel:***\nsouth gate\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn u12_protected_read_retains_controls_around_overlapping_policies() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        std::fs::write(
+            tmp.path().join("ordinary.txt"),
+            "west gate\nleft-section shared-section right-section\neast gate\n",
+        )
+        .unwrap();
+        let roots = [Root::ro(tmp.path())];
+        let middleware = read_privacy_for("left-section shared-section");
+        let redactor = read_redactor_for("shared-section right-section");
+        let inv = ToolInvocation {
+            middleware: Some(&middleware),
+            redactor: Some(&redactor),
+            ..ToolInvocation::for_test_with_roots("call-1", &roots)
+        };
+
+        let before = u12_protected_read_page(inv.clone(), 1, 1).await.unwrap();
+        assert_eq!(
+            before,
+            "west gate\n[showing lines 1-1; the file continues, read on with offset=2]"
+        );
+        let after = u12_protected_read_page(inv.clone(), 3, 1).await.unwrap();
+        assert_eq!(after, "east gate\n");
+        let overlap = u12_protected_read_page(inv, 2, 1).await.unwrap();
+        let (body, marker) = overlap.rsplit_once('\n').unwrap();
+        assert!(matches!(
+            body,
+            "[REDACTED:REGEX]" | "***" | "[protected line omitted]"
+        ));
+        assert_eq!(
+            marker,
+            "[showing lines 2-2; the file continues, read on with offset=3]"
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::short(false)]
+    #[case::large(true)]
+    #[tokio::test]
+    async fn u12_protected_read_pages_ordinary_credential_only_files(#[case] large: bool) {
+        use std::io::Write as _;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("ordinary.txt");
+        let mut file = std::io::BufWriter::new(std::fs::File::create(&path).unwrap());
+        file.write_all("abcdefghijklmnXé\ndéjà\n".as_bytes())
+            .unwrap();
+        let filler_lines = if large {
+            let filler = format!("{}\n", "a".repeat(8191));
+            let lines = MAX_FILE_BYTES / u64::try_from(filler.len()).unwrap() + 1;
+            for _ in 0..lines {
+                file.write_all(filler.as_bytes()).unwrap();
+            }
+            lines
+        } else {
+            0
+        };
+        file.write_all("最後\n".as_bytes()).unwrap();
+        drop(file.into_inner().unwrap());
+        if large {
+            assert!(std::fs::metadata(&path).unwrap().len() > MAX_FILE_BYTES);
+        }
+
+        let roots = [Root::ro(tmp.path())];
+        let redactor = read_redactor_for("sample-label-unused");
+        let cap = MARKER_RESERVE_BYTES + 16;
+        let inv = ToolInvocation {
+            output_cap: Some(cap),
+            redactor: Some(&redactor),
+            ..ToolInvocation::for_test_with_roots("call-1", &roots)
+        };
+
+        let first = u12_protected_read_page(inv.clone(), 1, 1).await.unwrap();
+        assert_eq!(
+            first,
+            "abcdefghijklmnX\n[line 1 truncated to its first 16 bytes; read on with offset=2]"
+        );
+        assert!(first.len() <= cap);
+        let second = u12_protected_read_page(inv.clone(), 2, 1).await.unwrap();
+        assert_eq!(
+            second,
+            "déjà\n[showing lines 2-2; the file continues, read on with offset=3]"
+        );
+        let last = u12_protected_read_page(inv, filler_lines + 3, 1)
+            .await
+            .unwrap();
+        assert_eq!(last, "最後\n");
+    }
+
+    #[tokio::test]
+    async fn u12_protected_read_refuses_unavailable_configured_context() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let line = "sample heading\n";
+        let contents = line.repeat(privacy::MAX_PAYLOAD_BYTES / line.len() + 1);
+        std::fs::write(tmp.path().join("ordinary.txt"), contents).unwrap();
+        let roots = [Root::ro(tmp.path())];
+        let middleware = read_privacy_for(r"sample heading(?s:.*)end-of-handbook");
+        let inv = ToolInvocation {
+            middleware: Some(&middleware),
+            output_cap: Some(MARKER_RESERVE_BYTES + 24),
+            ..ToolInvocation::for_test_with_roots("call-1", &roots)
+        };
+
+        let err = u12_protected_read_page(inv, 1, 1).await.unwrap_err();
+        let ToolError::PrivacyBlocked { decision } = err else {
+            panic!("expected a typed protection limit, got {err:?}");
+        };
+        assert_eq!(
+            decision.disposition,
+            Disposition::Blocked(BlockReason::Limit)
+        );
+        assert!(decision.rules.is_empty());
+    }
+    // U12 protected Read repair tests end.
 }
