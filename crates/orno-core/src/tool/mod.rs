@@ -392,15 +392,18 @@ fn protect_jail_diagnostic(inv: &ToolInvocation<'_>, error: ToolError) -> ToolEr
             },
         },
         ToolError::Invocation { name, source } => {
+            let kind = source
+                .downcast_ref::<std::io::Error>()
+                .map_or(std::io::ErrorKind::Other, std::io::Error::kind);
             let source = if protect_all {
-                Box::new(std::io::Error::other("file path resolution failed"))
+                Box::new(std::io::Error::new(kind, "file path resolution failed"))
             } else if let Some(redactor) = inv.redactor {
                 let diagnostic = render_error_chain(source.as_ref());
                 let safe = redactor.redact(&diagnostic);
                 if safe == diagnostic {
                     source
                 } else {
-                    Box::new(std::io::Error::other(safe.into_owned()))
+                    Box::new(std::io::Error::new(kind, safe.into_owned()))
                 }
             } else {
                 source

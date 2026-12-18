@@ -1,5 +1,6 @@
 //! `Read` tool — read a file, or a window of its lines. Read-only effect.
 
+use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::io::{BufRead as _, BufReader, Read as _};
 use std::path::Path;
@@ -15,7 +16,7 @@ use super::path_guard::{Access, denied, jail_file_with_trace};
 use super::{ToolEffect, ToolHandler, ToolInvocation, protect_jail_diagnostic};
 use crate::error::ToolError;
 use crate::events::ToolDenialCode;
-use crate::middleware::privacy::{self, Boundary, Disposition, Payload};
+use crate::middleware::privacy::{self, BlockReason, Boundary, Decision, Disposition};
 
 /// Room kept free under the loop's output cap for the continuation marker.
 const MARKER_RESERVE_BYTES: usize = 256;
@@ -104,7 +105,12 @@ impl ToolHandler for ReadHandler {
             .await
             .map_err(|e| protect_jail_diagnostic(&inv, e))?;
         inv.check_effect_identity(&resolved.to_string_lossy())?;
-        let page = run_blocking("Read", move || read_window(&resolved, window, protected))
+        let scan_limit = if inv.pii_policy().is_some() {
+            Some(privacy::MAX_PAYLOAD_BYTES as u64)
+        } else {
+            protected.then_some(MAX_FILE_BYTES)
+        };
+        let page = run_blocking("Read", move || read_window(&resolved, window, scan_limit))
             .await
             .map_err(|e| protect_jail_diagnostic(&inv, e))?;
         render(page, window, &inv)
@@ -132,16 +138,19 @@ enum WindowEnd {
     Eof,
     More,
     LineTruncated,
-    LineOmitted,
 }
 
 enum ReadPage {
     PastEof(u64),
     Lines { bytes: Vec<u8>, end: WindowEnd },
+    Protected { bytes: Vec<u8>, line_count: usize },
 }
 
-/// Read complete bounded lines off the async runtime so privacy can inspect them before clipping.
-fn read_window(path: &Path, window: Window, protected: bool) -> Result<ReadPage, ToolError> {
+fn read_window(
+    path: &Path,
+    window: Window,
+    scan_limit: Option<u64>,
+) -> Result<ReadPage, ToolError> {
     let io_failure = |e: std::io::Error| ToolError::from_io("Read", &path.display().to_string(), e);
     let file = open_nofollow("Read", path)?;
     if !file.metadata().map_err(io_failure)?.is_file() {
@@ -150,31 +159,46 @@ fn read_window(path: &Path, window: Window, protected: bool) -> Result<ReadPage,
             "opened target is not a regular file".into(),
         ));
     }
-    let mut reader = BufReader::new(file);
+    let mut bytes = Vec::new();
+    if let Some(limit) = scan_limit {
+        // Rules can need context on either side of the requested window.
+        file.take(limit + 1)
+            .read_to_end(&mut bytes)
+            .map_err(io_failure)?;
+        if bytes.len() as u64 > limit {
+            return Err(scan_limit_error());
+        }
+        let line_count = bytes.split_inclusive(|&byte| byte == b'\n').count();
+        if window.first_line - 1 > line_count as u64 {
+            return Ok(past_eof(None, window, line_count as u64));
+        }
+        return Ok(ReadPage::Protected { bytes, line_count });
+    }
 
+    let mut reader = BufReader::new(file);
     for skipped in 1..window.first_line {
         if reader.skip_until(b'\n').map_err(io_failure)? == 0 {
-            let lines = skipped - 1;
-            let trace_path = (!protected).then(|| path.display());
-            debug!(
-                file.path = trace_path.map(tracing::field::display),
-                read.offset = window.first_line,
-                file.lines = lines,
-                "offset past end of file"
-            );
-            return Ok(ReadPage::PastEof(lines));
+            return Ok(past_eof(Some(path), window, skipped - 1));
         }
     }
 
-    let mut bytes = Vec::new();
-    let end = collect_lines(&mut reader, window, protected, &mut bytes).map_err(io_failure)?;
+    let end = collect_lines(&mut reader, window, &mut bytes).map_err(io_failure)?;
     Ok(ReadPage::Lines { bytes, end })
+}
+
+fn past_eof(path: Option<&Path>, window: Window, lines: u64) -> ReadPage {
+    debug!(
+        file.path = path.map(|path| tracing::field::display(path.display())),
+        read.offset = window.first_line,
+        file.lines = lines,
+        "offset past end of file"
+    );
+    ReadPage::PastEof(lines)
 }
 
 fn collect_lines(
     reader: &mut BufReader<std::fs::File>,
     window: Window,
-    protected: bool,
     buf: &mut Vec<u8>,
 ) -> std::io::Result<WindowEnd> {
     let mut taken = 0u64;
@@ -194,20 +218,12 @@ fn collect_lines(
             return Ok(WindowEnd::More);
         }
 
-        // A long first line may be clipped only after the complete line has been scanned.
+        // Finish decoding a UTF-8 character that straddles the byte cap.
         if buf.last() != Some(&b'\n') {
-            let cap = if protected {
-                MAX_FILE_BYTES + 1
-            } else {
-                window.max_bytes as u64 + 4
-            };
+            let cap = window.max_bytes as u64 + 4;
             reader
                 .take(cap.saturating_sub(buf.len() as u64))
                 .read_until(b'\n', buf)?;
-        }
-        if protected && buf.len() as u64 > MAX_FILE_BYTES {
-            buf.clear();
-            return Ok(WindowEnd::LineOmitted);
         }
         return Ok(WindowEnd::LineTruncated);
     }
@@ -218,35 +234,98 @@ fn collect_lines(
     })
 }
 
-fn protect_line(line: &mut String, inv: &ToolInvocation<'_>) -> Result<(), ToolError> {
+fn scan_limit_error() -> ToolError {
+    ToolError::PrivacyBlocked {
+        decision: Decision {
+            disposition: Disposition::Blocked(BlockReason::Limit),
+            rules: Vec::new(),
+        },
+    }
+}
+
+fn protect_text<'a>(text: &'a str, inv: &ToolInvocation<'_>) -> Result<Cow<'a, str>, ToolError> {
     if let Some(policy) = inv.pii_policy() {
-        let decision = privacy::apply(Payload::Text(line), Boundary::Content, policy, inv.redactor);
+        let (decision, protected) =
+            privacy::evaluate_text(text, Boundary::Content, policy, inv.redactor);
         if matches!(decision.disposition, Disposition::Blocked(_)) {
             return Err(ToolError::PrivacyBlocked { decision });
         }
+        Ok(protected.map_or(Cow::Borrowed(text), Cow::Owned))
     } else if let Some(redactor) = inv.redactor {
-        *line = redactor.redact(line).into_owned();
+        Ok(redactor.redact(text))
+    } else {
+        Ok(Cow::Borrowed(text))
     }
-    Ok(())
 }
 
 fn render(page: ReadPage, window: Window, inv: &ToolInvocation<'_>) -> Result<String, ToolError> {
-    let (bytes, mut end) = match page {
-        ReadPage::Lines { bytes, end } => (bytes, end),
-        ReadPage::PastEof(lines) => {
-            return Ok(format!(
-                "[offset {} is past the end of the file, which has {lines} lines]",
-                window.first_line,
-            ));
+    match page {
+        ReadPage::PastEof(lines) => Ok(format!(
+            "[offset {} is past the end of the file, which has {lines} lines]",
+            window.first_line,
+        )),
+        ReadPage::Protected { bytes, line_count } => {
+            let original = String::from_utf8_lossy(&bytes);
+            let protected = protect_text(&original, inv)?;
+            Ok(render_protected(&original, &protected, line_count, window))
         },
-    };
+        // A credential may have been registered while the window was being read.
+        ReadPage::Lines { .. } if inv.has_identity_protection() => Err(scan_limit_error()),
+        ReadPage::Lines { bytes, end } => {
+            let lines = bytes
+                .split_inclusive(|&byte| byte == b'\n')
+                .map(String::from_utf8_lossy);
+            Ok(render_lines(lines, window, end))
+        },
+    }
+}
+
+fn render_protected(original: &str, protected: &str, line_count: usize, window: Window) -> String {
+    let start = usize::try_from(window.first_line - 1).unwrap_or(usize::MAX);
+    let source_lines = original.split_inclusive('\n');
+    let safe_lines = protected.split_inclusive('\n');
+    let safe_count = safe_lines.clone().count();
+    if safe_count == line_count {
+        return render_lines(safe_lines.skip(start), window, WindowEnd::Eof);
+    }
+
+    // When redaction consumes a newline, only matching whole lines at either end
+    // can be mapped back to their source offsets without guessing.
+    let prefix = source_lines
+        .clone()
+        .zip(safe_lines.clone())
+        .take_while(|(source, safe)| source == safe)
+        .count();
+    let suffix = source_lines
+        .rev()
+        .zip(safe_lines.clone().rev())
+        .take(line_count.min(safe_count) - prefix)
+        .take_while(|(source, safe)| source == safe)
+        .count();
+    let omitted = std::iter::repeat_n("[protected line omitted]\n", line_count - prefix - suffix);
+    let lines = safe_lines
+        .clone()
+        .take(prefix)
+        .chain(omitted)
+        .chain(safe_lines.skip(safe_count - suffix));
+    render_lines(lines.skip(start), window, WindowEnd::Eof)
+}
+
+fn render_lines(
+    lines: impl Iterator<Item = impl AsRef<str>>,
+    window: Window,
+    mut end: WindowEnd,
+) -> String {
     let mut output = String::new();
-    let mut taken = u64::from(end == WindowEnd::LineOmitted);
-    for raw in bytes.split_inclusive(|&byte| byte == b'\n') {
-        let mut line = String::from_utf8_lossy(raw).into_owned();
-        protect_line(&mut line, inv)?;
+    let mut taken = 0;
+    for line in lines {
+        if window.max_lines == Some(taken) {
+            end = WindowEnd::More;
+            break;
+        }
+        let line = line.as_ref();
         if line.len() <= window.max_bytes - output.len() {
-            output.push_str(&line);
+            output.push_str(line);
             taken += 1;
         } else if taken == 0 {
             let boundary = line.floor_char_boundary(window.max_bytes);
@@ -260,7 +339,7 @@ fn render(page: ReadPage, window: Window, inv: &ToolInvocation<'_>) -> Result<St
         }
     }
     if end == WindowEnd::Eof {
-        return Ok(output);
+        return output;
     }
     if !output.is_empty() && !output.ends_with('\n') {
         output.push('\n');
@@ -273,10 +352,6 @@ fn render(page: ReadPage, window: Window, inv: &ToolInvocation<'_>) -> Result<St
             "[line {first} truncated to its first {} bytes; read on with offset={next}]",
             window.max_bytes,
         ),
-        WindowEnd::LineOmitted => write!(
-            output,
-            "[line {first} exceeded the protection scan limit and was omitted; read on with offset={next}]",
-        ),
         WindowEnd::More => write!(
             output,
             "[showing lines {first}-{}; the file continues, read on with offset={next}]",
@@ -284,7 +359,7 @@ fn render(page: ReadPage, window: Window, inv: &ToolInvocation<'_>) -> Result<St
         ),
         WindowEnd::Eof => unreachable!(),
     };
-    Ok(output)
+    output
 }
 
 #[cfg(test)]
@@ -968,6 +1043,7 @@ mod tests {
         assert_eq!(next, "next\n");
     }
 
+    // U12 contiguous protection tests begin.
     #[tokio::test]
     async fn jailed_read_does_not_return_unscanned_oversized_line_prefix() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -988,21 +1064,27 @@ mod tests {
             ..ToolInvocation::for_test_with_roots("call-1", &roots)
         };
 
-        let out = ReadHandler
-            .invoke(inv.clone(), json!({ "path": "ordinary.txt", "limit": 1 }))
-            .await
-            .unwrap();
-        assert!(!out.contains("private-start"), "got {out:?}");
-        assert!(out.contains("offset=2"), "got {out:?}");
-
-        let next = ReadHandler
-            .invoke(
-                inv,
-                json!({ "path": "ordinary.txt", "offset": 2, "limit": 1 }),
-            )
-            .await
-            .unwrap();
-        assert_eq!(next, "next\n");
+        for offset in [1, 2] {
+            let result = ReadHandler
+                .invoke(
+                    inv.clone(),
+                    json!({ "path": "ordinary.txt", "offset": offset, "limit": 1 }),
+                )
+                .await;
+            match result {
+                Ok(page) => {
+                    assert_eq!(
+                        page,
+                        format!(
+                            "[line {offset} exceeded the protection scan limit and was omitted; read on with offset={}]",
+                            offset + 1
+                        )
+                    );
+                },
+                Err(ToolError::PrivacyBlocked { .. }) => {},
+                Err(other) => panic!("expected an omitted page or privacy block, got {other:?}"),
+            }
+        }
     }
 
     #[tokio::test]
@@ -1075,4 +1157,117 @@ mod tests {
         );
     }
     // End file boundary regression tests
+
+    #[rstest::rstest]
+    #[case::line_limit(json!({ "path": "ordinary.txt", "limit": 2 }), None, false)]
+    #[case::next_page(json!({ "path": "ordinary.txt", "offset": 3, "limit": 1 }), None, true)]
+    #[case::byte_cap(json!({ "path": "ordinary.txt" }), Some(MARKER_RESERVE_BYTES + 37), false)]
+    #[tokio::test]
+    async fn protected_read_scans_across_page_boundaries(
+        #[case] args: Value,
+        #[case] output_cap: Option<usize>,
+        #[case] continued: bool,
+        #[values(false, true)] pii: bool,
+    ) {
+        const FIRST: &str = "badge";
+        const SECOND: &str = "label";
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("ordinary.txt");
+        let pattern = format!("{FIRST}\n{SECOND}");
+        std::fs::write(
+            &path,
+            format!("before\npublic:{pattern} with ordinary text\nnext\n"),
+        )
+        .unwrap();
+        let roots = [Root::ro(tmp.path())];
+        let middleware = read_privacy_for(&pattern);
+        // Short fragments are matched together by the registered credential.
+        let redactor = read_redactor_for(&pattern);
+        assert_eq!(redactor.redact(FIRST), FIRST);
+        assert_eq!(redactor.redact(SECOND), SECOND);
+        assert_eq!(redactor.redact(&pattern), "***");
+        let inv = ToolInvocation {
+            middleware: pii.then_some(&middleware),
+            redactor: (!pii).then_some(&redactor),
+            ..ToolInvocation::for_test_with_roots("call-1", &roots)
+        };
+
+        let page = ReadHandler
+            .invoke(
+                ToolInvocation {
+                    output_cap,
+                    ..inv.clone()
+                },
+                args,
+            )
+            .await
+            .expect("the complete fixture can be protected before paging");
+        let replacement = if pii { "[REDACTED:REGEX]" } else { "***" };
+        let (sanitized, omitted, continuation) = if continued {
+            (
+                " with ordinary text".to_owned(),
+                "[protected line omitted]",
+                "[showing lines 3-3; the file continues, read on with offset=4]",
+            )
+        } else {
+            (
+                format!("before\npublic:{replacement}"),
+                "before\n[protected line omitted]",
+                "[showing lines 1-2; the file continues, read on with offset=3]",
+            )
+        };
+        let (body, marker) = page
+            .rsplit_once('\n')
+            .expect("a page and a continuation marker");
+        assert_eq!(marker, continuation);
+        assert!(body == sanitized || body == omitted, "got {page:?}");
+        if let Some(cap) = output_cap {
+            assert!(page.len() <= cap, "got {page:?}");
+        }
+
+        let control = ReadHandler
+            .invoke(inv, json!({ "path": "ordinary.txt", "offset": 4 }))
+            .await
+            .unwrap();
+        assert_eq!(control, "next\n");
+    }
+
+    #[tokio::test]
+    async fn protected_read_omits_text_when_continuation_exceeds_scan_bound() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("ordinary.txt");
+        let mut file = std::fs::File::create(&path).unwrap();
+        std::io::Write::write_all(&mut file, b"badge\n").unwrap();
+        file.set_len(MAX_FILE_BYTES + 1).unwrap();
+        drop(file);
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        std::io::Write::write_all(&mut file, b"label\n").unwrap();
+        let roots = [Root::ro(tmp.path())];
+        let middleware = read_privacy_for(r"(?s)badge\n.*label");
+        let output_cap = MARKER_RESERVE_BYTES + 24;
+        let inv = ToolInvocation {
+            middleware: Some(&middleware),
+            output_cap: Some(output_cap),
+            ..ToolInvocation::for_test_with_roots("call-1", &roots)
+        };
+
+        match ReadHandler
+            .invoke(inv, json!({ "path": "ordinary.txt", "limit": 1 }))
+            .await
+        {
+            Ok(page) => {
+                assert_eq!(
+                    page,
+                    "[line 1 exceeded the protection scan limit and was omitted; read on with offset=2]"
+                );
+                assert!(page.len() <= output_cap);
+            },
+            Err(ToolError::PrivacyBlocked { .. }) => {},
+            Err(other) => panic!("expected a protected page or privacy block, got {other:?}"),
+        }
+    }
+    // U12 contiguous protection tests end.
 }

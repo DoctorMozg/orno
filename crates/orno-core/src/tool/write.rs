@@ -659,4 +659,34 @@ mod tests {
         assert_eq!(entries(&ro), [std::ffi::OsString::from("sentinel.txt")]);
     }
     // End file boundary regression tests
+
+    // U12 nested grant tests begin.
+    #[tokio::test]
+    async fn write_creates_declared_nested_grant_on_first_call() {
+        let workspace = TempDir::new().unwrap();
+        let nested = workspace.path().join("generated");
+        let target = nested.join("out.txt");
+        let roots = [Root::rw(workspace.path()), Root::rw(&nested)];
+        let inv = ToolInvocation::for_test_with_roots("call-1", &roots);
+
+        assert!(!nested.exists());
+        WriteHandler
+            .invoke(
+                inv.clone(),
+                json!({ "path": "generated/out.txt", "content": "first" }),
+            )
+            .await
+            .expect("the existing outer grant covers creating the nested directory");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "first");
+
+        WriteHandler
+            .invoke(
+                inv,
+                json!({ "path": "generated/out.txt", "content": "second" }),
+            )
+            .await
+            .expect("the existing nested grant covers the subsequent write");
+        assert_eq!(std::fs::read_to_string(target).unwrap(), "second");
+    }
+    // U12 nested grant tests end.
 }

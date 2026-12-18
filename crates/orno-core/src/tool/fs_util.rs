@@ -136,15 +136,22 @@ pub(super) async fn mutate_file(
         if publish.send(path.clone()).is_err() || permission.blocking_recv().is_err() {
             return Err(identity_denial());
         }
-        let check_grant = || {
-            if check_writable(&roots, &path)? == root {
+        if check_writable(&roots, &path)? != root {
+            return Err(identity_denial());
+        }
+        target.commit(identity, transform, |ancestor| {
+            let current_root = check_writable(&roots, &path)?;
+            // Creating parents can activate a narrower grant below the existing ancestor.
+            if current_root == root
+                || (mutation == Mutation::Write
+                    && current_root.as_path() != ancestor
+                    && current_root.starts_with(ancestor))
+            {
                 Ok(())
             } else {
                 Err(identity_denial())
             }
-        };
-        check_grant()?;
-        target.commit(identity, transform, check_grant)?;
+        })?;
         Ok(path)
     });
     let check_identity = async {
@@ -243,12 +250,12 @@ mod unix {
             self,
             identity: CommitIdentity,
             transform: impl FnOnce(Option<File>, &Path) -> Result<Vec<u8>, ToolError>,
-            check_grant: impl Fn() -> Result<(), ToolError>,
+            check_grant: impl FnOnce(&Path) -> Result<(), ToolError>,
         ) -> Result<(), ToolError> {
             let parent = self.path.parent().ok_or_else(identity_denial)?;
             let name = self.path.file_name().ok_or_else(identity_denial)?;
             let io = |e| file_error(self.mutation.name(), self.path, e);
-            verify_dir(self.ancestor, &self.anchor)?;
+            verify_dir(self.mutation, self.ancestor, &self.anchor)?;
             let relative = parent
                 .strip_prefix(self.ancestor)
                 .map_err(|_| identity_denial())?;
@@ -261,7 +268,7 @@ mod unix {
                 }
                 dir = open_dir(&dir, part).map_err(|e| io(e.into()))?;
             }
-            verify_dir(parent, &dir)?;
+            verify_dir(self.mutation, parent, &dir)?;
 
             let input = if self.mutation == Mutation::Edit {
                 let fd = fs::openat(
@@ -287,8 +294,8 @@ mod unix {
             }
             staged.file.sync_all().map_err(io)?;
 
-            check_grant()?;
-            verify_dir(parent, &dir)?;
+            check_grant(self.ancestor)?;
+            verify_dir(self.mutation, parent, &dir)?;
             let current = stat_leaf(&dir, name).map_err(|e| io(e.into()))?;
             if let Some(stat) = current {
                 require_regular(self.path, &stat)?;
@@ -348,11 +355,21 @@ mod unix {
         }
     }
 
-    fn verify_dir(path: &Path, dir: &OwnedFd) -> Result<(), ToolError> {
-        let reopened = open_absolute_dir(path).map_err(|_| identity_denial())?;
-        let expected = fs::fstat(dir).map_err(|_| identity_denial())?;
-        let current = fs::fstat(reopened).map_err(|_| identity_denial())?;
-        if (expected.st_dev, expected.st_ino) == (current.st_dev, current.st_ino) {
+    fn verify_dir(mutation: Mutation, path: &Path, dir: &OwnedFd) -> Result<(), ToolError> {
+        verify_dir_with(mutation, path, || {
+            let reopened = open_absolute_dir(path)?;
+            let expected = fs::fstat(dir)?;
+            let current = fs::fstat(reopened)?;
+            Ok((expected.st_dev, expected.st_ino) == (current.st_dev, current.st_ino))
+        })
+    }
+
+    fn verify_dir_with(
+        mutation: Mutation,
+        path: &Path,
+        matches_identity: impl FnOnce() -> io::Result<bool>,
+    ) -> Result<(), ToolError> {
+        if matches_identity().map_err(|e| file_error(mutation.name(), path, e))? {
             Ok(())
         } else {
             Err(identity_denial())
@@ -455,6 +472,117 @@ mod unix {
             }
         }
     }
+
+    // U12 directory revalidation tests begin.
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::error::RecoverableKind;
+
+        #[test]
+        fn directory_revalidation_retains_timeout_context() {
+            let path = Path::new("/fixture/ordinary-directory");
+            let err = verify_dir_with(Mutation::Write, path, || {
+                Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "directory check timed out",
+                ))
+            })
+            .unwrap_err();
+
+            match err {
+                ToolError::Recoverable {
+                    name,
+                    kind: RecoverableKind::Timeout,
+                    message,
+                } => {
+                    assert_eq!(name, "Write");
+                    assert!(
+                        message.contains("/fixture/ordinary-directory"),
+                        "got {message:?}"
+                    );
+                    assert!(
+                        message.contains("directory check timed out"),
+                        "got {message:?}"
+                    );
+                },
+                other => panic!("expected a recoverable timeout, got {other:?}"),
+            }
+        }
+
+        #[rstest::rstest]
+        #[case::plain(false, false)]
+        #[case::credentials(false, true)]
+        #[case::pii(true, false)]
+        #[test]
+        fn directory_revalidation_preserves_io_kind_with_safe_diagnostic(
+            #[case] pii: bool,
+            #[case] credentials: bool,
+        ) {
+            const PRIVATE_LABEL: &str = "synthetic-directory-label";
+            let path = Path::new("/fixture").join(PRIVATE_LABEL);
+            let config: crate::middleware::MiddlewareConfig =
+                serde_json::from_value(serde_json::json!({
+                    "pii": {"recognizers": [{
+                        "id": "directory_fixture",
+                        "kind": "regex",
+                        "pattern": PRIVATE_LABEL,
+                        "action": "redact"
+                    }]}
+                }))
+                .unwrap();
+            let middleware = config.resolve(None);
+            let redactor = crate::events::Redactor::new(&std::collections::BTreeMap::from([(
+                "SYNTHETIC_LABEL".to_owned(),
+                PRIVATE_LABEL.to_owned(),
+            )]));
+            let inv = ToolInvocation {
+                middleware: pii.then_some(&middleware),
+                redactor: credentials.then_some(&redactor),
+                ..ToolInvocation::for_test("call-1")
+            };
+
+            let err = verify_dir_with(Mutation::Edit, &path, || {
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "directory check refused by the filesystem at {}",
+                        path.display()
+                    ),
+                ))
+            })
+            .unwrap_err();
+            let err = protect_jail_diagnostic(&inv, err);
+
+            match err {
+                ToolError::Invocation { name, source } => {
+                    assert_eq!(name, "Edit");
+                    assert_eq!(
+                        source.downcast_ref::<io::Error>().unwrap().kind(),
+                        io::ErrorKind::PermissionDenied
+                    );
+                    let diagnostic = crate::execution::render_error_chain(source.as_ref());
+                    assert_eq!(diagnostic.contains(PRIVATE_LABEL), !pii && !credentials);
+                },
+                other => panic!("expected an I/O invocation failure, got {other:?}"),
+            }
+        }
+
+        #[test]
+        fn directory_revalidation_refuses_mismatch_and_accepts_matching_identity() {
+            let path = Path::new("/fixture/ordinary-directory");
+            let err = verify_dir_with(Mutation::Write, path, || Ok(false)).unwrap_err();
+            assert!(matches!(
+                err,
+                ToolError::Denied {
+                    code: ToolDenialCode::InvalidPath,
+                    ..
+                }
+            ));
+            verify_dir_with(Mutation::Write, path, || Ok(true)).unwrap();
+        }
+    }
+    // U12 directory revalidation tests end.
 }
 
 #[cfg(not(unix))]
@@ -494,7 +622,7 @@ impl<'a> Target<'a> {
         self,
         _identity: CommitIdentity,
         transform: impl FnOnce(Option<File>, &Path) -> Result<Vec<u8>, ToolError>,
-        check_grant: impl Fn() -> Result<(), ToolError>,
+        check_grant: impl FnOnce(&Path) -> Result<(), ToolError>,
     ) -> Result<(), ToolError> {
         let path = self.path;
         let parent = self.parent;
@@ -523,7 +651,7 @@ impl<'a> Target<'a> {
             Err(e) => return Err(io(e)),
         }
         temp.as_file().sync_all().map_err(io)?;
-        check_grant()?;
+        check_grant(self.ancestor)?;
         verify_canonical_directory(self.mutation, parent)?;
         ensure_regular_file(path, Access::Write, true)?;
         temp.persist(path).map_err(|e| io(e.error))?;
