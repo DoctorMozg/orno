@@ -4222,6 +4222,260 @@ mod u11_nested_cutoff {
         );
         assert_callback_agent_terminals(&sink);
     }
+    // Begin U11 repair 4 callback drain regressions
+    struct RefusalOnTimeout {
+        root: ObservedRootAgent,
+        returned: Arc<Notify>,
+    }
+
+    #[async_trait]
+    impl Agent for RefusalOnTimeout {
+        async fn run(&self, run_id: &str, node_id: &str, req: AgentRequest) -> AgentRun {
+            let cancel = AgentPublications::runner_cancel().expect("runner owns cancellation");
+            let run = self.root.run(run_id, node_id, req).await;
+            // Return the already classified refusal on the deadline's cooperative poll.
+            cancel.cancelled().await;
+            self.returned.notify_one();
+            run
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn repair4_call_timeout_retains_the_accepted_refusal_through_root_publication() {
+        let (hub, mut callbacks) = CallbackHub::new();
+        let sink = Arc::new(RootTerminalGate::default());
+        let settled = Arc::new(Notify::new());
+        let returned = Arc::new(Notify::new());
+        let (runner, inputs) = sdk_callback_runner(sink.clone(), hub.clone(), |inner| {
+            Arc::new(RefusalOnTimeout {
+                root: ObservedRootAgent {
+                    inner,
+                    settled: settled.clone(),
+                },
+                returned: returned.clone(),
+            })
+        });
+        let (events, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (replies, mut reply) = tokio::sync::mpsc::unbounded_channel();
+        let mut call = sdk_lens_call(1, 1, &replies);
+        call.payload["timeout_secs"] = json!(1);
+        events
+            .send(ScriptEvent::Call(call))
+            .expect("queue the call");
+
+        let host = async {
+            let call = callbacks.recv().await.expect("the leaf queues a callback");
+            hub.mark_sent(call.id);
+            let cutoff = hub.close_dispatch();
+            hub.finish_dispatch();
+            settled.notified().await;
+            cutoff.seal_admission();
+            returned.notified().await;
+            assert_eq!(
+                failed_descendant_lifecycle(&sink.events.snapshot(), "run_test", "lens#1"),
+                [("start", "middle", 1), ("start", "leaf", 2)],
+                "descendant failures wait for SDK release after the call deadline",
+            );
+            let released_early = sink.release_cutoff(cutoff).await;
+            assert_sdk_timeout_reply(&mut reply).await;
+            events
+                .send(ScriptEvent::Finished(Ok(None)))
+                .expect("finish the still-active run");
+            released_early
+        };
+        let (outcome, released_early) = tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::join!(
+                runner.run_with(inputs, |_| Ok(ScriptRun::external(receiver))),
+                host
+            )
+        })
+        .await
+        .expect("the timeout and SDK cutoff settle");
+
+        assert!(outcome.ok, "{outcome:?}");
+        assert_call_timeout_events(&sink.events);
+        assert_callback_agent_terminals(&sink.events);
+        assert!(
+            !released_early,
+            "the accepted ticket must stay live while the root terminal write is held"
+        );
+    }
+
+    async fn assert_sdk_timeout_reply(
+        reply: &mut tokio::sync::mpsc::UnboundedReceiver<ExternalReply>,
+    ) {
+        let answer = reply
+            .recv()
+            .await
+            .expect("the SDK receives the call result");
+        assert_eq!(answer.id, 1);
+        assert!(!answer.ok);
+        assert_eq!(answer.value["kind"], "timed_out");
+        assert_eq!(answer.value["limit_secs"], 1);
+    }
+
+    fn assert_call_timeout_events(sink: &InMemorySink) {
+        let events = sink.snapshot();
+        let order: Vec<_> = events
+            .iter()
+            .filter_map(|entry| match &entry.event {
+                Event::NodeTimedOut {
+                    run_id,
+                    node_id,
+                    limit_secs,
+                    ..
+                } => {
+                    assert_eq!((run_id.as_str(), node_id.as_str()), ("run_test", "lens#1"));
+                    assert_eq!(*limit_secs, 1);
+                    Some("timeout")
+                },
+                Event::NodeFinished {
+                    node_id, failure, ..
+                } if node_id == "lens#1" => {
+                    assert!(
+                        matches!(
+                            failure,
+                            Some(NodeFailure::TimedOut {
+                                limit_secs: 1,
+                                stderr_tail: None
+                            })
+                        ),
+                        "expected a typed per-call timeout: {failure:?}"
+                    );
+                    Some("node")
+                },
+                _ => None,
+            })
+            .collect();
+        assert_eq!(order, ["timeout", "node"]);
+    }
+
+    #[derive(Default)]
+    struct PostSealTerminalSink {
+        events: InMemorySink,
+        cancel: std::sync::OnceLock<CancelSignal>,
+    }
+
+    #[async_trait]
+    impl EventSink for PostSealTerminalSink {
+        async fn record(&self, event: Event) {
+            if matches!(&event, Event::SubagentFailed { parent_node_id, .. } if parent_node_id == "lens#1")
+            {
+                assert!(
+                    self.cancel.get().is_some_and(CancelSignal::is_cancelled),
+                    "ticketless failures must publish during runner teardown"
+                );
+            }
+            self.events.record(event).await;
+        }
+    }
+
+    struct ObservePostSealRefusal {
+        inner: Arc<LoopAgent>,
+        drained: Arc<Notify>,
+        sink: Arc<PostSealTerminalSink>,
+    }
+
+    #[async_trait]
+    impl Agent for ObservePostSealRefusal {
+        async fn run(&self, run_id: &str, node_id: &str, req: AgentRequest) -> AgentRun {
+            self.sink
+                .cancel
+                .set(AgentPublications::runner_cancel().expect("runner owns cancellation"))
+                .expect("runner cancellation is captured once");
+            let run = self.inner.run(run_id, node_id, req).await;
+            assert!(
+                matches!(
+                    &run.result,
+                    Err(AgentError::Tool {
+                        source: ToolError::Invocation { source, .. },
+                        ..
+                    }) if crate::tool::CutOffCause::of(source.as_ref()).is_some()
+                ),
+                "expected a dispatch cutoff refusal at the root: {:?}",
+                run.result
+            );
+            self.drained.notify_one();
+            run
+        }
+    }
+
+    async fn assert_cutoff_has_no_ticket(cutoff: crate::tool::DispatchCutoff) {
+        let mut release = pin!(cutoff.release());
+        let released = tokio::task::unconstrained(poll_fn(|cx| {
+            Poll::Ready(release.as_mut().poll(cx).is_ready())
+        }))
+        .await;
+        assert!(released, "the post-seal refusal cannot enroll a ticket");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn repair4_post_seal_callback_drain_pairs_descendants_during_teardown() {
+        let (hub, mut callbacks) = CallbackHub::new();
+        let sink = Arc::new(PostSealTerminalSink::default());
+        let drained = Arc::new(Notify::new());
+        let (runner, inputs) = sdk_callback_runner(sink.clone(), hub.clone(), |inner| {
+            Arc::new(ObservePostSealRefusal {
+                inner,
+                drained: drained.clone(),
+                sink: sink.clone(),
+            })
+        });
+        let (events, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (replies, mut reply) = tokio::sync::mpsc::unbounded_channel();
+        events
+            .send(ScriptEvent::Call(sdk_lens_call(1, 1, &replies)))
+            .expect("queue the call");
+        let host = async {
+            let call = callbacks.recv().await.expect("the leaf queues a callback");
+            assert_eq!(call.agent_node_id, "lens#1");
+            hub.mark_sent(call.id);
+            let cutoff = hub.close_dispatch();
+            cutoff.seal_admission();
+            assert!(hub.is_pending(call.id), "sent callbacks await the drain");
+            assert_eq!(
+                failed_descendant_lifecycle(&sink.events.snapshot(), "run_test", "lens#1"),
+                [("start", "middle", 1), ("start", "leaf", 2)],
+            );
+            hub.finish_dispatch();
+            // Check release while the callback's response still holds the refusal.
+            assert_cutoff_has_no_ticket(cutoff).await;
+            drained.notified().await;
+            assert!(!hub.is_pending(call.id));
+            // Keep the driver active while any ordinary reply could settle.
+            assert!(
+                tokio::time::timeout(Duration::from_secs(1), reply.recv())
+                    .await
+                    .is_err(),
+                "the sealed callback must not reply while the driver is active"
+            );
+            assert!(
+                sink.cancel
+                    .get()
+                    .is_some_and(|signal| !signal.is_cancelled()),
+                "the reply observation must finish before teardown"
+            );
+            events
+                .send(ScriptEvent::Finished(Ok(None)))
+                .expect("tear down the run");
+        };
+        let (outcome, ()) = tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::join!(
+                runner.run_with(inputs, |_| Ok(ScriptRun::external(receiver))),
+                host
+            )
+        })
+        .await
+        .expect("the drained callback and run settle");
+
+        assert!(outcome.ok, "{outcome:?}");
+        assert!(
+            reply.try_recv().is_err(),
+            "the sealed callback must not produce an ordinary SDK reply"
+        );
+        assert_callback_agent_terminals(&sink.events);
+    }
+    // End U11 repair 4 callback drain regressions
     // End nested callback lifecycle tests
 }
 // END U11 nested callback cutoff pairing

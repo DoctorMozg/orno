@@ -180,6 +180,8 @@ impl Drop for CutoffPublication {
 pub(crate) struct CutOffCause {
     #[cfg(feature = "script")]
     publication: Option<CutoffPublication>,
+    #[cfg(feature = "script")]
+    subagent_failures: Vec<(Arc<dyn EventSink>, Event)>,
 }
 
 impl std::fmt::Debug for CutOffCause {
@@ -197,6 +199,8 @@ impl CutOffCause {
         Self {
             #[cfg(feature = "script")]
             publication: CutoffPublication::enroll(publications),
+            #[cfg(feature = "script")]
+            subagent_failures: Vec::new(),
         }
     }
 
@@ -220,14 +224,19 @@ impl CutOffCause {
 
     #[cfg(feature = "script")]
     pub(crate) fn push_subagent_failure(&mut self, sink: Arc<dyn EventSink>, event: Event) {
-        if let Some(publication) = &mut self.publication {
-            publication.subagent_failures.push((sink, event));
-        }
+        self.subagent_failures.push((sink, event));
     }
 
     #[cfg(feature = "script")]
     pub(crate) fn take_publication(&mut self) -> Option<CutoffPublication> {
-        self.publication.take()
+        let mut publication = self.publication.take()?;
+        publication.subagent_failures = std::mem::take(&mut self.subagent_failures);
+        Some(publication)
+    }
+
+    #[cfg(feature = "script")]
+    pub(crate) fn take_subagent_failures(&mut self) -> Vec<(Arc<dyn EventSink>, Event)> {
+        std::mem::take(&mut self.subagent_failures)
     }
 
     #[cfg(all(test, feature = "script"))]

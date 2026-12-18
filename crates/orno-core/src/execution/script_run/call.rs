@@ -1009,32 +1009,7 @@ impl CallEnv {
         }
         let request = NodeRequest::Agent(Box::new(request));
 
-        let result = self.execute_agent(call, exec, request, cancellation).await;
-        let result = match result {
-            Ok(result) => result,
-            Err(limit) => {
-                return CallOutput::rejected(NodeFailure::TimedOut {
-                    limit_secs: limit.as_secs(),
-                    stderr_tail: None,
-                });
-            },
-        };
-        let failure = match result.map(Self::agent_result) {
-            Ok(Ok(js)) => {
-                return CallOutput {
-                    failure: None,
-                    js: Ok(js),
-                    usage: CallUsage::default(),
-                    cutoff_publication: None,
-                };
-            },
-            Ok(Err(failure)) => {
-                tracing::debug!(node.id = %call.node_id(), "agent executor returned a malformed transcript");
-                failure
-            },
-            Err(err) => return Self::reject_agent_error(err).await,
-        };
-        CallOutput::rejected(failure)
+        self.execute_agent(call, exec, request, cancellation).await
     }
 
     async fn bind_agent_workspace(
@@ -1136,15 +1111,14 @@ impl CallEnv {
         Ok(())
     }
 
-    /// Run the agent under the call's own `timeout_secs`; `Err` carries the
-    /// limit that elapsed.
+    /// Run the agent under the call's own `timeout_secs`.
     async fn execute_agent(
         &self,
         call: &HostCall,
         exec: &Arc<dyn NodeExecutor>,
         mut request: NodeRequest,
         cancellation: &AgentCancellation,
-    ) -> Result<Result<NodeResponse, NodeError>, Duration> {
+    ) -> CallOutput {
         let node_id = call.node_id();
         let limit = timeout_of(&call.payload);
         let started = Instant::now();
@@ -1154,19 +1128,42 @@ impl CallEnv {
             agent.deadline = started.checked_add(limit);
         }
         let mut execution = pin!(exec.execute(&self.run_id, &node_id, request));
-        if let Some(limit) = limit {
+        let result = if let Some(limit) = limit {
             tokio::select! {
                 biased;
-                result = &mut execution => Ok(result),
+                result = &mut execution => result,
                 () = tokio::time::sleep(limit) => {
                     let elapsed = started.elapsed();
-                    drop(cancellation.stop(execution).await);
+                    let stopped = cancellation.stop(execution).await;
                     self.record_timeout(&node_id, limit, elapsed).await;
-                    Err(limit)
+                    let failure = NodeFailure::TimedOut {
+                        limit_secs: limit.as_secs(),
+                        stderr_tail: None,
+                    };
+                    return match stopped {
+                        Some(Err(err)) => Self::reject_agent_error(err, failure).await,
+                        _ => CallOutput::rejected(failure),
+                    };
                 },
             }
         } else {
-            Ok(execution.await)
+            execution.await
+        };
+        match result.map(Self::agent_result) {
+            Ok(Ok(js)) => CallOutput {
+                failure: None,
+                js: Ok(js),
+                usage: CallUsage::default(),
+                cutoff_publication: None,
+            },
+            Ok(Err(failure)) => {
+                tracing::debug!(node.id = %node_id, "agent executor returned a malformed transcript");
+                CallOutput::rejected(failure)
+            },
+            Err(err) => {
+                let failure = Self::executor_failure(&err);
+                Self::reject_agent_error(err, failure).await
+            },
         }
     }
 
@@ -1410,11 +1407,14 @@ impl CallEnv {
         })
     }
 
-    async fn reject_agent_error(mut err: NodeError) -> CallOutput {
-        let mut output = CallOutput::rejected(Self::executor_failure(&err));
+    async fn reject_agent_error(mut err: NodeError, failure: NodeFailure) -> CallOutput {
+        let mut output = CallOutput::rejected(failure);
         if let Some(cutoff) = callback_cutoff(&mut err) {
             let Some(publication) = cutoff.take_publication() else {
                 // A refusal after the SDK has sealed admission belongs to run teardown.
+                for (sink, event) in cutoff.take_subagent_failures() {
+                    AgentPublications::defer(sink, event);
+                }
                 return std::future::pending().await;
             };
             output.cutoff_publication = Some(publication);
