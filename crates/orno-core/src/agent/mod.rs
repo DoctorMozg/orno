@@ -14,7 +14,10 @@ mod cancel;
 pub mod loop_agent;
 pub(crate) mod output_schema;
 
+use std::cell::RefCell;
+use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -22,6 +25,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 use crate::error::AgentError;
+use crate::events::{Event, EventSink};
 use crate::llm::{
     Effort, EffortResolution, EndpointOverride, OrnoChatMessage, StreamObserver, Usage,
 };
@@ -34,6 +38,88 @@ pub use loop_agent::{
     AssistantTurn, HookAbort, HookContext, LlmCallKind, LoopAgent, LoopAgentConfig, LoopHooks,
     NoopHooks,
 };
+
+type PendingEvent = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+tokio::task_local! {
+    static AGENT_PUBLICATIONS: RefCell<AgentPublications>;
+}
+
+/// Keeps outstanding lifecycle writes in call order during cancellation.
+#[derive(Default)]
+pub(crate) struct AgentPublications(Vec<PendingEvent>);
+
+impl AgentPublications {
+    pub(crate) async fn scope<F: Future>(run: F) -> (F::Output, Self) {
+        let scoped = AGENT_PUBLICATIONS.scope(RefCell::default(), run);
+        tokio::pin!(scoped);
+        let result = scoped.as_mut().await;
+        let pending = scoped
+            .take_value()
+            .expect("agent publication scope")
+            .into_inner();
+        (result, pending)
+    }
+
+    pub(crate) async fn run<F: Future>(run: F) -> F::Output {
+        if AGENT_PUBLICATIONS.try_with(|_| ()).is_ok() {
+            return run.await;
+        }
+        let (result, pending) = Self::scope(run).await;
+        // Direct embedding can return on cancellation while the embedder's sink is paused.
+        if !pending.0.is_empty() {
+            tokio::spawn(pending.settle());
+        }
+        result
+    }
+
+    pub(crate) async fn settle(self) {
+        for publication in self.0 {
+            publication.await;
+        }
+    }
+
+    pub(crate) async fn record(
+        sink: &Arc<dyn EventSink>,
+        event: Event,
+        cancel: Option<&CancelSignal>,
+    ) {
+        let (Some(cancel), Ok(empty)) = (
+            cancel,
+            AGENT_PUBLICATIONS.try_with(|queue| queue.borrow().0.is_empty()),
+        ) else {
+            sink.record(event).await;
+            return;
+        };
+        let sink = Arc::clone(sink);
+        let mut publication: PendingEvent = Box::pin(async move { sink.record(event).await });
+        if empty {
+            tokio::select! {
+                biased;
+                () = &mut publication => return,
+                () = cancel.cancelled() => {},
+            }
+        }
+        // Keep the already-polled write. Retrying it can duplicate an observed event.
+        AGENT_PUBLICATIONS.with(|queue| queue.borrow_mut().0.push(publication));
+    }
+}
+
+/// Poll an already-running delegate first so cooperative descendants can close their events.
+pub(crate) async fn finish_delegation<F: Future>(
+    cancel: Option<&CancelSignal>,
+    work: F,
+) -> Option<F::Output> {
+    if let Some(cancel) = cancel {
+        tokio::select! {
+            biased;
+            output = work => Some(output),
+            () = cancel.cancelled() => None,
+        }
+    } else {
+        Some(work.await)
+    }
+}
 
 /// Result of a tool call that was open when its run ended: seeded calls a
 /// previous run never answered, and calls a failed run never finished. Also stands

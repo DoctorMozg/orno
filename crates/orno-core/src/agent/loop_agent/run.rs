@@ -15,7 +15,8 @@ use crate::agent::output_schema::{
     missing_respond_feedback, reserved_turn_feedback,
 };
 use crate::agent::{
-    Agent, AgentOutput, AgentRequest, AgentRun, BudgetScope, CancelSignal, RESPOND_ACCEPTED_RESULT,
+    Agent, AgentOutput, AgentPublications, AgentRequest, AgentRun, BudgetScope, CancelSignal,
+    RESPOND_ACCEPTED_RESULT, finish_delegation,
 };
 use crate::error::{AgentError, LlmError, ToolError};
 use crate::events::failure::NOT_LISTED_REASON;
@@ -39,7 +40,7 @@ use super::history::History;
 use super::hooks::{AssistantTurn, HookAbort, HookContext, LlmCallKind};
 use super::policy::{ArgumentValidators, Denial, ToolCall, ToolFeedback};
 use super::turns::{OpenBatch, check_seeded_history, opening_turns};
-use super::{LoopAgent, wire_name};
+use super::{LoopAgent, check_tool_alias, wire_name};
 
 /// Appended to the last tool result before the final turn under `wrap_up`.
 const WRAP_UP_NOTICE: &str = "This is your last turn: calling a tool on it fails the task. \
@@ -230,8 +231,10 @@ pub(super) struct RunState<'a> {
     pub(super) req: &'a AgentRequest,
     state_buffer: &'a Mutex<Value>,
     declared_tools: Arc<Vec<OrnoChatTool>>,
-    wire_to_declared: HashMap<String, String>,
+    wire_to_declared: HashMap<String, &'a str>,
     pub(super) history: History,
+    /// Seeded messages precede new calls, whose tool names come from this run's schemas.
+    pub(super) seeded_prefix_len: usize,
     /// Messages this call added to the conversation; compaction never touches it.
     pub(super) transcript: Vec<OrnoChatMessage>,
     /// Calibration and eviction cut for `context_budget`, kept across turns.
@@ -385,7 +388,7 @@ impl Agent for LoopAgent {
         let state_buffer = Mutex::new(Value::Object(Map::new()));
         let started = self
             .validate_request(&req)
-            .and_then(|()| self.new_run_state(run_id, node_id, &req, &state_buffer));
+            .and_then(|names| self.new_run_state(run_id, node_id, &req, (&state_buffer, names)));
         let mut st = match started {
             Ok(st) => st,
             Err(err) => {
@@ -395,7 +398,7 @@ impl Agent for LoopAgent {
                 };
             },
         };
-        let result = self.drive(&mut st).await;
+        let result = AgentPublications::run(self.drive(&mut st)).await;
         AgentRun {
             transcript: st.transcript,
             result,
@@ -425,7 +428,10 @@ impl LoopAgent {
         })
     }
 
-    fn validate_request(&self, req: &AgentRequest) -> Result<(), AgentError> {
+    fn validate_request<'a>(
+        &self,
+        req: &'a AgentRequest,
+    ) -> Result<HashMap<String, &'a str>, AgentError> {
         if req.policy.max_iterations == 0 {
             return Err(AgentError::InvalidPolicy(
                 "max_iterations must be >= 1".to_string(),
@@ -448,21 +454,11 @@ impl LoopAgent {
             }
         }
 
-        // The model calls tools by wire name, so a shared alias makes dispatch ambiguous.
-        let mut by_wire: HashMap<String, &str> = HashMap::new();
+        let mut by_wire = HashMap::new();
         for name in &req.allowed_tools {
-            let wire = wire_name(name);
-            if req.output_schema.is_some() && wire == RESPOND_TOOL {
-                return Err(AgentError::InvalidPolicy(format!(
-                    "allowed tool `{name}` is reserved by output_schema"
-                )));
-            }
-            if let Some(first) = by_wire.insert(wire.clone(), name) {
-                let reason = if first == name {
-                    format!("duplicate allowed tool `{name}`")
-                } else {
-                    format!("allowed_tools `{first}` and `{name}` both map to wire name `{wire}`")
-                };
+            if let Some(reason) =
+                check_tool_alias(&mut by_wire, name, req.output_schema.is_some()).next()
+            {
                 return Err(AgentError::InvalidPolicy(reason));
             }
         }
@@ -485,7 +481,7 @@ impl LoopAgent {
                     .to_string(),
             ));
         }
-        Ok(())
+        Ok(by_wire)
     }
 
     fn new_run_state<'a>(
@@ -493,7 +489,7 @@ impl LoopAgent {
         run_id: &'a str,
         node_id: &'a str,
         req: &'a AgentRequest,
-        state_buffer: &'a Mutex<Value>,
+        (state_buffer, wire_to_declared): (&'a Mutex<Value>, HashMap<String, &'a str>),
     ) -> Result<RunState<'a>, AgentError> {
         let allowed = || {
             self.config
@@ -524,12 +520,6 @@ impl LoopAgent {
             })
             .collect();
         declared_tools.extend(output.as_ref().map(OutputContract::tool));
-        // The model answers with wire names; handlers are registered under
-        // their declared names.
-        let wire_to_declared = allowed()
-            .map(|h| (wire_name(h.name()), h.name().to_string()))
-            .collect();
-
         let mut st = RunState {
             run_id,
             node_id,
@@ -538,6 +528,7 @@ impl LoopAgent {
             declared_tools: Arc::new(declared_tools),
             wire_to_declared,
             history: History::new(),
+            seeded_prefix_len: 0,
             transcript: Vec::new(),
             context: ContextFit::default(),
             // Linked to the parent scope so child spend counts against
@@ -555,6 +546,7 @@ impl LoopAgent {
             validators: ArgumentValidators::default(),
         };
         st.open_conversation();
+        st.seeded_prefix_len = st.history.snapshot().len();
         Ok(st)
     }
 
@@ -829,9 +821,9 @@ impl LoopAgent {
                 budget::select_tools(&llm_req, settings, &req.allowed_tools, require_respond)
                     .map_err(AgentError::ContextOverflow)?;
         }
-        if let Some(settings) = middleware.compression {
-            compress::apply(&mut llm_req, settings, 0, |name| {
-                self.verbatim_tool_output(st, name)
+        if middleware.compression.is_some() {
+            compress::apply_to_history(&mut llm_req, 0, st.seeded_prefix_len, |name, seeded| {
+                self.verbatim_tool_output(st, name, seeded)
             });
         }
         self.protect_provider_request(middleware, &mut llm_req)?;
@@ -873,10 +865,29 @@ impl LoopAgent {
         Ok((llm_req, Some(uncalibrated)))
     }
 
-    pub(super) fn verbatim_tool_output(&self, st: &RunState<'_>, name: &str) -> bool {
-        let declared = st.wire_to_declared.get(name).map_or(name, String::as_str);
-        self.find_handler(declared)
-            .is_some_and(|handler| handler.skip_output_compression())
+    pub(super) fn verbatim_tool_output(&self, st: &RunState<'_>, name: &str, seeded: bool) -> bool {
+        if !seeded {
+            let declared = st.wire_to_declared.get(name).copied().unwrap_or(name);
+            return self
+                .find_handler(declared)
+                .is_some_and(|handler| handler.skip_output_compression());
+        }
+        if name == "Read" {
+            // Read results can predate the receiving registry and its current root policy.
+            return true;
+        }
+        if let Some(handler) = self.find_handler(name) {
+            return handler.skip_output_compression();
+        }
+        let mut aliases = self
+            .config
+            .tools
+            .iter()
+            .filter(|handler| wire_name(handler.name()) == name);
+        aliases.next().is_some_and(|handler| {
+            // A historical alias can predate the current allowlist. Keep ambiguous evidence intact.
+            handler.skip_output_compression() || aliases.next().is_some()
+        })
     }
 
     async fn hook_before_llm_request(
@@ -1050,9 +1061,9 @@ impl LoopAgent {
         let meter = owned_meter.as_ref();
         let completion = self.prepare_completion(st, llm_req, kind, meter).await?;
         let effort = self.resolve_effort(st, effort_req.as_ref(), kind).await?;
-        self.config
-            .sink
-            .record(Event::LlmRequestStarted {
+        AgentPublications::record(
+            &self.config.sink,
+            Event::LlmRequestStarted {
                 run_id: st.run_id.to_string(),
                 node_id: st.node_id.to_string(),
                 provider: req.provider.to_string(),
@@ -1060,8 +1071,10 @@ impl LoopAgent {
                 prompt_excerpt,
                 system_excerpt,
                 effort,
-            })
-            .await;
+            },
+            st.req.cancel.as_ref(),
+        )
+        .await;
 
         let mut response = self.await_completion(st, completion, meter).await?;
 
@@ -1071,25 +1084,7 @@ impl LoopAgent {
         // A received reply can be billable even when privacy blocks its payload.
         let charged = Self::charge_reply(st, meter, &response);
         let protection = self.protect_llm_response(&req.middleware, &mut response);
-        let (finish_reason, content_excerpt) = if protection.is_ok() {
-            (
-                response.finish_reason.clone(),
-                self.excerpt_for_wire(&response.content),
-            )
-        } else {
-            (None, String::new())
-        };
-        self.config
-            .sink
-            .record(Event::LlmResponseReceived {
-                run_id: st.run_id.to_string(),
-                node_id: st.node_id.to_string(),
-                finish_reason,
-                usage: Self::event_usage(req, &response),
-                reported_usage: req.middleware.cache_telemetry.and(response.reported_usage),
-                cost_usd: Self::response_cost(st, &response),
-                content_excerpt,
-            })
+        self.record_llm_response(st, &response, protection.is_ok())
             .await;
         protection?;
         charged?;
@@ -1097,6 +1092,37 @@ impl LoopAgent {
         self.hook_after_llm_call(st, kind, &response).await?;
         reject_empty_reply(kind, &response)?;
         Ok(response)
+    }
+
+    async fn record_llm_response(
+        &self,
+        st: &RunState<'_>,
+        response: &LlmResponse,
+        protected: bool,
+    ) {
+        let req = st.req;
+        let (finish_reason, content_excerpt) = if protected {
+            (
+                response.finish_reason.clone(),
+                self.excerpt_for_wire(&response.content),
+            )
+        } else {
+            (None, String::new())
+        };
+        AgentPublications::record(
+            &self.config.sink,
+            Event::LlmResponseReceived {
+                run_id: st.run_id.to_string(),
+                node_id: st.node_id.to_string(),
+                finish_reason,
+                usage: Self::event_usage(req, response),
+                reported_usage: req.middleware.cache_telemetry.and(response.reported_usage),
+                cost_usd: Self::response_cost(st, response),
+                content_excerpt,
+            },
+            st.req.cancel.as_ref(),
+        )
+        .await;
     }
 
     /// Called after `prepare_completion`, so a protected call resolves through its
@@ -1196,9 +1222,9 @@ impl LoopAgent {
 
     /// Pairs the started request with a failure, since its completion was dropped.
     async fn report_llm_cancel(&self, st: &RunState<'_>) -> AgentError {
-        self.config
-            .sink
-            .record(Event::LlmRequestFailed {
+        AgentPublications::record(
+            &self.config.sink,
+            Event::LlmRequestFailed {
                 run_id: st.run_id.to_string(),
                 node_id: st.node_id.to_string(),
                 provider: st.req.provider.to_string(),
@@ -1206,8 +1232,10 @@ impl LoopAgent {
                 failure: LlmFailure::Other {
                     message: "cancelled".to_owned(),
                 },
-            })
-            .await;
+            },
+            st.req.cancel.as_ref(),
+        )
+        .await;
         st.cancelled()
     }
 
@@ -1219,16 +1247,18 @@ impl LoopAgent {
             &self.config.redactor,
             self.config.body_excerpt_max_bytes,
         );
-        self.config
-            .sink
-            .record(Event::LlmRequestFailed {
+        AgentPublications::record(
+            &self.config.sink,
+            Event::LlmRequestFailed {
                 run_id: st.run_id.to_string(),
                 node_id: st.node_id.to_string(),
                 provider: req.provider.to_string(),
                 model: req.model.to_string(),
                 failure,
-            })
-            .await;
+            },
+            st.req.cancel.as_ref(),
+        )
+        .await;
         // The body becomes the node failure message, and providers can echo
         // request headers back in it.
         let error = match error {
@@ -1453,7 +1483,8 @@ impl LoopAgent {
         let tool_name = st
             .wire_to_declared
             .get(&tool_call.fn_name)
-            .map_or(tool_call.fn_name.as_str(), String::as_str);
+            .copied()
+            .unwrap_or(tool_call.fn_name.as_str());
         let allowed = st.req.allowed_tools.iter().any(|n| n == tool_name);
         let held = self
             .find_handler(tool_name)
@@ -1518,7 +1549,12 @@ impl LoopAgent {
             .find_handler(tool_name)
             .and_then(|handler| handler.delegated_agent());
         let depth_denial = if let Some(child) = child {
-            self.subagent_depth_denial(st, child).await
+            unless_cancelled(
+                st.req.cancel.as_ref(),
+                self.subagent_depth_denial(st, child),
+            )
+            .await
+            .ok_or_else(|| st.cancelled())?
         } else {
             None
         };
@@ -1530,13 +1566,13 @@ impl LoopAgent {
 
         let invocation = self.invoke_tool(st, tool_name, tool_call, parse_retries_used);
         let content = if child.is_some() {
-            // The child shares the signal and must publish its terminal events before returning.
-            Some(invocation.await)
+            finish_delegation(st.req.cancel.as_ref(), invocation).await
         } else {
             unless_cancelled(st.req.cancel.as_ref(), invocation).await
         };
         match content {
-            Some(result) => result.map_err(|error| st.tool_failure(error)),
+            Some(Ok(feedback)) => Ok(feedback),
+            Some(Err(error)) => Err(st.tool_failure(error)),
             None => Err(st.cancelled()),
         }
     }
@@ -1612,7 +1648,8 @@ impl LoopAgent {
         let tool_name = st
             .wire_to_declared
             .get(&feedback.call.fn_name)
-            .map_or(feedback.call.fn_name.as_str(), String::as_str);
+            .copied()
+            .unwrap_or(feedback.call.fn_name.as_str());
         let middleware = &st.req.middleware;
         let structured = self
             .find_handler(tool_name)

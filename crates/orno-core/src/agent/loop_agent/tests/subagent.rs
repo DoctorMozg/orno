@@ -1487,31 +1487,10 @@ async fn u11_child_context_capability_is_independent_of_external_effects(#[case]
     }
 }
 
+// U11 grouped repair 1 test region
 /// Checks identity and nesting order as well as multiplicity.
 pub(super) fn assert_failed_descendants(events: &[crate::events::EventEnvelope], names: &[&str]) {
-    let mut observed = Vec::new();
-    for env in events {
-        let (kind, run_id, node, agent, depth) = match &env.event {
-            Event::SubagentStarted {
-                run_id,
-                parent_node_id,
-                child_agent,
-                depth,
-            } => ("start", run_id, parent_node_id, child_agent, depth),
-            Event::SubagentFailed {
-                run_id,
-                parent_node_id,
-                child_agent,
-                depth,
-                ..
-            } => ("failure", run_id, parent_node_id, child_agent, depth),
-            Event::SubagentCompleted { child_agent, .. } => panic!("{child_agent} completed"),
-            _ => continue,
-        };
-        assert_eq!(run_id, "run_test");
-        assert_eq!(node, "n");
-        observed.push((kind, agent.as_str(), *depth as usize));
-    }
+    let observed = super::helpers::failed_descendant_lifecycle(events, "run_test", "n");
     let expected = names
         .iter()
         .enumerate()
@@ -1528,24 +1507,6 @@ pub(super) fn assert_failed_descendants(events: &[crate::events::EventEnvelope],
 }
 
 pub(super) fn assert_paired_replies(events: &[crate::events::EventEnvelope], calls: usize) {
-    let llm: Vec<_> = events
-        .iter()
-        .filter_map(|env| {
-            let (phase, run, node) = match &env.event {
-                Event::LlmRequestStarted {
-                    run_id, node_id, ..
-                } => ("start", run_id, node_id),
-                Event::LlmResponseReceived {
-                    run_id, node_id, ..
-                } => ("response", run_id, node_id),
-                Event::LlmRequestFailed {
-                    run_id, node_id, ..
-                } => ("failure", run_id, node_id),
-                _ => return None,
-            };
-            assert_eq!((run.as_str(), node.as_str()), ("run_test", "n"));
-            Some(phase)
-        })
-        .collect();
-    assert_eq!(llm, ["start", "response"].repeat(calls));
+    super::helpers::assert_paired_agent_replies(events, "run_test", "n", calls);
 }
+// End U11 grouped repair 1 test region

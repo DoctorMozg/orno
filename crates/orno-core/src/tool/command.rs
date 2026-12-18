@@ -129,65 +129,55 @@ impl CommandToolHandler {
         ro_roots: &[PathBuf],
         sandbox: Option<&SandboxSpec>,
     ) -> Result<(), ToolError> {
-        let Some(sandbox) = sandbox else {
-            return match ro_roots.first() {
-                Some(ro) => Err(Self::ro_root_denial(
-                    tool_name,
-                    ro,
-                    format!(
-                        "`{tool_name}` needs a `sandbox` to keep the read-only root `{}` read-only",
-                        ro.display(),
-                    ),
-                )),
-                None => Ok(()),
-            };
-        };
-        if sandbox.rw.is_empty() || ro_roots.is_empty() {
+        if ro_roots.is_empty() || sandbox.is_some_and(|spec| spec.rw.is_empty()) {
             return Ok(());
         }
-        let rw: Vec<(&Path, PathBuf)> = sandbox
-            .rw
-            .iter()
-            .map(|path| {
-                let resolved = located(
-                    path,
-                    #[cfg(test)]
-                    Probe::CommandOverlapMount,
+        let rw = sandbox.map(|spec| {
+            spec.rw
+                .iter()
+                .map(|path| {
+                    (
+                        path.as_path(),
+                        located(
+                            path,
+                            #[cfg(test)]
+                            Probe::CommandOverlapMount,
+                        ),
+                    )
+                })
+                .collect::<Vec<_>>()
+        });
+        let roots = ro_roots.iter().map(|root| {
+            // With no sandbox the declared root suffices for the diagnostic.
+            (
+                root.as_path(),
+                if sandbox.is_some() {
+                    located(
+                        root,
+                        #[cfg(test)]
+                        Probe::CommandOverlapRoot,
+                    )
+                } else {
+                    root.clone()
+                },
+            )
+        });
+        for root in roots {
+            if let Some(violation) =
+                command_root_violations(std::slice::from_ref(&root), rw.as_deref()).next()
+            {
+                warn!(
+                    tool.name = %tool_name,
+                    root.path = %violation.root.display(),
+                    "refusing a command tool that could write into a read-only root"
                 );
-                (path.as_path(), resolved)
-            })
-            .collect();
-        for ro in ro_roots {
-            let ro_at = located(
-                ro,
-                #[cfg(test)]
-                Probe::CommandOverlapRoot,
-            );
-            if let Some((declared, _)) = rw.iter().find(|(_, at)| overlaps_ro_root(at, &ro_at)) {
-                return Err(Self::ro_root_denial(
-                    tool_name,
-                    ro,
-                    format!(
-                        "`{tool_name}` sandbox `rw` path `{}` overlaps the read-only root `{}`",
-                        declared.display(),
-                        ro.display(),
-                    ),
-                ));
+                return Err(ToolError::Denied {
+                    code: ToolDenialCode::ReadOnlyRoot,
+                    reason: violation.reason(tool_name),
+                });
             }
         }
         Ok(())
-    }
-
-    fn ro_root_denial(tool_name: &str, ro: &Path, reason: String) -> ToolError {
-        warn!(
-            tool.name = %tool_name,
-            root.path = %ro.display(),
-            "refusing a command tool that could write into a read-only root"
-        );
-        ToolError::Denied {
-            code: ToolDenialCode::ReadOnlyRoot,
-            reason,
-        }
     }
 
     async fn sandbox_in(&self, inv: &ToolInvocation<'_>) -> Result<Option<SandboxSpec>, ToolError> {
@@ -292,6 +282,46 @@ impl CommandToolHandler {
         }
         Err(self.recoverable(kind, message))
     }
+}
+
+pub(crate) struct CommandRootViolation<'a> {
+    root: &'a Path,
+    mount: Option<&'a Path>,
+}
+
+impl CommandRootViolation<'_> {
+    pub(crate) fn reason(&self, tool: &str) -> String {
+        let root = self.root.display();
+        match self.mount {
+            Some(mount) => format!(
+                "`{tool}` sandbox `rw` path `{}` overlaps the read-only root `{root}`",
+                mount.display(),
+            ),
+            None => {
+                format!("`{tool}` needs a `sandbox` to keep the read-only root `{root}` read-only")
+            },
+        }
+    }
+}
+
+/// Match each writable mount against the resolved roots. Missing mounts describe an unconfined command.
+pub(crate) fn command_root_violations<'a>(
+    roots: &'a [(&'a Path, PathBuf)],
+    mounts: Option<&'a [(&'a Path, PathBuf)]>,
+) -> impl Iterator<Item = CommandRootViolation<'a>> {
+    let unconfined = roots
+        .first()
+        .filter(|_| mounts.is_none())
+        .map(|(root, _)| CommandRootViolation { root, mount: None });
+    unconfined
+        .into_iter()
+        .chain(mounts.unwrap_or_default().iter().filter_map(|(mount, at)| {
+            let (root, _) = roots.iter().find(|(_, root)| overlaps_ro_root(at, root))?;
+            Some(CommandRootViolation {
+                root,
+                mount: Some(mount),
+            })
+        }))
 }
 
 /// `path` canonicalized when it exists, else made absolute as written.

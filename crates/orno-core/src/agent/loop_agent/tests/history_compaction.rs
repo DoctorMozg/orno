@@ -1003,13 +1003,17 @@ async fn u11_paid_summary_compresses_the_same_logs_a_read_tool_preserves() {
     assert!(!prompt.contains(&log), "{prompt}");
 }
 
+// U11 grouped repair 1 test region
 // BEGIN U11 protected summary hook API
 mod u11_protected_llm_hooks {
     use rstest::rstest;
 
     use crate::agent::{HookAbort, HookContext, LoopHooks};
 
-    use super::super::hooks::u11_llm_hook_precedence::{Parked, Settlement, Slot};
+    use super::super::hooks::{
+        GatedHooks,
+        u11_llm_hook_precedence::{Settlement, Slot},
+    };
     use super::*;
 
     #[derive(Debug, PartialEq, Eq)]
@@ -1141,7 +1145,7 @@ mod u11_protected_llm_hooks {
             summary("unexpected final turn"),
         ]));
         let sink = Arc::new(InMemorySink::new());
-        let (hooks, answer) = Parked::new(slot, LlmCallKind::Summary, 0);
+        let (hooks, answer) = GatedHooks::gating_observer(slot, LlmCallKind::Summary, 0);
         let agent = Arc::new(agent(transport.clone(), sink.clone()).with_hooks(hooks.clone()));
         let req = capped_request(OnHistoryOverflow::Summarize, 2);
 
@@ -1156,3 +1160,129 @@ mod u11_protected_llm_hooks {
     }
 }
 // END U11 protected summary hook API
+
+struct HistoricalArchive;
+
+#[async_trait]
+impl crate::tool::ToolHandler for HistoricalArchive {
+    fn name(&self) -> &str {
+        "fixture.archive"
+    }
+
+    fn description(&self) -> &str {
+        "An archival tool whose output is verbatim."
+    }
+
+    fn schema(&self) -> serde_json::Value {
+        serde_json::json!({"type": "object"})
+    }
+
+    fn effect(&self) -> crate::tool::ToolEffect {
+        crate::tool::ToolEffect::ReadOnly
+    }
+
+    fn skip_output_compression(&self) -> bool {
+        true
+    }
+
+    async fn invoke(
+        &self,
+        _inv: crate::tool::ToolInvocation<'_>,
+        _args: serde_json::Value,
+    ) -> Result<String, crate::error::ToolError> {
+        panic!("the seeded history must not invoke a tool")
+    }
+}
+
+#[rstest::rstest]
+#[case::read_without_registry("Read", None, None, true)]
+#[case::disabled_read("Read", None, Some("Read"), true)]
+#[case::disabled_archive("fixture.archive", None, None, true)]
+#[case::disabled_archive_alias("fixture_archive", None, None, true)]
+#[case::ordinary_name_is_a_live_alias(
+    "fixture_archive",
+    Some("fixture.archive"),
+    Some("fixture_archive"),
+    false
+)]
+#[case::ordinary("EchoTool", None, Some("EchoTool"), false)]
+#[tokio::test]
+async fn repair_u11_historical_output_uses_its_tool_identity(
+    #[case] historical_name: &str,
+    #[case] allowed: Option<&str>,
+    #[case] additional_tool: Option<&'static str>,
+    #[case] verbatim: bool,
+    #[values(false, true)] summarize: bool,
+) {
+    use super::helpers::{EchoTool, agent_with_tools};
+    use crate::llm::OrnoChatToolCall;
+    use crate::middleware::compress::CompressionSettings;
+    use crate::tool::{ReadHandler, ToolEffect, ToolHandler};
+
+    let log = "INFO checked local fixture worker availability\n".repeat(14);
+    let expected = if verbatim {
+        log.clone()
+    } else {
+        "INFO checked local fixture worker availability\n[orno: omitted 13 identical lines]\n"
+            .to_owned()
+    };
+    let mut req = request();
+    req.policy.max_tool_calls = 1;
+    req.allowed_tools = allowed.into_iter().map(String::from).collect();
+    req.history = vec![
+        OrnoChatMessage::tool_calls(
+            vec![OrnoChatToolCall {
+                call_id: "historical".into(),
+                fn_name: historical_name.into(),
+                fn_arguments: serde_json::json!({}),
+            }],
+            vec![],
+        ),
+        OrnoChatMessage::tool_result("historical", &log),
+    ];
+    req.middleware = Arc::new(ResolvedMiddleware {
+        compression: Some(CompressionSettings {}),
+        ..ResolvedMiddleware::default()
+    });
+    let mut replies = vec![summary("done")];
+    if summarize {
+        req.history.push(OrnoChatMessage::user("x".repeat(CAP)));
+        req.history.push(OrnoChatMessage::assistant("newer"));
+        req.policy.max_message_history_bytes = Some(CAP);
+        req.policy.on_history_overflow = OnHistoryOverflow::Summarize;
+        replies.insert(0, summary("compacted"));
+    }
+    let mut tools: Vec<Arc<dyn ToolHandler>> = vec![Arc::new(HistoricalArchive)];
+    match additional_tool {
+        Some("Read") => tools.push(Arc::new(ReadHandler)),
+        Some(name) => tools.push(Arc::new(EchoTool {
+            name,
+            ..EchoTool::new(ToolEffect::ReadOnly, "ordinary")
+        })),
+        None => {},
+    }
+    let transport = Arc::new(CapturingTransport::new(replies));
+    let run = agent_with_tools(transport.clone(), Arc::new(InMemorySink::new()), tools)
+        .run("run_test", "n", req)
+        .await;
+    assert_eq!(run.result.expect("resumed agent finishes").content, "done");
+    let requests = transport.requests();
+    assert_eq!(requests.len(), 1 + usize::from(summarize));
+    if summarize {
+        let prompt = transport.summary_prompt();
+        assert!(
+            prompt.contains(&format!("TOOL RESULT historical:\n{expected}")),
+            "{prompt}"
+        );
+    } else {
+        assert!(
+            requests[0].messages.iter().any(|msg| matches!(
+                msg, OrnoChatMessage::ToolResult { call_id, content, .. }
+                    if call_id == "historical" && content == &expected
+            )),
+            "{:?}",
+            requests[0].messages
+        );
+    }
+}
+// End U11 grouped repair 1 test region

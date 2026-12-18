@@ -34,7 +34,9 @@ use super::callback::CutOffCause;
 use super::fs_util::run_blocking;
 use super::{CallbackFailure, ToolEffect, ToolEffects, ToolHandler, ToolInvocation, ToolOutput};
 use crate::agent::output_schema::OutputSchema;
-use crate::agent::{Agent, AgentOutput, AgentRequest, CancelSignal};
+use crate::agent::{
+    Agent, AgentOutput, AgentPublications, AgentRequest, CancelSignal, finish_delegation,
+};
 use crate::error::{AgentError, ToolError};
 use crate::events::redactor::Keep;
 use crate::events::{Event, EventSink, truncate_excerpt};
@@ -111,6 +113,8 @@ impl SubagentHandler {
         failure: Event,
         cancel: Option<&CancelSignal>,
     ) {
+        #[cfg(not(feature = "script"))]
+        let _ = error;
         #[cfg(feature = "script")]
         if let AgentError::Tool {
             source: ToolError::Invocation { source, .. },
@@ -121,20 +125,7 @@ impl SubagentHandler {
             cutoff.push_subagent_failure(Arc::clone(&self.sink), failure);
             return;
         }
-        if let (AgentError::HookAborted { .. }, Some(cancel)) = (error, cancel) {
-            let sink = Arc::clone(&self.sink);
-            let mut publication = Box::pin(async move { sink.record(failure).await });
-            tokio::select! {
-                biased;
-                () = &mut publication => {},
-                () = cancel.cancelled() => {
-                    // Let the outstanding publication finish even if the host sink is stalled.
-                    drop(tokio::spawn(publication));
-                },
-            }
-        } else {
-            self.sink.record(failure).await;
-        }
+        AgentPublications::record(&self.sink, failure, cancel).await;
     }
 
     /// Build a handler that dispatches to the named child agent
@@ -510,6 +501,17 @@ impl ToolHandler for SubagentHandler {
             .map(|output| output.text)
     }
 
+    async fn invoke_output(
+        &self,
+        inv: ToolInvocation<'_>,
+        args: Value,
+        model_cap: usize,
+    ) -> Result<ToolOutput, ToolError> {
+        AgentPublications::run(self.run_child(inv, args, model_cap)).await
+    }
+}
+
+impl SubagentHandler {
     #[instrument(
         name = "invoke",
         skip(self, args),
@@ -520,30 +522,70 @@ impl ToolHandler for SubagentHandler {
             tool.call_id = %inv.call_id,
         ),
     )]
-    async fn invoke_output(
+    async fn run_child(
         &self,
         inv: ToolInvocation<'_>,
         args: Value,
         model_cap: usize,
     ) -> Result<ToolOutput, ToolError> {
-        let prompt = args
-            .get("prompt")
-            .and_then(Value::as_str)
-            .ok_or_else(|| ToolError::InvalidArgs {
-                name: self.tool_name.clone(),
-                message: "missing or non-string `prompt`".to_string(),
-            })?
-            .to_string();
-
+        let prompt =
+            args.get("prompt")
+                .and_then(Value::as_str)
+                .ok_or_else(|| ToolError::InvalidArgs {
+                    name: self.tool_name.clone(),
+                    message: "missing or non-string `prompt`".to_string(),
+                })?;
         let parent = self.parent.upgrade().ok_or_else(|| ToolError::Invocation {
             name: self.tool_name.clone(),
             source: Box::new(std::io::Error::other(
                 "parent LoopAgent was dropped before subagent dispatch — this is a construction bug",
             )),
         })?;
+        let child_req = self.child_request(&inv, Arc::from(prompt)).await?;
+        let child_depth = child_req.depth;
+        AgentPublications::record(
+            &self.sink,
+            Event::SubagentStarted {
+                run_id: inv.run_id.to_string(),
+                parent_node_id: inv.node_id.to_string(),
+                child_agent: self.child_agent_name.clone(),
+                depth: child_depth,
+            },
+            inv.cancel.as_ref(),
+        )
+        .await;
 
-        let child_depth = inv.depth + 1;
-        let root_check = self.check_child_roots_blocking(&inv);
+        debug!(
+            subagent.child = %self.child_agent_name,
+            subagent.depth = child_depth,
+            "entering subagent loop",
+        );
+
+        // The child's transcript stays private: the parent sees only its answer.
+        let child_result = if inv.cancel.as_ref().is_some_and(CancelSignal::is_cancelled) {
+            Err(AgentError::Cancelled)
+        } else {
+            let child = parent.run(inv.run_id, inv.node_id, child_req);
+            finish_delegation(inv.cancel.as_ref(), child)
+                .await
+                .map_or(Err(AgentError::Cancelled), |run| run.result)
+        };
+        match child_result {
+            Ok(output) => {
+                self.record_completion(&inv, &output).await;
+                self.parent_feedback(&inv, output, model_cap)
+                    .map(ToolOutput::from)
+            },
+            Err(err) => self.failure_feedback(&inv, err).await,
+        }
+    }
+
+    async fn child_request(
+        &self,
+        inv: &ToolInvocation<'_>,
+        prompt: Arc<str>,
+    ) -> Result<AgentRequest, ToolError> {
+        let root_check = self.check_child_roots_blocking(inv);
         let ancestor_roots = if let Some(cancel) = &inv.cancel {
             tokio::select! {
                 biased;
@@ -561,18 +603,9 @@ impl ToolHandler for SubagentHandler {
                 source: Box::new(e),
             })?;
 
-        self.sink
-            .record(Event::SubagentStarted {
-                run_id: inv.run_id.to_string(),
-                parent_node_id: inv.node_id.to_string(),
-                child_agent: self.child_agent_name.clone(),
-                depth: child_depth,
-            })
-            .await;
-
-        let child_req = AgentRequest {
+        Ok(AgentRequest {
             agent_name: self.child_agent_name.clone(),
-            initial_prompt: Arc::from(prompt),
+            initial_prompt: prompt,
             history: Vec::new(),
             system: self.child_config.system.clone().map(Arc::from),
             provider: Arc::from(self.child_config.provider.as_str()),
@@ -581,7 +614,7 @@ impl ToolHandler for SubagentHandler {
             policy: self.child_config.policy.clone(),
             middleware: Arc::clone(&self.child_middleware),
             allowed_tools: self.child_config.allowed_tools.clone(),
-            depth: child_depth,
+            depth: inv.depth + 1,
             // Charging the parent's scope is what makes token and tool-call
             // limits hold across the whole subagent tree.
             parent_budget: inv.budget.clone(),
@@ -597,109 +630,110 @@ impl ToolHandler for SubagentHandler {
             stream: None,
             // A child of a workspace-bound call runs its commands in the same worktree.
             workspace: inv.workspace.map(Path::to_path_buf),
-        };
+        })
+    }
 
-        debug!(
-            subagent.child = %self.child_agent_name,
-            subagent.depth = child_depth,
-            "entering subagent loop",
-        );
-
-        // The child's transcript stays private: the parent sees only its answer.
-        match parent.run(inv.run_id, inv.node_id, child_req).await.result {
-            Ok(output) => {
-                self.sink
-                    .record(Event::SubagentCompleted {
-                        run_id: inv.run_id.to_string(),
-                        parent_node_id: inv.node_id.to_string(),
-                        child_agent: self.child_agent_name.clone(),
-                        depth: child_depth,
-                        iterations: output.iterations,
-                        // The child's budget spend, cache reads weighted at its cache price.
-                        total_tokens: output.budget_tokens,
-                    })
-                    .await;
-                self.parent_feedback(&inv, output, model_cap)
-                    .map(ToolOutput::from)
+    async fn record_completion(&self, inv: &ToolInvocation<'_>, output: &AgentOutput) {
+        AgentPublications::record(
+            &self.sink,
+            Event::SubagentCompleted {
+                run_id: inv.run_id.to_string(),
+                parent_node_id: inv.node_id.to_string(),
+                child_agent: self.child_agent_name.clone(),
+                depth: inv.depth + 1,
+                iterations: output.iterations,
+                // The child's budget spend, cache reads weighted at its cache price.
+                total_tokens: output.budget_tokens,
             },
-            Err(mut err) => {
-                let has_field_rules = inv
-                    .middleware
-                    .and_then(|policy| policy.pii.as_ref())
-                    .is_some_and(|settings| !settings.fields.is_empty());
-                let mut rendered = match &err {
-                    AgentError::OutputSchemaViolation { errors } if has_field_rules => {
-                        format!(
-                            "agent output did not match output_schema ({} reported violations)",
-                            errors.len()
-                        )
-                    },
-                    AgentError::Tool {
-                        source: ToolError::Invocation { source, .. },
-                        ..
-                    } if CutOffCause::of(source.as_ref()).is_some() => err.to_string(),
-                    _ => render_error_chain(&err),
-                };
-                // This event belongs to the caller, including when the child opts out.
-                if let Some(middleware) = inv.middleware {
-                    let decision = privacy::apply(
-                        Payload::Text(&mut rendered),
-                        Boundary::Content,
-                        middleware,
-                        inv.redactor,
-                    );
-                    if matches!(decision.disposition, Disposition::Blocked(_)) {
-                        warn!(
-                            privacy.reason = ?decision.disposition,
-                            privacy.rule_count = decision.rules.len(),
-                            "child diagnostic blocked by parent privacy policy"
-                        );
-                        rendered.clear();
-                    }
-                }
-                let rendered = if let Some(redactor) = inv.redactor {
-                    redactor.redact_bounded(&rendered, SUBAGENT_DIAGNOSTIC_BYTES, Keep::Head)
-                } else {
-                    truncate_excerpt(&rendered, SUBAGENT_DIAGNOSTIC_BYTES)
-                };
-                self.record_failure(
-                    &mut err,
-                    Event::SubagentFailed {
-                        run_id: inv.run_id.to_string(),
-                        parent_node_id: inv.node_id.to_string(),
-                        child_agent: self.child_agent_name.clone(),
-                        depth: child_depth,
-                        error: rendered.clone(),
-                    },
-                    inv.cancel.as_ref(),
+            inv.cancel.as_ref(),
+        )
+        .await;
+    }
+
+    fn child_diagnostic(inv: &ToolInvocation<'_>, err: &AgentError) -> String {
+        let has_field_rules = inv
+            .middleware
+            .and_then(|policy| policy.pii.as_ref())
+            .is_some_and(|settings| !settings.fields.is_empty());
+        let mut rendered = match err {
+            AgentError::OutputSchemaViolation { errors } if has_field_rules => {
+                format!(
+                    "agent output did not match output_schema ({} reported violations)",
+                    errors.len()
                 )
-                .await;
-                // The root owns cancellation and publication of cutoff failures.
-                // Ordinary errors stay model feedback.
-                match err {
-                    AgentError::HookAborted { hook, reason } => {
-                        Err(ToolError::HookAborted { hook, reason })
-                    },
-                    AgentError::Cancelled => Err(self.cancelled()),
-                    AgentError::Tool {
-                        source: ToolError::Invocation { source, .. },
-                        ..
-                    } if matches!(
-                        source.downcast_ref::<CallbackFailure>(),
-                        Some(CallbackFailure::Retired)
-                    ) || CutOffCause::of(source.as_ref()).is_some() =>
-                    {
-                        Err(ToolError::Invocation {
-                            name: self.tool_name.clone(),
-                            source,
-                        })
-                    },
-                    _ => Ok(ToolOutput::from(format!(
-                        "error: subagent `{}` failed: {rendered}",
-                        self.child_agent_name,
-                    ))),
-                }
             },
+            AgentError::Tool {
+                source: ToolError::Invocation { source, .. },
+                ..
+            } if CutOffCause::of(source.as_ref()).is_some() => err.to_string(),
+            _ => render_error_chain(err),
+        };
+        // This event belongs to the caller, including when the child opts out.
+        if let Some(middleware) = inv.middleware {
+            let decision = privacy::apply(
+                Payload::Text(&mut rendered),
+                Boundary::Content,
+                middleware,
+                inv.redactor,
+            );
+            if matches!(decision.disposition, Disposition::Blocked(_)) {
+                warn!(
+                    privacy.reason = ?decision.disposition,
+                    privacy.rule_count = decision.rules.len(),
+                    "child diagnostic blocked by parent privacy policy"
+                );
+                rendered.clear();
+            }
+        }
+        if let Some(redactor) = inv.redactor {
+            redactor.redact_bounded(&rendered, SUBAGENT_DIAGNOSTIC_BYTES, Keep::Head)
+        } else {
+            truncate_excerpt(&rendered, SUBAGENT_DIAGNOSTIC_BYTES)
+        }
+    }
+
+    async fn failure_feedback(
+        &self,
+        inv: &ToolInvocation<'_>,
+        mut err: AgentError,
+    ) -> Result<ToolOutput, ToolError> {
+        let rendered = Self::child_diagnostic(inv, &err);
+        self.record_failure(
+            &mut err,
+            Event::SubagentFailed {
+                run_id: inv.run_id.to_string(),
+                parent_node_id: inv.node_id.to_string(),
+                child_agent: self.child_agent_name.clone(),
+                depth: inv.depth + 1,
+                error: rendered.clone(),
+            },
+            inv.cancel.as_ref(),
+        )
+        .await;
+        // The root owns cancellation and publication of cutoff failures.
+        // Ordinary errors stay model feedback.
+        match err {
+            AgentError::HookAborted { hook, reason } => {
+                Err(ToolError::HookAborted { hook, reason })
+            },
+            AgentError::Cancelled => Err(self.cancelled()),
+            AgentError::Tool {
+                source: ToolError::Invocation { source, .. },
+                ..
+            } if matches!(
+                source.downcast_ref::<CallbackFailure>(),
+                Some(CallbackFailure::Retired)
+            ) || CutOffCause::of(source.as_ref()).is_some() =>
+            {
+                Err(ToolError::Invocation {
+                    name: self.tool_name.clone(),
+                    source,
+                })
+            },
+            _ => Ok(ToolOutput::from(format!(
+                "error: subagent `{}` failed: {rendered}",
+                self.child_agent_name,
+            ))),
         }
     }
 }

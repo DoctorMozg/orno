@@ -607,3 +607,72 @@ pub(super) fn text_response(content: &str) -> LlmResponse {
         ..LlmResponse::default()
     }
 }
+
+// U11 grouped repair 1 test region
+/// Projects failed delegation events in sink order, checking the caller identity.
+pub(crate) fn failed_descendant_lifecycle<'a>(
+    events: &'a [crate::events::EventEnvelope],
+    expected_run: &str,
+    expected_node: &str,
+) -> Vec<(&'static str, &'a str, usize)> {
+    use crate::events::Event;
+
+    let mut observed = Vec::new();
+    for env in events {
+        let (kind, run_id, node, agent, depth) = match &env.event {
+            Event::SubagentStarted {
+                run_id,
+                parent_node_id,
+                child_agent,
+                depth,
+            } => ("start", run_id, parent_node_id, child_agent, depth),
+            Event::SubagentFailed {
+                run_id,
+                parent_node_id,
+                child_agent,
+                depth,
+                ..
+            } => ("failure", run_id, parent_node_id, child_agent, depth),
+            Event::SubagentCompleted { child_agent, .. } => panic!("{child_agent} completed"),
+            _ => continue,
+        };
+        assert_eq!(
+            (run_id.as_str(), node.as_str()),
+            (expected_run, expected_node)
+        );
+        observed.push((kind, agent.as_str(), *depth as usize));
+    }
+    observed
+}
+
+/// Checks exactly one reply per started model request at the expected caller.
+pub(crate) fn assert_paired_agent_replies(
+    events: &[crate::events::EventEnvelope],
+    expected_run: &str,
+    expected_node: &str,
+    calls: usize,
+) {
+    use crate::events::Event;
+
+    let llm: Vec<_> = events
+        .iter()
+        .filter_map(|env| {
+            let (phase, run, node) = match &env.event {
+                Event::LlmRequestStarted {
+                    run_id, node_id, ..
+                } => ("start", run_id, node_id),
+                Event::LlmResponseReceived {
+                    run_id, node_id, ..
+                } => ("response", run_id, node_id),
+                Event::LlmRequestFailed {
+                    run_id, node_id, ..
+                } => ("failure", run_id, node_id),
+                _ => return None,
+            };
+            assert_eq!((run.as_str(), node.as_str()), (expected_run, expected_node));
+            Some(phase)
+        })
+        .collect();
+    assert_eq!(llm, ["start", "response"].repeat(calls));
+}
+// End U11 grouped repair 1 test region

@@ -2165,3 +2165,76 @@ async fn unsandboxed_bash_does_not_quote_a_secret_root_in_its_denial_or_warning(
     );
     assert!(!root.join("marker").exists());
 }
+
+// U11 grouped repair 1 test region
+#[cfg(all(unix, feature = "sandbox"))]
+#[derive(Debug)]
+struct BoundMountsFixture(PathBuf);
+
+#[cfg(all(unix, feature = "sandbox"))]
+impl SandboxBackend for BoundMountsFixture {
+    fn wrap(
+        &self,
+        sandbox: &crate::sandbox::SandboxSpec,
+        cwd: &Path,
+        program: &str,
+        args: &[String],
+    ) -> Result<tokio::process::Command, crate::error::SandboxError> {
+        assert_eq!(sandbox.rw.as_slice(), std::slice::from_ref(&self.0));
+        assert_eq!(cwd, self.0);
+        assert!(!sandbox.network);
+        let mut command = tokio::process::Command::new(program);
+        command.current_dir(cwd).args(args);
+        Ok(command)
+    }
+}
+
+#[cfg(all(unix, feature = "sandbox"))]
+#[tokio::test]
+async fn repair_u11_static_command_validation_defers_a_workspace_rebase() {
+    use crate::pipeline::PipelineSpec;
+
+    let (_worktree, workspace) = worktree();
+    let source = here();
+    let mut config = child_calling("cmd.local");
+    config.policy.allow_mutations = true;
+    config.policy.roots = vec![Root::rw(&workspace), Root::ro(&source)];
+    let command = json!({
+        "argv": ["pwd"],
+        "sandbox": { "rw": [&source], "network": false },
+        "tool": tool_block("mutations", false),
+    });
+    let plan = json!({
+        "budget": {"max_agent_calls": 1, "timeout_secs": 10},
+        "agents": {"root": config},
+        "commands": {"local": command}
+    });
+    let candidate = PipelineSpec::from_plan_value(plan, &[]);
+    let handler = handler_with(
+        "local",
+        command,
+        ShellExecutor::default()
+            .with_sandbox(Some(Arc::new(BoundMountsFixture(workspace.clone())))),
+    );
+    let bound = handler
+        .invoke(
+            ToolInvocation {
+                workspace: Some(&workspace),
+                ..ToolInvocation::for_test_with_roots("c1", &config.policy.roots)
+            },
+            json!({}),
+        )
+        .await
+        .expect("the effective mount has moved away from the read-only root");
+    assert_eq!(printed_dir(&bound), workspace);
+    let unbound = handler
+        .invoke(
+            ToolInvocation::for_test_with_roots("c1", &config.policy.roots),
+            json!({}),
+        )
+        .await;
+    assert_read_only_root_denial(&unbound);
+
+    candidate.expect("plan validation cannot reject a mount that the worktree may move");
+}
+// End U11 grouped repair 1 test region

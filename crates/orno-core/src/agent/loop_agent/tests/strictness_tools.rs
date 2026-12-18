@@ -410,3 +410,156 @@ async fn u11_respond_name_is_available_without_an_output_schema() {
             if call_id == "c1" && content == "custom response"
     )));
 }
+
+// U11 grouped repair 1 test region
+#[rstest::rstest]
+#[case::delegate("subagent.child")]
+#[case::command("cmd.local")]
+#[case::callback("callback.local")]
+#[tokio::test]
+async fn repair_u11_generated_and_custom_registrations_collide(#[case] name: &'static str) {
+    use super::helpers::{RecordingScriptedTransport, agent_with_tools, text_response};
+    use super::subagent::{agent_with_subagents, child_agent_config};
+    use crate::node::ShellExecutor;
+    use crate::pipeline::{PipelineSpec, ValidationOptions};
+    use crate::tool::{CallbackHub, CallbackToolHandler, CommandToolHandler, ToolHandler};
+    use serde_json::json;
+
+    let custom: Arc<dyn ToolHandler> = Arc::new(EchoTool {
+        name,
+        ..EchoTool::new(ToolEffect::ReadOnly, "custom handler")
+    });
+    let mut root = child_agent_config();
+    root.allowed_tools = vec![name.into()];
+    root.policy.max_subagent_depth = 1;
+    root.policy.max_tool_calls = 1;
+    root.policy.allow_mutations = true;
+    let plan = json!({
+        "budget": {"max_agent_calls": 2, "timeout_secs": 10},
+        "agents": {"root": root, "child": child_agent_config()},
+        "commands": {"local": {
+            "argv": ["unused"], "tool": {"description": "fixture", "effect": "mutations"}
+        }},
+        "callback_tools": {"local": {
+            "description": "fixture", "input_schema": {"type": "object"}, "effect": "read_only"
+        }}
+    });
+    let validated = PipelineSpec::from_plan_value(plan.clone(), &[])
+        .expect("valid generated handlers without the custom registration");
+    let result = PipelineSpec::from_plan_value_with(
+        plan,
+        &[],
+        &ValidationOptions::default().with_tool(custom.descriptor()),
+    );
+
+    let transport = Arc::new(RecordingScriptedTransport::new(vec![text_response("done")]));
+    let sink = Arc::new(InMemorySink::new());
+    let mut req = request();
+    req.policy = validated.agents["root"].policy.clone();
+    req.allowed_tools = validated.agents["root"].allowed_tools.clone();
+    let live = if name == "subagent.child" {
+        agent_with_subagents(
+            transport.clone(),
+            sink,
+            vec![("child", validated.agents["child"].clone())],
+            vec![custom],
+        )
+    } else {
+        let generated: Arc<dyn ToolHandler> = if name == "cmd.local" {
+            Arc::new(
+                CommandToolHandler::new(
+                    "local",
+                    &validated.commands["local"],
+                    ShellExecutor::default(),
+                )
+                .expect("command declaration is valid")
+                .expect("command is offered as a tool"),
+            )
+        } else {
+            let (hub, _requests) = CallbackHub::new();
+            Arc::new(CallbackToolHandler::new(
+                "local",
+                &validated.callback_tools["local"],
+                hub,
+            ))
+        };
+        Arc::new(agent_with_tools(
+            transport.clone(),
+            sink,
+            vec![custom, generated],
+        ))
+    };
+
+    let run = live.run("run_test", "n", req).await;
+
+    assert!(
+        matches!(run.result, Err(AgentError::InvalidPolicy(ref reason)) if reason.contains(name)),
+        "{:?}",
+        run.result
+    );
+    assert!(transport.prompts_seen().is_empty());
+    let err = result.expect_err("plan validation must reject the same duplicate registration");
+    assert!(err.to_string().contains(name), "{err}");
+}
+
+#[tokio::test]
+async fn repair_u11_only_generated_delegation_has_graph_effects() {
+    use super::helpers::{
+        RecordingScriptedTransport, agent_with_tools, text_response, tool_calls_response,
+    };
+    use super::subagent::child_agent_config;
+    use crate::llm::OrnoChatMessage;
+    use crate::pipeline::{PipelineSpec, ValidationOptions};
+    use crate::tool::ToolHandler;
+    use serde_json::json;
+
+    let custom = Arc::new(EchoTool {
+        name: "subagent.child",
+        ..EchoTool::new(ToolEffect::ReadOnly, "custom result")
+    });
+    let mut root = child_agent_config();
+    root.allowed_tools = vec![custom.name().into()];
+    root.policy.max_iterations = 2;
+    root.policy.max_tool_calls = 1;
+    let mut plan = json!({
+        "budget": {"max_agent_calls": 2, "timeout_secs": 10},
+        "agents": {"root": root}
+    });
+    let spec = PipelineSpec::from_plan_value_with(
+        plan.clone(),
+        &[],
+        &ValidationOptions::default().with_tool(custom.descriptor()),
+    )
+    .expect("a registered custom descriptor with this prefix isn't an agent edge");
+
+    let transport = Arc::new(RecordingScriptedTransport::new(vec![
+        tool_calls_response(&[("c1", "subagent_child", json!({}))]),
+        text_response("done"),
+    ]));
+    let sink = Arc::new(InMemorySink::new());
+    let agent = agent_with_tools(transport.clone(), sink.clone(), vec![custom]);
+    let mut req = request();
+    req.policy = spec.agents["root"].policy.clone();
+    req.allowed_tools = spec.agents["root"].allowed_tools.clone();
+    let run = agent.run("run_test", "n", req).await;
+    assert_eq!(
+        run.result.expect("custom dispatch succeeds").content,
+        "done"
+    );
+    assert!(transport.messages_seen()[1].iter().any(|msg| matches!(
+        msg, OrnoChatMessage::ToolResult { call_id, content, .. }
+            if call_id == "c1" && content == "custom result"
+    )));
+    assert!(
+        !sink
+            .snapshot()
+            .iter()
+            .any(|env| matches!(env.event, Event::SubagentStarted { .. }))
+    );
+
+    plan["agents"]["child"] = json!(child_agent_config());
+    let err = PipelineSpec::from_plan_value(plan, &[])
+        .expect_err("the generated subagent is subject to the depth rule");
+    assert!(err.to_string().contains("max_subagent_depth"), "{err}");
+}
+// End U11 grouped repair 1 test region
