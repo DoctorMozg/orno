@@ -17,7 +17,7 @@ use orno_core::execution::{
 };
 use orno_core::node::{MergeDeps, MergeExecutor, ShellExecutor, WorktreeExecutor};
 use orno_core::pipeline::checks::check_endpoint;
-use orno_core::pipeline::{GitSpec, PipelineSpec, expand_agent_wildcards};
+use orno_core::pipeline::{GitSpec, PipelineSpec, ValidationOptions, expand_agent_wildcards};
 use orno_core::script::ScriptVm;
 use orno_core::tool::CallbackHub;
 use tokio::task::JoinSet;
@@ -161,7 +161,8 @@ async fn run_sdk_session(out: SdkOut) -> Result<()> {
     // The SDK sends values, so the worker never reads secrets from its environment.
     let secrets = request.secrets;
     let declared: Vec<String> = secrets.keys().cloned().collect();
-    let plan = PipelineSpec::from_plan_value(request.plan, &declared)
+    let options = ValidationOptions::default().with_git_only_workspaces();
+    let plan = PipelineSpec::from_plan_value_with(request.plan, &declared, &options)
         .context("validating the SDK pipeline plan")?;
     let spec = plan
         .resolve_secrets(&secrets)
@@ -619,6 +620,87 @@ fn check_run_outcome(outcome: &ScriptRunOutcome) -> Result<()> {
         None => bail!("run failed"),
     }
 }
+
+// U11 B3 SDK worker loader tests begin
+#[cfg(test)]
+mod workspace_loader_tests {
+    use serde_json::json;
+
+    use super::{Result, run_sdk};
+    use crate::commands::script::workspace_loader_tests::{
+        in_loader_child, loader_child, overlap_plan,
+    };
+
+    #[tokio::test]
+    async fn b3_workspace_loader_worker_rejects_fixed_overlap() -> Result<()> {
+        check_worker_loader(false, false).await
+    }
+
+    #[tokio::test]
+    async fn b3_workspace_loader_worker_rejects_an_ancestors_overlap() -> Result<()> {
+        check_worker_loader(true, false).await
+    }
+
+    #[tokio::test]
+    async fn b3_workspace_loader_worker_accepts_declared_relocation() -> Result<()> {
+        check_worker_loader(false, true).await
+    }
+
+    async fn check_worker_loader(delegated: bool, git: bool) -> Result<()> {
+        if in_loader_child() {
+            return run_sdk().await;
+        }
+
+        let dir = tempfile::tempdir().expect("create an isolated process workspace");
+        let mut plan = overlap_plan(dir.path(), delegated);
+        let mut child = loader_child(dir.path());
+        if git {
+            plan["git"] = json!({"repo": "absent-repo", "max_worktrees": 1});
+            // Sandbox admission precedes Git admission. Use a PATH without a backend.
+            child.env("PATH", dir.path());
+        }
+        let start = json!({"type": "start", "plan": plan, "env": {}, "secrets": {}});
+        let output = child
+            .write_stdin(format!("{start}\n"))
+            .output()
+            .expect("run the SDK Worker fixture");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(!output.status.success(), "{stdout}\n{stderr}");
+        assert!(stdout.contains(r#""type":"ready""#), "{stdout}\n{stderr}");
+        assert!(
+            !stdout.contains(r#""type":"started""#),
+            "{stdout}\n{stderr}"
+        );
+        if git {
+            assert!(
+                stderr.contains("the run needs a sandbox it cannot set up"),
+                "{stderr}"
+            );
+            return Ok(());
+        }
+        for message in [
+            "validating the SDK pipeline plan",
+            "`cmd.local`",
+            "overlaps the read-only root",
+        ] {
+            assert!(stderr.contains(message), "{stderr}");
+        }
+        let protected = dir.path().join("protected");
+        assert!(
+            stderr.contains(protected.to_str().expect("fixture path is UTF-8")),
+            "{stderr}"
+        );
+        if delegated {
+            assert!(
+                stderr.contains("agent `leaf` delegates from rooted agent `parent`"),
+                "{stderr}"
+            );
+        }
+        Ok(())
+    }
+}
+// U11 B3 SDK worker loader tests end
 
 #[cfg(all(test, unix))]
 mod tests {

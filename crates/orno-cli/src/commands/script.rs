@@ -10,7 +10,7 @@ use orno_core::error::ScriptError;
 use orno_core::events::Redactor;
 use orno_core::execution::masked_secrets;
 use orno_core::middleware::privacy::{self, Boundary, Disposition, Payload};
-use orno_core::pipeline::PipelineSpec;
+use orno_core::pipeline::{PipelineSpec, ValidationOptions};
 use orno_core::script::{ScriptEntry, ScriptLimits, ScriptVm};
 use tokio::sync::oneshot;
 
@@ -116,7 +116,8 @@ pub async fn load_script_deferred(path: &Path, flags: &RunFlags) -> Result<Loade
         })
         .collect::<Result<BTreeMap<_, _>>>()?;
 
-    plan_loaded(vm, env, resolved.secrets).await
+    let options = ValidationOptions::default().with_git_only_workspaces();
+    plan_loaded(vm, env, resolved.secrets, &options).await
 }
 
 /// Validate a model-generated draft without binding any process inputs.
@@ -127,7 +128,8 @@ pub(super) async fn load_draft_spec(path: &Path) -> Result<PipelineSpec> {
         declared.env.is_empty() && declared.secrets.is_empty(),
         "add environment and secret declarations after reviewing the draft"
     );
-    Ok(plan_loaded(vm, BTreeMap::new(), BTreeMap::new())
+    let options = ValidationOptions::default().with_git_only_workspaces();
+    Ok(plan_loaded(vm, BTreeMap::new(), BTreeMap::new(), &options)
         .await?
         .spec)
 }
@@ -153,7 +155,8 @@ pub(crate) async fn load_script_recorded(
         })
         .collect::<Result<BTreeMap<_, _>>>()?;
     let secrets = masked_secrets(&declared.secrets);
-    plan_loaded(vm, env, secrets).await
+    // Recorded replies need the same plan admission as the original replay path.
+    plan_loaded(vm, env, secrets, &ValidationOptions::default()).await
 }
 
 async fn load_vm(path: &Path) -> Result<ScriptVm> {
@@ -186,6 +189,7 @@ async fn plan_loaded(
     vm: ScriptVm,
     env: BTreeMap<String, String>,
     secrets: BTreeMap<String, String>,
+    options: &ValidationOptions,
 ) -> Result<LoadedScript> {
     let declared = vm.declared().clone();
     let value = vm
@@ -193,7 +197,7 @@ async fn plan_loaded(
         .await
         .map_err(|error| startup_failure("plan()", &error))?;
     // An invalid plan cannot establish which details may be printed.
-    let spec = PipelineSpec::from_plan_value(value, &declared.secrets).map_err(|_| {
+    let spec = PipelineSpec::from_plan_value_with(value, &declared.secrets, options).map_err(|_| {
         anyhow!(
             "pipeline plan validation failed. Use `orno schema` to check supported fields and types"
         )
@@ -216,3 +220,138 @@ async fn plan_loaded(
 pub async fn load_spec(path: &Path, flags: &RunFlags) -> Result<PipelineSpec> {
     Ok(load_script(path, flags).await?.spec)
 }
+
+// U11 B3 file loader tests begin
+#[cfg(test)]
+pub(in crate::commands) mod workspace_loader_tests {
+    use std::process::Command;
+    use std::time::Duration;
+
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    const LOADER_CHILD: &str = "ORNO_TEST_B3_WORKSPACE_LOADER_CHILD";
+
+    pub(in crate::commands) fn in_loader_child() -> bool {
+        std::env::var_os(LOADER_CHILD).is_some()
+    }
+
+    pub(in crate::commands) fn loader_child(cwd: &Path) -> assert_cmd::Command {
+        let thread = std::thread::current();
+        let mut command = Command::new(std::env::current_exe().expect("current test binary"));
+        command
+            .args(["--exact", thread.name().expect("test name"), "--nocapture"])
+            .current_dir(cwd)
+            .env(LOADER_CHILD, "1")
+            .env("ORNO_TEST_LLM_TRANSPORT", "dummy");
+        let mut command = assert_cmd::Command::from_std(command);
+        command.timeout(Duration::from_secs(10));
+        command
+    }
+
+    pub(in crate::commands) fn overlap_plan(workspace: &Path, delegated: bool) -> Value {
+        let protected = workspace.join("protected");
+        let mount = protected.join("mount");
+        let writable = workspace.join("writable");
+        std::fs::create_dir_all(&mount).expect("create the fixture mount");
+        std::fs::create_dir(&writable).expect("create the separate writable root");
+        let agent = |tool: &str, depth: u32| {
+            json!({
+                "model": "fixture",
+                "provider": "openai",
+                "allowed_tools": [tool],
+                "policy": {
+                    "max_iterations": 1,
+                    "max_total_tokens": 100,
+                    "max_tool_calls": 1,
+                    "max_subagent_depth": depth,
+                    "allow_mutations": true,
+                    "allow_network": false
+                }
+            })
+        };
+        let mut agents = if delegated {
+            json!({
+                "parent": agent("subagent.middle", 2),
+                "middle": agent("subagent.leaf", 1),
+                "leaf": agent("cmd.local", 0),
+            })
+        } else {
+            json!({"parent": agent("cmd.local", 0)})
+        };
+        agents["parent"]["policy"]["roots"] = json!([writable, {"path": protected, "mode": "ro"}]);
+        json!({
+            "budget": {"max_agent_calls": 1, "timeout_secs": 5},
+            "agents": agents,
+            "commands": {
+                "local": {
+                    "argv": ["fixture-never-executed"],
+                    "sandbox": {"rw": [mount], "network": false},
+                    "tool": {"description": "Local fixture", "effect": "mutations"}
+                }
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn b3_workspace_loader_file_rejects_fixed_overlap() {
+        check_file_loader(false, false).await;
+    }
+
+    #[tokio::test]
+    async fn b3_workspace_loader_file_rejects_an_ancestors_overlap() {
+        check_file_loader(true, false).await;
+    }
+
+    #[tokio::test]
+    async fn b3_workspace_loader_file_accepts_declared_relocation() {
+        check_file_loader(false, true).await;
+    }
+
+    async fn check_file_loader(delegated: bool, git: bool) {
+        if !in_loader_child() {
+            let dir = tempfile::tempdir().expect("create an isolated process workspace");
+            loader_child(dir.path()).assert().success();
+            return;
+        }
+
+        let cwd = std::env::current_dir().expect("fixture process workspace");
+        let mut plan = overlap_plan(&cwd, delegated);
+        if git {
+            plan["git"] = json!({"repo": ".", "max_worktrees": 1});
+        }
+        let path = cwd.join("pipeline.mjs");
+        if !git {
+            let mount = &mut plan["commands"]["local"]["sandbox"]["rw"];
+            let overlapping_mount = std::mem::replace(mount, json!([cwd.join("writable")]));
+            load_fixture_plan(&path, &plan)
+                .await
+                .expect("the same plan with a disjoint writable mount must load");
+            plan["commands"]["local"]["sandbox"]["rw"] = overlapping_mount;
+        }
+
+        let loaded = load_fixture_plan(&path, &plan).await;
+        if git {
+            let spec = loaded.expect("a declared workspace can relocate the mount");
+            assert!(spec.git.is_some());
+        } else {
+            let error = loaded.expect_err("an overlapping mount must fail during plan loading");
+            assert!(
+                error
+                    .to_string()
+                    .contains("pipeline plan validation failed"),
+                "{error:#}"
+            );
+        }
+    }
+
+    async fn load_fixture_plan(path: &Path, plan: &Value) -> Result<PipelineSpec> {
+        let source = format!(
+            "export function plan() {{ return {plan}; }}\nexport async function run() {{ return null; }}"
+        );
+        std::fs::write(path, source).expect("write the fixture pipeline");
+        load_spec(path, &RunFlags::default()).await
+    }
+}
+// U11 B3 file loader tests end

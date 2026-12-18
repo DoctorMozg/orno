@@ -133,11 +133,12 @@ pub struct CallbackToolSpec {
     pub timeout_secs: Option<u64>,
 }
 
-/// Options for validating a plan with embedder-provided transports and tools.
+/// Options for validating a plan with the caller's transports, tools, and workspace capability.
 #[derive(Debug, Clone, Default)]
 pub struct ValidationOptions {
     providers: Vec<ProviderDescriptor>,
     tools: Vec<ToolDescriptor>,
+    git_only_workspaces: bool,
 }
 
 impl ValidationOptions {
@@ -154,6 +155,18 @@ impl ValidationOptions {
     pub fn with_tool(mut self, descriptor: ToolDescriptor) -> Self {
         self.tools.push(descriptor);
         self
+    }
+
+    /// Require a plan's `git` block for workspace relocation during validation.
+    /// By default, validation allows for an independent workspace provider.
+    #[must_use]
+    pub fn with_git_only_workspaces(mut self) -> Self {
+        self.git_only_workspaces = true;
+        self
+    }
+
+    pub(crate) fn can_relocate_to_workspace(&self, spec: &PipelineSpec) -> bool {
+        !self.git_only_workspaces || spec.git.is_some()
     }
 
     pub(crate) fn custom_tools(&self) -> &[ToolDescriptor] {

@@ -2049,3 +2049,87 @@ fn repair_u11_workspace_deferral_keeps_known_overlaps(#[case] hops: usize) {
     }
 }
 // End U11 grouped repair 1 test region
+
+#[rstest]
+#[case::selector_identity("mcp.srv.*", false)]
+#[case::selector_wire_alias("mcp_srv_*", false)]
+#[case::concrete_identity("mcp.srv.lookup", true)]
+#[case::concrete_wire_alias("mcp_srv_lookup", true)]
+fn repair2_mcp_selectors_have_no_concrete_identity(#[case] custom: &str, #[case] concrete: bool) {
+    use crate::pipeline::ValidationOptions;
+    use crate::tool::{ToolDescriptor, ToolEffects};
+
+    let selection = if concrete {
+        "mcp.srv.lookup"
+    } else {
+        "mcp.srv.*"
+    };
+    let mut tools = vec![selection];
+    if custom != selection {
+        tools.push(custom);
+    }
+    let cfg = agent_with(
+        &tools,
+        json!({"allow_mutations": true, "allow_network": true}),
+    );
+    let plan = spec(json!({"a": cfg}), json!({"srv": stdio()}));
+    let options = ValidationOptions::default().with_tool(ToolDescriptor {
+        name: custom.into(),
+        effects: ToolEffects::default(),
+        requires_jail: false,
+    });
+
+    let result = PipelineSpec::from_plan_value_with(plan, &[], &options);
+    if concrete {
+        let err = result
+            .expect_err("concrete collisions fail static validation")
+            .to_string();
+        assert!(err.contains(selection) && err.contains(custom), "{err}");
+    } else {
+        let validated = result.expect("selectors expand at discovery and have no concrete alias");
+        assert!(validated.referenced_mcp_servers().contains("srv"));
+        validated
+            .validate_with(&options)
+            .expect("explicit validation agrees");
+    }
+}
+
+#[rstest]
+#[case::direct(0)]
+#[case::transitive(2)]
+fn repair2_a_workspace_cannot_move_a_mount_out_of_the_filesystem_root(#[case] hops: usize) {
+    let cwd = std::env::current_dir().expect("a process workspace");
+    let filesystem_root = cwd.ancestors().last().expect("the filesystem root");
+    let writable = tempfile::tempdir().expect("a writable fixture");
+    let names = ["root", "middle", "leaf"];
+    let mut agents = json!({});
+    for level in 0..=hops {
+        let tool = if level == hops {
+            "cmd.local".to_owned()
+        } else {
+            format!("subagent.{}", names[level + 1])
+        };
+        agents[names[level]] = agent_with(
+            &[&tool],
+            json!({"max_subagent_depth": hops - level, "allow_mutations": true}),
+        );
+    }
+    agents["root"]["policy"]["roots"] = json!([
+        writable.path(), {"path":filesystem_root,"mode":"ro"}
+    ]);
+    let mut plan = spec(agents, json!({}));
+    plan["commands"]["local"] = json!({
+        "argv": ["unused"],
+        "sandbox": {"rw": [&cwd], "network": false},
+        "tool": {"description": "Local fixture", "effect": "mutations"}
+    });
+
+    let err = rejection(plan);
+    assert!(
+        err.contains("cmd.local") && err.contains("overlaps") && err.contains("`root`"),
+        "{err}"
+    );
+    if hops > 0 {
+        assert!(err.contains("`leaf`"), "{err}");
+    }
+}

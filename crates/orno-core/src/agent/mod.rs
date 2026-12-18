@@ -47,11 +47,24 @@ tokio::task_local! {
 
 /// Keeps outstanding lifecycle writes in call order during cancellation.
 #[derive(Default)]
-pub(crate) struct AgentPublications(Vec<PendingEvent>);
+pub(crate) struct AgentPublications {
+    pending: Vec<PendingEvent>,
+    runner_cancel: Option<CancelSignal>,
+    external_cancel: Option<CancelSignal>,
+}
 
 impl AgentPublications {
-    pub(crate) async fn scope<F: Future>(run: F) -> (F::Output, Self) {
-        let scoped = AGENT_PUBLICATIONS.scope(RefCell::default(), run);
+    pub(crate) async fn scope<F: Future>(
+        runner_cancel: Option<CancelSignal>,
+        external_cancel: Option<CancelSignal>,
+        run: F,
+    ) -> (F::Output, Self) {
+        let scope = Self {
+            runner_cancel,
+            external_cancel,
+            ..Self::default()
+        };
+        let scoped = AGENT_PUBLICATIONS.scope(RefCell::new(scope), run);
         tokio::pin!(scoped);
         let result = scoped.as_mut().await;
         let pending = scoped
@@ -61,20 +74,45 @@ impl AgentPublications {
         (result, pending)
     }
 
+    pub(crate) fn runner_cancel() -> Option<CancelSignal> {
+        AGENT_PUBLICATIONS
+            .try_with(|scope| scope.borrow().runner_cancel.clone())
+            .ok()
+            .flatten()
+    }
+
+    pub(crate) fn cancel_requested(cancel: Option<&CancelSignal>) -> bool {
+        // A policy or hook can signal cancellation before its current executor poll returns.
+        cancel.is_some_and(CancelSignal::is_cancelled)
+            || AGENT_PUBLICATIONS
+                .try_with(|scope| {
+                    scope
+                        .borrow()
+                        .external_cancel
+                        .as_ref()
+                        .is_some_and(CancelSignal::is_cancelled)
+                })
+                .unwrap_or(false)
+    }
+
     pub(crate) async fn run<F: Future>(run: F) -> F::Output {
         if AGENT_PUBLICATIONS.try_with(|_| ()).is_ok() {
             return run.await;
         }
-        let (result, pending) = Self::scope(run).await;
+        let (result, pending) = Self::scope(None, None, run).await;
         // Direct embedding can return on cancellation while the embedder's sink is paused.
-        if !pending.0.is_empty() {
+        if !pending.is_empty() {
             tokio::spawn(pending.settle());
         }
         result
     }
 
+    pub(crate) fn is_empty(&self) -> bool {
+        self.pending.is_empty()
+    }
+
     pub(crate) async fn settle(self) {
-        for publication in self.0 {
+        for publication in self.pending {
             publication.await;
         }
     }
@@ -86,7 +124,7 @@ impl AgentPublications {
     ) {
         let (Some(cancel), Ok(empty)) = (
             cancel,
-            AGENT_PUBLICATIONS.try_with(|queue| queue.borrow().0.is_empty()),
+            AGENT_PUBLICATIONS.try_with(|queue| queue.borrow().is_empty()),
         ) else {
             sink.record(event).await;
             return;
@@ -101,7 +139,7 @@ impl AgentPublications {
             }
         }
         // Keep the already-polled write. Retrying it can duplicate an observed event.
-        AGENT_PUBLICATIONS.with(|queue| queue.borrow_mut().0.push(publication));
+        AGENT_PUBLICATIONS.with(|queue| queue.borrow_mut().pending.push(publication));
     }
 }
 

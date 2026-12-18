@@ -14,18 +14,20 @@ mod tape;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::poll_fn;
+use std::pin::pin;
 use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
 
 use serde_json::{Value, json};
+use tokio::sync::watch;
 use tokio::task::{AbortHandle, Id, JoinError, JoinSet};
 use tokio::time::Instant;
 use tracing::instrument;
 use tracing::instrument::WithSubscriber;
 
 use super::RunnerConfig;
-use crate::agent::{BudgetScope, CancelSignal};
+use crate::agent::{AgentPublications, BudgetScope, CancelSignal};
 use crate::error::{CallAdmissionError, ScriptError};
 use crate::events::redactor::RedactionSnapshot;
 use crate::events::{
@@ -43,8 +45,8 @@ use crate::script::{
 };
 use crate::tool::CutoffPublication;
 use call::{
-    AdmittedInput, AgentDispatch, CallAdmission, CallEnv, CallOutput, catch_custom_unwind,
-    custom_panic_failure, protect_text,
+    AdmittedInput, AgentCancellation, AgentDispatch, CallAdmission, CallEnv, CallOutput,
+    catch_custom_unwind, custom_panic_failure, protect_text,
 };
 pub use tape::{
     CallEntry, CallResult, CallUsage, OnMiss, ReplayTape, ScriptRef, ScriptTape,
@@ -535,6 +537,7 @@ struct Running {
     /// The call's policy has `pii`, so its recording keeps no cache counts.
     pii: bool,
     custom_timing: Option<CustomTiming>,
+    abort_on_cutoff: Option<AbortHandle>,
 }
 
 #[derive(Clone, Copy)]
@@ -629,8 +632,13 @@ impl CustomTiming {
 struct CompletedCall {
     call: HostCall,
     output: CallOutput,
-    custom_timeout_elapsed: Option<Duration>,
-    custom_input_hash: Option<blake3::Hash>,
+    custom: Option<CustomCompletion>,
+    publications: AgentPublications,
+}
+
+struct CustomCompletion {
+    timeout_elapsed: Option<Duration>,
+    input_hash: Option<blake3::Hash>,
 }
 
 struct CallStart {
@@ -791,6 +799,8 @@ struct Driver<'a> {
     next_call_id: u64,
     queued_cancels: JoinSet<u64>,
     tasks: JoinSet<CompletedCall>,
+    agent_cutoff: watch::Sender<Option<String>>,
+    pending_publications: JoinSet<CompletedCall>,
     running: HashMap<Id, Running>,
     settlements: Settlements,
     failed: Vec<String>,
@@ -846,6 +856,8 @@ impl<'a> Driver<'a> {
             next_call_id: 0,
             queued_cancels: JoinSet::new(),
             tasks: JoinSet::new(),
+            agent_cutoff: watch::channel(None).0,
+            pending_publications: JoinSet::new(),
             running: HashMap::new(),
             settlements,
             failed: Vec::new(),
@@ -865,8 +877,7 @@ impl<'a> Driver<'a> {
             Ok(script) => script,
             Err(e) => return End::Internal(e.to_string()),
         };
-        let deadline = tokio::time::sleep_until(self.deadline_at);
-        tokio::pin!(deadline);
+        let mut deadline = pin!(tokio::time::sleep_until(self.deadline_at));
 
         loop {
             if let Some(end) = self.start_ready().await {
@@ -888,6 +899,12 @@ impl<'a> Driver<'a> {
                     }
                 },
                 Some(joined) = self.tasks.join_next_with_id() => {
+                    if let Some(end) = self.complete(joined).await {
+                        script.abort();
+                        return end;
+                    }
+                },
+                Some(joined) = self.pending_publications.join_next_with_id() => {
                     if let Some(end) = self.complete(joined).await {
                         script.abort();
                         return end;
@@ -1249,38 +1266,43 @@ impl<'a> Driver<'a> {
     }
 
     fn spawn_call(&mut self, call: HostCall, start: CallStart) {
-        let CallStart {
-            mut running,
-            policy,
-            prepared_input,
-            identity_blocked,
-            ..
-        } = start;
+        let mut running = start.running;
         let env = Arc::clone(&self.env);
         let custom = call.kind == HostKind::Custom;
-        let timing = (custom && !identity_blocked)
+        let timing = (custom && !start.identity_blocked)
             .then(|| CustomTiming::start(call.custom_timeout(), self.deadline_at));
         running.custom_timing = timing;
         let call_budget = running.call_budget.clone();
+        let agent = call.kind == HostKind::Agent && !start.identity_blocked;
+        let cutoff = self.agent_cutoff.subscribe();
         let handle = self.tasks.spawn(async move {
             let mut custom_input_hash = None;
+            let cancellation = agent.then(AgentCancellation::new);
             let execute = async {
-                if identity_blocked {
+                if start.identity_blocked {
                     CallOutput::rejected(NodeFailure::PrivacyBlocked)
                 } else {
                     env.execute(
                         &call,
-                        &policy,
+                        &start.policy,
                         AgentDispatch {
-                            input: prepared_input,
+                            input: start.prepared_input,
                             budget: call_budget,
+                            cancellation: cancellation.as_ref(),
                         },
                         &mut custom_input_hash,
                     )
                     .await
                 }
             };
-            let (output, custom_timeout_elapsed) = if let Some(timing) = timing {
+            let mut publications = AgentPublications::default();
+            let (output, custom_timeout_elapsed) = if let Some(cancellation) = &cancellation {
+                let (output, pending) =
+                    Box::pin(cancellation.run(execute, call.controls.cancel.as_ref(), cutoff))
+                        .await;
+                publications = pending;
+                (output, None)
+            } else if let Some(timing) = timing {
                 match timing.execute(execute).await {
                     Ok(Ok(output)) => (output, None),
                     Ok(Err(elapsed)) => {
@@ -1295,10 +1317,14 @@ impl<'a> Driver<'a> {
             CompletedCall {
                 call,
                 output,
-                custom_timeout_elapsed,
-                custom_input_hash,
+                custom: custom.then_some(CustomCompletion {
+                    timeout_elapsed: custom_timeout_elapsed,
+                    input_hash: custom_input_hash,
+                }),
+                publications,
             }
         });
+        running.abort_on_cutoff = (!agent).then(|| handle.clone());
         self.running.insert(handle.id(), running);
     }
 
@@ -1363,21 +1389,21 @@ impl<'a> Driver<'a> {
             Decision::Replay(line) if offline => line.entry.metadata.clone(),
             _ => self.env.scrub_metadata(&call.metadata, &policy),
         };
-        let request_hash = match &decision {
-            Decision::Replay(line) if custom => line.entry.request_hash.clone(),
-            _ => request_hash,
-        };
         let running = Running {
             node_id,
             node_kind,
             metadata,
-            request_hash,
+            request_hash: match &decision {
+                Decision::Replay(line) if custom => line.entry.request_hash.clone(),
+                _ => request_hash,
+            },
             call_budget: (!identity_blocked
                 && call.kind == HostKind::Agent
                 && matches!(decision, Decision::Live))
             .then(|| BudgetScope::new(0, None, 0, Some(Arc::clone(&self.budget)))),
             pii: policy.pii.is_some(),
             custom_timing: None,
+            abort_on_cutoff: None,
         };
         Ok(CallStart {
             running,
@@ -1437,7 +1463,7 @@ impl<'a> Driver<'a> {
 
     /// Publish a finished call and answer the script if the run is within budget.
     async fn complete(&mut self, joined: Result<(Id, CompletedCall), JoinError>) -> Option<End> {
-        let (id, completed) = match joined {
+        let (id, mut completed) = match joined {
             Ok(done) => done,
             Err(error) => {
                 if error.is_panic()
@@ -1477,7 +1503,17 @@ impl<'a> Driver<'a> {
             return Some(end);
         }
         let mut running = self.running.remove(&id)?;
-        self.prepare_completed_custom(&mut running, &completed)
+        if !completed.publications.is_empty() {
+            // Cancellation frees the executor slot while the terminal writes keep their order.
+            let publications = std::mem::take(&mut completed.publications);
+            let publisher = self.pending_publications.spawn(async move {
+                publications.settle().await;
+                completed
+            });
+            self.running.insert(publisher.id(), running);
+            return self.budget.over_limit().map(End::Breach);
+        }
+        self.prepare_completed_custom(&mut running, completed.custom)
             .await;
         self.settle(&running, completed.call, completed.output, false)
             .await
@@ -1727,9 +1763,19 @@ impl<'a> Driver<'a> {
         self.settlements.gate.close();
         self.drain_settlements().await;
         self.cancel_ordered(&reason).await;
-        self.tasks.abort_all();
+        self.agent_cutoff.send_replace(Some(reason.clone()));
+        for task in self
+            .running
+            .values()
+            .filter_map(|running| running.abort_on_cutoff.as_ref())
+        {
+            task.abort();
+        }
         self.queued_cancels.shutdown().await;
         while let Some(joined) = self.tasks.join_next_with_id().await {
+            self.finish_task_at_cutoff(joined, &reason).await;
+        }
+        while let Some(joined) = self.pending_publications.join_next_with_id().await {
             self.finish_task_at_cutoff(joined, &reason).await;
         }
     }
@@ -1761,7 +1807,7 @@ impl<'a> Driver<'a> {
 
     async fn finish_task_at_cutoff(
         &mut self,
-        joined: Result<(Id, CompletedCall), JoinError>,
+        mut joined: Result<(Id, CompletedCall), JoinError>,
         reason: &str,
     ) {
         let id = match &joined {
@@ -1774,13 +1820,14 @@ impl<'a> Driver<'a> {
         let aborted;
         let failure = match joined {
             Ok((_, completed)) if completed.call.kind == HostKind::Custom => {
-                self.prepare_completed_custom(&mut running, &completed)
+                self.prepare_completed_custom(&mut running, completed.custom)
                     .await;
                 self.finish_custom_at_cutoff(&running, completed.output)
                     .await;
                 return;
             },
-            Ok((_, ref completed)) => {
+            Ok((_, ref mut completed)) => {
+                std::mem::take(&mut completed.publications).settle().await;
                 self.retain_refused_worktree(&completed.call, completed.output.failure.as_ref());
                 completed.output.failure.as_ref()
             },
@@ -1831,14 +1878,18 @@ impl<'a> Driver<'a> {
         }
     }
 
-    async fn prepare_completed_custom(&self, running: &mut Running, completed: &CompletedCall) {
-        if completed.call.kind != HostKind::Custom {
+    async fn prepare_completed_custom(
+        &self,
+        running: &mut Running,
+        completed: Option<CustomCompletion>,
+    ) {
+        let Some(completed) = completed else {
             return;
-        }
-        if let Some(input_hash) = completed.custom_input_hash {
+        };
+        if let Some(input_hash) = completed.input_hash {
             running.request_hash = custom_tape_key(&running.request_hash, input_hash);
         }
-        self.record_custom_timeout(running, completed.custom_timeout_elapsed)
+        self.record_custom_timeout(running, completed.timeout_elapsed)
             .await;
     }
 

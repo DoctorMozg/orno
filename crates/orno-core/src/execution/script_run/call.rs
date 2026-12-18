@@ -2,17 +2,21 @@
 //! the outcome into what the script and the event stream each see.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::future::{Future, poll_fn};
 use std::io::{self, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
+use std::pin::{Pin, pin};
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use tokio::sync::watch;
 use tracing::instrument::WithSubscriber;
 
-use crate::agent::{AgentPublications, BudgetScope};
+use crate::agent::{AgentPublications, BudgetScope, CancelHandle, CancelSignal, cancel_pair};
 use crate::error::{AgentError, NodeError, ToolError};
 use crate::events::redactor::RedactionSnapshot;
 use crate::events::{
@@ -103,9 +107,75 @@ pub(super) struct AdmittedInput {
 }
 
 /// Agent-specific inputs prepared by the driver.
-pub(super) struct AgentDispatch {
-    pub(super) input: Option<Result<AdmittedInput, NodeFailure>>,
+pub(super) struct AgentDispatch<'a, Input> {
+    pub(super) input: Input,
     pub(super) budget: Option<Arc<BudgetScope>>,
+    pub(super) cancellation: Option<&'a AgentCancellation>,
+}
+
+pub(super) struct AgentCancellation {
+    handle: CancelHandle,
+    signal: CancelSignal,
+}
+
+impl AgentCancellation {
+    pub(super) fn new() -> Self {
+        let (handle, signal) = cancel_pair();
+        Self { handle, signal }
+    }
+
+    pub(super) async fn run(
+        &self,
+        work: impl Future<Output = CallOutput>,
+        external: Option<&CancelSignal>,
+        mut cutoff: watch::Receiver<Option<String>>,
+    ) -> (CallOutput, AgentPublications) {
+        AgentPublications::scope(Some(self.signal.clone()), external.cloned(), async {
+            let mut work = pin!(work);
+            let mut polled = false;
+            let cutoff = async {
+                let reason = cutoff
+                    .wait_for(Option::is_some)
+                    .await
+                    .expect("driver owns cutoff");
+                reason.clone().expect("cutoff reason")
+            };
+            let mut cutoff = pin!(cutoff);
+            let mut external = pin!(async {
+                match external {
+                    Some(cancel) => cancel.cancelled().await,
+                    None => std::future::pending().await,
+                }
+            });
+            loop {
+                tokio::select! {
+                    biased;
+                    reason = &mut cutoff => {
+                        if polled {
+                            self.stop(work).await;
+                        }
+                        return CallOutput::rejected(NodeFailure::Cancelled { reason });
+                    },
+                    () = &mut external, if !self.signal.is_cancelled() => self.handle.cancel(),
+                    output = poll_fn(|cx| {
+                        polled = true;
+                        work.as_mut().poll(cx)
+                    }) => return output,
+                }
+            }
+        })
+        .await
+    }
+
+    async fn stop<F: Future>(&self, mut work: Pin<&mut F>) {
+        self.handle.cancel();
+        // Cooperative loops close their events on this poll. Other executors still stop at cutoff.
+        tokio::task::unconstrained(poll_fn(|cx| {
+            drop(work.as_mut().poll(cx));
+            Poll::Ready(())
+        }))
+        .await;
+    }
 }
 
 /// Everything a call needs that outlives it.
@@ -413,7 +483,11 @@ impl CallEnv {
         &self,
         call: &HostCall,
         policy: &ResolvedMiddleware,
-        AgentDispatch { input, budget }: AgentDispatch,
+        AgentDispatch {
+            input,
+            budget,
+            cancellation,
+        }: AgentDispatch<'_, Option<Result<AdmittedInput, NodeFailure>>>,
         custom_input_hash: &mut Option<blake3::Hash>,
     ) -> CallOutput {
         let node_id = call.node_id();
@@ -435,7 +509,12 @@ impl CallEnv {
             match call.kind {
                 HostKind::Agent => match input.unwrap_or_else(|| self.admit_input(call, policy)) {
                     Ok(input) => {
-                        let mut output = self.run_agent(call, &exec, input, budget.clone()).await;
+                        let agent = AgentDispatch {
+                            input,
+                            budget: budget.clone(),
+                            cancellation,
+                        };
+                        let mut output = self.run_agent(call, &exec, agent).await;
                         output.usage = usage_of(budget.as_deref(), policy.pii.is_some());
                         output
                     },
@@ -874,9 +953,13 @@ impl CallEnv {
         &self,
         call: &HostCall,
         exec: &Arc<dyn NodeExecutor>,
-        input: AdmittedInput,
-        call_budget: Option<Arc<BudgetScope>>,
+        AgentDispatch {
+            input,
+            budget,
+            cancellation,
+        }: AgentDispatch<'_, AdmittedInput>,
     ) -> CallOutput {
+        let cancellation = cancellation.expect("live agent call owns cancellation");
         let Some(cfg) = self.spec.agents.get(&call.name) else {
             return CallOutput::rejected(unknown("agent", &call.name));
         };
@@ -887,25 +970,27 @@ impl CallEnv {
                 return CallOutput::rejected(NodeFailure::ExecutorError { error });
             },
         };
-        let mut request =
-            match AgentNodeRequest::for_call(&call.name, input.prompt, cfg, call_budget.clone()) {
-                Ok(request) => request.with_history(history),
-                Err(err) => {
-                    return CallOutput::rejected(NodeFailure::ExecutorError {
-                        error: err.to_string(),
-                    });
-                },
-            };
+        let mut request = match AgentNodeRequest::for_call(&call.name, input.prompt, cfg, budget) {
+            Ok(request) => request.with_history(history),
+            Err(err) => {
+                return CallOutput::rejected(NodeFailure::ExecutorError {
+                    error: err.to_string(),
+                });
+            },
+        };
         request.controls = call.controls.clone();
         let request = match self.bind_agent_workspace(call, request).await {
             Ok(request) => request,
             Err(failure) => return CallOutput::rejected(failure),
         };
+        if AgentPublications::cancel_requested(Some(&cancellation.signal)) {
+            return CallOutput::rejected(NodeFailure::Cancelled {
+                reason: "cancelled by the embedder".to_string(),
+            });
+        }
         let request = NodeRequest::Agent(Box::new(request));
 
-        let result = self
-            .execute_agent(call, &call.node_id(), exec, request)
-            .await;
+        let result = self.execute_agent(call, exec, request, cancellation).await;
         let result = match result {
             Ok(result) => result,
             Err(limit) => {
@@ -1037,10 +1122,11 @@ impl CallEnv {
     async fn execute_agent(
         &self,
         call: &HostCall,
-        node_id: &str,
         exec: &Arc<dyn NodeExecutor>,
         mut request: NodeRequest,
+        cancellation: &AgentCancellation,
     ) -> Result<Result<NodeResponse, NodeError>, Duration> {
+        let node_id = call.node_id();
         let limit = timeout_of(&call.payload);
         let started = Instant::now();
         if let NodeRequest::Agent(agent) = &mut request
@@ -1048,24 +1134,21 @@ impl CallEnv {
         {
             agent.deadline = started.checked_add(limit);
         }
-        let (result, publications) = AgentPublications::scope(async {
-            let execution = exec.execute(&self.run_id, node_id, request);
-            if let Some(limit) = limit {
-                tokio::time::timeout(limit, execution)
-                    .await
-                    .map_err(|_| limit)
-            } else {
-                Ok(execution.await)
+        let mut execution = pin!(exec.execute(&self.run_id, &node_id, request));
+        if let Some(limit) = limit {
+            tokio::select! {
+                biased;
+                result = &mut execution => Ok(result),
+                () = tokio::time::sleep(limit) => {
+                    let elapsed = started.elapsed();
+                    cancellation.stop(execution).await;
+                    self.record_timeout(&node_id, limit, elapsed).await;
+                    Err(limit)
+                },
             }
-        })
-        .await;
-        let elapsed = started.elapsed();
-        // Once the executor settles, paired events must lead the node's terminal event.
-        publications.settle().await;
-        if let Err(limit) = result {
-            self.record_timeout(node_id, limit, elapsed).await;
+        } else {
+            Ok(execution.await)
         }
-        result
     }
 
     /// The shell request for declared command `name` called with `payload`,
@@ -1320,14 +1403,17 @@ impl CallEnv {
 
     pub(super) async fn record_timeout(&self, node_id: &str, limit: Duration, elapsed: Duration) {
         let elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
-        self.sink
-            .record(Event::NodeTimedOut {
+        AgentPublications::record(
+            &self.sink,
+            Event::NodeTimedOut {
                 run_id: self.run_id.clone(),
                 node_id: node_id.to_string(),
                 limit_secs: limit.as_secs(),
                 elapsed_ms,
-            })
-            .await;
+            },
+            AgentPublications::runner_cancel().as_ref(),
+        )
+        .await;
         tracing::warn!(node.id = %node_id, limit_secs = limit.as_secs(), elapsed_ms, "call timed out");
     }
 }
