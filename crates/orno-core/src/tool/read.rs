@@ -179,6 +179,23 @@ struct CredentialPage {
 }
 
 impl CredentialPage {
+    fn truncate_at(mut self, end: usize) -> Self {
+        self.selected.end = end;
+        let mut source = 0;
+        for chunk in self.bytes.utf8_chunks() {
+            let valid = chunk.valid();
+            let next = source + valid.len() + chunk.invalid().len();
+            if end < next {
+                self.selected.end =
+                    source + valid.floor_char_boundary((end - source).min(valid.len()));
+                break;
+            }
+            source = next;
+        }
+        self.end = WindowEnd::LineTruncated;
+        self
+    }
+
     fn settle_eof(
         &mut self,
         reader: &mut BufReader<std::fs::File>,
@@ -321,12 +338,13 @@ fn read_credentials(
             if rendered.taken < lines
                 || rendered.end == WindowEnd::LineTruncated
                 || rendered.output.len() == window.max_bytes
+                || probe == cap
             {
                 return Ok(Some(page));
             }
         }
         if probe == cap {
-            return Ok(None);
+            return Ok(Some(page.truncate_at(scanned)));
         }
         // Scale work with the source needed to settle the rendered page.
         probe = (probe * 2).min(cap);
@@ -501,11 +519,17 @@ fn render_credential_window(
         Cow::Owned(text) => lossy_range(&page.bytes, &page.selected, text.len()),
     }
     .ok_or_else(|| protection_error(BlockReason::Limit))?;
-    let spans: Vec<_> = secrets
-        .read_spans(&text)
-        .into_iter()
-        .map(ReadSpan::credential)
-        .collect();
+    let matches = secrets.read_spans(&text);
+    // An incomplete first line proves overflow only while its selected prefix has no matches.
+    if page.end == WindowEnd::LineTruncated
+        && (selected.len() <= window.max_bytes
+            || matches
+                .iter()
+                .any(|span| span.start < selected.end && span.end > selected.start))
+    {
+        return Err(protection_error(BlockReason::Limit));
+    }
+    let spans: Vec<_> = matches.into_iter().map(ReadSpan::credential).collect();
     Ok(select_lines(
         protected_lines(&text, selected, &spans, Some(secrets)),
         window,
@@ -1986,6 +2010,66 @@ mod tests {
 
         let result = u12_protected_read_page(inv, 1, 1).await;
         assert_review_0079_protection_limit(&result);
+    }
+
+    #[rstest::rstest]
+    #[case::settled_prefix(
+        "ready\n",
+        "[showing lines 1-1; the file continues, read on with offset=2]"
+    )]
+    #[case::truncated_first("", "[line 1 truncated to its first 8 bytes; read on with offset=2]")]
+    #[tokio::test]
+    async fn credential_page_returns_settled_text_at_scan_limit(
+        #[case] header: &str,
+        #[case] marker: &str,
+    ) {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut source = Vec::from(header);
+        source.resize(byte_budget(None) + 1, b'z');
+        std::fs::write(tmp.path().join("ordinary.txt"), source).unwrap();
+        let roots = [Root::ro(tmp.path())];
+        let redactor = read_redactor_for("fixture-label");
+        let inv = ToolInvocation {
+            redactor: Some(&redactor),
+            output_cap: Some(MARKER_RESERVE_BYTES + 8),
+            ..ToolInvocation::for_test_with_roots("call-1", &roots)
+        };
+
+        let result = ReadHandler
+            .invoke(inv, json!({ "path": "ordinary.txt" }))
+            .await
+            .unwrap();
+        let body = if header.is_empty() {
+            "zzzzzzzz\n"
+        } else {
+            header
+        };
+        assert_eq!(result, format!("{body}{marker}"));
+    }
+
+    #[tokio::test]
+    async fn credential_page_continues_at_default_scan_limit() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let line = "ordinary\n";
+        let lines = byte_budget(None) / line.len();
+        std::fs::write(tmp.path().join("ordinary.txt"), line.repeat(lines + 1)).unwrap();
+        let roots = [Root::ro(tmp.path())];
+        let redactor = read_redactor_for("fixture-label");
+        let inv = ToolInvocation {
+            redactor: Some(&redactor),
+            ..ToolInvocation::for_test_with_roots("call-1", &roots)
+        };
+
+        let result = ReadHandler
+            .invoke(inv.clone(), json!({ "path": "ordinary.txt" }))
+            .await
+            .unwrap();
+        let next = u64::try_from(lines + 1).unwrap();
+        let marker =
+            format!("[showing lines 1-{lines}; the file continues, read on with offset={next}]");
+        assert!(result.ends_with(&marker));
+        assert_eq!(result.lines().count(), lines + 1);
+        assert_eq!(u12_protected_read_page(inv, next, 1).await.unwrap(), line);
     }
 
     fn assert_review_0079_protection_limit(result: &Result<String, ToolError>) {
