@@ -14,6 +14,7 @@ use serde_json::Value;
 
 use super::ResolvedMiddleware;
 use crate::events::Redactor;
+use crate::events::redactor::{REDACTION_MARKER, RedactionSnapshot};
 
 const MAX_RULES_PER_KIND: usize = 64;
 const MAX_ID_BYTES: usize = 64;
@@ -445,6 +446,61 @@ pub(crate) fn evaluate_text(
     evaluate(policy, secrets, |_, eval| apply_text(text, boundary, eval))
 }
 
+/// A configured replacement mapped to bytes in the original Read text.
+pub(crate) struct ReadSpan {
+    pub(crate) range: Range<usize>,
+    pub(crate) marker: &'static str,
+}
+
+impl ReadSpan {
+    pub(crate) fn credential(range: Range<usize>) -> Self {
+        Self {
+            range,
+            marker: REDACTION_MARKER,
+        }
+    }
+}
+
+/// Observe both logical lines and contiguous content under one decision budget.
+pub(crate) fn evaluate_read_text(
+    text: &str,
+    policy: &ResolvedMiddleware,
+    secrets: Option<&RedactionSnapshot<'_>>,
+) -> (Decision, Option<Vec<ReadSpan>>) {
+    evaluate(policy, None, |_, eval| {
+        let matches = eval.read_spans(text)?;
+        let mut spans: Vec<_> = merge_spans(matches)
+            .into_iter()
+            .map(|span| ReadSpan {
+                range: span.start..span.end,
+                marker: span.entity.marker(),
+            })
+            .collect();
+        if let Some(secrets) = secrets {
+            spans.extend(
+                secrets
+                    .read_spans(text)
+                    .into_iter()
+                    .map(ReadSpan::credential),
+            );
+        }
+        Ok((!spans.is_empty()).then_some(spans))
+    })
+}
+
+/// Check the complete replacement under the same line and text semantics.
+pub(crate) fn check_read_replacement(
+    text: &str,
+    policy: &ResolvedMiddleware,
+) -> Result<(), BlockReason> {
+    let (checked, _) = evaluate_read_text(text, policy, None);
+    match checked.disposition {
+        Disposition::Unchanged => Ok(()),
+        Disposition::Blocked(BlockReason::Limit) => Err(BlockReason::Limit),
+        _ => Err(BlockReason::Unstable),
+    }
+}
+
 /// [`apply`] to JSON it leaves alone: the replacement comes back only on `Redacted`.
 pub(crate) fn evaluate_json(
     value: &Value,
@@ -626,9 +682,16 @@ struct Span {
     entity: EntityType,
 }
 
-struct TextSpans {
+struct TextSpans<'a> {
     placeholders: Vec<Range<usize>>,
     matches: Vec<Span>,
+    read: Option<ReadObservations<'a>>,
+}
+
+#[derive(Default)]
+struct ReadObservations<'a> {
+    base: usize,
+    seen: BTreeSet<(&'a str, usize, usize)>,
 }
 
 struct Evaluation<'a> {
@@ -731,6 +794,7 @@ impl<'a> Evaluation<'a> {
         let mut spans = TextSpans {
             placeholders: PLACEHOLDER.find_iter(text).map(|m| m.range()).collect(),
             matches: Vec::new(),
+            read: None,
         };
         self.scan(text, &mut spans)?;
 
@@ -752,7 +816,25 @@ impl<'a> Evaluation<'a> {
         Ok(Some(replace_spans(text, &merged)))
     }
 
-    fn scan(&mut self, text: &str, spans: &mut TextSpans) -> Result<(), BlockReason> {
+    fn read_spans(&mut self, text: &str) -> Result<Vec<Span>, BlockReason> {
+        if text.len() > MAX_PAYLOAD_BYTES {
+            return Err(BlockReason::Limit);
+        }
+        let mut spans = TextSpans {
+            placeholders: PLACEHOLDER.find_iter(text).map(|m| m.range()).collect(),
+            matches: Vec::new(),
+            read: Some(ReadObservations::default()),
+        };
+        self.scan(text, &mut spans)?;
+        for line in text.split_inclusive('\n') {
+            self.scan(line, &mut spans)?;
+            spans.read.as_mut().expect("Read scan").base += line.len();
+        }
+        self.require_allowed()?;
+        Ok(spans.matches)
+    }
+
+    fn scan(&mut self, text: &str, spans: &mut TextSpans<'a>) -> Result<(), BlockReason> {
         if text.is_empty() {
             return Ok(());
         }
@@ -782,7 +864,7 @@ impl<'a> Evaluation<'a> {
         &mut self,
         rule: &'a TextRule,
         text: &str,
-        spans: &mut TextSpans,
+        spans: &mut TextSpans<'a>,
     ) -> Result<(), BlockReason> {
         for found in LUHN_CANDIDATE.find_iter(text) {
             // Spaces alone cannot establish separate fields within a valid
@@ -821,7 +903,7 @@ impl<'a> Evaluation<'a> {
         rule: &'a TextRule,
         pattern: &Regex,
         text: &str,
-        spans: &mut TextSpans,
+        spans: &mut TextSpans<'a>,
     ) -> Result<(), BlockReason> {
         let mut cursor = 0;
         while cursor < text.len() {
@@ -848,33 +930,41 @@ impl<'a> Evaluation<'a> {
         &mut self,
         rule: &'a TextRule,
         entity: EntityType,
-        span: Range<usize>,
-        spans: &mut TextSpans,
+        mut span: Range<usize>,
+        spans: &mut TextSpans<'a>,
     ) -> Result<(), BlockReason> {
-        // Marker syntax alone does not establish provenance for a block rule.
-        if rule.action == PrivacyAction::Block {
-            return self.matched(&rule.id, entity, rule.action);
+        if let Some(read) = &spans.read {
+            span = span.start + read.base..span.end + read.base;
         }
-
+        // Marker syntax alone does not establish provenance for a block rule.
         // Exempt redact matches confined to a marker to keep redaction stable.
         // A match crossing its edge must remove the whole marker and raw span.
-        let placeholders = &spans.placeholders;
-        let first = placeholders.partition_point(|marker| marker.end <= span.start);
-        let past_last = placeholders.partition_point(|marker| marker.start < span.end);
         let mut start = span.start;
         let mut end = span.end;
-        if first < past_last {
-            if first + 1 == past_last
-                && placeholders[first].start <= start
-                && end <= placeholders[first].end
-            {
-                return Ok(());
+        if rule.action == PrivacyAction::Redact {
+            let placeholders = &spans.placeholders;
+            let first = placeholders.partition_point(|marker| marker.end <= span.start);
+            let past_last = placeholders.partition_point(|marker| marker.start < span.end);
+            if first < past_last {
+                if first + 1 == past_last
+                    && placeholders[first].start <= start
+                    && end <= placeholders[first].end
+                {
+                    return Ok(());
+                }
+                start = start.min(placeholders[first].start);
+                end = end.max(placeholders[past_last - 1].end);
             }
-            start = start.min(placeholders[first].start);
-            end = end.max(placeholders[past_last - 1].end);
+        }
+        if let Some(read) = &mut spans.read
+            && !read.seen.insert((&rule.id, span.start, span.end))
+        {
+            return Ok(());
         }
         self.matched(&rule.id, entity, rule.action)?;
-        spans.matches.push(Span { start, end, entity });
+        if rule.action == PrivacyAction::Redact {
+            spans.matches.push(Span { start, end, entity });
+        }
         Ok(())
     }
 }

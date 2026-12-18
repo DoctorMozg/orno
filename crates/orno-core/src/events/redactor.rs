@@ -289,7 +289,7 @@ impl<'a> RenderedText<'a> {
         }
     }
 
-    fn append_spans(&mut self, text: &str, spans: Vec<(usize, usize)>) {
+    fn append_spans(&mut self, text: &str, spans: impl IntoIterator<Item = (usize, usize)>) {
         let mut last = 0;
         for (start, end) in spans {
             self.append(&text[last..start], false);
@@ -406,6 +406,56 @@ fn lower_hex(bytes: &[u8]) -> String {
 pub struct RedactionSnapshot<'a>(&'a Patterns);
 
 impl RedactionSnapshot<'_> {
+    /// Longest raw or derived matcher pattern, in bytes.
+    pub(crate) fn max_secret_len(&self) -> usize {
+        self.0.max_secret_len
+    }
+
+    /// Collect merged source ranges without storing every overlapping observation.
+    pub(crate) fn read_spans(&self, text: &str) -> Vec<Range<usize>> {
+        let Some(ac) = &self.0.ac else {
+            return Vec::new();
+        };
+        let mut ranges = BTreeMap::<usize, usize>::new();
+        for found in MatchText::new(text).overlapping(ac) {
+            let (mut start, mut end) = (found.start(), found.end());
+            if let Some((&left, &right)) = ranges.range(..=start).next_back()
+                && start < right
+            {
+                if end <= right {
+                    continue;
+                }
+                ranges.remove(&left);
+                start = left;
+            }
+            while let Some((&left, &right)) = ranges.range(start..end).next() {
+                end = end.max(right);
+                ranges.remove(&left);
+            }
+            ranges.insert(start, end);
+        }
+        ranges.into_iter().map(|(start, end)| start..end).collect()
+    }
+
+    /// Check or repair joins against the same matcher that located source spans.
+    pub(crate) fn redact_read_output<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        if !self.has_read_match(text) {
+            return Cow::Borrowed(text);
+        }
+        let mut out = RenderedText::new(self.0, None);
+        out.append_spans(
+            text,
+            self.read_spans(text)
+                .into_iter()
+                .map(|span| (span.start, span.end)),
+        );
+        Cow::Owned(out.text)
+    }
+
+    pub(crate) fn has_read_match(&self, text: &str) -> bool {
+        self.0.has_match(text)
+    }
+
     /// Apply secret redaction without changing the input if the boundary blocks it.
     pub fn protect_json(&self, value: &mut Value, boundary: Boundary<'_>) -> bool {
         let patterns = self.0;
@@ -1166,7 +1216,6 @@ impl fmt::Debug for Redactor {
             .finish_non_exhaustive()
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
