@@ -183,7 +183,9 @@ The agent's `policy.search` decides which files the walk visits, for `Grep` and 
 - `hidden` (default `false`): visit hidden files and directories. Anything named `.git` below the searched path is never visited, even with `hidden` on; that covers the `.git` file of a linked worktree. The searched path itself is exempt, so a `path` that is `.git` or lies inside it is walked (minus any nested `.git`), subject to `hidden` for dotfiles.
 - `respect_ignore` (default `true`): skip what `.gitignore` and `.ignore` files exclude, even outside a git checkout.
 
-Only ignore files in the searched directory (`path`, or `roots[0]`) and below it count. Since 3.0, ignore files above it no longer apply, so a `*` rule in a parent directory does not hide the tree. When `respect_ignore` is on and the rules skipped files the call would otherwise have searched, the output ends with a line such as `(3 paths skipped by ignore rules)`. The line comes last, after `No matches found.` or the truncation note. The count covers ignored files that pass `glob`, whatever their contents, and includes hidden ones only when `hidden` is on. It stops at 10000, and the line then reads `(10000+ paths skipped by ignore rules)`. In a very large tree the count also stops after scanning 100000 files, and shows the number found so far with a `+`. With nothing skipped, or with `respect_ignore` off, there is no such line. That includes a scan that hits the 100000-file limit before finding any skipped path: it reports nothing.
+Only ignore files in the searched directory (`path`, or `roots[0]`) and below it count. Since 3.0, ignore files above it no longer apply, so a `*` rule in a parent directory does not hide the tree. When `respect_ignore` is on, the count covers ignored files that pass `glob`, whatever their contents, and includes hidden ones only when `hidden` is on. The count stops at 10,000 matches. Across all ignored subtrees, the probe also stops after 1,024 raw `read_dir` entries, including files and directories before filtering.
+
+The footer comes last, after any matches, truncation note, or `No matches found.` An exact positive count reads `(N paths skipped by ignore rules)`. A capped positive count reads `(N+ paths skipped by ignore rules)`. If the probe hits its entry budget with zero matches, it reads `(ignored-path count incomplete)`. Exact zero and `respect_ignore: false` omit the footer.
 
 ```json
 { "pattern": "TODO\\(", "glob": "*.rs", "path": "crates" }
@@ -198,7 +200,7 @@ List files whose path matches a glob. It is **`ReadOnly`** and jailed to `policy
 | `pattern` | string | yes      | —          | Glob matched against paths relative to `path`, such as `**/*.rs`. `*` does not cross `/`.     |
 | `path`    | string | no       | `roots[0]` | Directory to search. Relative paths resolve against `roots[0]`.                              |
 
-Returns matching file paths, one per line, sorted, with the same path display, search policy and symlink rules as `Grep`. Output is capped at 2000 paths, followed by `[truncated: showing first 2000 of <n> matches; ...]`. With no match it is `No files matched.`. The `(<n> paths skipped by ignore rules)` line works as for `Grep` and counts ignored files that match `pattern`.
+Returns matching file paths, one per line, sorted, with the same path display, search policy and symlink rules as `Grep`. Output is capped at 2000 paths, followed by `[truncated: showing first 2000 of <n> matches; ...]`. With no match it is `No files matched.`. The ignore footer counts skipped files that match `pattern`. The same 1,024-entry `read_dir` probe applies across ignored subtrees. A capped positive count reads `(N+ paths skipped by ignore rules)`. If the probe hits its budget with zero matches, it reads `(ignored-path count incomplete)`. Exact zero omits the footer.
 
 ```json
 { "pattern": "**/*.toml", "path": "crates" }

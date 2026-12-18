@@ -9,13 +9,11 @@ use serde::Deserialize;
 use serde_json::Value;
 use tracing::{debug, instrument};
 
-use super::fs_util::run_blocking;
 use super::path_guard::{Access, jail_path};
-use super::search_util::{
-    PathMatcher, canonical_primary_root, count_ignored, display_path, push_skipped_line, walk_files,
-};
-use super::{ToolEffect, ToolHandler, ToolInvocation};
+use super::search_util::{PathMatcher, display_path, push_skipped_line, run_search, search_files};
+use super::{ToolEffect, ToolHandler, ToolInvocation, protect_jail_diagnostic};
 use crate::error::ToolError;
+use crate::middleware::privacy::{BlockReason, Decision, Disposition};
 
 const MAX_PATHS: usize = 2000;
 
@@ -61,40 +59,104 @@ impl ToolHandler for GlobHandler {
 
     #[instrument(skip(self, args), fields(tool.name = "Glob", tool.call_id = %inv.call_id))]
     async fn invoke(&self, inv: ToolInvocation<'_>, args: Value) -> Result<String, ToolError> {
+        let protected = inv.has_identity_protection();
         let GlobArgs { pattern, path } =
             serde_json::from_value(args).map_err(|e| ToolError::InvalidArgs {
                 name: "Glob".to_string(),
-                message: e.to_string(),
+                message: if protected {
+                    "invalid Glob arguments".into()
+                } else {
+                    e.to_string()
+                },
             })?;
 
-        let matcher = PathMatcher::new("Glob", &pattern, false)?;
-        let search_root =
-            jail_path(inv.roots, path.as_deref().unwrap_or("."), Access::Read).await?;
-        let primary_root = canonical_primary_root("Glob", inv.roots)?;
+        let matcher = PathMatcher::new("Glob", &pattern, false).map_err(|error| {
+            if protected {
+                ToolError::InvalidArgs {
+                    name: "Glob".into(),
+                    message: "invalid glob pattern".into(),
+                }
+            } else {
+                error
+            }
+        })?;
+        let safe_error = |error| {
+            if protected {
+                protect_jail_diagnostic(&inv, error)
+            } else {
+                error
+            }
+        };
+        let requested = path.as_deref().unwrap_or(".");
+        let search_root = jail_path(inv.roots, requested, Access::Read)
+            .await
+            .map_err(safe_error)?;
+        if protected {
+            check_path_identity(&inv, &search_root)?;
+        } else {
+            debug!(search.root = %search_root.display(), "glob started");
+        }
         let policy = inv.search;
-        debug!(search.root = %search_root.display(), "glob started");
 
-        run_blocking("Glob", move || {
-            let listed = |file: &Path| matcher.is_match(&search_root, file);
-            let mut paths: Vec<String> = walk_files(&search_root, policy)
-                .filter(|file| listed(file))
-                .map(|file| display_path(&file, &primary_root))
-                .collect();
-            paths.sort_unstable();
-            let mut out = render(paths);
-            push_skipped_line(&mut out, count_ignored(&search_root, policy, listed));
-            Ok(out)
-        })
+        let (paths, skipped, total) = run_search(
+            "Glob",
+            inv.roots,
+            requested,
+            search_root,
+            move |search_root, primary_root| {
+                let walk = || search_files(search_root, policy, Some(&matcher));
+                let (paths, skipped) = if protected {
+                    tracing::dispatcher::with_default(&tracing::Dispatch::none(), walk)
+                } else {
+                    walk()
+                };
+                let mut paths: Vec<_> = paths
+                    .into_iter()
+                    .map(|file| (display_path(&file, primary_root), file))
+                    .collect();
+                paths.sort_unstable_by(|left, right| {
+                    left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1))
+                });
+                let total = paths.len();
+                paths.truncate(MAX_PATHS);
+                Ok((paths, skipped, total))
+            },
+        )
         .await
+        .map_err(safe_error)?;
+
+        let paths = paths
+            .into_iter()
+            .map(|(shown, file)| {
+                if protected {
+                    check_path_identity(&inv, &file)?;
+                    if file.as_os_str() != shown.as_str() {
+                        inv.check_effect_identity(&shown)?;
+                    }
+                }
+                Ok(shown)
+            })
+            .collect::<Result<Vec<_>, ToolError>>()?;
+        let mut out = render(&paths, total);
+        push_skipped_line(&mut out, skipped);
+        Ok(out)
     }
 }
 
-fn render(mut paths: Vec<String>) -> String {
+fn check_path_identity(inv: &ToolInvocation<'_>, path: &Path) -> Result<(), ToolError> {
+    let text = path.to_str().ok_or_else(|| ToolError::PrivacyBlocked {
+        decision: Decision {
+            disposition: Disposition::Blocked(BlockReason::Malformed),
+            rules: Vec::new(),
+        },
+    })?;
+    inv.check_effect_identity(text)
+}
+
+fn render(paths: &[String], total: usize) -> String {
     if paths.is_empty() {
         return "No files matched.".to_string();
     }
-    let total = paths.len();
-    paths.truncate(MAX_PATHS);
     let mut out = paths.join("\n");
     if total > MAX_PATHS {
         let _ = write!(
@@ -112,8 +174,11 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    use crate::events::Redactor;
     use crate::pipeline::{Root, SearchPolicy};
-    use crate::tool::search_util::fixtures::{parent_ignore_tree, roots_of, sample_tree};
+    use crate::tool::search_util::fixtures::{
+        parent_ignore_tree, roots_of, sample_tree, skipped_footer_tree,
+    };
 
     #[fixture]
     fn tree() -> TempDir {
@@ -318,6 +383,93 @@ mod tests {
             .unwrap();
 
         assert_eq!(out.lines().collect::<Vec<_>>(), expected, "{out}");
+    }
+
+    #[rstest]
+    #[case::capped(true, "kept.rs\n(ignored-path count incomplete)")]
+    #[case::exact(false, "kept.rs")]
+    #[tokio::test]
+    async fn zero_skipped_matches_report_only_an_incomplete_count(
+        #[case] capped: bool,
+        #[case] expected: &str,
+    ) {
+        let tree = skipped_footer_tree(capped);
+        let out = glob(&roots_of(&[&tree]), json!({"pattern": "**/*.rs"}))
+            .await
+            .unwrap();
+        assert_eq!(out, expected);
+    }
+
+    #[rstest]
+    #[case::ignore_on(true)]
+    #[case::ignore_off(false)]
+    #[tokio::test]
+    async fn protected_glob_checks_visible_path_identities(#[case] respect_ignore: bool) {
+        let tree = TempDir::new().unwrap();
+        let private = "fixture-private.rs";
+        std::fs::write(tree.path().join(".gitignore"), format!("{private}\n")).unwrap();
+        std::fs::write(tree.path().join(private), "").unwrap();
+        std::fs::write(tree.path().join("café.rs"), "").unwrap();
+        let roots = roots_of(&[&tree]);
+        let args = json!({"pattern": "*.rs"});
+        let search = policy(false, respect_ignore);
+        let ordinary = glob_with_policy(&roots, search, args.clone())
+            .await
+            .unwrap();
+        let redactor = Redactor::new(&std::collections::BTreeMap::from([(
+            "SYNTHETIC_PATH".into(),
+            private.into(),
+        )]));
+        let mut inv = ToolInvocation::for_test_with_roots("protected-glob", &roots);
+        inv.search = search;
+        inv.redactor = Some(&redactor);
+        let protected = GlobHandler.invoke(inv, args).await;
+        if respect_ignore {
+            assert_eq!(ordinary, "café.rs\n(1 paths skipped by ignore rules)");
+            assert_eq!(protected.unwrap(), ordinary);
+        } else {
+            assert_eq!(ordinary, "café.rs\nfixture-private.rs");
+            let error = protected.unwrap_err();
+            assert!(matches!(error, ToolError::PrivacyBlocked { .. }));
+            assert!(!error.to_string().contains(private));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn protected_glob_checks_the_resolved_search_root() {
+        let tree = TempDir::new().unwrap();
+        let private = "fixture-private-root";
+        let target = tree.path().join(private);
+        std::fs::create_dir(&target).unwrap();
+        std::os::unix::fs::symlink(target, tree.path().join("ordinary")).unwrap();
+        let roots = roots_of(&[&tree]);
+        let redactor = Redactor::new(&std::collections::BTreeMap::from([(
+            "SYNTHETIC_PATH".into(),
+            private.into(),
+        )]));
+        let mut inv = ToolInvocation::for_test_with_roots("protected-root", &roots);
+        inv.redactor = Some(&redactor);
+        let error = GlobHandler
+            .invoke(inv, json!({"path": "ordinary", "pattern": "*"}))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ToolError::PrivacyBlocked { .. }));
+        assert!(!error.to_string().contains(private));
+    }
+
+    #[tokio::test]
+    async fn glob_sorts_rendered_paths() {
+        let tree = TempDir::new().unwrap();
+        std::fs::create_dir(tree.path().join("a")).unwrap();
+        for file in ["a/z.rs", "a-b.rs"] {
+            std::fs::write(tree.path().join(file), "").unwrap();
+        }
+        let out = glob(&roots_of(&[&tree]), json!({"pattern": "**/*.rs"}))
+            .await
+            .unwrap();
+        let nested = Path::new("a").join("z.rs");
+        assert_eq!(out, format!("a-b.rs\n{}", nested.display()));
     }
 
     // Exact strings: the footer is the last line, with no trailing newline after it.
