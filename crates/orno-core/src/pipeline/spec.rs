@@ -15,6 +15,7 @@ use crate::error::PipelineError;
 use crate::llm::ProviderDescriptor;
 use crate::middleware::{MiddlewareConfig, ResolvedMiddleware, STAGE_ORDER};
 use crate::sandbox::{SandboxSite, SandboxSpec};
+use crate::tool::ToolDescriptor;
 
 use super::checks;
 use super::git::GitSpec;
@@ -132,10 +133,11 @@ pub struct CallbackToolSpec {
     pub timeout_secs: Option<u64>,
 }
 
-/// Options for validating a plan beyond the built-in providers.
+/// Options for validating a plan with embedder-provided transports and tools.
 #[derive(Debug, Clone, Default)]
 pub struct ValidationOptions {
     providers: Vec<ProviderDescriptor>,
+    tools: Vec<ToolDescriptor>,
 }
 
 impl ValidationOptions {
@@ -145,6 +147,17 @@ impl ValidationOptions {
     pub fn with_provider(mut self, descriptor: ProviderDescriptor) -> Self {
         self.providers.push(descriptor);
         self
+    }
+
+    /// Accept a custom handler's descriptor for semantic validation of allowed tools.
+    #[must_use]
+    pub fn with_tool(mut self, descriptor: ToolDescriptor) -> Self {
+        self.tools.push(descriptor);
+        self
+    }
+
+    pub(crate) fn custom_tools(&self) -> &[ToolDescriptor] {
+        &self.tools
     }
 
     /// The custom provider names, without built-in names or repeats, in registration order.

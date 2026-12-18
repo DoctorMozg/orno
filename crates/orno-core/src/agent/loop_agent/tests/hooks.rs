@@ -607,6 +607,9 @@ async fn subagent_hook_abort_ends_the_root_run(#[case] depth: u32) {
     };
     assert_eq!(observed, expected);
     let events = sink.snapshot();
+    let children = &["child", "grandchild"][..depth as usize];
+    super::subagent::assert_failed_descendants(&events, children);
+    super::subagent::assert_paired_replies(&events, children.len());
     let failures: Vec<&str> = events
         .iter()
         .filter_map(|env| match &env.event {
@@ -1148,7 +1151,8 @@ async fn child_hook_against_cancel_ends_cancelled(#[case] race: Race) {
 async fn child_abort_reaches_root_as_hook_aborted() {
     let transport = child_script();
     let (hooks, answer) = GatedHooks::gating(Hook::BeforeLlmCall, 1, 0);
-    let (agent, mut req) = gated_parent(transport, hooks.clone(), Arc::new(InMemorySink::new()));
+    let sink = Arc::new(InMemorySink::new());
+    let (agent, mut req) = gated_parent(transport, hooks.clone(), sink.clone());
     // Held but never fired: the run must end on the abort alone.
     let (_handle, signal) = cancel_pair();
     req.cancel = Some(signal);
@@ -1161,6 +1165,9 @@ async fn child_abort_reaches_root_as_hook_aborted() {
     let run = join(task).await;
 
     assert_aborted_by(&run.result, Hook::BeforeLlmCall);
+    let events = sink.snapshot();
+    super::subagent::assert_failed_descendants(&events, &["child"]);
+    super::subagent::assert_paired_replies(&events, 1);
 }
 
 #[derive(Default)]
@@ -1254,3 +1261,213 @@ async fn hook_abort_logs_reason_length_not_reason() {
     assert_eq!(fields["hook.name"], "before_llm_call", "{record}");
     assert_eq!(fields["agent.depth"], json!(0), "{record}");
 }
+
+// BEGIN U11 LLM hook precedence API
+pub(super) mod u11_llm_hook_precedence {
+    use crate::llm::LlmRequest;
+
+    use super::*;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(in crate::agent::loop_agent::tests) enum Slot {
+        Request,
+        Response,
+    }
+
+    impl Slot {
+        fn name(self) -> &'static str {
+            match self {
+                Self::Request => "before_llm_request",
+                Self::Response => "after_llm_call",
+            }
+        }
+
+        pub(in crate::agent::loop_agent::tests) fn paid(self) -> usize {
+            usize::from(matches!(self, Self::Response))
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    pub(in crate::agent::loop_agent::tests) enum Settlement {
+        CancelPending,
+        Abort,
+        AbortAndCancel,
+    }
+
+    impl Settlement {
+        pub(in crate::agent::loop_agent::tests) fn assert_root(
+            self,
+            result: &Result<impl std::fmt::Debug, AgentError>,
+            slot: Slot,
+            depth: u32,
+        ) {
+            if matches!(self, Self::Abort) || (matches!(self, Self::AbortAndCancel) && depth == 0) {
+                assert!(
+                    matches!(result, Err(AgentError::HookAborted { hook, reason })
+                        if hook == slot.name() && reason == ABORT_REASON),
+                    "{result:?}"
+                );
+            } else {
+                Outcome::Cancelled.assert(result);
+            }
+        }
+    }
+
+    pub(in crate::agent::loop_agent::tests) struct Parked {
+        slot: Slot,
+        kind: LlmCallKind,
+        depth: u32,
+        entered: Notify,
+        answer: Mutex<Option<oneshot::Receiver<Answer>>>,
+    }
+
+    impl Parked {
+        pub(in crate::agent::loop_agent::tests) fn new(
+            slot: Slot,
+            kind: LlmCallKind,
+            depth: u32,
+        ) -> (Arc<Self>, oneshot::Sender<Answer>) {
+            let (answer, waiting) = oneshot::channel();
+            let hooks = Arc::new(Self {
+                slot,
+                kind,
+                depth,
+                entered: Notify::new(),
+                answer: Mutex::new(Some(waiting)),
+            });
+            (hooks, answer)
+        }
+
+        async fn wait(&self, ctx: &HookContext<'_>, kind: LlmCallKind, slot: Slot) -> Answer {
+            if (ctx.depth, kind, slot) != (self.depth, self.kind, self.slot) {
+                return Ok(());
+            }
+            let answer = self.answer.lock().unwrap().take().expect("hook runs once");
+            self.entered.notify_one();
+            match answer.await {
+                Ok(answer) => answer,
+                Err(_) => std::future::pending().await,
+            }
+        }
+
+        pub(in crate::agent::loop_agent::tests) async fn run(
+            &self,
+            agent: Arc<LoopAgent>,
+            mut req: AgentRequest,
+            answer: oneshot::Sender<Answer>,
+            settlement: Settlement,
+        ) -> AgentRun {
+            let (handle, signal) = cancel_pair();
+            req.cancel = Some(signal);
+            let task = spawn_run(agent, req);
+            tokio::time::timeout(DEADLINE, self.entered.notified())
+                .await
+                .expect("hook must be entered before settlement");
+
+            // Sending the answer and cancelling cannot interleave on the current-thread runtime.
+            match settlement {
+                Settlement::CancelPending => Race::Pending.settle(answer, &handle),
+                Settlement::AbortAndCancel => Race::Abort.settle(answer, &handle),
+                Settlement::Abort => answer
+                    .send(Err(HookAbort::new(ABORT_REASON)))
+                    .expect("hook was parked"),
+            }
+            join(task).await
+        }
+    }
+
+    #[async_trait]
+    impl LoopHooks for Parked {
+        async fn before_llm_request(
+            &self,
+            ctx: &HookContext<'_>,
+            kind: LlmCallKind,
+            _req: &LlmRequest,
+        ) -> Answer {
+            self.wait(ctx, kind, Slot::Request).await
+        }
+
+        async fn after_llm_call(
+            &self,
+            ctx: &HookContext<'_>,
+            kind: LlmCallKind,
+            _res: &LlmResponse,
+        ) -> Answer {
+            self.wait(ctx, kind, Slot::Response).await
+        }
+    }
+
+    #[rstest]
+    #[case::pending_request(Slot::Request, Settlement::CancelPending)]
+    #[case::ready_request_abort(Slot::Request, Settlement::AbortAndCancel)]
+    #[case::pending_response(Slot::Response, Settlement::CancelPending)]
+    #[case::ready_response_abort(Slot::Response, Settlement::AbortAndCancel)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn root_hook_readiness_wins_only_when_an_answer_is_ready(
+        #[case] slot: Slot,
+        #[case] settlement: Settlement,
+    ) {
+        let (hooks, answer) = Parked::new(slot, LlmCallKind::Turn, 0);
+        let transport = scripted(vec![text_response("provider reply")]);
+        let sink = Arc::new(InMemorySink::new());
+        let agent = Arc::new(
+            agent_with_tools(transport.clone(), sink.clone(), vec![]).with_hooks(hooks.clone()),
+        );
+
+        let run = hooks.run(agent, request(), answer, settlement).await;
+
+        settlement.assert_root(&run.result, slot, 0);
+        assert_eq!(transport.prompts_seen().len(), slot.paid());
+        assert!(
+            turns(&run.transcript)
+                .iter()
+                .all(|entry| !entry.contains("provider reply"))
+        );
+        super::super::subagent::assert_paired_replies(&sink.snapshot(), slot.paid());
+    }
+
+    #[rstest]
+    #[case::request_cancel(Slot::Request, Settlement::CancelPending)]
+    #[case::request_abort(Slot::Request, Settlement::Abort)]
+    #[case::request_ready_abort_and_cancel(Slot::Request, Settlement::AbortAndCancel)]
+    #[case::response_cancel(Slot::Response, Settlement::CancelPending)]
+    #[case::response_abort(Slot::Response, Settlement::Abort)]
+    #[case::response_ready_abort_and_cancel(Slot::Response, Settlement::AbortAndCancel)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn child_turn_hooks_settle_before_the_root_returns(
+        #[case] slot: Slot,
+        #[case] settlement: Settlement,
+    ) {
+        let (hooks, answer) = Parked::new(slot, LlmCallKind::Turn, 1);
+        let transport = child_script();
+        let sink = Arc::new(InMemorySink::new());
+        let agent = hooked_subagents(
+            transport.clone(),
+            sink.clone(),
+            hooks.clone(),
+            vec![("child", child_agent_config())],
+            Vec::new(),
+        );
+        let mut req = request();
+        req.policy.max_iterations = 3;
+        req.policy.max_tool_calls = 1;
+        req.policy.max_subagent_depth = 1;
+        req.policy.allow_context_writes = true;
+        req.allowed_tools = vec!["subagent.child".into()];
+
+        let run = hooks.run(agent, req, answer, settlement).await;
+
+        settlement.assert_root(&run.result, slot, 1);
+        let paid = 1 + slot.paid();
+        assert_eq!(transport.prompts_seen().len(), paid);
+        assert!(
+            turns(&run.transcript)
+                .iter()
+                .all(|entry| !entry.contains("child done"))
+        );
+        let events = sink.snapshot();
+        super::super::subagent::assert_paired_replies(&events, paid);
+        super::super::subagent::assert_failed_descendants(&events, &["child"]);
+    }
+}
+// END U11 LLM hook precedence API

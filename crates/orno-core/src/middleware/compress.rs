@@ -24,15 +24,16 @@ const LOG_OMISSION_PREFIX: &str = "[orno: omitted ";
 /// `protected_prefix_len` is the number of leading history messages kept
 /// byte-for-byte for cache stability. The system prompt, task, message order,
 /// tool definitions and tool-call identities are always preserved.
-/// File reads are preserved verbatim. Other outputs are eligible only for
+/// Handlers can preserve their output verbatim. Eligible outputs are checked for
 /// exact runs within a level-prefixed log stream or round-trippable JSON array.
 /// Returns the number of tool results changed.
-pub fn apply(
+pub(crate) fn apply(
     request: &mut LlmRequest,
     _settings: CompressionSettings,
     protected_prefix_len: usize,
+    skip_output_compression: impl Fn(&str) -> bool,
 ) -> usize {
-    let file_reads: HashSet<_> = request
+    let verbatim: HashSet<_> = request
         .messages
         .iter()
         .filter_map(|message| match message {
@@ -40,7 +41,7 @@ pub fn apply(
             _ => None,
         })
         .flatten()
-        .filter(|call| call.fn_name == "Read")
+        .filter(|call| skip_output_compression(&call.fn_name))
         .map(|call| call.call_id.clone())
         .collect();
     let mut changed = 0;
@@ -51,7 +52,7 @@ pub fn apply(
         else {
             continue;
         };
-        if file_reads.contains(call_id) {
+        if verbatim.contains(call_id) {
             continue;
         }
         let Some(replacement) = compress_payload(content) else {
@@ -340,7 +341,7 @@ mod tests {
 
     fn compress(content: &str) -> String {
         let mut request = request(vec![result("call", content.into())]);
-        apply(&mut request, CompressionSettings {}, 0);
+        apply(&mut request, CompressionSettings {}, 0, |_| false);
         let OrnoChatMessage::ToolResult { content, .. } = &request.messages[0] else {
             panic!("expected paired tool result");
         };
@@ -439,7 +440,14 @@ mod tests {
             ),
             result("read", text.clone()),
         ]);
-        assert_eq!(apply(&mut request, CompressionSettings {}, 1), 0);
+        assert_eq!(
+            apply(&mut request, CompressionSettings {}, 1, |name| {
+                use crate::tool::{ReadHandler, ToolHandler};
+                let handler = ReadHandler;
+                name == handler.name() && handler.skip_output_compression()
+            }),
+            0
+        );
         let OrnoChatMessage::ToolResult { content, .. } = &request.messages[1] else {
             panic!("expected paired file result");
         };
@@ -504,7 +512,7 @@ mod tests {
                 ]);
                 let original = serde_json::to_vec(&request).unwrap();
                 assert_eq!(
-                    apply(&mut request, CompressionSettings {}, 0),
+                    apply(&mut request, CompressionSettings {}, 0, |_| false),
                     0,
                     "{message}"
                 );
@@ -534,7 +542,7 @@ mod tests {
                 result("export", rows),
             ]);
             let original = serde_json::to_vec(&request).unwrap();
-            assert_eq!(apply(&mut request, CompressionSettings {}, 0), 0);
+            assert_eq!(apply(&mut request, CompressionSettings {}, 0, |_| false), 0);
             assert_eq!(serde_json::to_vec(&request).unwrap(), original);
         }
     }
@@ -610,7 +618,10 @@ mod tests {
         }]);
         let original_wire = serde_json::to_vec(&original).unwrap();
         let mut candidate = original.clone();
-        assert_eq!(apply(&mut candidate, CompressionSettings {}, 2), 1);
+        assert_eq!(
+            apply(&mut candidate, CompressionSettings {}, 2, |_| false),
+            1
+        );
         let candidate_wire = serde_json::to_vec(&candidate).unwrap();
         assert!(candidate_wire.len() < original_wire.len());
         let mut candidate_value = serde_json::to_value(&candidate).unwrap();
@@ -628,7 +639,12 @@ mod tests {
         assert_eq!(serde_json::to_vec(&original).unwrap(), original_wire);
 
         let mut protected = original.clone();
-        assert_eq!(apply(&mut protected, CompressionSettings {}, usize::MAX), 0);
+        assert_eq!(
+            apply(&mut protected, CompressionSettings {}, usize::MAX, |_| {
+                false
+            }),
+            0
+        );
         assert!(Arc::ptr_eq(&protected.messages, &original.messages));
     }
 }

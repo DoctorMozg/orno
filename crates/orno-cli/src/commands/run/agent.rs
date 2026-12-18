@@ -115,7 +115,7 @@ pub(crate) struct BuildLoopAgentArgs<'a> {
 }
 
 /// Build the `LoopAgent` inside `Arc::new_cyclic` so each
-/// `SubagentHandler` can hold a `Weak<LoopAgent>` back-pointer into
+/// `SubagentHandler` can hold a `Weak<dyn Agent>` back-pointer into
 /// the same agent its tool vector lives on. A plain `Arc` would
 /// complete a cycle (`LoopAgent` → tools → `SubagentHandler` →
 /// `LoopAgent`) and leak the agent forever; the `Weak` form breaks

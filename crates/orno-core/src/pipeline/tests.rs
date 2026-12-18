@@ -1938,3 +1938,67 @@ mod custom_providers {
         assert!(err.contains("model effort suffix"), "{err}");
     }
 }
+
+#[test]
+fn u11_repeated_allowed_tool_is_rejected() {
+    let plan = spec(json!({"a":agent(&["SetState", "SetState"])}), json!({}));
+    let mut plan = plan;
+    plan["agents"]["a"]["policy"]["allow_context_writes"] = json!(true);
+    let err = rejection(plan);
+    assert!(
+        err.contains("SetState") && err.contains("allowed_tools"),
+        "{err}"
+    );
+}
+
+#[rstest]
+#[case::agent(0)]
+#[case::child(1)]
+#[case::grandchild(2)]
+fn u11_command_mounts_respect_roots_at_each_depth(#[case] hops: usize) {
+    let temp = tempfile::tempdir().expect("temporary roots");
+    let ro = temp.path().join("vendor");
+    let nested = ro.join("fixtures");
+    let sibling = temp.path().join("vendor-sibling");
+    std::fs::create_dir_all(&nested).expect("nested read-only fixture");
+    std::fs::create_dir(&sibling).expect("sibling fixture");
+    let names = ["root", "middle", "leaf"];
+    let mut agents = json!({});
+    for level in 0..=hops {
+        let tool = names
+            .get(level + 1)
+            .filter(|_| level < hops)
+            .map_or_else(|| "cmd.check".to_owned(), |next| format!("subagent.{next}"));
+        agents[names[level]] = agent_with(
+            &[&tool],
+            json!({"allow_mutations":true,"max_subagent_depth":hops-level}),
+        );
+    }
+    agents["root"]["policy"]["roots"] = json!([temp.path(), {"path":ro,"mode":"ro"}]);
+
+    let plan_for = |sandbox: Option<Value>| {
+        let mut value = spec(agents.clone(), json!({}));
+        let mut command = json!({
+            "argv":["true"],
+            "tool":{"description":"Check a fixture.","effect":"mutations"}
+        });
+        if let Some(sandbox) = sandbox {
+            command["sandbox"] = sandbox;
+        }
+        value["commands"] = json!({"check":command});
+        value
+    };
+    let closed = |mounts: &[&std::path::Path]| json!({"network":false,"rw":mounts});
+    for mounts in [&[][..], &[sibling.as_path()][..]] {
+        check(plan_for(Some(closed(mounts)))).expect("disjoint mounts are allowed");
+    }
+    for sandbox in [
+        None,
+        Some(closed(&[temp.path()])),
+        Some(closed(&[&ro])),
+        Some(closed(&[&nested])),
+    ] {
+        let err = rejection(plan_for(sandbox));
+        assert!(err.contains("cmd.check") && err.contains("vendor"), "{err}");
+    }
+}

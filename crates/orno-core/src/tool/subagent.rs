@@ -2,11 +2,11 @@
 //! One handler instance is registered per
 //! `subagent.<child-agent-name>` entry in the parent agent's
 //! `allowed_tools` list. `invoke` recursively dispatches back into the
-//! shared [`LoopAgent`] with a child [`AgentRequest`] carrying the
+//! shared [`Agent`] with a child [`AgentRequest`] carrying the
 //! child's own provider / model / policy / `allowed_tools` and a depth
 //! counter `caller_depth + 1`.
 //!
-//! The handler holds a `Weak<LoopAgent>` back-pointer to break the
+//! The handler holds a `Weak<dyn Agent>` back-pointer to break the
 //! `Arc` cycle (`LoopAgent` → tools → `SubagentHandler` → `LoopAgent`).
 //! The weak ref is upgraded per call; failure to upgrade means the
 //! parent was dropped mid-dispatch, which is a caller bug — we surface
@@ -27,18 +27,26 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 use tracing::{debug, instrument, warn};
 
-use super::callback::{CallbackFailure, CutOffCause};
+#[cfg(feature = "script")]
+use super::CutOffCause;
+#[cfg(not(feature = "script"))]
+use super::callback::CutOffCause;
 use super::fs_util::run_blocking;
-use super::{ToolEffect, ToolHandler, ToolInvocation};
+use super::{CallbackFailure, ToolEffect, ToolEffects, ToolHandler, ToolInvocation, ToolOutput};
 use crate::agent::output_schema::OutputSchema;
-use crate::agent::{Agent, AgentOutput, AgentRequest, LoopAgent};
+use crate::agent::{Agent, AgentOutput, AgentRequest, CancelSignal};
 use crate::error::{AgentError, ToolError};
-use crate::events::{Event, EventSink};
+use crate::events::redactor::Keep;
+use crate::events::{Event, EventSink, truncate_excerpt};
+use crate::execution::render_error_chain;
 use crate::middleware::ResolvedMiddleware;
 use crate::middleware::privacy::{self, BlockReason, Boundary, Decision, Disposition, Payload};
 use crate::pipeline::{AgentConfig, AgentPolicy, RetryPolicy, Root, RootMode};
 use crate::sandbox::overlaps_ro_root;
 
+const SUBAGENT_DIAGNOSTIC_BYTES: usize = 2048;
+
+/// Dispatches a named agent as a tool and records the child's lifecycle.
 #[derive(Clone)]
 pub struct SubagentHandler {
     /// declared tool name, e.g. `subagent.contributor_vibes`. This
@@ -69,12 +77,12 @@ pub struct SubagentHandler {
     /// `MutationsAndNetwork` union — lets a read-only parent
     /// legitimately delegate to a read-only child.
     declared_effect: ToolEffect,
-    /// Weak back-pointer to the parent [`LoopAgent`]. Upgraded per
+    /// Weak back-pointer to the parent [`Agent`]. Upgraded per
     /// call. Using `Weak` — rather than `Arc` — breaks the cycle that
     /// would otherwise leak `LoopAgent` forever (the parent's `tools`
     /// vector keeps an `Arc<SubagentHandler>` alive, and an `Arc`
     /// back-pointer would complete the cycle).
-    parent: Weak<LoopAgent>,
+    parent: Weak<dyn Agent>,
     /// Shared sink used to emit `Subagent*` lifecycle events so the
     /// parent's audit trail records the child's dispatch without
     /// requiring the child's own run to surface it through
@@ -97,7 +105,12 @@ impl std::fmt::Debug for SubagentHandler {
 }
 
 impl SubagentHandler {
-    async fn record_failure(&self, error: &mut AgentError, failure: Event) {
+    async fn record_failure(
+        &self,
+        error: &mut AgentError,
+        failure: Event,
+        cancel: Option<&CancelSignal>,
+    ) {
         #[cfg(feature = "script")]
         if let AgentError::Tool {
             source: ToolError::Invocation { source, .. },
@@ -108,13 +121,24 @@ impl SubagentHandler {
             cutoff.push_subagent_failure(Arc::clone(&self.sink), failure);
             return;
         }
-        #[cfg(not(feature = "script"))]
-        let _ = error;
-        self.sink.record(failure).await;
+        if let (AgentError::HookAborted { .. }, Some(cancel)) = (error, cancel) {
+            let sink = Arc::clone(&self.sink);
+            let mut publication = Box::pin(async move { sink.record(failure).await });
+            tokio::select! {
+                biased;
+                () = &mut publication => {},
+                () = cancel.cancelled() => {
+                    // Let the outstanding publication finish even if the host sink is stalled.
+                    drop(tokio::spawn(publication));
+                },
+            }
+        } else {
+            self.sink.record(failure).await;
+        }
     }
 
     /// Build a handler that dispatches to the named child agent
-    /// through the supplied `LoopAgent`. `tool_name` must match the
+    /// through the supplied `Agent`. `tool_name` must match the
     /// `allowed_tools` entry exactly — the CLI builds it as
     /// `format!("subagent.{child_agent_name}")` so the two forms stay
     /// aligned.
@@ -123,7 +147,7 @@ impl SubagentHandler {
         tool_name: String,
         child_agent_name: String,
         child_config: AgentConfig,
-        parent: Weak<LoopAgent>,
+        parent: Weak<dyn Agent>,
         sink: Arc<dyn EventSink>,
     ) -> Self {
         let declared_effect = effect_from_policy(&child_config.policy);
@@ -161,6 +185,13 @@ impl SubagentHandler {
     pub fn with_run_deadline(mut self, deadline: Instant) -> Self {
         self.run_deadline = Some(deadline);
         self
+    }
+
+    fn cancelled(&self) -> ToolError {
+        ToolError::Invocation {
+            name: self.tool_name.clone(),
+            source: Box::new(AgentError::Cancelled),
+        }
     }
 
     fn parent_feedback(
@@ -457,12 +488,26 @@ impl ToolHandler for SubagentHandler {
         self.declared_effect
     }
 
+    fn effects(&self) -> ToolEffects {
+        ToolEffects::from_policy(&self.child_config.policy)
+    }
+
+    fn gate_network_arguments(&self) -> bool {
+        false
+    }
+
+    fn delegated_agent(&self) -> Option<&str> {
+        Some(&self.child_agent_name)
+    }
+
     fn reserved_tool_calls(&self) -> u32 {
         u32::from(self.child_config.output_schema.is_some())
     }
 
     async fn invoke(&self, inv: ToolInvocation<'_>, args: Value) -> Result<String, ToolError> {
-        self.invoke_bounded(inv, args, usize::MAX).await
+        self.invoke_output(inv, args, usize::MAX)
+            .await
+            .map(|output| output.text)
     }
 
     #[instrument(
@@ -475,12 +520,12 @@ impl ToolHandler for SubagentHandler {
             tool.call_id = %inv.call_id,
         ),
     )]
-    async fn invoke_bounded(
+    async fn invoke_output(
         &self,
         inv: ToolInvocation<'_>,
         args: Value,
         model_cap: usize,
-    ) -> Result<String, ToolError> {
+    ) -> Result<ToolOutput, ToolError> {
         let prompt = args
             .get("prompt")
             .and_then(Value::as_str)
@@ -498,7 +543,16 @@ impl ToolHandler for SubagentHandler {
         })?;
 
         let child_depth = inv.depth + 1;
-        let ancestor_roots = self.check_child_roots_blocking(&inv).await?;
+        let root_check = self.check_child_roots_blocking(&inv);
+        let ancestor_roots = if let Some(cancel) = &inv.cancel {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(self.cancelled()),
+                roots = root_check => roots?,
+            }
+        } else {
+            root_check.await?
+        };
         let endpoint = self
             .child_config
             .endpoint()
@@ -538,8 +592,7 @@ impl ToolHandler for SubagentHandler {
             // The child may not outlive the parent call nor the run, whichever ends first.
             deadline: earliest(inv.deadline, self.run_deadline),
             price: self.child_config.price,
-            // Cancelled by the parent dropping this future, not by a signal of its own.
-            cancel: None,
+            cancel: inv.cancel.clone(),
             // The parent receives the child's answer as a tool result, never its deltas.
             stream: None,
             // A child of a workspace-bound call runs its commands in the same worktree.
@@ -567,6 +620,7 @@ impl ToolHandler for SubagentHandler {
                     })
                     .await;
                 self.parent_feedback(&inv, output, model_cap)
+                    .map(ToolOutput::from)
             },
             Err(mut err) => {
                 let has_field_rules = inv
@@ -580,7 +634,11 @@ impl ToolHandler for SubagentHandler {
                             errors.len()
                         )
                     },
-                    _ => format!("{err:#}"),
+                    AgentError::Tool {
+                        source: ToolError::Invocation { source, .. },
+                        ..
+                    } if CutOffCause::of(source.as_ref()).is_some() => err.to_string(),
+                    _ => render_error_chain(&err),
                 };
                 // This event belongs to the caller, including when the child opts out.
                 if let Some(middleware) = inv.middleware {
@@ -592,13 +650,18 @@ impl ToolHandler for SubagentHandler {
                     );
                     if matches!(decision.disposition, Disposition::Blocked(_)) {
                         warn!(
-                            privacy.disposition = ?decision.disposition,
+                            privacy.reason = ?decision.disposition,
                             privacy.rule_count = decision.rules.len(),
                             "child diagnostic blocked by parent privacy policy"
                         );
                         rendered.clear();
                     }
                 }
+                let rendered = if let Some(redactor) = inv.redactor {
+                    redactor.redact_bounded(&rendered, SUBAGENT_DIAGNOSTIC_BYTES, Keep::Head)
+                } else {
+                    truncate_excerpt(&rendered, SUBAGENT_DIAGNOSTIC_BYTES)
+                };
                 self.record_failure(
                     &mut err,
                     Event::SubagentFailed {
@@ -608,6 +671,7 @@ impl ToolHandler for SubagentHandler {
                         depth: child_depth,
                         error: rendered.clone(),
                     },
+                    inv.cancel.as_ref(),
                 )
                 .await;
                 // The root owns cancellation and publication of cutoff failures.
@@ -616,6 +680,7 @@ impl ToolHandler for SubagentHandler {
                     AgentError::HookAborted { hook, reason } => {
                         Err(ToolError::HookAborted { hook, reason })
                     },
+                    AgentError::Cancelled => Err(self.cancelled()),
                     AgentError::Tool {
                         source: ToolError::Invocation { source, .. },
                         ..
@@ -629,10 +694,10 @@ impl ToolHandler for SubagentHandler {
                             source,
                         })
                     },
-                    _ => Ok(format!(
+                    _ => Ok(ToolOutput::from(format!(
                         "error: subagent `{}` failed: {rendered}",
                         self.child_agent_name,
-                    )),
+                    ))),
                 }
             },
         }
@@ -662,6 +727,7 @@ fn earliest(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::LoopAgent;
     use crate::events::ToolDenialCode;
     use crate::pipeline::{OnHistoryOverflow, Root, RootMode};
     use std::path::Path;
@@ -737,7 +803,7 @@ mod tests {
             "subagent.child".into(),
             "child".into(),
             config,
-            Weak::new(),
+            Weak::<LoopAgent>::new(),
             Arc::new(crate::events::InMemorySink::new()),
         )
     }
@@ -1097,7 +1163,7 @@ mod tests {
             "subagent.child".into(),
             "child".into(),
             child_with_roots(Vec::new()).child_config,
-            Arc::downgrade(&agent),
+            Arc::<LoopAgent>::downgrade(&agent),
             sink,
         );
         if let Some(run_deadline) = at(run_secs) {

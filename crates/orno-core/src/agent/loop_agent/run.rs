@@ -1,7 +1,7 @@
 //! [`Agent`] implementation for [`LoopAgent`]: the iteration loop,
 //! tool dispatch and final-answer assembly.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -31,16 +31,15 @@ use crate::middleware::pipeline::{StageAbort, check_response};
 use crate::middleware::privacy::{BlockReason, Boundary, Decision, Disposition, Payload};
 use crate::middleware::{ResolvedMiddleware, compress};
 use crate::pipeline::{DEFAULT_OUTPUT_CORRECTIONS, DenialRecovery, OnIterationLimit};
-use crate::tool::callback::CallbackFailure;
-use crate::tool::mcp_handler::{check_json_cap, check_rendered_json};
-use crate::tool::net_guard::DomainRules;
-use crate::tool::{StateHandle, ToolInvocation};
+use crate::tool::{
+    CallbackFailure, DomainRules, StateHandle, ToolInvocation, check_json_cap, check_rendered_json,
+};
 
 use super::history::History;
 use super::hooks::{AssistantTurn, HookAbort, HookContext, LlmCallKind};
 use super::policy::{ArgumentValidators, Denial, ToolCall, ToolFeedback};
 use super::turns::{OpenBatch, check_seeded_history, opening_turns};
-use super::{LoopAgent, SUBAGENT_PREFIX, wire_name};
+use super::{LoopAgent, wire_name};
 
 /// Appended to the last tool result before the final turn under `wrap_up`.
 const WRAP_UP_NOTICE: &str = "This is your last turn: calling a tool on it fails the task. \
@@ -213,7 +212,12 @@ async fn await_hook(
     hook: &'static str,
     answer: impl Future<Output = Result<(), HookAbort>>,
 ) -> Result<(), AgentError> {
-    let Some(outcome) = answer_unless_cancelled(st.req.cancel.as_ref(), answer).await else {
+    let outcome = if st.req.depth == 0 {
+        answer_unless_cancelled(st.req.cancel.as_ref(), answer).await
+    } else {
+        unless_cancelled(st.req.cancel.as_ref(), answer).await
+    };
+    let Some(outcome) = outcome else {
         return Err(st.cancelled());
     };
     hook_outcome(st, hook, outcome)
@@ -282,7 +286,20 @@ impl RunState<'_> {
             AgentError::Tool {
                 source: ToolError::HookAborted { hook, reason },
                 ..
-            } => AgentError::HookAborted { hook, reason },
+            } => self
+                .check_cancel()
+                .err()
+                .unwrap_or(AgentError::HookAborted { hook, reason }),
+            AgentError::Tool {
+                source: ToolError::Invocation { ref source, .. },
+                ..
+            } if matches!(
+                source.downcast_ref::<AgentError>(),
+                Some(AgentError::Cancelled)
+            ) =>
+            {
+                self.cancelled()
+            },
             // The hub can retire a callback, directly or below a subagent, after the select
             // polled the signal.
             AgentError::Tool {
@@ -421,43 +438,44 @@ impl LoopAgent {
         }
         check_seeded_history(&req.history).map_err(AgentError::InvalidPolicy)?;
 
-        // Without a root the path-jail is a no-op, so any handler that
-        // declares `requires_jail` forces `policy.roots` to be set.
-        let uses_jail_tool = req
-            .allowed_tools
-            .iter()
-            .any(|t| self.find_handler(t).is_some_and(|h| h.requires_jail()));
-        if uses_jail_tool && req.policy.roots.is_empty() {
-            return Err(AgentError::InvalidPolicy(
-                "policy.roots must be non-empty when allowed_tools contains \
-                 a handler that requires a root jail (Read, Write, Edit, or \
-                 any handler overriding requires_jail())"
-                    .to_string(),
-            ));
+        let mut registered = HashSet::new();
+        for handler in &self.config.tools {
+            if !registered.insert(handler.name()) {
+                return Err(AgentError::InvalidPolicy(format!(
+                    "duplicate registered tool `{}`",
+                    handler.name()
+                )));
+            }
+        }
+
+        // The model calls tools by wire name, so a shared alias makes dispatch ambiguous.
+        let mut by_wire: HashMap<String, &str> = HashMap::new();
+        for name in &req.allowed_tools {
+            let wire = wire_name(name);
+            if req.output_schema.is_some() && wire == RESPOND_TOOL {
+                return Err(AgentError::InvalidPolicy(format!(
+                    "allowed tool `{name}` is reserved by output_schema"
+                )));
+            }
+            if let Some(first) = by_wire.insert(wire.clone(), name) {
+                let reason = if first == name {
+                    format!("duplicate allowed tool `{name}`")
+                } else {
+                    format!("allowed_tools `{first}` and `{name}` both map to wire name `{wire}`")
+                };
+                return Err(AgentError::InvalidPolicy(reason));
+            }
         }
 
         // Fail up-front so the model never sees a schema it cannot call.
         for name in &req.allowed_tools {
-            if self.find_handler(name).is_none() {
-                return Err(AgentError::UnregisteredTool { name: name.clone() });
-            }
-        }
-
-        // The model calls tools by wire name, so two declared names sharing one
-        // would make the dispatch target ambiguous.
-        let mut by_wire: HashMap<String, &str> = HashMap::new();
-        for name in &req.allowed_tools {
-            let wire = wire_name(name);
-            match by_wire.get(&wire) {
-                Some(&first) if first != name => {
-                    return Err(AgentError::InvalidPolicy(format!(
-                        "allowed_tools `{first}` and `{name}` both map to wire name `{wire}`"
-                    )));
-                },
-                Some(_) => {},
-                None => {
-                    by_wire.insert(wire, name);
-                },
+            let handler = self
+                .find_handler(name)
+                .ok_or_else(|| AgentError::UnregisteredTool { name: name.clone() })?;
+            if handler.requires_jail() && req.policy.roots.is_empty() {
+                return Err(AgentError::InvalidPolicy(format!(
+                    "policy.roots must be non-empty for tool `{name}`, which requires a root jail"
+                )));
             }
         }
 
@@ -812,7 +830,9 @@ impl LoopAgent {
                     .map_err(AgentError::ContextOverflow)?;
         }
         if let Some(settings) = middleware.compression {
-            compress::apply(&mut llm_req, settings, 0);
+            compress::apply(&mut llm_req, settings, 0, |name| {
+                self.verbatim_tool_output(st, name)
+            });
         }
         self.protect_provider_request(middleware, &mut llm_req)?;
         let history_len = llm_req.messages.len();
@@ -851,6 +871,70 @@ impl LoopAgent {
         }
         let uncalibrated = budget::estimate_input_tokens(&llm_req, &input_bytes);
         Ok((llm_req, Some(uncalibrated)))
+    }
+
+    pub(super) fn verbatim_tool_output(&self, st: &RunState<'_>, name: &str) -> bool {
+        let declared = st.wire_to_declared.get(name).map_or(name, String::as_str);
+        self.find_handler(declared)
+            .is_some_and(|handler| handler.skip_output_compression())
+    }
+
+    async fn hook_before_llm_request(
+        &self,
+        st: &RunState<'_>,
+        kind: RequestKind,
+        request: &LlmRequest,
+    ) -> Result<(), AgentError> {
+        let mut observed = LlmRequest {
+            endpoint: None,
+            ..request.clone()
+        };
+        let middleware = &st.req.middleware;
+        if middleware.pii.is_some() {
+            for (index, message) in request.messages.iter().enumerate() {
+                let (OrnoChatMessage::Assistant { reasoning, .. }
+                | OrnoChatMessage::ToolCalls { reasoning, .. }) = message
+                else {
+                    continue;
+                };
+                let protected = self.transcript_reasoning(middleware, st.node_id, reasoning)?;
+                if protected != *reasoning {
+                    let (OrnoChatMessage::Assistant { reasoning, .. }
+                    | OrnoChatMessage::ToolCalls { reasoning, .. }) =
+                        &mut Arc::make_mut(&mut observed.messages)[index]
+                    else {
+                        unreachable!("the request copy preserves message variants");
+                    };
+                    *reasoning = protected;
+                }
+            }
+        }
+        let ctx = st.hook_context();
+        let answer = self
+            .hooks
+            .before_llm_request(&ctx, kind.call_kind(), &observed);
+        await_hook(st, "before_llm_request", answer).await?;
+        st.check_cancel()
+    }
+
+    async fn hook_after_llm_call(
+        &self,
+        st: &RunState<'_>,
+        kind: RequestKind,
+        response: &LlmResponse,
+    ) -> Result<(), AgentError> {
+        let mut observed = response.clone();
+        let middleware = &st.req.middleware;
+        for call in &mut observed.tool_calls {
+            self.protect_denied_arguments(middleware, &mut call.fn_arguments);
+        }
+        observed.reasoning =
+            self.transcript_reasoning(middleware, st.node_id, &response.reasoning)?;
+        observed.usage = Self::event_usage(st.req, response);
+        let ctx = st.hook_context();
+        let answer = self.hooks.after_llm_call(&ctx, kind.call_kind(), &observed);
+        await_hook(st, "after_llm_call", answer).await?;
+        st.check_cancel()
     }
 
     /// Validate the request chain and protect its new text before fitting or dispatch.
@@ -958,6 +1042,7 @@ impl LoopAgent {
         let req = st.req;
         let (llm_req, estimated_input_tokens) = self.prepare_llm_request(st, llm_req, kind).await?;
         self.hook_before_llm_call(st, kind).await?;
+        self.hook_before_llm_request(st, kind, &llm_req).await?;
         let prompt_excerpt = self.prompt_excerpt(req, &llm_req)?;
         let system_excerpt = llm_req.system.as_deref().map(|s| self.excerpt_for_wire(s));
         let effort_req = llm_req.effort.is_some().then(|| llm_req.clone());
@@ -1009,6 +1094,7 @@ impl LoopAgent {
         protection?;
         charged?;
         self.stage_response(st, kind, &mut response).await?;
+        self.hook_after_llm_call(st, kind, &response).await?;
         reject_empty_reply(kind, &response)?;
         Ok(response)
     }
@@ -1411,28 +1497,48 @@ impl LoopAgent {
             return Ok(Dispatched::Continue(feedback));
         }
 
-        let mut feedback = if let Some(content) = self.subagent_depth_denial(st, tool_name).await {
-            let mut call = tool_call.clone();
-            self.protect_denied_arguments(&st.req.middleware, &mut call.fn_arguments);
-            ToolFeedback::from_loop(call, content)
-        } else {
-            // Copied out because `invoke_tool` already borrows `st`.
-            let mut parse_retries_used = st.parse_retries_used;
-            // Dropping the handler future cancels the tool, a subagent's whole loop included.
-            let content = unless_cancelled(
-                st.req.cancel.as_ref(),
-                self.invoke_tool(st, tool_name, tool_call, &mut parse_retries_used),
-            )
+        let mut parse_retries_used = st.parse_retries_used;
+        let feedback = self
+            .dispatch_listed_tool(st, tool_name, tool_call, &mut parse_retries_used)
             .await;
-            st.parse_retries_used = parse_retries_used;
-            let Some(content) = content else {
-                return Err(st.cancelled());
-            };
-            content.map_err(|error| st.tool_failure(error))?
-        };
-
+        st.parse_retries_used = parse_retries_used;
+        let mut feedback = feedback?;
         self.protect_text(&st.req.middleware, &mut feedback.content)?;
         Ok(Dispatched::Continue(feedback))
+    }
+
+    async fn dispatch_listed_tool(
+        &self,
+        st: &RunState<'_>,
+        tool_name: &str,
+        tool_call: &OrnoChatToolCall,
+        parse_retries_used: &mut u8,
+    ) -> Result<ToolFeedback, AgentError> {
+        let child = self
+            .find_handler(tool_name)
+            .and_then(|handler| handler.delegated_agent());
+        let depth_denial = if let Some(child) = child {
+            self.subagent_depth_denial(st, child).await
+        } else {
+            None
+        };
+        if let Some(content) = depth_denial {
+            let mut call = tool_call.clone();
+            self.protect_denied_arguments(&st.req.middleware, &mut call.fn_arguments);
+            return Ok(ToolFeedback::from_loop(call, content));
+        }
+
+        let invocation = self.invoke_tool(st, tool_name, tool_call, parse_retries_used);
+        let content = if child.is_some() {
+            // The child shares the signal and must publish its terminal events before returning.
+            Some(invocation.await)
+        } else {
+            unless_cancelled(st.req.cancel.as_ref(), invocation).await
+        };
+        match content {
+            Some(result) => result.map_err(|error| st.tool_failure(error)),
+            None => Err(st.cancelled()),
+        }
     }
 
     /// Validates a `Respond` call against the output schema. A valid call
@@ -1508,8 +1614,11 @@ impl LoopAgent {
             .get(&feedback.call.fn_name)
             .map_or(feedback.call.fn_name.as_str(), String::as_str);
         let middleware = &st.req.middleware;
-        let content = if middleware.pii.is_some() && tool_name.starts_with("mcp.") {
-            self.bound_mcp_feedback(middleware, &feedback.content, cap)?
+        let structured = self
+            .find_handler(tool_name)
+            .is_some_and(|handler| handler.structured_output());
+        let content = if middleware.pii.is_some() && structured {
+            self.bound_structured_feedback(middleware, &feedback.content, cap)?
         } else {
             self.config
                 .redactor
@@ -1529,7 +1638,7 @@ impl LoopAgent {
         Ok((feedback.call, result))
     }
 
-    pub(super) fn bound_mcp_feedback(
+    pub(super) fn bound_structured_feedback(
         &self,
         middleware: &ResolvedMiddleware,
         rendered: &str,
@@ -1585,8 +1694,7 @@ impl LoopAgent {
 
     /// The denial string fed back to the model when a subagent call would
     /// exceed `max_subagent_depth`; the child loop is never entered then.
-    async fn subagent_depth_denial(&self, st: &RunState<'_>, tool_name: &str) -> Option<String> {
-        let child_agent = tool_name.strip_prefix(SUBAGENT_PREFIX)?;
+    async fn subagent_depth_denial(&self, st: &RunState<'_>, child_agent: &str) -> Option<String> {
         let child_depth = st.req.depth.saturating_add(1);
         // `max_subagent_depth` counts the levels of delegation still allowed
         // below this agent, so it is compared with 1, not with the absolute depth.
@@ -1641,6 +1749,7 @@ impl LoopAgent {
             middleware: Some(&st.req.middleware),
             redactor: Some(&self.config.redactor),
             deadline: st.req.deadline,
+            cancel: st.req.cancel.clone(),
             workspace: st.req.workspace.as_deref(),
             output_cap: Some(st.model_output_cap()),
         };

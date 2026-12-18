@@ -3,62 +3,65 @@
 //! domain lists) run in `LoopAgent` before the handler sees the call —
 //! handlers assume they are already cleared to act.
 
-pub mod bash;
-pub mod callback;
-pub mod command;
-pub mod edit;
+pub(crate) mod bash;
+pub(crate) mod callback;
+pub(crate) mod command;
+pub(crate) mod edit;
 mod fs_util;
-pub mod glob;
-pub mod grep;
-pub mod mcp_handler;
-pub mod net_guard;
+pub(crate) mod glob;
+pub(crate) mod grep;
+pub(crate) mod mcp_handler;
+pub(crate) mod net_guard;
 mod path_guard;
-pub mod read;
+pub(crate) mod read;
 mod search_util;
-pub mod set_state;
-pub mod subagent;
-pub mod web_fetch;
-pub mod write;
+pub(crate) mod set_state;
+pub(crate) mod subagent;
+pub(crate) mod web_fetch;
+pub(crate) mod write;
 
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use serde_json::Value;
 
-use crate::agent::BudgetScope;
+use crate::agent::{BudgetScope, CancelSignal};
 use crate::error::ToolError;
 use crate::events::Redactor;
 use crate::execution::render_error_chain;
 use crate::llm::ImagePart;
 use crate::middleware::ResolvedMiddleware;
 use crate::middleware::privacy::{self, BlockReason, Boundary, Decision, Disposition, Payload};
-use crate::pipeline::{BashEnv, Root, SearchPolicy};
+use crate::pipeline::{AgentPolicy, BashEnv, Root, SearchPolicy};
 use crate::sandbox::{SandboxBackend, SandboxSpec};
-use net_guard::DomainRules;
 
 pub use bash::BashHandler;
+pub(crate) use callback::CallbackFailure;
 pub use callback::{
-    CallbackCall, CallbackHub, CallbackReply, CallbackToolHandler, callback_tool_handlers,
+    CallbackCall, CallbackHub, CallbackReply, CallbackToolHandler, DispatchCutoff,
+    callback_tool_handlers,
 };
+#[cfg(feature = "script")]
+pub(crate) use callback::{CutOffCause, CutoffPublication};
 pub use command::{CommandToolHandler, command_tool_handlers};
 pub use edit::EditHandler;
 pub use glob::GlobHandler;
 pub use grep::GrepHandler;
 pub use mcp_handler::{McpToolHandler, McpToolHandlerConfig};
+pub(crate) use mcp_handler::{check_json_cap, check_rendered_json};
+pub use net_guard::{DomainRules, DomainVerdict};
 pub use read::ReadHandler;
 pub use set_state::SetStateHandler;
 pub use subagent::SubagentHandler;
 pub use web_fetch::WebFetchHandler;
 pub use write::WriteHandler;
 
-/// Declared effect class for a tool handler. Used by `LoopAgent` to
-/// gate tool calls against `AgentPolicy` (bounded effects) and by
-/// `orno plan` for static analysis. Enforcement lives in `LoopAgent`,
-/// not in the handler itself.
+/// Legacy effect class for a tool handler, translated to independent [`ToolEffects`]
+/// for plan validation and dispatch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ToolEffect {
@@ -97,9 +100,62 @@ impl ToolEffect {
     }
 }
 
-/// Every builtin tool name with its declared effect. Pipeline validation
-/// reads this table; [`builtin_handlers`] must stay in step with it, which
-/// a unit test enforces.
+/// Independent policy grants a tool requires.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ToolEffects {
+    /// Requires `allow_mutations`.
+    pub mutations: bool,
+    /// Requires `allow_network`.
+    pub network: bool,
+    /// Requires `allow_context_writes`.
+    pub context_self: bool,
+}
+
+impl ToolEffects {
+    pub(crate) fn from_policy(policy: &AgentPolicy) -> Self {
+        Self {
+            mutations: policy.allow_mutations,
+            network: policy.allow_network,
+            context_self: policy.allow_context_writes,
+        }
+    }
+}
+
+impl From<ToolEffect> for ToolEffects {
+    fn from(effect: ToolEffect) -> Self {
+        Self {
+            mutations: effect.requires_mutations(),
+            network: effect.requires_network(),
+            context_self: effect.requires_context_writes(),
+        }
+    }
+}
+
+/// A handler's name and the static capabilities used to validate its use in a plan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolDescriptor {
+    /// Declared name before provider wire aliasing.
+    pub name: String,
+    /// Grants required to dispatch the handler.
+    pub effects: ToolEffects,
+    /// Whether the caller must declare a filesystem root.
+    pub requires_jail: bool,
+}
+
+pub(crate) fn builtin_descriptor(name: &str) -> Option<&'static ToolDescriptor> {
+    static DESCRIPTORS: OnceLock<Vec<ToolDescriptor>> = OnceLock::new();
+    DESCRIPTORS
+        .get_or_init(|| {
+            builtin_handlers(&Arc::default(), 0, None)
+                .iter()
+                .map(|handler| handler.descriptor())
+                .collect()
+        })
+        .iter()
+        .find(|descriptor| descriptor.name == name)
+}
+
+/// Every builtin tool name with its legacy effect class.
 pub const BUILTIN_TOOLS: &[(&str, ToolEffect)] = &[
     ("Bash", ToolEffect::MutationsAndNetwork),
     ("Read", ToolEffect::ReadOnly),
@@ -159,6 +215,7 @@ pub fn builtin_handlers(
 /// its writes without relying on global state. Builtin handlers that
 /// care about none of these typically ignore every field but `call_id`.
 #[derive(Clone)]
+#[non_exhaustive]
 pub struct ToolInvocation<'a> {
     /// Run identifier the parent agent is executing under (`run_<ULID>`).
     pub run_id: &'a str,
@@ -213,6 +270,8 @@ pub struct ToolInvocation<'a> {
     /// Wall-clock end of the calling agent call, from `AgentRequest::deadline`.
     /// `None` outside a `LoopAgent` and for calls without a deadline.
     pub deadline: Option<Instant>,
+    /// Embedder cancellation shared with any delegated agent.
+    pub cancel: Option<CancelSignal>,
     /// Worktree the calling agent call is bound to, from `AgentRequest::workspace`;
     /// `cmd.*` tools start there. `None` for unbound calls and outside a `LoopAgent`.
     pub workspace: Option<&'a std::path::Path>,
@@ -229,7 +288,32 @@ impl fmt::Debug for ToolInvocation<'_> {
     }
 }
 
-impl ToolInvocation<'_> {
+impl<'a> ToolInvocation<'a> {
+    /// Create a standalone invocation with the supplied identity and default policy context.
+    #[must_use]
+    pub fn new(run_id: &'a str, node_id: &'a str, call_id: &'a str, bash_env: &'a BashEnv) -> Self {
+        Self {
+            run_id,
+            node_id,
+            call_id,
+            depth: 0,
+            state_handle: None,
+            budget: None,
+            roots: &[],
+            ancestor_roots: &[],
+            search: SearchPolicy::default(),
+            bash_env,
+            domains: DomainRules::default(),
+            sandbox: None,
+            middleware: None,
+            redactor: None,
+            deadline: None,
+            cancel: None,
+            workspace: None,
+            output_cap: None,
+        }
+    }
+
     /// Cap the tool timeout by the time left on the calling agent's deadline.
     /// An expired deadline returns a recoverable timeout before launch.
     pub fn effective_timeout(
@@ -387,25 +471,7 @@ impl<'a> ToolInvocation<'a> {
     /// / node identity. Keeps test bodies from repeating the same four
     /// placeholder fields in every assertion.
     pub(crate) fn for_test(call_id: &'a str) -> Self {
-        Self {
-            run_id: "run_test",
-            node_id: "n",
-            call_id,
-            depth: 0,
-            state_handle: None,
-            budget: None,
-            roots: &[],
-            ancestor_roots: &[],
-            search: SearchPolicy::default(),
-            bash_env: &NO_BASH_ENV,
-            domains: DomainRules::default(),
-            sandbox: None,
-            middleware: None,
-            redactor: None,
-            deadline: None,
-            workspace: None,
-            output_cap: None,
-        }
+        Self::new("run_test", "n", call_id, &NO_BASH_ENV)
     }
 
     /// Variant of `for_test` for handler tests that need to exercise
@@ -413,23 +479,8 @@ impl<'a> ToolInvocation<'a> {
     /// so the test can build it from `tempfile::TempDir` paths.
     pub(crate) fn for_test_with_roots(call_id: &'a str, roots: &'a [Root]) -> Self {
         Self {
-            run_id: "run_test",
-            node_id: "n",
-            call_id,
-            depth: 0,
-            state_handle: None,
-            budget: None,
             roots,
-            ancestor_roots: &[],
-            search: SearchPolicy::default(),
-            bash_env: &NO_BASH_ENV,
-            domains: DomainRules::default(),
-            sandbox: None,
-            middleware: None,
-            redactor: None,
-            deadline: None,
-            workspace: None,
-            output_cap: None,
+            ..Self::for_test(call_id)
         }
     }
 }
@@ -478,9 +529,76 @@ pub trait ToolHandler: Send + Sync {
     /// Presented to the LLM via `OrnoChatTool.schema`.
     fn schema(&self) -> Value;
 
-    /// Declared effect class. Used by `LoopAgent` to gate against the
-    /// agent's `allow_mutations` / `allow_network` policy before dispatch.
-    fn effect(&self) -> ToolEffect;
+    /// Legacy effect class. The default requires mutation and network grants.
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::MutationsAndNetwork
+    }
+
+    /// Independent grants needed for dispatch. Override to combine context writes with other effects.
+    fn effects(&self) -> ToolEffects {
+        ToolEffects::from(self.effect())
+    }
+
+    /// Capabilities an embedder can register for static plan validation.
+    fn descriptor(&self) -> ToolDescriptor {
+        ToolDescriptor {
+            name: self.name().to_owned(),
+            effects: self.effects(),
+            requires_jail: self.requires_jail(),
+        }
+    }
+
+    /// JSON pointers to arguments whose values must remain unchanged by redaction.
+    fn protected_argument_pointers(&self, _args: &Value) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Whether conventional path fields name destinations and must remain unchanged.
+    fn protect_target_paths(&self) -> bool {
+        false
+    }
+
+    /// Check a target's handler-specific representations before network authorization.
+    fn check_argument_target(
+        &self,
+        _inv: &ToolInvocation<'_>,
+        _args: &Value,
+    ) -> Result<(), Decision> {
+        Ok(())
+    }
+
+    /// Whether dispatch checks URL arguments against the caller's domain policy.
+    fn gate_network_arguments(&self) -> bool {
+        self.effects().network
+    }
+
+    /// Whether a structured result must remain intact when applying privacy and output caps.
+    fn structured_output(&self) -> bool {
+        false
+    }
+
+    /// Whether model-facing compression must preserve this handler's output verbatim.
+    fn skip_output_compression(&self) -> bool {
+        false
+    }
+
+    /// Whether protected arguments must pass the handler's schema before invocation.
+    #[doc(hidden)]
+    fn validate_protected_arguments(&self) -> bool {
+        false
+    }
+
+    /// Whether this handler needs the original arguments when only diagnostic redaction is set.
+    #[doc(hidden)]
+    fn preserve_arguments_without_pii(&self) -> bool {
+        false
+    }
+
+    /// The delegated agent's name. Delegation observes cancellation cooperatively.
+    #[doc(hidden)]
+    fn delegated_agent(&self) -> Option<&str> {
+        None
+    }
 
     /// Returns `true` when this handler must only be invoked under a
     /// non-empty `roots` list. The agent loop refuses to start when any
@@ -505,31 +623,17 @@ pub trait ToolHandler: Send + Sync {
     /// Must not check policy — callers are already cleared to call this.
     async fn invoke(&self, inv: ToolInvocation<'_>, args: Value) -> Result<String, ToolError>;
 
-    /// Invoke with the model's output budget available to handlers that
-    /// can preserve evidence when rendering bounded output.
-    #[doc(hidden)]
-    async fn invoke_bounded(
-        &self,
-        inv: ToolInvocation<'_>,
-        args: Value,
-        _model_cap: usize,
-    ) -> Result<String, ToolError> {
-        self.invoke(inv, args).await
-    }
-
-    /// The entry point the agent loop calls; the default is [`Self::invoke`]'s text alone. Override it
-    /// to return images, bounding the text to `model_cap`; the loop validates every returned image.
+    /// The loop calls this entry point, which wraps [`Self::invoke`]'s text by default.
+    /// Override it to return images or render useful text within `model_cap`. The loop caps the text.
     /// Per call: at most 20 images, each at most 5 MiB of base64, at most 20 MiB in total; over any
     /// bound, or on an invalid image, the loop turns the whole call into a tool error.
     async fn invoke_output(
         &self,
         inv: ToolInvocation<'_>,
         args: Value,
-        model_cap: usize,
+        _model_cap: usize,
     ) -> Result<ToolOutput, ToolError> {
-        self.invoke_bounded(inv, args, model_cap)
-            .await
-            .map(ToolOutput::from)
+        self.invoke(inv, args).await.map(ToolOutput::from)
     }
 }
 

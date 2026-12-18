@@ -4,12 +4,10 @@ use std::collections::{BTreeMap, VecDeque};
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
-use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
 use assert_cmd::Command;
-use orno_core::llm::LlmRequest;
 use serde_json::{Value, json};
 
 const MODEL: &str = "gpt-5-mini";
@@ -2766,9 +2764,6 @@ fn assert_incomplete_older_turns_fit(full: &Value, prefix_len: usize, reserve: u
 #[test]
 #[cfg(unix)]
 fn paid_summary_keeps_compressible_read_result_verbatim() {
-    use orno_core::llm::OrnoChatMessage;
-    use orno_core::middleware::compress::{CompressionSettings, apply};
-
     const WINDOW: u64 = 1500;
     const RESERVE: u64 = 29;
     let dir = tempfile::tempdir().unwrap();
@@ -2776,14 +2771,6 @@ fn paid_summary_keeps_compressible_read_result_verbatim() {
     let newest = "newer local evidence\n".repeat(18);
     std::fs::write(dir.path().join("read-history.log"), &raw).unwrap();
     std::fs::write(dir.path().join("read-current.txt"), &newest).unwrap();
-
-    // Prove these exact bytes can be compressed when Read's identity is missing.
-    let mut anonymous = LlmRequest::from_prompt("openai", MODEL, "control");
-    anonymous.messages = Arc::new(vec![OrnoChatMessage::tool_result(
-        "older-read",
-        raw.clone(),
-    )]);
-    assert_eq!(apply(&mut anonymous, CompressionSettings {}, 0), 1);
 
     let upstream = Upstream::start();
     let mut plan = spec(&upstream.url, &["Read"]);

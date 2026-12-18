@@ -322,6 +322,16 @@ impl ToolHandler for CommandToolHandler {
         self.effect
     }
 
+    fn protected_argument_pointers(&self, args: &Value) -> Vec<String> {
+        args.get("args")
+            .and_then(Value::as_array)
+            .map_or_else(Vec::new, |items| {
+                (0..items.len())
+                    .map(|index| format!("/args/{index}"))
+                    .collect()
+            })
+    }
+
     #[instrument(
         name = "invoke",
         skip(self, inv, args),

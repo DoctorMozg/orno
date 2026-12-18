@@ -33,10 +33,10 @@ use crate::sandbox::probe_test::with_action;
 use crate::sandbox::probe_test::{Probe, with_heartbeat};
 use crate::sandbox::{Bwrap, SandboxBackend};
 #[cfg(unix)]
-use crate::tool::BashHandler;
-use crate::tool::command::command_tool_handlers;
-use crate::tool::subagent::SubagentHandler;
-use crate::tool::{CommandToolHandler, ToolEffect, ToolHandler, ToolInvocation};
+use crate::tool::{
+    BashHandler, CommandToolHandler, SubagentHandler, ToolEffect, ToolHandler, ToolInvocation,
+    command_tool_handlers,
+};
 
 fn spec(value: Value) -> CommandSpec {
     serde_json::from_value(value).expect("test CommandSpec must deserialize")
@@ -1498,7 +1498,7 @@ async fn subagent_child_runs_command_tools_in_the_parents_worktree() {
         "subagent.child".into(),
         "child".into(),
         child_calling("cmd.where"),
-        Arc::downgrade(&agent),
+        Arc::<LoopAgent>::downgrade(&agent),
         sink,
     );
 

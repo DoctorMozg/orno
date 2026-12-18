@@ -2258,9 +2258,8 @@ pub(in crate::commands::run) mod tests {
     use orno_core::events::{BudgetKind, InMemorySink, Redactor, RunFailure};
     use orno_core::execution::{RunnerConfig, ScriptRunInputs, ScriptRunner, ScriptTape};
     use orno_core::node::NodeRegistry;
-    use orno_core::pipeline::{BashEnv, CallbackToolSpec, SearchPolicy};
+    use orno_core::pipeline::{BashEnv, CallbackToolSpec};
     use orno_core::script::{ExternalReply, ScriptEvent};
-    use orno_core::tool::net_guard::DomainRules;
     use orno_core::tool::{
         CallbackCall, CallbackHub, CallbackToolHandler, ToolHandler, ToolInvocation,
     };
@@ -2329,25 +2328,7 @@ pub(in crate::commands::run) mod tests {
     }
 
     pub(in crate::commands::run) fn invocation(bash_env: &BashEnv) -> ToolInvocation<'_> {
-        ToolInvocation {
-            run_id: "run_test",
-            node_id: "helper#1",
-            call_id: "c1",
-            depth: 0,
-            state_handle: None,
-            budget: None,
-            roots: &[],
-            ancestor_roots: &[],
-            search: SearchPolicy::default(),
-            bash_env,
-            domains: DomainRules::default(),
-            sandbox: None,
-            middleware: None,
-            redactor: None,
-            deadline: None,
-            workspace: None,
-            output_cap: None,
-        }
+        ToolInvocation::new("run_test", "helper#1", "c1", bash_env)
     }
 
     /// The call `helper#1` queued for the host; it stays pending while `Invoke` is held unpolled.
