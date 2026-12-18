@@ -55,6 +55,10 @@ impl ToolHandler for GlobHandler {
         true
     }
 
+    fn protected_argument_pointers(&self, _args: &Value) -> Vec<String> {
+        vec!["/path".into(), "/pattern".into()]
+    }
+
     #[instrument(skip(self, args), fields(tool.name = "Glob", tool.call_id = %inv.call_id))]
     async fn invoke(&self, inv: ToolInvocation<'_>, args: Value) -> Result<String, ToolError> {
         let GlobArgs { pattern, path } =

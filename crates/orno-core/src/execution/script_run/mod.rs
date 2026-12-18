@@ -41,7 +41,7 @@ use crate::script::{
     ExternalReply, ExternalSettlement, HostCall, HostKind, RunParams, ScriptEvent, ScriptRun,
     ScriptVm, SettlementDisposition, SettlementGate, SettlementNotice, Thrown,
 };
-use crate::tool::callback::CutoffPublication;
+use crate::tool::CutoffPublication;
 use call::{
     AdmittedInput, AgentDispatch, CallAdmission, CallEnv, CallOutput, catch_custom_unwind,
     custom_panic_failure, protect_text,

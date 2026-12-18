@@ -52,12 +52,6 @@ use crate::tool::net_guard::{HostResolver, SystemResolver};
 /// the CLI threads through.
 const DEFAULT_BODY_EXCERPT_BYTES: usize = 2048;
 
-/// declared subagent prefix. A tool name in `allowed_tools` that
-/// starts with this string is routed through the recursion-depth gate
-/// before dispatch. Kept as a constant so a typo in one place does
-/// not silently bypass the gate.
-const SUBAGENT_PREFIX: &str = "subagent.";
-
 /// Configuration bundle for [`LoopAgent`]. Keeps the constructor below
 /// the four-parameter threshold per the project's config-struct
 /// convention (CLAUDE.md). Fields are `pub` so embedders can construct

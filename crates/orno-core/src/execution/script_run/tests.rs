@@ -297,7 +297,7 @@ fn test_agent_executor(
             (name.clone(), Arc::new(resolved))
         })
         .collect();
-    let agent = Arc::new_cyclic(|parent| {
+    let agent = Arc::<LoopAgent>::new_cyclic(|parent| {
         let mut tools = tools;
         for (name, config) in &spec.agents {
             tools.push(Arc::new(
@@ -3559,3 +3559,218 @@ async fn a_typed_denial_preserves_its_reason_code_and_bounds_both_utf8_excerpts(
         assert_bounded_excerpt(&value[key], 31);
     }
 }
+
+// BEGIN U11 nested callback cutoff pairing
+mod u11_nested_cutoff {
+    use std::io::{Error, ErrorKind};
+
+    use async_trait::async_trait;
+    use tokio::sync::Notify;
+
+    use crate::agent::{Agent, AgentRequest, AgentRun};
+    use crate::error::ToolError;
+    use crate::llm::OrnoChatToolCall;
+    use crate::tool::{CallbackHub, CallbackToolHandler, ToolHandler};
+
+    use super::*;
+
+    struct ObservedRootAgent {
+        inner: Arc<LoopAgent>,
+        settled: Arc<Notify>,
+    }
+
+    #[async_trait]
+    impl Agent for ObservedRootAgent {
+        async fn run(&self, run_id: &str, node_id: &str, req: AgentRequest) -> AgentRun {
+            let run = self.inner.run(run_id, node_id, req).await;
+            let Err(AgentError::Tool {
+                source: ToolError::Invocation { source, .. },
+                ..
+            }) = &run.result
+            else {
+                panic!(
+                    "expected the callback refusal at the root: {:?}",
+                    run.result
+                );
+            };
+            assert_eq!(
+                source.downcast_ref::<Error>().map(Error::kind),
+                Some(ErrorKind::BrokenPipe)
+            );
+            self.settled.notify_one();
+            run
+        }
+    }
+
+    fn fixture() -> Script {
+        let mut spec = spec_json(&budget(1, 20));
+        spec["agents"] = json!({
+            "lens": agent_cfg(Some("root")),
+            "middle": agent_cfg(Some("middle")),
+            "leaf": agent_cfg(Some("leaf")),
+        });
+        for (i, (agent, tool)) in [
+            ("lens", "subagent.middle"),
+            ("middle", "subagent.leaf"),
+            ("leaf", "callback.lookup"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            spec["agents"][agent]["allowed_tools"] = json!([tool]);
+            spec["agents"][agent]["policy"]["max_subagent_depth"] = json!(2 - i);
+            spec["agents"][agent]["policy"]["max_tool_calls"] = json!(3 - i);
+        }
+        spec["callback_tools"]["lookup"] = json!({"description":"Look up a fixture.","input_schema":{"type":"object"},"effect":"read_only"});
+        script(
+            &spec,
+            "try { await ctx.agent.lens('x'); } catch (e) { return e.kind; }",
+        )
+    }
+
+    fn nesting_events(sink: &InMemorySink) -> Vec<String> {
+        sink.snapshot()
+            .iter()
+            .filter_map(|entry| match &entry.event {
+                Event::SubagentStarted {
+                    parent_node_id,
+                    child_agent,
+                    depth,
+                    ..
+                }
+                | Event::SubagentFailed {
+                    parent_node_id,
+                    child_agent,
+                    depth,
+                    ..
+                } => {
+                    assert_eq!(parent_node_id, "lens#1");
+                    let phase = if matches!(entry.event, Event::SubagentStarted { .. }) {
+                        "start"
+                    } else {
+                        "failure"
+                    };
+                    Some(format!("{phase} {child_agent} {depth}"))
+                },
+                Event::SubagentCompleted { .. } => {
+                    panic!("a refused callback cannot finish its subagent")
+                },
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn model() -> Arc<FakeTransport> {
+        FakeTransport::new(|req| {
+            let (tool, args) = match req.system.as_deref() {
+                Some("root") => ("subagent_middle", json!({"prompt":"delegate"})),
+                Some("middle") => ("subagent_leaf", json!({"prompt":"delegate"})),
+                Some("leaf") => ("callback_lookup", json!({})),
+                other => panic!("unexpected model request {other:?}"),
+            };
+            Ok(LlmResponse::tool_calls(vec![OrnoChatToolCall {
+                call_id: tool.into(),
+                fn_name: tool.into(),
+                fn_arguments: args,
+            }]))
+        })
+    }
+
+    async fn build_callback_run(
+        script: &Script,
+        transport: Arc<FakeTransport>,
+        lookup: CallbackToolHandler,
+        sink: &Arc<InMemorySink>,
+    ) -> (TestRun, ScriptRunInputs, Arc<Notify>) {
+        let agent = Arc::<LoopAgent>::new_cyclic(|weak| {
+            let mut tools: Vec<Arc<dyn ToolHandler>> = vec![Arc::new(lookup)];
+            for name in ["middle", "leaf"] {
+                tools.push(Arc::new(SubagentHandler::new(
+                    format!("subagent.{name}"),
+                    name.into(),
+                    script.spec.agents[name].clone(),
+                    weak.clone(),
+                    sink.clone(),
+                )));
+            }
+            LoopAgent::new(LoopAgentConfig {
+                transport: transport.clone(),
+                sink: sink.clone(),
+                redactor: Arc::default(),
+                body_excerpt_max_bytes: 256,
+                tools,
+            })
+        });
+        let settled = Arc::new(Notify::new());
+        let root = Arc::new(ObservedRootAgent {
+            inner: agent,
+            settled: settled.clone(),
+        });
+        let (run, inputs) = TestRun::new(
+            script,
+            transport,
+            RunnerConfig::default(),
+            TapeSetup {
+                agent_executor: Some(Arc::new(AgentExecutor::from_agent(root))),
+                ..TapeSetup::default()
+            },
+        )
+        .await;
+        (run, inputs, settled)
+    }
+
+    #[tokio::test]
+    async fn cutoff_releases_each_nested_failure_once_after_the_callback_is_refused() {
+        let script = fixture();
+        let transport = model();
+        let (hub, mut calls) = CallbackHub::new();
+        let lookup =
+            CallbackToolHandler::new("lookup", &script.spec.callback_tools["lookup"], hub.clone());
+        let sink = Arc::new(InMemorySink::new());
+        let (run, inputs, settled) = build_callback_run(&script, transport, lookup, &sink).await;
+
+        let host = async {
+            let call = calls.recv().await.expect("the leaf queues a callback");
+            assert_eq!(call.agent_node_id, "lens#1");
+            let cutoff = hub.close_dispatch();
+            settled.notified().await;
+            assert_eq!(nesting_events(&sink), ["start middle 1", "start leaf 2"]);
+            cutoff.seal_admission();
+            cutoff.release().await;
+        };
+        let (outcome, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(run.runner.run(&script.vm, inputs), host)
+        })
+        .await
+        .expect("cutoff settles");
+        assert!(outcome.ok, "{:?}", outcome.error);
+        assert_eq!(outcome.output, Some(json!("executor_error")));
+        assert_eq!(
+            nesting_events(&sink),
+            [
+                "start middle 1",
+                "start leaf 2",
+                "failure leaf 2",
+                "failure middle 1"
+            ]
+        );
+        let llm: Vec<_> = sink
+            .snapshot()
+            .into_iter()
+            .filter_map(|entry| match entry.event {
+                Event::LlmRequestStarted { node_id, .. } => {
+                    assert_eq!(node_id, "lens#1");
+                    Some("start")
+                },
+                Event::LlmResponseReceived { node_id, .. } => {
+                    assert_eq!(node_id, "lens#1");
+                    Some("response")
+                },
+                Event::LlmRequestFailed { .. } => Some("failure"),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(llm, ["start", "response"].repeat(3));
+    }
+}
+// END U11 nested callback cutoff pairing

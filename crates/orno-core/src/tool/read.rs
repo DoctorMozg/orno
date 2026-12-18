@@ -68,6 +68,14 @@ impl ToolHandler for ReadHandler {
         true
     }
 
+    fn protected_argument_pointers(&self, _args: &Value) -> Vec<String> {
+        vec!["/path".into()]
+    }
+
+    fn skip_output_compression(&self) -> bool {
+        true
+    }
+
     #[instrument(skip(self, args), fields(tool.name = "Read", tool.call_id = %inv.call_id))]
     async fn invoke(&self, inv: ToolInvocation<'_>, args: Value) -> Result<String, ToolError> {
         let ReadArgs {

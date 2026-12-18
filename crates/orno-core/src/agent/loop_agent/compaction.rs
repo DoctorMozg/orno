@@ -152,9 +152,11 @@ impl LoopAgent {
         };
         let compressed;
         let evicted = if let Some(settings) = middleware.compression {
-            // Compressed while still structured, so file reads keep their exemption.
+            // Compress the structured turns while the result still has its matching tool call.
             llm_req.messages = Arc::new(evicted.to_vec());
-            compress::apply(&mut llm_req, settings, 0);
+            compress::apply(&mut llm_req, settings, 0, |name| {
+                self.verbatim_tool_output(st, name)
+            });
             compressed = std::mem::take(&mut llm_req.messages);
             compressed.as_slice()
         } else {

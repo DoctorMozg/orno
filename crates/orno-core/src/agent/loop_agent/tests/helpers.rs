@@ -144,6 +144,9 @@ impl ToolHandler for EchoTool {
     fn effect(&self) -> ToolEffect {
         self.effect
     }
+    fn gate_network_arguments(&self) -> bool {
+        self.name != "subagent.net" && self.effects().network
+    }
     async fn invoke(
         &self,
         _inv: ToolInvocation<'_>,
@@ -172,6 +175,9 @@ impl ToolHandler for DottedEchoTool {
     }
     fn effect(&self) -> ToolEffect {
         ToolEffect::ReadOnly
+    }
+    fn delegated_agent(&self) -> Option<&str> {
+        Some("child")
     }
     async fn invoke(
         &self,

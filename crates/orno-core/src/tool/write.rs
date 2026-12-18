@@ -41,6 +41,10 @@ impl ToolHandler for WriteHandler {
         true
     }
 
+    fn protected_argument_pointers(&self, _args: &Value) -> Vec<String> {
+        vec!["/path".into()]
+    }
+
     #[instrument(skip(self, args), fields(tool.name = "Write", tool.call_id = %inv.call_id))]
     async fn invoke(&self, inv: ToolInvocation<'_>, args: Value) -> Result<String, ToolError> {
         let WriteArgs { path, content } =

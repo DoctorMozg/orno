@@ -82,6 +82,10 @@ impl ToolHandler for SetStateHandler {
         ToolEffect::ContextSelf
     }
 
+    fn protected_argument_pointers(&self, _args: &Value) -> Vec<String> {
+        vec!["/key".into()]
+    }
+
     #[instrument(
         skip(self, inv, args),
         fields(tool.name = TOOL_NAME, tool.call_id = %inv.call_id, node.id = %inv.node_id),

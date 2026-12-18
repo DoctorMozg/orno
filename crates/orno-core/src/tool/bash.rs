@@ -245,24 +245,33 @@ impl ToolHandler for BashHandler {
         ToolEffect::MutationsAndNetwork
     }
 
+    fn protected_argument_pointers(&self, _args: &Value) -> Vec<String> {
+        vec!["/command".into(), "/cwd".into()]
+    }
+
+    fn preserve_arguments_without_pii(&self) -> bool {
+        true
+    }
+
     async fn invoke(&self, inv: ToolInvocation<'_>, args: Value) -> Result<String, ToolError> {
         self.invoke_captured(inv, args, false)
             .await?
             .render_fallback()
     }
 
-    async fn invoke_bounded(
+    async fn invoke_output(
         &self,
         inv: ToolInvocation<'_>,
         args: Value,
         model_cap: usize,
-    ) -> Result<String, ToolError> {
+    ) -> Result<super::ToolOutput, ToolError> {
         let enable_projection = inv
             .middleware
             .is_some_and(|policy| policy.command_filter.is_some());
         self.invoke_captured(inv, args, enable_projection)
             .await?
             .render_for_model(model_cap)
+            .map(super::ToolOutput::from)
     }
 }
 

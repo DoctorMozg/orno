@@ -418,7 +418,7 @@ Two constants in `orno_core::agent` mark synthetic results:
 
 ## Gate the loop with hooks
 
-`LoopHooks` gives you three awaited callbacks. Each defaults to `Ok(())`, so implement only the ones you need. This one keeps a credit ledger and journals each finished tool call:
+`LoopHooks` provides five awaited callbacks. Each defaults to `Ok(())`. This ledger uses three of them to track model calls and journal finished tool calls.
 
 ```rust
 use std::sync::Mutex;
@@ -476,9 +476,12 @@ let agent = LoopAgent::new(config).with_hooks(Arc::new(ledger));
 | Hook              | Fires                                                                                          | An abort                      |
 | ----------------- | ---------------------------------------------------------------------------------------------- | ----------------------------- |
 | `before_llm_call` | Before every paid model request, `LlmCallKind::Turn` or `LlmCallKind::Summary` (compaction).    | Sends nothing.                |
+| `before_llm_request` | After `before_llm_call`, with the protected provider request. | Sends nothing. |
+| `after_llm_call` | After model usage is charged and response middleware protects the reply. | Stops before the reply enters history or dispatch. |
 | `before_dispatch` | Before a turn's tool calls run, with arguments as the model sent them and reasoning verbatim.  | Runs none of the calls.       |
 | `after_result`    | After each tool result, with the exact `ToolResult` message history and transcript receive.    | Skips the turn's later calls. |
 
+- The request observer receives the provider copy without the endpoint override, which can carry credentials. The response observer sees protected tool arguments in a copy of the reply. Under `pii` both observers omit reasoning changed by the privacy policy.
 - `before_dispatch` sees tool arguments and reasoning as the model sent them, without `pii` filtering or secret redaction.
 - When `pii` is enabled, the response privacy check covers the turn text, tool names and IDs, and readable data in provider blocks in `raw`. Opaque raw fields pass through.
 - `after_result` sees the call and result prepared for core history and the transcript. Apply your application's data policy before storing hook inputs. Read the transcript for `INTERRUPTED_TOOL_RESULT` closures, which skip the hook.
@@ -494,11 +497,11 @@ name.
   sending another model request, running a tool, or accepting `Respond`.
   An allow from `after_result` for an already accepted `Respond` lets the call
   succeed with the answer it has.
-- For subagents at depth 1 and deeper, the parent polls cancellation before
-  the subagent tool future and drops that future if cancelled. The subagent
-  runs the same hooks with its own `agent_name`, `depth`, and `iteration`.
-  Its abort ends the root call once root dispatch receives the typed `HookAborted`.
-  Cancellation can still win while the child failure event is being published.
+- Subagents use the root cancellation signal and run the same hooks with their
+  own `agent_name`, `depth`, and `iteration`. Cancellation takes precedence in
+  a child hook and lets started child requests publish their terminal events.
+  A child abort ends the run once it reaches root dispatch. Cancellation can
+  still win while the child failure event is being published.
 
 Make hook side effects idempotent or atomic. Put waits for human input in a tool.
 
@@ -610,7 +613,7 @@ if matches!(run.result, Err(AgentError::Cancelled)) {
 The timer needs tokio's `time` feature.
 
 - `cancel()` is idempotent and stays in force: it cancels every call holding a signal of the pair, now and later. Create a fresh pair for each call. Dropping the handle cancels nothing.
-- A cancel can drop an LLM request, a tool future, a whole subagent loop, or a [pending hook](#gate-the-loop-with-hooks). No model request follows it.
+- Cancellation stops pending LLM requests, tool calls and [hooks](#gate-the-loop-with-hooks). Subagents observe the same signal and publish terminal events for started requests and child calls.
 - When the call returns `AgentError::Cancelled`, the transcript closes every open call with `INTERRUPTED_TOOL_RESULT`, so `history ++ transcript` is a valid history.
 - To resume, pass that history with a new `initial_prompt`, or with an empty one to let the model continue.
 
@@ -662,6 +665,17 @@ impl ToolHandler for ApproveRender {
 ```
 
 This needs tokio's `sync` feature.
+
+The loop dispatches through `invoke_output`, which wraps the text from `invoke`
+by default. To invoke a handler directly, build its context with
+`ToolInvocation::new(run_id, node_id, call_id, &bash_env)` and set any optional
+fields it needs.
+
+For plan validation with custom handlers, pass
+`ValidationOptions::default().with_tool(handler.descriptor())` to
+`PipelineSpec::validate_with` or `PipelineSpec::from_plan_value_with`. Register the
+same handler with `LoopAgentConfig.tools` for dispatch. Override `effects()`
+to combine the mutation, network and context-write grants independently.
 
 **A restart loses the call in progress.** The recipes in this guide store a call's transcript only after `agent.run` returns. If your process restarts while the gate waits, the call's transcript is never returned, so the whole call is lost, including tool calls in it that already ran. An agent resumed from the last stored history may run them again.
 

@@ -6,11 +6,12 @@ use std::net::IpAddr;
 use std::path::{Component, Path, PathBuf};
 
 use crate::agent::loop_agent::wire_name;
-use crate::agent::output_schema::OutputSchema;
+use crate::agent::output_schema::{OutputSchema, RESPOND_TOOL};
 use crate::error::PipelineError;
 use crate::llm::{KNOWN_PROVIDERS, ProviderDescriptor, has_legacy_effort_suffix};
+use crate::sandbox::{canonical_or_absolute, overlaps_ro_root};
 use crate::tool::net_guard::{is_blocked_ip, literal_ip};
-use crate::tool::{JAILED_BUILTINS, ToolEffect, builtin_effect};
+use crate::tool::{ToolDescriptor, ToolEffect, ToolEffects, builtin_descriptor};
 
 use super::schema::{
     AgentConfig, AgentPolicy, MAX_RECOVERY_RETRIES, McpAuthConfig, McpDefaults, McpServerConfig,
@@ -288,11 +289,19 @@ pub(crate) fn validate_agents(
     let agents = &spec.agents;
     let custom_providers = options.custom_providers();
     validate_cost_coverage(agents, errors);
+    let mut custom_tools = BTreeMap::new();
+    for descriptor in options.custom_tools() {
+        let name = descriptor.name.as_str();
+        if builtin_descriptor(name).is_some() || custom_tools.insert(name, descriptor).is_some() {
+            errors.push(format!("duplicate tool descriptor for `{name}`"));
+        }
+    }
     let declared = Declared {
         agents,
         mcp_servers: &spec.mcp_servers,
         commands: &spec.commands,
         callback_tools: &spec.callback_tools,
+        custom_tools,
     };
     for (name, config) in agents {
         config.middleware.validate(
@@ -303,7 +312,6 @@ pub(crate) fn validate_agents(
         validate_budgets(name, config, errors);
         validate_roots_have_no_parent_dir(name, config, errors);
         validate_primary_root_is_rw(name, config, errors);
-        validate_jailed_tools_have_roots(name, config, errors);
         validate_provider(name, config, &custom_providers, errors);
         if config.effort.is_some() && has_legacy_effort_suffix(&config.provider, &config.model) {
             errors.push(format!(
@@ -313,6 +321,13 @@ pub(crate) fn validate_agents(
         validate_bash_confinement(name, config, errors);
         validate_bash_env(name, &config.policy, errors);
         validate_wire_name_collisions(name, config, errors);
+        validate_command_roots(
+            &format!("agent `{name}`"),
+            config,
+            &config.policy.roots,
+            spec,
+            errors,
+        );
         validate_output_schema(name, config, errors);
         validate_endpoint(name, config, errors);
         validate_cost(name, config, errors);
@@ -323,7 +338,7 @@ pub(crate) fn validate_agents(
             validate_tool(name, config, tool, &declared, errors);
         }
     }
-    validate_transitive_roots(agents, errors);
+    validate_transitive_roots(spec, errors);
 }
 
 fn validate_budgets(name: &str, config: &AgentConfig, errors: &mut Vec<String>) {
@@ -480,24 +495,6 @@ fn validate_provider(name: &str, config: &AgentConfig, custom: &[&str], errors: 
     ));
 }
 
-fn validate_jailed_tools_have_roots(name: &str, config: &AgentConfig, errors: &mut Vec<String>) {
-    if !config.policy.roots.is_empty() {
-        return;
-    }
-    let jailed: Vec<String> = config
-        .allowed_tools
-        .iter()
-        .filter(|t| JAILED_BUILTINS.contains(&t.as_str()))
-        .map(|t| format!("`{t}`"))
-        .collect();
-    if !jailed.is_empty() {
-        errors.push(format!(
-            "agent `{name}`: `policy.roots` must be non-empty for {}, which resolve paths against it",
-            jailed.join(", ")
-        ));
-    }
-}
-
 fn validate_roots_have_no_parent_dir(name: &str, config: &AgentConfig, errors: &mut Vec<String>) {
     for root in &config.policy.roots {
         if root.path().components().any(|c| c == Component::ParentDir) {
@@ -615,7 +612,7 @@ fn overlapping_ro_root<'a>(path: &Path, roots: &'a [Root]) -> Option<&'a Path> {
         .iter()
         .filter(|root| root.mode() == RootMode::Ro)
         .map(Root::path)
-        .find(|ro| path.starts_with(ro) || ro.starts_with(path))
+        .find(|ro| overlaps_ro_root(path, ro))
 }
 
 /// `LD_*` / `DYLD_*` let a variable choose the code the dynamic loader injects.
@@ -666,11 +663,18 @@ fn validate_wire_name_collisions(name: &str, config: &AgentConfig, errors: &mut 
     let mut by_wire: BTreeMap<String, &str> = BTreeMap::new();
     for tool in &config.allowed_tools {
         let wire = wire_name(tool);
+        if config.output_schema.is_some() && wire == RESPOND_TOOL {
+            errors.push(format!(
+                "agent `{name}` allowed_tools: `{tool}` is reserved by output_schema"
+            ));
+        }
         match by_wire.get(&wire) {
             Some(&first) if first != tool => errors.push(format!(
                 "agent `{name}` allowed_tools: `{first}` and `{tool}` both map to tool name `{wire}`"
             )),
-            Some(_) => {},
+            Some(_) => errors.push(format!(
+                "agent `{name}` allowed_tools: duplicate tool `{tool}`"
+            )),
             None => {
                 by_wire.insert(wire, tool);
             },
@@ -684,6 +688,7 @@ struct Declared<'a> {
     mcp_servers: &'a BTreeMap<String, McpServerConfig>,
     commands: &'a BTreeMap<String, CommandSpec>,
     callback_tools: &'a BTreeMap<String, CallbackToolSpec>,
+    custom_tools: BTreeMap<&'a str, &'a ToolDescriptor>,
 }
 
 fn validate_tool(
@@ -693,50 +698,30 @@ fn validate_tool(
     declared: &Declared<'_>,
     errors: &mut Vec<String>,
 ) {
-    let Declared {
-        agents,
-        mcp_servers,
-        commands,
-        callback_tools,
-    } = declared;
-    if let Some(effect) = builtin_effect(tool) {
-        check_effect(agent, tool, effect, &config.policy, errors);
+    if let Some(descriptor) =
+        builtin_descriptor(tool).or_else(|| declared.custom_tools.get(tool).copied())
+    {
+        if descriptor.requires_jail && config.policy.roots.is_empty() {
+            errors.push(format!(
+                "agent `{agent}`: `policy.roots` must be non-empty for `{tool}`, which resolves paths against it"
+            ));
+        }
+        check_effect(agent, tool, descriptor.effects, &config.policy, errors);
     } else if let Some(child_name) = tool.strip_prefix("subagent.") {
-        match agents.get(child_name) {
+        match declared.agents.get(child_name) {
             Some(child) => validate_compose_down(agent, config, child_name, child, errors),
             None => errors.push(format!(
                 "agent `{agent}` allowed_tools: `{tool}` references undeclared agent `{child_name}`"
             )),
         }
     } else if tool.starts_with("mcp.") {
-        match mcp_tool_parts(tool) {
-            Some((server, _)) => match mcp_servers.get(server) {
-                // The server runs out of process, so the author's declared
-                // effect is the only grant; it defaults to both gates, like Bash.
-                Some(cfg) => check_effect(
-                    agent,
-                    tool,
-                    ToolEffect::from(cfg.effect()),
-                    &config.policy,
-                    errors,
-                ),
-                None => errors.push(format!(
-                    "agent `{agent}` allowed_tools: `{tool}` references undeclared MCP server `{server}`"
-                )),
-            },
-            _ => errors.push(format!(
-                "agent `{agent}` allowed_tools: `{tool}` is not a valid mcp tool reference \
-                 (expected `mcp.<server>.<tool>` or `mcp.<server>.*`)"
-            )),
-        }
+        validate_mcp_tool(agent, &config.policy, tool, declared.mcp_servers, errors);
     } else if let Some(command) = tool.strip_prefix("cmd.") {
-        match commands.get(command).map(|cmd| cmd.tool.as_ref()) {
-            // Like an MCP server, the command runs out of process, so its
-            // declared effect is the grant.
+        match declared.commands.get(command).map(|cmd| cmd.tool.as_ref()) {
             Some(Some(cmd_tool)) => check_effect(
                 agent,
                 tool,
-                ToolEffect::from(cmd_tool.effect),
+                ToolEffect::from(cmd_tool.effect).into(),
                 &config.policy,
                 errors,
             ),
@@ -749,13 +734,42 @@ fn validate_tool(
             )),
         }
     } else if let Some(callback) = tool.strip_prefix("callback.") {
-        let spec = callback_tools.get(callback);
+        let spec = declared.callback_tools.get(callback);
         validate_callback_reference(agent, &config.policy, callback, spec, errors);
     } else {
         errors.push(format!(
             "agent `{agent}` allowed_tools: `{tool}` is not a known builtin, subagent reference, \
              mcp tool, command tool (`cmd.<name>`), or callback tool (`callback.<name>`)"
         ));
+    }
+}
+
+fn validate_mcp_tool(
+    agent: &str,
+    policy: &AgentPolicy,
+    tool: &str,
+    servers: &BTreeMap<String, McpServerConfig>,
+    errors: &mut Vec<String>,
+) {
+    match mcp_tool_parts(tool) {
+        Some((server, _)) => match servers.get(server) {
+            // The server runs out of process, so the author's declared
+            // effect is the only grant; it defaults to both gates, like Bash.
+            Some(cfg) => check_effect(
+                agent,
+                tool,
+                ToolEffect::from(cfg.effect()).into(),
+                policy,
+                errors,
+            ),
+            None => errors.push(format!(
+                "agent `{agent}` allowed_tools: `{tool}` references undeclared MCP server `{server}`"
+            )),
+        },
+        _ => errors.push(format!(
+            "agent `{agent}` allowed_tools: `{tool}` is not a valid mcp tool reference \
+             (expected `mcp.<server>.<tool>` or `mcp.<server>.*`)"
+        )),
     }
 }
 
@@ -802,7 +816,13 @@ fn validate_callback_reference(
 ) {
     let tool = format!("callback.{callback}");
     match spec {
-        Some(spec) => check_effect(agent, &tool, ToolEffect::from(spec.effect), policy, errors),
+        Some(spec) => check_effect(
+            agent,
+            &tool,
+            ToolEffect::from(spec.effect).into(),
+            policy,
+            errors,
+        ),
         None => errors.push(format!(
             "agent `{agent}` allowed_tools: `{tool}` references undeclared callback tool \
              `{callback}`; declare it under `callback_tools`"
@@ -827,21 +847,21 @@ pub(crate) fn mcp_tool_parts(tool: &str) -> Option<(&str, &str)> {
 fn check_effect(
     agent: &str,
     tool: &str,
-    effect: ToolEffect,
+    effect: ToolEffects,
     policy: &AgentPolicy,
     errors: &mut Vec<String>,
 ) {
-    if effect.requires_mutations() && !policy.allow_mutations {
+    if effect.mutations && !policy.allow_mutations {
         errors.push(format!(
             "agent `{agent}` allowed_tools: `{tool}` requires mutations but allow_mutations is false"
         ));
     }
-    if effect.requires_network() && !policy.allow_network {
+    if effect.network && !policy.allow_network {
         errors.push(format!(
             "agent `{agent}` allowed_tools: `{tool}` requires network but allow_network is false"
         ));
     }
-    if effect.requires_context_writes() && !policy.allow_context_writes {
+    if effect.context_self && !policy.allow_context_writes {
         errors.push(format!(
             "agent `{agent}` allowed_tools: `{tool}` requires context writes but allow_context_writes is false"
         ));
@@ -857,13 +877,23 @@ fn validate_compose_down(
     errors: &mut Vec<String>,
 ) {
     let (pp, cp) = (&parent.policy, &child.policy);
+    let parent_effects = ToolEffects::from_policy(pp);
+    let child_effects = ToolEffects::from_policy(cp);
     for (flag, parent_on, child_on) in [
-        ("allow_mutations", pp.allow_mutations, cp.allow_mutations),
-        ("allow_network", pp.allow_network, cp.allow_network),
+        (
+            "allow_mutations",
+            parent_effects.mutations,
+            child_effects.mutations,
+        ),
+        (
+            "allow_network",
+            parent_effects.network,
+            child_effects.network,
+        ),
         (
             "allow_context_writes",
-            pp.allow_context_writes,
-            cp.allow_context_writes,
+            parent_effects.context_self,
+            child_effects.context_self,
         ),
     ] {
         if !parent_on && child_on {
@@ -961,9 +991,55 @@ fn validate_child_shell(
     }
 }
 
+fn validate_command_roots(
+    at: &str,
+    caller: &AgentConfig,
+    roots: &[Root],
+    spec: &PipelineSpec,
+    errors: &mut Vec<String>,
+) {
+    let ro_roots = roots
+        .iter()
+        .filter(|root| root.mode() == RootMode::Ro)
+        .map(Root::path)
+        .collect::<Vec<_>>();
+    let Some(first) = ro_roots.first() else {
+        return;
+    };
+    for tool in &caller.allowed_tools {
+        let Some(command) = tool
+            .strip_prefix("cmd.")
+            .and_then(|name| spec.commands.get(name))
+            .filter(|command| command.tool.is_some())
+        else {
+            continue;
+        };
+        let Some(sandbox) = &command.sandbox else {
+            errors.push(format!(
+                "{at}: `{tool}` needs a `sandbox` to keep the read-only root `{}` read-only",
+                first.display()
+            ));
+            continue;
+        };
+        for mount in &sandbox.rw {
+            let resolved = canonical_or_absolute(mount, mount.canonicalize());
+            if let Some(ro) = ro_roots.iter().find(|ro| {
+                overlaps_ro_root(&resolved, &canonical_or_absolute(ro, ro.canonicalize()))
+            }) {
+                errors.push(format!(
+                    "{at}: `{tool}` sandbox `rw` path `{}` overlaps the read-only root `{}`",
+                    mount.display(),
+                    ro.display()
+                ));
+            }
+        }
+    }
+}
+
 /// Holds every descendant to each rooted ancestor's roots, not just its direct parent's,
 /// since a root-less or `rw`-only middle agent says nothing about the ancestor's `ro` roots.
-fn validate_transitive_roots(agents: &BTreeMap<String, AgentConfig>, errors: &mut Vec<String>) {
+fn validate_transitive_roots(spec: &PipelineSpec, errors: &mut Vec<String>) {
+    let agents = &spec.agents;
     for (ancestor, config) in agents.iter().filter(|(_, c)| !c.policy.roots.is_empty()) {
         // Breadth-first, so a direct child (already checked by compose-down) is seen first
         // and each descendant is reported once, on its shortest chain; `seen` also ends cycles.
@@ -992,6 +1068,13 @@ fn validate_transitive_roots(agents: &BTreeMap<String, AgentConfig>, errors: &mu
                     );
                     validate_child_roots(&delegation, &config.policy.roots, child, errors);
                 }
+                validate_command_roots(
+                    &format!("agent `{child_name}` delegates from rooted agent `{ancestor}`"),
+                    child,
+                    &config.policy.roots,
+                    spec,
+                    errors,
+                );
                 let mut next = through.clone();
                 next.push(child_name);
                 queue.push_back((child, next));

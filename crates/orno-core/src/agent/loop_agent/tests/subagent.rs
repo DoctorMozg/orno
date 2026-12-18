@@ -1346,9 +1346,10 @@ async fn retired_callback_below_a_subagent_cancels_the_root_on_its_final_iterati
     }))
     .expect("callback spec");
     let handler = crate::tool::CallbackToolHandler::new("lookup", &spec, Arc::clone(&hub));
+    let sink = Arc::new(InMemorySink::new());
     let agent = agent_with_subagents(
         transport.clone(),
-        Arc::new(InMemorySink::new()),
+        sink.clone(),
         children,
         vec![Arc::new(EndingCallback {
             end,
@@ -1399,7 +1400,12 @@ async fn retired_callback_below_a_subagent_cancels_the_root_on_its_final_iterati
     };
     assert_eq!(call_id, "c0");
     match end {
-        LeafCallbackEnd::Retired => assert_eq!(content, INTERRUPTED_TOOL_RESULT),
+        LeafCallbackEnd::Retired => {
+            assert_eq!(content, INTERRUPTED_TOOL_RESULT);
+            let events = sink.snapshot();
+            assert_failed_descendants(&events, names);
+            assert_paired_replies(&events, hops + 1);
+        },
         LeafCallbackEnd::HostGone | LeafCallbackEnd::UnrelatedBrokenPipe => {
             assert!(
                 content.starts_with("error: subagent `leaf` failed:"),
@@ -1407,4 +1413,139 @@ async fn retired_callback_below_a_subagent_cancels_the_root_on_its_final_iterati
             );
         },
     }
+}
+
+#[rstest::rstest]
+#[case::context_only(0)]
+#[case::context_and_mutations(1)]
+#[case::context_and_network(2)]
+#[case::all_three(3)]
+#[tokio::test]
+async fn u11_child_context_capability_is_independent_of_external_effects(#[case] caps: u8) {
+    for grant_context in [true, false] {
+        let mut child = child_agent_config();
+        child.policy.allow_context_writes = true;
+        child.policy.allow_mutations = caps & 1 != 0;
+        child.policy.allow_network = caps & 2 != 0;
+        let mut replies = vec![tool_calls_response(&[(
+            "c1",
+            "subagent_child",
+            serde_json::json!({"prompt":"go"}),
+        )])];
+        if grant_context {
+            replies.push(text_response("child done"));
+        }
+        replies.push(text_response("root done"));
+        let sink = Arc::new(InMemorySink::new());
+        let agent = agent_with_subagents(
+            Arc::new(RecordingScriptedTransport::new(replies)),
+            sink.clone(),
+            vec![("child", child)],
+            vec![],
+        );
+        let mut req = request();
+        req.allowed_tools = vec!["subagent.child".into()];
+        req.policy.max_subagent_depth = 1;
+        req.policy.max_iterations = 2;
+        req.policy.max_tool_calls = 1;
+        req.policy.allow_mutations = caps & 1 != 0;
+        req.policy.allow_network = caps & 2 != 0;
+        req.policy.allow_context_writes = grant_context;
+
+        let run = agent.run("run_test", "n", req).await;
+
+        let events = sink.snapshot();
+        let denials: Vec<_> = events
+            .iter()
+            .filter_map(|env| match &env.event {
+                Event::ToolDenied {
+                    tool_name,
+                    reason_code,
+                    reason,
+                    ..
+                } => Some((tool_name.as_str(), *reason_code, reason.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(child_started(&events, "child"), grant_context);
+        if grant_context {
+            assert!(denials.is_empty(), "{denials:?}");
+        } else {
+            let [(name, code, reason)] = denials.as_slice() else {
+                panic!("expected one context denial: {denials:?}");
+            };
+            assert_eq!(*name, "subagent.child");
+            assert_eq!(*code, ToolDenialCode::EffectDisallowed);
+            assert!(reason.contains("allow_context_writes=false"), "{reason}");
+        }
+        assert_eq!(
+            run.result
+                .expect("root completes after dispatch feedback")
+                .content,
+            "root done"
+        );
+    }
+}
+
+/// Checks identity and nesting order as well as multiplicity.
+pub(super) fn assert_failed_descendants(events: &[crate::events::EventEnvelope], names: &[&str]) {
+    let mut observed = Vec::new();
+    for env in events {
+        let (kind, run_id, node, agent, depth) = match &env.event {
+            Event::SubagentStarted {
+                run_id,
+                parent_node_id,
+                child_agent,
+                depth,
+            } => ("start", run_id, parent_node_id, child_agent, depth),
+            Event::SubagentFailed {
+                run_id,
+                parent_node_id,
+                child_agent,
+                depth,
+                ..
+            } => ("failure", run_id, parent_node_id, child_agent, depth),
+            Event::SubagentCompleted { child_agent, .. } => panic!("{child_agent} completed"),
+            _ => continue,
+        };
+        assert_eq!(run_id, "run_test");
+        assert_eq!(node, "n");
+        observed.push((kind, agent.as_str(), *depth as usize));
+    }
+    let expected = names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| ("start", *name, i + 1))
+        .chain(
+            names
+                .iter()
+                .enumerate()
+                .rev()
+                .map(|(i, name)| ("failure", *name, i + 1)),
+        )
+        .collect::<Vec<_>>();
+    assert_eq!(observed, expected);
+}
+
+pub(super) fn assert_paired_replies(events: &[crate::events::EventEnvelope], calls: usize) {
+    let llm: Vec<_> = events
+        .iter()
+        .filter_map(|env| {
+            let (phase, run, node) = match &env.event {
+                Event::LlmRequestStarted {
+                    run_id, node_id, ..
+                } => ("start", run_id, node_id),
+                Event::LlmResponseReceived {
+                    run_id, node_id, ..
+                } => ("response", run_id, node_id),
+                Event::LlmRequestFailed {
+                    run_id, node_id, ..
+                } => ("failure", run_id, node_id),
+                _ => return None,
+            };
+            assert_eq!((run.as_str(), node.as_str()), ("run_test", "n"));
+            Some(phase)
+        })
+        .collect();
+    assert_eq!(llm, ["start", "response"].repeat(calls));
 }

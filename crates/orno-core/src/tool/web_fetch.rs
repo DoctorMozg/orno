@@ -58,7 +58,7 @@ fn arg_field_names(args: &Value) -> String {
 /// The client follows no redirects itself: `invoke` walks each hop and
 /// applies the calling agent's domain lists (`ToolInvocation::domains`)
 /// plus the literal-IP block list before the next GET. Hostnames are
-/// vetted at connect time by [`GuardedDns`], so the address that passes
+/// vetted at connect time by `GuardedDns`, so the address that passes
 /// the block list is the one dialed. Proxies are disabled because a
 /// proxy resolves the destination itself and would sidestep both checks.
 #[derive(Debug, Clone)]
@@ -240,6 +240,17 @@ impl ToolHandler for WebFetchHandler {
     fn effect(&self) -> ToolEffect {
         ToolEffect::Network
     }
+    fn check_argument_target(
+        &self,
+        inv: &ToolInvocation<'_>,
+        args: &Value,
+    ) -> Result<(), Decision> {
+        if let Some(url) = args.get("url").and_then(Value::as_str) {
+            Self::check_target_privacy(url, inv)?;
+        }
+        Ok(())
+    }
+
     #[instrument(skip(self, inv, args), fields(tool.name = "WebFetch", tool.call_id = %inv.call_id))]
     async fn invoke(&self, inv: ToolInvocation<'_>, args: Value) -> Result<String, ToolError> {
         // Retain the args' field names (not values) so the error message

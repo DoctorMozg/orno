@@ -330,3 +330,83 @@ async fn search_tools_run_under_a_read_only_policy(
         .expect("ReadOnly tool needs no effect flags");
     assert_eq!(out.content, "found it");
 }
+
+#[rstest::rstest]
+#[case::duplicate_list_entries(false, true)]
+#[case::duplicate_handlers(true, false)]
+#[case::reserved_respond(false, false)]
+#[tokio::test]
+async fn u11_tool_collisions_are_rejected_before_a_provider_request(
+    #[case] duplicate_handlers: bool,
+    #[case] duplicate_list_entries: bool,
+) {
+    use super::helpers::{RecordingScriptedTransport, agent_with_tools, text_response};
+
+    let reserved = !duplicate_handlers && !duplicate_list_entries;
+    let name = if reserved { "Respond" } else { "EchoTool" };
+    let tool = || {
+        Arc::new(EchoTool {
+            name,
+            ..EchoTool::new(ToolEffect::ReadOnly, "ok")
+        }) as Arc<dyn crate::tool::ToolHandler>
+    };
+    let mut tools = vec![tool()];
+    if duplicate_handlers {
+        tools.push(tool());
+    }
+    let transport = Arc::new(RecordingScriptedTransport::new(vec![text_response("done")]));
+    let agent = agent_with_tools(transport.clone(), Arc::new(InMemorySink::new()), tools);
+    let mut req = request();
+    req.policy.max_iterations = 3;
+    req.policy.max_tool_calls = 3;
+    req.allowed_tools = vec![name.into()];
+    if duplicate_list_entries {
+        req.allowed_tools.push(name.into());
+    }
+    if reserved {
+        req.output_schema = Some(serde_json::json!({"type":"object"}));
+    }
+
+    let run = agent.run("run_test", "n", req).await;
+
+    assert!(
+        matches!(run.result, Err(AgentError::InvalidPolicy(ref reason)) if reason.contains(name)),
+        "{:?}",
+        run.result
+    );
+    assert!(transport.prompts_seen().is_empty());
+}
+
+#[tokio::test]
+async fn u11_respond_name_is_available_without_an_output_schema() {
+    use super::helpers::{
+        RecordingScriptedTransport, agent_with_tools, text_response, tool_calls_response,
+    };
+    use crate::llm::OrnoChatMessage;
+    use serde_json::json;
+
+    let transport = Arc::new(RecordingScriptedTransport::new(vec![
+        tool_calls_response(&[("c1", "Respond", json!({}))]),
+        text_response("done"),
+    ]));
+    let tool = Arc::new(EchoTool {
+        name: "Respond",
+        ..EchoTool::new(ToolEffect::ReadOnly, "custom response")
+    });
+    let agent = agent_with_tools(transport.clone(), Arc::new(InMemorySink::new()), vec![tool]);
+    let mut req = request();
+    req.policy.max_iterations = 2;
+    req.policy.max_tool_calls = 1;
+    req.allowed_tools = vec!["Respond".into()];
+
+    agent
+        .run("run_test", "n", req)
+        .await
+        .result
+        .expect("plain turn succeeds");
+
+    assert!(transport.messages_seen()[1].iter().any(|msg| matches!(
+        msg, OrnoChatMessage::ToolResult { call_id, content, .. }
+            if call_id == "c1" && content == "custom response"
+    )));
+}

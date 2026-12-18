@@ -995,10 +995,11 @@ mod linux {
         let result = with_heartbeat(
             probe,
             path,
-            handler.invoke(inv, json!({ "command": "printf confined" })),
+            handler.invoke_output(inv, json!({ "command": "printf confined" }), 2048),
         )
         .await
-        .expect("Bash ran in bubblewrap");
+        .expect("Bash ran in bubblewrap")
+        .text;
 
         assert!(result.contains("exit_code: 0"), "{result}");
         assert!(result.contains("confined"), "{result}");

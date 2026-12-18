@@ -7,12 +7,14 @@
 
 use async_trait::async_trait;
 
-use crate::llm::{OrnoChatMessage, OrnoChatToolCall, RawBlock, ReasoningPart};
+use crate::llm::{
+    LlmRequest, LlmResponse, OrnoChatMessage, OrnoChatToolCall, RawBlock, ReasoningPart,
+};
 
 /// Embedder callbacks awaited without a timeout, for the root agent and every subagent.
 /// An already-set cancel skips a root hook. Once waiting, a ready answer is polled before cancel.
 /// A [`HookAbort`] ends the root run with `AgentError::HookAborted` once it reaches root dispatch.
-/// Root cancellation can drop a subagent while its failure event is still being published.
+/// A subagent observes the root cancellation signal and settles its outstanding events.
 #[async_trait]
 pub trait LoopHooks: Send + Sync {
     /// Runs before every paid model request, once its provider copy is ready
@@ -21,6 +23,26 @@ pub trait LoopHooks: Send + Sync {
         &self,
         _ctx: &HookContext<'_>,
         _kind: LlmCallKind,
+    ) -> Result<(), HookAbort> {
+        Ok(())
+    }
+
+    /// Receives the protected provider request without its transport-only endpoint credentials.
+    async fn before_llm_request(
+        &self,
+        _ctx: &HookContext<'_>,
+        _kind: LlmCallKind,
+        _req: &LlmRequest,
+    ) -> Result<(), HookAbort> {
+        Ok(())
+    }
+
+    /// Receives the protected reply after usage accounting and response middleware.
+    async fn after_llm_call(
+        &self,
+        _ctx: &HookContext<'_>,
+        _kind: LlmCallKind,
+        _resp: &LlmResponse,
     ) -> Result<(), HookAbort> {
         Ok(())
     }

@@ -622,3 +622,108 @@ async fn every_signal_clone_observes_cancel() {
         .await
         .expect("cancelled() must resolve on a clone once cancelled");
 }
+
+struct ParkedDescendantTransport {
+    ancestors: RecordingScriptedTransport,
+    entered: Notify,
+    dropped: AtomicBool,
+}
+
+#[async_trait]
+impl LlmTransport for ParkedDescendantTransport {
+    async fn complete(&self, req: LlmRequest) -> Result<LlmResponse, LlmError> {
+        if req.system.as_deref() != Some("parked leaf") {
+            return self.ancestors.complete(req).await;
+        }
+        let _drop = DropFlag(&self.dropped);
+        self.entered.notify_one();
+        std::future::pending().await
+    }
+}
+
+#[rstest]
+#[case::child(&["leaf"])]
+#[case::grandchild(&["middle", "leaf"])]
+#[tokio::test]
+async fn u11_cancel_pairs_every_started_descendant_and_llm_request(#[case] names: &[&'static str]) {
+    let mut responses = Vec::new();
+    let mut children = Vec::new();
+    for (i, name) in names.iter().enumerate() {
+        responses.push(tool_calls_response(&[(
+            &format!("delegate-{i}"),
+            &format!("subagent_{name}"),
+            json!({"prompt":"go"}),
+        )]));
+        let mut config = child_agent_config();
+        if let Some(next) = names.get(i + 1) {
+            config.allowed_tools = vec![format!("subagent.{next}")];
+            config.policy.max_subagent_depth = 1;
+            config.policy.max_tool_calls = 1;
+        } else {
+            config.system = Some("parked leaf".into());
+            config.model = "fixture-leaf".into();
+        }
+        children.push((*name, config));
+    }
+    let transport = Arc::new(ParkedDescendantTransport {
+        ancestors: RecordingScriptedTransport::new(responses),
+        entered: Notify::new(),
+        dropped: AtomicBool::new(false),
+    });
+    let sink = Arc::new(InMemorySink::new());
+    let agent = agent_with_subagents(transport.clone(), sink.clone(), children, vec![]);
+    let (handle, signal) = cancel_pair();
+    let mut req = request();
+    req.allowed_tools = vec![format!("subagent.{}", names[0])];
+    req.policy.max_subagent_depth = u32::try_from(names.len()).expect("short fixture");
+    req.policy.max_tool_calls = 3;
+    req.policy.max_iterations = 2;
+    req.cancel = Some(signal);
+
+    let run =
+        cancel_once_started(agent.run("run_test", "n", req), &transport.entered, handle).await;
+
+    assert_cancelled(&run.result);
+    assert!(transport.dropped.load(Ordering::SeqCst));
+    let events = sink.snapshot();
+    super::subagent::assert_failed_descendants(&events, names);
+    let llm: Vec<_> = events
+        .iter()
+        .filter_map(|env| match &env.event {
+            Event::LlmRequestStarted {
+                run_id,
+                node_id,
+                model,
+                ..
+            } => {
+                assert_eq!((run_id.as_str(), node_id.as_str()), ("run_test", "n"));
+                Some(if model == "fixture-leaf" {
+                    "leaf start"
+                } else {
+                    "start"
+                })
+            },
+            Event::LlmResponseReceived { .. } => Some("response"),
+            Event::LlmRequestFailed {
+                run_id,
+                node_id,
+                model,
+                failure,
+                ..
+            } => {
+                assert_eq!(
+                    (run_id.as_str(), node_id.as_str(), model.as_str()),
+                    ("run_test", "n", "fixture-leaf")
+                );
+                assert!(
+                    matches!(failure, LlmFailure::Other { message } if message.contains("cancel"))
+                );
+                Some("leaf failure")
+            },
+            _ => None,
+        })
+        .collect();
+    let mut expected = ["start", "response"].repeat(names.len());
+    expected.extend(["leaf start", "leaf failure"]);
+    assert_eq!(llm, expected);
+}

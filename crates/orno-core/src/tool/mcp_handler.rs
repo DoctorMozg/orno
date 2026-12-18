@@ -580,6 +580,18 @@ impl ToolHandler for McpToolHandler {
         self.config.effect
     }
 
+    fn protect_target_paths(&self) -> bool {
+        true
+    }
+
+    fn structured_output(&self) -> bool {
+        true
+    }
+
+    fn validate_protected_arguments(&self) -> bool {
+        true
+    }
+
     #[instrument(
         skip(self, args),
         fields(
