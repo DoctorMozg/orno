@@ -353,5 +353,111 @@ pub(in crate::commands) mod workspace_loader_tests {
         std::fs::write(path, source).expect("write the fixture pipeline");
         load_spec(path, &RunFlags::default()).await
     }
+    // Begin file loader tests for managed Git roots
+
+    fn isolate_fixture_git(command: &mut assert_cmd::Command, workspace: &Path) {
+        for (key, _) in std::env::vars_os() {
+            if key
+                .to_string_lossy()
+                .to_ascii_uppercase()
+                .starts_with("GIT_")
+            {
+                command.env_remove(key);
+            }
+        }
+        command
+            .env("HOME", workspace)
+            .env("XDG_CONFIG_HOME", workspace)
+            .env("GIT_CONFIG_NOSYSTEM", "1");
+    }
+
+    pub(in crate::commands) fn managed_loader_child(workspace: &Path) -> assert_cmd::Command {
+        let mut child = loader_child(workspace);
+        isolate_fixture_git(&mut child, workspace);
+        child
+    }
+
+    pub(in crate::commands) fn managed_overlap_plan(workspace: &Path, delegated: bool) -> Value {
+        let mut git = assert_cmd::Command::new("git");
+        isolate_fixture_git(&mut git, workspace);
+        git.args(["init", "--quiet", "--initial-branch=main", "--template="])
+            .current_dir(workspace)
+            .timeout(Duration::from_secs(5))
+            .assert()
+            .success();
+        let common = workspace.join(".git");
+        let mount = common.join("fixture-mount");
+        std::fs::create_dir(&mount).expect("create the overlapping writable mount");
+
+        let mut plan = overlap_plan(workspace, delegated);
+        plan["git"] = json!({"repo": ".", "max_worktrees": 1});
+        plan["agents"]["parent"]["policy"]["roots"][1]["path"] = json!(common);
+        plan["commands"]["local"]["sandbox"]["rw"] = json!([mount]);
+        plan
+    }
+
+    #[tokio::test]
+    async fn repair3_file_loader_rejects_direct_overlap_retained_by_managed_git() {
+        check_managed_overlap(false).await;
+    }
+
+    #[tokio::test]
+    async fn repair3_file_loader_rejects_delegated_overlap_retained_by_managed_git() {
+        check_managed_overlap(true).await;
+    }
+
+    #[tokio::test]
+    async fn repair3_file_loader_accepts_disjoint_mount_beside_retained_git_root() {
+        const DELEGATED: &str = "ORNO_TEST_DISJOINT_MOUNT_DELEGATED";
+
+        if !in_loader_child() {
+            for delegated in [false, true] {
+                let dir = tempfile::tempdir().expect("create an isolated process workspace");
+                managed_loader_child(dir.path())
+                    .env(DELEGATED, delegated.to_string())
+                    .assert()
+                    .success();
+            }
+            return;
+        }
+
+        let cwd = std::env::current_dir().expect("fixture process workspace");
+        let delegated = std::env::var(DELEGATED).is_ok_and(|value| value == "true");
+        let mut plan = managed_overlap_plan(&cwd, delegated);
+        plan["commands"]["local"]["sandbox"]["rw"] = json!([cwd.join("writable")]);
+        load_fixture_plan(&cwd.join("pipeline.mjs"), &plan)
+            .await
+            .expect("a mount disjoint from the retained read-only Git root must load");
+    }
+
+    async fn check_managed_overlap(delegated: bool) {
+        if !in_loader_child() {
+            let dir = tempfile::tempdir().expect("create an isolated process workspace");
+            managed_loader_child(dir.path()).assert().success();
+            return;
+        }
+
+        let cwd = std::env::current_dir().expect("fixture process workspace");
+        let plan = managed_overlap_plan(&cwd, delegated);
+        let path = cwd.join("pipeline.mjs");
+        let mut relocatable = plan.clone();
+        relocatable["agents"]["parent"]["policy"]["roots"][1]["path"] =
+            json!(cwd.join("protected"));
+        relocatable["commands"]["local"]["sandbox"]["rw"] = json!([cwd.join("protected/mount")]);
+        load_fixture_plan(&path, &relocatable)
+            .await
+            .expect("a managed worktree can move the mount outside this read-only root");
+
+        let error = load_fixture_plan(&path, &plan)
+            .await
+            .expect_err("every managed worktree overlaps the retained Git root");
+        assert!(
+            error
+                .to_string()
+                .contains("pipeline plan validation failed"),
+            "{error:#}"
+        );
+    }
+    // End file loader tests for managed Git roots
 }
 // U11 B3 file loader tests end

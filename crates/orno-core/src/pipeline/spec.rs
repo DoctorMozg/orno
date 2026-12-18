@@ -169,6 +169,14 @@ impl ValidationOptions {
         !self.git_only_workspaces || spec.git.is_some()
     }
 
+    pub(crate) fn managed_git<'a>(&self, spec: &'a PipelineSpec) -> Option<&'a GitSpec> {
+        if self.git_only_workspaces {
+            spec.git.as_ref()
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn custom_tools(&self) -> &[ToolDescriptor] {
         &self.tools
     }

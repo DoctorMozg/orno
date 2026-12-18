@@ -2,6 +2,7 @@
 //! appends to a shared error list so one run reports every problem at once.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::io::ErrorKind;
 use std::net::IpAddr;
 use std::path::{Component, Path, PathBuf};
 
@@ -1026,10 +1027,17 @@ fn validate_command_roots(
         .first()
         .is_some_and(|root| root.mode() == RootMode::Ro);
     let retained_roots = &ro_roots[usize::from(primary_is_read_only)..];
-    let protects_filesystem_root = retained_roots
-        .iter()
-        .any(|(_, resolved)| resolved == Path::new(std::path::MAIN_SEPARATOR_STR));
     let cwd = std::env::current_dir().ok().map(|path| locate(&path));
+    let managed_root = cwd
+        .as_deref()
+        .zip(declared.options.managed_git(declared.spec))
+        .and_then(|(cwd, git)| managed_worktree_root(&cwd.join(&git.repo)));
+    let protects_workspaces = retained_roots.iter().any(|(_, resolved)| {
+        resolved == Path::new(std::path::MAIN_SEPARATOR_STR)
+            || managed_root
+                .as_ref()
+                .is_some_and(|workspace| workspace.starts_with(resolved))
+    });
     let can_relocate_to_workspace = declared.options.can_relocate_to_workspace(declared.spec);
     for (tool, command) in commands {
         let mounts = command.sandbox.as_ref().map(|sandbox| {
@@ -1038,9 +1046,9 @@ fn validate_command_roots(
                 .iter()
                 .filter_map(|mount| {
                     let resolved = locate(mount);
-                    // A writable workspace bind still overlaps a read-only filesystem root.
+                    // A writable workspace bind cannot escape a root covering every workspace.
                     let may_escape_overlap = can_relocate_to_workspace
-                        && !protects_filesystem_root
+                        && !protects_workspaces
                         && cwd.as_ref().is_some_and(|cwd| resolved.starts_with(cwd));
                     (!may_escape_overlap).then_some((mount.as_path(), resolved))
                 })
@@ -1051,6 +1059,41 @@ fn validate_command_roots(
                 .map(|violation| format!("{at}: {}", violation.reason(tool))),
         );
     }
+}
+
+/// Recognizes a local checkout without requiring Git or a repository at validation time.
+fn managed_worktree_root(repo: &Path) -> Option<PathBuf> {
+    for dir in repo.canonicalize().ok()?.ancestors() {
+        let git_dir = dir.join(".git");
+        match git_dir.symlink_metadata() {
+            Ok(metadata) if metadata.is_dir() => {
+                if !git_dir.join("HEAD").is_file()
+                    || !git_dir.join("objects").is_dir()
+                    || !git_dir.join("refs").is_dir()
+                    || !matches!(
+                        git_dir.join("commondir").symlink_metadata(),
+                        Err(error) if error.kind() == ErrorKind::NotFound
+                    )
+                {
+                    return None;
+                }
+                let worktrees = git_dir.join("orno-worktrees");
+                return match worktrees.symlink_metadata() {
+                    Ok(metadata) if metadata.is_dir() => Some(worktrees),
+                    Err(error) if error.kind() == ErrorKind::NotFound => Some(worktrees),
+                    _ => None,
+                };
+            },
+            // Linked, redirected and unreadable repositories have no static containment proof.
+            Err(error) if error.kind() == ErrorKind::NotFound => {},
+            _ => return None,
+        }
+        if dir.join("HEAD").try_exists().ok()? {
+            // A closer bare repository can take precedence over the enclosing checkout.
+            return None;
+        }
+    }
+    None
 }
 
 /// Holds every descendant to each rooted ancestor's roots, not just its direct parent's,
