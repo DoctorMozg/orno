@@ -54,6 +54,10 @@ impl LoopAgent {
         if bytes_before <= cap {
             return Ok(());
         }
+        // Eviction skips the pinned task even when its range includes later live turns.
+        let seeded = st.seeded_prefix_len;
+        let seeded_pin = st.history.pinned().is_some_and(|pin| pin < seeded);
+        let unpinned_seeded = seeded - usize::from(seeded_pin);
         let strategy = st.req.policy.on_history_overflow;
         let evicted = match strategy {
             OnHistoryOverflow::Truncate => st.history.evict_to(cap),
@@ -66,7 +70,7 @@ impl LoopAgent {
         }
         // The history lost its head, so the context cut no longer points at a turn boundary.
         st.context.reset_cut();
-        let evicted_seeded = evicted.len().min(st.seeded_prefix_len);
+        let evicted_seeded = evicted.len().min(unpinned_seeded);
         st.seeded_prefix_len -= evicted_seeded;
         if strategy == OnHistoryOverflow::Summarize {
             self.summarize(st, &evicted, (cap / 8, evicted_seeded))

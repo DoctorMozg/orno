@@ -15,7 +15,7 @@ use crate::agent::output_schema::{
     missing_respond_feedback, reserved_turn_feedback,
 };
 use crate::agent::{
-    Agent, AgentOutput, AgentPublications, AgentRequest, AgentRun, BudgetScope, CancelSignal,
+    Agent, AgentOutput, AgentPublications, AgentRequest, AgentRun, BudgetScope,
     RESPOND_ACCEPTED_RESULT, finish_delegation,
 };
 use crate::error::{AgentError, LlmError, ToolError};
@@ -213,6 +213,7 @@ async fn await_hook(
     hook: &'static str,
     answer: impl Future<Output = Result<(), HookAbort>>,
 ) -> Result<(), AgentError> {
+    st.check_cancel()?;
     let outcome = if st.req.depth == 0 {
         answer_unless_cancelled(st.req.cancel.as_ref(), answer).await
     } else {
@@ -273,12 +274,7 @@ impl RunState<'_> {
     }
 
     fn check_cancel(&self) -> Result<(), AgentError> {
-        if self
-            .req
-            .cancel
-            .as_ref()
-            .is_some_and(CancelSignal::is_cancelled)
-        {
+        if AgentPublications::cancel_requested(self.req.cancel.as_ref()) {
             return Err(self.cancelled());
         }
         Ok(())
@@ -286,6 +282,7 @@ impl RunState<'_> {
 
     fn tool_failure(&self, error: AgentError) -> AgentError {
         match error {
+            AgentError::Cancelled => self.cancelled(),
             AgentError::Tool {
                 source: ToolError::HookAborted { hook, reason },
                 ..
@@ -382,7 +379,10 @@ impl Agent for LoopAgent {
             agent.depth = req.depth,
         ),
     )]
-    async fn run(&self, run_id: &str, node_id: &str, req: AgentRequest) -> AgentRun {
+    async fn run(&self, run_id: &str, node_id: &str, mut req: AgentRequest) -> AgentRun {
+        if let Some(cancel) = AgentPublications::runner_cancel() {
+            req.cancel = Some(cancel);
+        }
         // One buffer per `run`: a subagent's `run` gets its own, so child
         // state never leaks into the parent.
         let state_buffer = Mutex::new(Value::Object(Map::new()));
@@ -876,17 +876,9 @@ impl LoopAgent {
             // Read results can predate the receiving registry and its current root policy.
             return true;
         }
-        if let Some(handler) = self.find_handler(name) {
-            return handler.skip_output_compression();
-        }
-        let mut aliases = self
-            .config
-            .tools
-            .iter()
-            .filter(|handler| wire_name(handler.name()) == name);
-        aliases.next().is_some_and(|handler| {
-            // A historical alias can predate the current allowlist. Keep ambiguous evidence intact.
-            handler.skip_output_compression() || aliases.next().is_some()
+        self.config.tools.iter().any(|handler| {
+            handler.skip_output_compression()
+                && (handler.name() == name || wire_name(handler.name()) == name)
         })
     }
 
@@ -1713,9 +1705,9 @@ impl LoopAgent {
         result_content: &str,
         reason_code: Option<ToolDenialCode>,
     ) {
-        self.config
-            .sink
-            .record(Event::ToolCallRecorded {
+        AgentPublications::record(
+            &self.config.sink,
+            Event::ToolCallRecorded {
                 run_id: st.run_id.to_string(),
                 node_id: st.node_id.to_string(),
                 tool_name: tool_call.fn_name.clone(),
@@ -1725,8 +1717,10 @@ impl LoopAgent {
                 ),
                 output_excerpt: self.excerpt_for_wire(result_content),
                 reason_code,
-            })
-            .await;
+            },
+            st.req.cancel.as_ref(),
+        )
+        .await;
     }
 
     /// The denial string fed back to the model when a subagent call would

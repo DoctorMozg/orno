@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use jsonschema::Validator;
 use serde_json::Value;
 
+use crate::agent::AgentPublications;
 use crate::error::{AgentError, RecoverableKind, ToolError};
 use crate::events::redactor::Keep;
 use crate::events::{Event, ToolDenialCode};
@@ -604,6 +605,9 @@ impl LoopAgent {
             return Ok((self.deny(&inv, name, code, reason).await.into(), Some(code)));
         }
 
+        if AgentPublications::cancel_requested(inv.cancel.as_ref()) {
+            return Err(AgentError::Cancelled);
+        }
         let ids = (inv.run_id, inv.node_id);
         let output = match call
             .handler

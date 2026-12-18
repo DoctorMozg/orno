@@ -1036,3 +1036,90 @@ mod repair_u11_delegation {
     }
 }
 // End U11 grouped repair 1 test region
+
+#[derive(Debug, Default)]
+struct DelegatePolicyGate {
+    entered: Notify,
+    release: Notify,
+}
+
+#[async_trait]
+impl crate::tool::net_guard::HostResolver for DelegatePolicyGate {
+    async fn resolve(&self, host: &str) -> std::io::Result<Vec<std::net::IpAddr>> {
+        assert_eq!(host, "delegate.test");
+        self.entered.notify_one();
+        self.release.notified().await;
+        Ok(vec![[93, 184, 216, 34].into()])
+    }
+}
+
+#[derive(Default)]
+struct PolicyGatedDelegate(AtomicUsize);
+
+#[async_trait]
+impl ToolHandler for PolicyGatedDelegate {
+    fn name(&self) -> &str {
+        "Delegate"
+    }
+
+    fn description(&self) -> &str {
+        "Delegate after an argument policy check."
+    }
+
+    fn schema(&self) -> Value {
+        json!({"type": "object"})
+    }
+
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::Network
+    }
+
+    fn delegated_agent(&self) -> Option<&str> {
+        Some("fixture")
+    }
+
+    async fn invoke(&self, _inv: ToolInvocation<'_>, _args: Value) -> Result<String, ToolError> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Ok("delegate entered".into())
+    }
+}
+
+#[tokio::test]
+async fn repair2_cancelled_policy_check_does_not_enter_the_delegate() {
+    let gate = Arc::new(DelegatePolicyGate::default());
+    let delegate = Arc::new(PolicyGatedDelegate::default());
+    let transport = Arc::new(RecordingScriptedTransport::new(vec![tool_calls_response(
+        &[("call", "Delegate", json!({"url": "https://delegate.test"}))],
+    )]));
+    let mut req = request();
+    req.policy.max_tool_calls = 1;
+    req.policy.max_subagent_depth = 1;
+    req.policy.allow_network = true;
+    req.policy.allowed_domains = vec!["delegate.test".into()];
+    req.allowed_tools = vec!["Delegate".into()];
+    let (handle, signal) = cancel_pair();
+    req.cancel = Some(signal);
+    let agent = agent_with_tools(
+        transport.clone(),
+        Arc::new(InMemorySink::new()),
+        vec![delegate.clone()],
+    )
+    .with_resolver(gate.clone());
+
+    let run = tokio::time::timeout(DEADLINE, async {
+        let execution = agent.run("run_test", "n", req);
+        tokio::pin!(execution);
+        tokio::select! {
+            output = &mut execution => panic!("delegate policy never parked: {output:?}"),
+            () = gate.entered.notified() => {},
+        }
+        handle.cancel();
+        gate.release.notify_one();
+        execution.await
+    })
+    .await
+    .expect("root cancellation settles");
+    assert_cancelled(&run.result);
+    assert_eq!(delegate.0.load(Ordering::SeqCst), 0);
+    assert_eq!(transport.prompts_seen().len(), 1);
+}

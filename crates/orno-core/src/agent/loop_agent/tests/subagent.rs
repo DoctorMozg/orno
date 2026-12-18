@@ -1510,3 +1510,152 @@ pub(super) fn assert_paired_replies(events: &[crate::events::EventEnvelope], cal
     super::helpers::assert_paired_agent_replies(events, "run_test", "n", calls);
 }
 // End U11 grouped repair 1 test region
+
+#[derive(Default)]
+struct FeedbackGate {
+    events: InMemorySink,
+    reached: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+    parent_recorded: tokio::sync::Notify,
+    leaf_recorded: tokio::sync::Notify,
+}
+
+impl FeedbackGate {
+    async fn run_and_wait_for_feedback(
+        &self,
+        agent: &LoopAgent,
+        req: crate::agent::AgentRequest,
+    ) -> crate::agent::AgentRun {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let run = agent.run("run_test", "n", req);
+            tokio::pin!(run);
+            let already_settled = tokio::select! {
+                output = &mut run => Some(output),
+                () = self.reached.notified() => None,
+            };
+            self.release.notify_one();
+            let run = if let Some(output) = already_settled {
+                self.reached.notified().await;
+                output
+            } else {
+                run.await
+            };
+            self.parent_recorded.notified().await;
+            self.leaf_recorded.notified().await;
+            run
+        })
+        .await
+        .expect("the cancelled root and its paused feedback both settle")
+    }
+}
+
+#[async_trait::async_trait]
+impl EventSink for FeedbackGate {
+    async fn record(&self, event: Event) {
+        let leaf =
+            matches!(&event, Event::SubagentFailed { child_agent, .. } if child_agent == "leaf");
+        if leaf {
+            self.reached.notify_one();
+            self.release.notified().await;
+        }
+        let parent =
+            matches!(&event, Event::ToolCallRecorded { call_id, .. } if call_id == "parent");
+        self.events.record(event).await;
+        if leaf {
+            self.leaf_recorded.notify_one();
+        }
+        if parent {
+            self.parent_recorded.notify_one();
+        }
+    }
+}
+
+#[tokio::test]
+async fn repair2_completed_callback_feedback_follows_its_child_terminal_event() {
+    use crate::tool::{CallbackHub, CallbackToolHandler};
+    use serde_json::json;
+
+    let sink = Arc::new(FeedbackGate::default());
+    let (handle, signal) = crate::agent::cancel_pair();
+    let (hub, mut host_calls) = CallbackHub::new();
+    let callback = CallbackToolHandler::new(
+        "lookup",
+        &serde_json::from_value(json!({
+            "description": "Looks up a fixture",
+            "input_schema": {"type": "object"},
+            "effect": "read_only"
+        }))
+        .expect("callback spec"),
+        hub.clone(),
+    );
+    let callback = Arc::new(EndingCallback {
+        end: LeafCallbackEnd::HostGone,
+        root_cancel: Some(handle),
+        hub,
+        handler: callback,
+    });
+    let transport = Arc::new(RecordingScriptedTransport::new(vec![
+        tool_calls_response(&[("parent", "subagent_leaf", json!({"prompt":"go"}))]),
+        tool_calls_response(&[("callback", "callback_lookup", json!({}))]),
+    ]));
+    let mut leaf = child_agent_config();
+    leaf.allowed_tools = vec!["callback.lookup".into()];
+    leaf.policy.max_tool_calls = 1;
+    let agent = agent_with_subagents(
+        transport.clone(),
+        sink.clone(),
+        vec![("leaf", leaf)],
+        vec![callback],
+    );
+    let mut req = request();
+    req.allowed_tools = vec!["subagent.leaf".into()];
+    req.policy.max_subagent_depth = 1;
+    req.policy.max_tool_calls = 2;
+    req.policy.max_iterations = 2;
+    req.cancel = Some(signal);
+
+    let run = sink.run_and_wait_for_feedback(&agent, req).await;
+
+    assert!(matches!(run.result, Err(AgentError::Cancelled)));
+    assert_eq!(
+        host_calls.try_recv().expect("callback sent").agent_node_id,
+        "n"
+    );
+    assert_eq!(transport.prompts_seen().len(), 2);
+    assert_completed_callback_feedback(&run.transcript, &sink);
+}
+
+fn assert_completed_callback_feedback(transcript: &[OrnoChatMessage], sink: &FeedbackGate) {
+    let Some(OrnoChatMessage::ToolResult {
+        call_id, content, ..
+    }) = transcript.last()
+    else {
+        panic!("missing the completed feedback: {transcript:?}");
+    };
+    assert_eq!(call_id, "parent");
+    assert!(
+        content.starts_with("error: subagent `leaf` failed:"),
+        "{content}"
+    );
+    let events = sink.events.snapshot();
+    assert_failed_descendants(&events, &["leaf"]);
+    assert_paired_replies(&events, 2);
+    let terminal_order: Vec<_> = events
+        .iter()
+        .filter_map(|env| match &env.event {
+            Event::SubagentFailed { child_agent, .. } if child_agent == "leaf" => {
+                Some("leaf failed")
+            },
+            Event::ToolCallRecorded {
+                call_id,
+                output_excerpt,
+                ..
+            } if call_id == "parent" => {
+                assert_eq!(output_excerpt, content);
+                Some("parent feedback")
+            },
+            _ => None,
+        })
+        .collect();
+    assert_eq!(terminal_order, ["leaf failed", "parent feedback"]);
+}

@@ -296,9 +296,12 @@ pub(crate) fn validate_agents(
         let generated = match spec.generated_tool(name) {
             // A concrete selection promises this MCP tool. Other advertisement names are only
             // known at discovery, when the live registry checks their actual names for duplicates.
-            Some(GeneratedTool::Mcp(..)) => agents
-                .values()
-                .any(|agent| agent.allowed_tools.iter().any(|tool| tool == name)),
+            Some(GeneratedTool::Mcp(..)) => {
+                !is_mcp_selector(name)
+                    && agents
+                        .values()
+                        .any(|agent| agent.allowed_tools.iter().any(|tool| tool == name))
+            },
             tool => tool.is_some(),
         };
         if builtin_descriptor(name).is_some()
@@ -308,7 +311,11 @@ pub(crate) fn validate_agents(
             errors.push(format!("duplicate tool descriptor for `{name}`"));
         }
     }
-    let declared = Declared { spec, custom_tools };
+    let declared = Declared {
+        spec,
+        options,
+        custom_tools,
+    };
     for (name, config) in agents {
         config.middleware.validate(
             &format!("agents.{name}.middleware"),
@@ -326,14 +333,9 @@ pub(crate) fn validate_agents(
         }
         validate_bash_confinement(name, config, errors);
         validate_bash_env(name, &config.policy, errors);
-        validate_wire_name_collisions(name, config, errors);
-        validate_command_roots(
-            &format!("agent `{name}`"),
-            config,
-            &config.policy.roots,
-            spec,
-            errors,
-        );
+        validate_wire_name_collisions(name, config, spec, errors);
+        let location = format!("agent `{name}`");
+        validate_command_roots(&location, config, &config.policy.roots, &declared, errors);
         validate_output_schema(name, config, errors);
         validate_endpoint(name, config, errors);
         validate_cost(name, config, errors);
@@ -344,7 +346,7 @@ pub(crate) fn validate_agents(
             validate_tool(name, config, tool, &declared, errors);
         }
     }
-    validate_transitive_roots(spec, errors);
+    validate_transitive_roots(&declared, errors);
 }
 
 fn validate_budgets(name: &str, config: &AgentConfig, errors: &mut Vec<String>) {
@@ -658,9 +660,23 @@ fn validate_bash_env(name: &str, policy: &AgentPolicy, errors: &mut Vec<String>)
     }
 }
 
-fn validate_wire_name_collisions(name: &str, config: &AgentConfig, errors: &mut Vec<String>) {
+fn validate_wire_name_collisions(
+    name: &str,
+    config: &AgentConfig,
+    spec: &PipelineSpec,
+    errors: &mut Vec<String>,
+) {
     let mut by_wire = HashMap::new();
+    let mut selectors = BTreeSet::new();
     for tool in &config.allowed_tools {
+        if is_mcp_selector(tool) && spec.generated_tool(tool).is_some() {
+            if !selectors.insert(tool) {
+                errors.push(format!(
+                    "agent `{name}`: duplicate tool `{tool}` in allowed_tools"
+                ));
+            }
+            continue;
+        }
         errors.extend(
             check_tool_alias(&mut by_wire, tool, config.output_schema.is_some())
                 .map(|reason| format!("agent `{name}`: {reason}")),
@@ -711,6 +727,7 @@ impl PipelineSpec {
 
 struct Declared<'a> {
     spec: &'a PipelineSpec,
+    options: &'a ValidationOptions,
     custom_tools: BTreeMap<&'a str, &'a ToolDescriptor>,
 }
 
@@ -823,6 +840,10 @@ pub(crate) fn mcp_tool_parts(tool: &str) -> Option<(&str, &str)> {
         return Some((server, name));
     }
     None
+}
+
+fn is_mcp_selector(tool: &str) -> bool {
+    matches!(mcp_tool_parts(tool), Some((_, "*")))
 }
 
 // Silent runtime denials become explicit validation failures.
@@ -977,16 +998,17 @@ fn validate_command_roots(
     at: &str,
     caller: &AgentConfig,
     roots: &[Root],
-    spec: &PipelineSpec,
+    declared: &Declared<'_>,
     errors: &mut Vec<String>,
 ) {
-    let commands = caller
-        .allowed_tools
-        .iter()
-        .filter_map(|tool| match spec.generated_tool(tool) {
-            Some(GeneratedTool::Command(command)) => Some((tool, command)),
-            _ => None,
-        });
+    let commands =
+        caller
+            .allowed_tools
+            .iter()
+            .filter_map(|tool| match declared.spec.generated_tool(tool) {
+                Some(GeneratedTool::Command(command)) => Some((tool, command)),
+                _ => None,
+            });
     let mut commands = commands.peekable();
     if commands.peek().is_none() {
         return;
@@ -1000,7 +1022,15 @@ fn validate_command_roots(
     if ro_roots.is_empty() {
         return;
     }
+    let primary_is_read_only = roots
+        .first()
+        .is_some_and(|root| root.mode() == RootMode::Ro);
+    let retained_roots = &ro_roots[usize::from(primary_is_read_only)..];
+    let protects_filesystem_root = retained_roots
+        .iter()
+        .any(|(_, resolved)| resolved == Path::new(std::path::MAIN_SEPARATOR_STR));
     let cwd = std::env::current_dir().ok().map(|path| locate(&path));
+    let can_relocate_to_workspace = declared.options.can_relocate_to_workspace(declared.spec);
     for (tool, command) in commands {
         let mounts = command.sandbox.as_ref().map(|sandbox| {
             sandbox
@@ -1008,9 +1038,11 @@ fn validate_command_roots(
                 .iter()
                 .filter_map(|mount| {
                     let resolved = locate(mount);
-                    // A command bound to a worktree moves these mounts at invocation time.
-                    (!cwd.as_ref().is_some_and(|cwd| resolved.starts_with(cwd)))
-                        .then_some((mount.as_path(), resolved))
+                    // A writable workspace bind still overlaps a read-only filesystem root.
+                    let may_escape_overlap = can_relocate_to_workspace
+                        && !protects_filesystem_root
+                        && cwd.as_ref().is_some_and(|cwd| resolved.starts_with(cwd));
+                    (!may_escape_overlap).then_some((mount.as_path(), resolved))
                 })
                 .collect::<Vec<_>>()
         });
@@ -1023,15 +1055,15 @@ fn validate_command_roots(
 
 /// Holds every descendant to each rooted ancestor's roots, not just its direct parent's,
 /// since a root-less or `rw`-only middle agent says nothing about the ancestor's `ro` roots.
-fn validate_transitive_roots(spec: &PipelineSpec, errors: &mut Vec<String>) {
-    let agents = &spec.agents;
+fn validate_transitive_roots(declared: &Declared<'_>, errors: &mut Vec<String>) {
+    let agents = &declared.spec.agents;
     for (ancestor, config) in agents.iter().filter(|(_, c)| !c.policy.roots.is_empty()) {
         // Breadth-first, so a direct child (already checked by compose-down) is seen first
         // and each descendant is reported once, on its shortest chain; `seen` also ends cycles.
         let mut seen = BTreeSet::from([ancestor.as_str()]);
         let mut queue = VecDeque::from([(config, Vec::<&str>::new())]);
         while let Some((delegator, through)) = queue.pop_front() {
-            for (child_name, child) in spec.delegated_children(delegator) {
+            for (child_name, child) in declared.spec.delegated_children(delegator) {
                 if !seen.insert(child_name) {
                     continue;
                 }
@@ -1050,7 +1082,7 @@ fn validate_transitive_roots(spec: &PipelineSpec, errors: &mut Vec<String>) {
                     &format!("agent `{child_name}` delegates from rooted agent `{ancestor}`"),
                     child,
                     &config.policy.roots,
-                    spec,
+                    declared,
                     errors,
                 );
                 let mut next = through.clone();
