@@ -1,0 +1,185 @@
+diff --git a/crates/orno-core/src/tool/search_util.rs b/crates/orno-core/src/tool/search_util.rs
+index e281f92..d4cc9c7 100644
+--- a/crates/orno-core/src/tool/search_util.rs
++++ b/crates/orno-core/src/tool/search_util.rs
+@@ -10,6 +10,19 @@ use tracing::{debug, warn};
+ use crate::error::ToolError;
+ use crate::pipeline::{Root, SearchPolicy};
+ 
++#[cfg(test)]
++mod measurement {
++    use std::sync::atomic::AtomicUsize;
++
++    pub(super) static WALKS: AtomicUsize = AtomicUsize::new(0);
++    pub(super) static FILES: AtomicUsize = AtomicUsize::new(0);
++    pub(super) static COMPARISON_KEPT_FILES: AtomicUsize = AtomicUsize::new(0);
++    pub(super) static UNFILTERED_FILES: AtomicUsize = AtomicUsize::new(0);
++}
++
++#[cfg(test)]
++use std::sync::atomic::Ordering::Relaxed;
++
+ /// Most ignored paths a search counts; past it the skipped line reads `N+`.
+ pub(super) const SKIPPED_COUNT_CAP: usize = 10_000;
+ 
+@@ -31,7 +44,9 @@ pub(super) struct Skipped {
+ pub(super) fn walk_files(dir: &Path, opts: SearchPolicy) -> impl Iterator<Item = PathBuf> + use<> {
+     // Only ignore files inside the root count: not the ones above it, nor the host's global
+     // file. `require_git(false)` keeps `.gitignore` honored in a checkout without `.git`.
+-    WalkBuilder::new(dir)
++    #[cfg(test)]
++    measurement::WALKS.fetch_add(1, Relaxed);
++    let files = WalkBuilder::new(dir)
+         .hidden(!opts.hidden)
+         .parents(false)
+         .ignore(opts.respect_ignore)
+@@ -51,7 +66,12 @@ pub(super) fn walk_files(dir: &Path, opts: SearchPolicy) -> impl Iterator<Item =
+                 warn!(%error, "skipping unreadable entry during tool walk");
+                 None
+             },
+-        })
++        });
++    #[cfg(test)]
++    let files = files.inspect(|_| {
++        measurement::FILES.fetch_add(1, Relaxed);
++    });
++    files
+ }
+ 
+ /// Files under `dir` that the ignore rules kept out of [`walk_files`] and
+@@ -82,8 +102,18 @@ pub(super) fn count_ignored_capped(
+     };
+     // Both walks yield paths in component order, which is `Path`'s `Ord`, so one merge pass
+     // finds the files only the unfiltered walk has, without holding either walk in memory.
+-    let mut kept = walk_files(dir, opts).peekable();
+-    for (visited, file) in walk_files(dir, unfiltered).enumerate() {
++    let kept = walk_files(dir, opts);
++    #[cfg(test)]
++    let kept = kept.inspect(|_| {
++        measurement::COMPARISON_KEPT_FILES.fetch_add(1, Relaxed);
++    });
++    let mut kept = kept.peekable();
++    let files = walk_files(dir, unfiltered);
++    #[cfg(test)]
++    let files = files.inspect(|_| {
++        measurement::UNFILTERED_FILES.fetch_add(1, Relaxed);
++    });
++    for (visited, file) in files.enumerate() {
+         if visited == SKIPPED_SCAN_LIMIT {
+             skipped.capped = true;
+             break;
+@@ -490,4 +520,114 @@ mod tests {
+             assert_eq!(files, [".gitignore", ".hidden/h.rs", "a.rs"], "{opts:?}");
+         }
+     }
++
++    const MEASURE_VISIBLE_FILES: usize = 1_000;
++    const MEASURE_IGNORED_FILES: usize = 101_024;
++    const MEASURE_FIXTURE_SEED: &str = "u13-search-v1";
++
++    fn search_measurement_fixture() -> (TempDir, blake3::Hash) {
++        let tmp = TempDir::new().expect("create measurement directory");
++        let mut hasher = blake3::Hasher::new();
++        hasher.update(MEASURE_FIXTURE_SEED.as_bytes());
++        let mut write = |rel: &str, body: &[u8]| {
++            std::fs::write(tmp.path().join(rel), body).expect("write measurement file");
++            hasher.update(rel.as_bytes());
++            hasher.update(b"\0");
++            hasher.update(body);
++            hasher.update(b"\0");
++        };
++        std::fs::create_dir(tmp.path().join("z-ignored")).expect("create ignored directory");
++        write(".gitignore", b"z-ignored/\n");
++        for index in (0..MEASURE_VISIBLE_FILES).rev() {
++            write(&format!("a-{index:04}.rs"), b"needle\n");
++        }
++        for index in 0..MEASURE_IGNORED_FILES - 1 {
++            write(&format!("z-ignored/{index:06}.log"), b"needle\n");
++        }
++        write("z-ignored/zz-sentinel.rs", b"needle\n");
++        (tmp, hasher.finalize())
++    }
++
++    async fn measure_search_walk() -> (blake3::Hash, String, u128) {
++        use crate::tool::{GlobHandler, ToolHandler, ToolInvocation};
++
++        let (tree, hash) = search_measurement_fixture();
++        let roots = [Root::rw(tree.path())];
++        let args = serde_json::json!({"pattern": "**/*.rs"});
++        let started = std::time::Instant::now();
++        let out = GlobHandler
++            .invoke(
++                ToolInvocation::for_test_with_roots("measure-glob", &roots),
++                args,
++            )
++            .await
++            .expect("Glob measurement");
++        let elapsed_ns = started.elapsed().as_nanos();
++        (hash, out, elapsed_ns)
++    }
++
++    async fn search_measurement_grep_control() {
++        use crate::tool::{GrepHandler, ToolHandler, ToolInvocation};
++
++        let tmp = TempDir::new().expect("create Grep control directory");
++        for (name, body) in [
++            ("keep.rs", "quiet\nneedle\n"),
++            ("quiet.rs", "quiet\n"),
++            ("filtered.txt", "needle\n"),
++        ] {
++            std::fs::write(tmp.path().join(name), body).expect("write Grep control file");
++        }
++        let roots = [Root::rw(tmp.path())];
++        let out = GrepHandler
++            .invoke(
++                ToolInvocation::for_test_with_roots("measure-grep-control", &roots),
++                serde_json::json!({"pattern": "needle", "glob": "*.rs"}),
++            )
++            .await
++            .expect("Grep path and content control");
++        assert_eq!(out, "keep.rs:2:needle\n");
++    }
++
++    fn search_measurement_visible_paths(out: &str) -> std::str::Lines<'_> {
++        let mut lines = out.lines();
++        for index in 0..MEASURE_VISIBLE_FILES {
++            assert_eq!(lines.next(), Some(format!("a-{index:04}.rs").as_str()));
++        }
++        lines
++    }
++
++    #[tokio::test]
++    #[ignore = "release measurement: run with --ignored --exact --nocapture --test-threads=1"]
++    #[expect(
++        clippy::print_stdout,
++        reason = "the measurement line is the test output"
++    )]
++    async fn search_walk_measurement() {
++        let (hash, out, elapsed_ns) = measure_search_walk().await;
++        let walks = measurement::WALKS.load(Relaxed);
++        let files = measurement::FILES.load(Relaxed);
++        let comparison_kept = measurement::COMPARISON_KEPT_FILES.load(Relaxed);
++        let unfiltered = measurement::UNFILTERED_FILES.load(Relaxed);
++        let normal = files - comparison_kept - unfiltered;
++        let processed = unfiltered.min(SKIPPED_SCAN_LIMIT);
++        let lookahead = unfiltered - processed;
++
++        assert_eq!(walks, 3);
++        assert_eq!(normal, MEASURE_VISIBLE_FILES);
++        assert_eq!(comparison_kept, MEASURE_VISIBLE_FILES);
++        assert_eq!(processed, SKIPPED_SCAN_LIMIT);
++        assert_eq!(lookahead, 1);
++        assert_eq!(search_measurement_visible_paths(&out).next(), None);
++        search_measurement_grep_control().await;
++
++        println!(
++            "\nsearch_walk_measurement: seed={MEASURE_FIXTURE_SEED} fixture_blake3={} \
++             elapsed_ns={elapsed_ns} walks={walks} normal_files={normal} \
++             comparison_kept_files={comparison_kept} unfiltered_files_visited={unfiltered} \
++             unfiltered_files_processed={processed} unfiltered_lookahead={lookahead} \
++             ignored_probe_files=0 ignored_read_dir_entries=0 ignored_read_dir_entries_applicable=false \
++             matched_files={MEASURE_VISIBLE_FILES} skipped_paths=0 skipped_capped=true",
++            hash.to_hex()
++        );
++    }
+ }
