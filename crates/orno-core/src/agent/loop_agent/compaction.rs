@@ -66,11 +66,11 @@ impl LoopAgent {
         }
         // The history lost its head, so the context cut no longer points at a turn boundary.
         st.context.reset_cut();
+        let evicted_seeded = evicted.len().min(st.seeded_prefix_len);
+        st.seeded_prefix_len -= evicted_seeded;
         if strategy == OnHistoryOverflow::Summarize {
-            let summary = self.summarize(st, &evicted, cap / 8).await?;
-            st.history.push_front(OrnoChatMessage::user(format!(
-                "{SUMMARY_HEADER}\n\n{summary}"
-            )));
+            self.summarize(st, &evicted, (cap / 8, evicted_seeded))
+                .await?;
         }
 
         let bytes_after = st.history.bytes();
@@ -111,10 +111,10 @@ impl LoopAgent {
     /// `evicted` into at most `max_bytes` of text.
     async fn summarize(
         &self,
-        st: &RunState<'_>,
+        st: &mut RunState<'_>,
         evicted: &[OrnoChatMessage],
-        max_bytes: usize,
-    ) -> Result<String, AgentError> {
+        (max_bytes, seeded_prefix_len): (usize, usize),
+    ) -> Result<(), AgentError> {
         let ceiling = u32::try_from((max_bytes / BYTES_PER_TOKEN).max(1)).unwrap_or(u32::MAX);
         let ceiling = st
             .req
@@ -122,17 +122,7 @@ impl LoopAgent {
             .max_output_tokens
             .map_or(ceiling, |max| max.min(ceiling));
         let middleware = &st.req.middleware;
-        let task = if middleware.pii.is_some() {
-            let mut task = st.req.initial_prompt.to_string();
-            self.protect_text(middleware, &mut task)?;
-            crate::events::truncate_excerpt(&task, TASK_EXCERPT_BYTES)
-        } else {
-            self.config.redactor.redact_bounded(
-                &st.req.initial_prompt,
-                TASK_EXCERPT_BYTES,
-                Keep::Head,
-            )
-        };
+        let task = self.summary_task(middleware, &st.req.initial_prompt)?;
         let mut llm_req = LlmRequest {
             provider: Arc::clone(&st.req.provider),
             model: Arc::clone(&st.req.model),
@@ -151,11 +141,11 @@ impl LoopAgent {
             cache_telemetry: middleware.cache_telemetry.is_some(),
         };
         let compressed;
-        let evicted = if let Some(settings) = middleware.compression {
+        let evicted = if middleware.compression.is_some() {
             // Compress the structured turns while the result still has its matching tool call.
             llm_req.messages = Arc::new(evicted.to_vec());
-            compress::apply(&mut llm_req, settings, 0, |name| {
-                self.verbatim_tool_output(st, name)
+            compress::apply_to_history(&mut llm_req, 0, seeded_prefix_len, |name, seeded| {
+                self.verbatim_tool_output(st, name, seeded)
             });
             compressed = std::mem::take(&mut llm_req.messages);
             compressed.as_slice()
@@ -168,10 +158,32 @@ impl LoopAgent {
             Arc::from(summary_prompt(&task, evicted))
         };
         let response = self.send_llm(st, llm_req, RequestKind::Summary).await?;
-        Ok(self
+        let summary = self
             .config
             .redactor
-            .redact_bounded(&response.content, max_bytes, Keep::Head))
+            .redact_bounded(&response.content, max_bytes, Keep::Head);
+        st.seeded_prefix_len += 1;
+        st.history.push_front(OrnoChatMessage::user(format!(
+            "{SUMMARY_HEADER}\n\n{summary}"
+        )));
+        Ok(())
+    }
+
+    fn summary_task(
+        &self,
+        middleware: &ResolvedMiddleware,
+        prompt: &str,
+    ) -> Result<String, AgentError> {
+        if middleware.pii.is_some() {
+            let mut task = prompt.to_owned();
+            self.protect_text(middleware, &mut task)?;
+            Ok(crate::events::truncate_excerpt(&task, TASK_EXCERPT_BYTES))
+        } else {
+            Ok(self
+                .config
+                .redactor
+                .redact_bounded(prompt, TASK_EXCERPT_BYTES, Keep::Head))
+        }
     }
 
     /// The task and the newest whole evicted units that fit the privacy payload cap and the

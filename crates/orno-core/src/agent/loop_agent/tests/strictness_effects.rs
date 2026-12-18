@@ -1430,6 +1430,7 @@ async fn agent_domain_lists_reach_the_handler() {
     );
 }
 
+// U11 grouped repair 1 test region
 // BEGIN U11 custom descriptor API
 mod u11_custom_descriptors {
     use std::sync::{Arc, Mutex};
@@ -1537,7 +1538,7 @@ mod u11_custom_descriptors {
         let saw_output = transcript.iter().any(|msg| {
             matches!(
                 msg, OrnoChatMessage::ToolResult { call_id, content, .. }
-                    if call_id == "probe" && content == "probe ran"
+                    if call_id == "fixture" && content == "probe ran"
             )
         });
         if let Some(flag) = missing_flag {
@@ -1592,21 +1593,12 @@ mod u11_custom_descriptors {
             } else {
                 validated.expect("exactly the required grants are sufficient");
             }
-            let transport = Arc::new(RecordingScriptedTransport::new(vec![
-                tool_calls_response(&[("probe", "inspect_fixture", json!({}))]),
-                text_response("done"),
-            ]));
-            let sink = Arc::new(InMemorySink::new());
-            let agent = agent_with_tools(transport.clone(), sink.clone(), vec![probe.clone()]);
             let mut req = request();
-            req.allowed_tools = vec![probe.name().into()];
-            req.policy.max_iterations = 2;
-            req.policy.max_tool_calls = 1;
             req.policy.allow_mutations = grants & 1 != 0;
             req.policy.allow_network = grants & 2 != 0;
             req.policy.allow_context_writes = grants & 4 != 0;
 
-            let run = agent.run("run_test", "n", req).await;
+            let (run, sink, transport) = dispatch_descriptor(probe.clone(), json!({}), req).await;
 
             assert_eq!(
                 run.result.expect("non-terminal effect gate").content,
@@ -1736,14 +1728,14 @@ mod u11_custom_descriptors {
         }
     }
 
-    async fn dispatch_arguments(
+    async fn dispatch_descriptor(
         handler: Arc<dyn ToolHandler>,
         args: Value,
         mut req: crate::agent::AgentRequest,
     ) -> (
         crate::agent::AgentRun,
         Arc<InMemorySink>,
-        Vec<Vec<OrnoChatMessage>>,
+        Arc<RecordingScriptedTransport>,
     ) {
         use super::super::helpers::FixedResolver;
 
@@ -1759,56 +1751,65 @@ mod u11_custom_descriptors {
         req.policy.max_iterations = 2;
         req.policy.max_tool_calls = 1;
         let run = agent.run("run_test", "n", req).await;
-        (run, sink, transport.messages_seen())
+        (run, sink, transport)
     }
 
     #[derive(Clone, Copy)]
     enum Field {
         Pointer,
         Path,
+        Note,
     }
 
     impl Field {
-        fn pointer(self) -> &'static str {
+        fn value_mut(self, args: &mut Value) -> &mut Value {
             match self {
-                Self::Pointer => "/batch/0/slot~1name",
-                Self::Path => "/batch/0/path",
+                Self::Pointer => &mut args["batch"][0]["slot/name"],
+                Self::Path => &mut args["batch"][0]["path"],
+                Self::Note => &mut args["note"],
             }
         }
     }
 
+    #[derive(Clone, Copy)]
+    enum Protection {
+        Neither,
+        Pointer,
+        Path,
+    }
+
     #[rstest]
-    #[case::redacts_open_pointer(Field::Pointer, false)]
-    #[case::blocks_protected_pointer(Field::Pointer, true)]
-    #[case::redacts_open_path(Field::Path, false)]
-    #[case::blocks_protected_target_path(Field::Path, true)]
+    #[case::redacts_open_pointer(Field::Pointer, Protection::Neither)]
+    #[case::blocks_protected_pointer(Field::Pointer, Protection::Pointer)]
+    #[case::redacts_open_path(Field::Path, Protection::Neither)]
+    #[case::blocks_protected_target_path(Field::Path, Protection::Path)]
+    #[case::redacts_note_without_protection(Field::Note, Protection::Neither)]
+    #[case::redacts_note_with_pointer_protection(Field::Note, Protection::Pointer)]
+    #[case::redacts_note_with_path_protection(Field::Note, Protection::Path)]
     #[tokio::test]
     async fn custom_argument_privacy_follows_the_handler(
         #[case] field: Field,
-        #[case] protected: bool,
+        #[case] protection: Protection,
     ) {
         use super::super::helpers::{SYNTHETIC_EMAIL, email_rule, resolved_pii};
         use crate::middleware::privacy::{BlockReason, Disposition};
 
         let handler = Arc::new(ArgumentProbe {
-            pointers: protected && matches!(field, Field::Pointer),
-            target_paths: protected && matches!(field, Field::Path),
+            pointers: matches!(protection, Protection::Pointer),
+            target_paths: matches!(protection, Protection::Path),
             ..ArgumentProbe::default()
         });
+        let protected = matches!(
+            (field, protection),
+            (Field::Pointer, Protection::Pointer) | (Field::Path, Protection::Path)
+        );
         let mut req = request();
         req.middleware = resolved_pii(&[email_rule()]);
-        let clean = json!({"batch":[{"slot/name":"public-id","path":"fixtures/public"}]});
-        let mut args = clean.clone();
-        args["note"] = json!(SYNTHETIC_EMAIL);
-        let (run, _, requests) = dispatch_arguments(handler.clone(), args, req.clone()).await;
-        assert_eq!(run.result.expect("open note is redacted").content, "done");
-        let mut expected = clean.clone();
-        expected["note"] = json!("[REDACTED:EMAIL]");
-        assert_eq!(reply_text(&requests[1]), expected.to_string());
-
-        let mut sensitive = clean;
-        *sensitive.pointer_mut(field.pointer()).unwrap() = json!(SYNTHETIC_EMAIL);
-        let (run, _, requests) = dispatch_arguments(handler.clone(), sensitive.clone(), req).await;
+        let mut sensitive = json!({"batch":[{"slot/name":"public-id","path":"fixtures/public"}]});
+        *field.value_mut(&mut sensitive) = json!(SYNTHETIC_EMAIL);
+        let (run, _, transport) =
+            dispatch_descriptor(handler.clone(), sensitive.clone(), req).await;
+        let requests = transport.messages_seen();
 
         let seen = handler.seen.lock().unwrap();
         if protected {
@@ -1819,15 +1820,15 @@ mod u11_custom_descriptors {
                 run.result
             );
             assert_eq!(requests.len(), 1);
-            assert_eq!(*seen, [expected]);
+            assert!(seen.is_empty());
         } else {
             assert_eq!(
                 run.result.expect("redacted arguments dispatch").content,
                 "done"
             );
-            *sensitive.pointer_mut(field.pointer()).unwrap() = json!("[REDACTED:EMAIL]");
+            *field.value_mut(&mut sensitive) = json!("[REDACTED:EMAIL]");
             assert_eq!(reply_text(&requests[1]), sensitive.to_string());
-            assert_eq!(*seen, [expected, sensitive]);
+            assert_eq!(*seen, [sensitive]);
         }
     }
 
@@ -1868,7 +1869,8 @@ mod u11_custom_descriptors {
         let mut req = request();
         req.policy.allow_network = true;
         req.policy.allowed_domains = vec!["allowed.test".into()];
-        let (run, sink, requests) = dispatch_arguments(handler.clone(), args.clone(), req).await;
+        let (run, sink, transport) = dispatch_descriptor(handler.clone(), args.clone(), req).await;
+        let requests = transport.messages_seen();
 
         assert_eq!(run.result.expect("the loop finishes").content, "done");
         let denials = sink
@@ -1945,22 +1947,10 @@ mod u11_custom_descriptors {
         cap: usize,
         middleware: Arc<crate::middleware::ResolvedMiddleware>,
     ) -> (crate::agent::AgentRun, Vec<Vec<OrnoChatMessage>>) {
-        let transport = Arc::new(RecordingScriptedTransport::new(vec![
-            tool_calls_response(&[("fixture", "fixture_reply", json!({}))]),
-            text_response("done"),
-        ]));
-        let agent = agent_with_tools(
-            transport.clone(),
-            Arc::new(InMemorySink::new()),
-            vec![Arc::new(reply)],
-        );
         let mut req = request();
-        req.allowed_tools = vec!["fixture_reply".into()];
-        req.policy.max_iterations = 2;
-        req.policy.max_tool_calls = 1;
         req.policy.max_tool_output_bytes = Some(cap);
         req.middleware = middleware;
-        let run = agent.run("run_test", "n", req).await;
+        let (run, _, transport) = dispatch_descriptor(Arc::new(reply), json!({}), req).await;
         (run, transport.messages_seen())
     }
 
@@ -2113,3 +2103,4 @@ mod u11_custom_descriptors {
     }
 }
 // END U11 custom descriptor API
+// End U11 grouped repair 1 test region

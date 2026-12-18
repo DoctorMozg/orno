@@ -1,15 +1,16 @@
 //! Semantic checks behind [`super::PipelineSpec::validate`]. Every function
 //! appends to a shared error list so one run reports every problem at once.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::net::IpAddr;
 use std::path::{Component, Path, PathBuf};
 
-use crate::agent::loop_agent::wire_name;
-use crate::agent::output_schema::{OutputSchema, RESPOND_TOOL};
+use crate::agent::loop_agent::check_tool_alias;
+use crate::agent::output_schema::OutputSchema;
 use crate::error::PipelineError;
 use crate::llm::{KNOWN_PROVIDERS, ProviderDescriptor, has_legacy_effort_suffix};
 use crate::sandbox::{canonical_or_absolute, overlaps_ro_root};
+use crate::tool::command::command_root_violations;
 use crate::tool::net_guard::{is_blocked_ip, literal_ip};
 use crate::tool::{ToolDescriptor, ToolEffect, ToolEffects, builtin_descriptor};
 
@@ -288,21 +289,26 @@ pub(crate) fn validate_agents(
 ) {
     let agents = &spec.agents;
     let custom_providers = options.custom_providers();
-    validate_cost_coverage(agents, errors);
+    validate_cost_coverage(spec, errors);
     let mut custom_tools = BTreeMap::new();
     for descriptor in options.custom_tools() {
         let name = descriptor.name.as_str();
-        if builtin_descriptor(name).is_some() || custom_tools.insert(name, descriptor).is_some() {
+        let generated = match spec.generated_tool(name) {
+            // A concrete selection promises this MCP tool. Other advertisement names are only
+            // known at discovery, when the live registry checks their actual names for duplicates.
+            Some(GeneratedTool::Mcp(..)) => agents
+                .values()
+                .any(|agent| agent.allowed_tools.iter().any(|tool| tool == name)),
+            tool => tool.is_some(),
+        };
+        if builtin_descriptor(name).is_some()
+            || generated
+            || custom_tools.insert(name, descriptor).is_some()
+        {
             errors.push(format!("duplicate tool descriptor for `{name}`"));
         }
     }
-    let declared = Declared {
-        agents,
-        mcp_servers: &spec.mcp_servers,
-        commands: &spec.commands,
-        callback_tools: &spec.callback_tools,
-        custom_tools,
-    };
+    let declared = Declared { spec, custom_tools };
     for (name, config) in agents {
         config.middleware.validate(
             &format!("agents.{name}.middleware"),
@@ -431,15 +437,15 @@ fn validate_cost(name: &str, config: &AgentConfig, errors: &mut Vec<String>) {
 /// A cost limit covers the whole subagent tree, so a call it cannot price
 /// would silently escape it. Every agent reachable from a limited one must
 /// declare a `price`.
-fn validate_cost_coverage(agents: &BTreeMap<String, AgentConfig>, errors: &mut Vec<String>) {
-    for (root, root_config) in agents {
+fn validate_cost_coverage(spec: &PipelineSpec, errors: &mut Vec<String>) {
+    for (root, root_config) in &spec.agents {
         if root_config.policy.max_cost_usd.is_none() {
             continue;
         }
         let mut seen: BTreeSet<&str> = BTreeSet::new();
         let mut pending = vec![root.as_str()];
         while let Some(name) = pending.pop() {
-            let Some(config) = agents.get(name) else {
+            let Some(config) = spec.agents.get(name) else {
                 continue;
             };
             if !seen.insert(name) {
@@ -455,12 +461,7 @@ fn validate_cost_coverage(agents: &BTreeMap<String, AgentConfig>, errors: &mut V
                     )
                 });
             }
-            pending.extend(
-                config
-                    .allowed_tools
-                    .iter()
-                    .filter_map(|t| t.strip_prefix("subagent.")),
-            );
+            pending.extend(spec.delegated_children(config).map(|(name, _)| name));
         }
     }
 }
@@ -657,37 +658,59 @@ fn validate_bash_env(name: &str, policy: &AgentPolicy, errors: &mut Vec<String>)
     }
 }
 
-// The model calls tools by wire name, so two names that share one
-// would make the dispatch target ambiguous at run time.
 fn validate_wire_name_collisions(name: &str, config: &AgentConfig, errors: &mut Vec<String>) {
-    let mut by_wire: BTreeMap<String, &str> = BTreeMap::new();
+    let mut by_wire = HashMap::new();
     for tool in &config.allowed_tools {
-        let wire = wire_name(tool);
-        if config.output_schema.is_some() && wire == RESPOND_TOOL {
-            errors.push(format!(
-                "agent `{name}` allowed_tools: `{tool}` is reserved by output_schema"
-            ));
-        }
-        match by_wire.get(&wire) {
-            Some(&first) if first != tool => errors.push(format!(
-                "agent `{name}` allowed_tools: `{first}` and `{tool}` both map to tool name `{wire}`"
-            )),
-            Some(_) => errors.push(format!(
-                "agent `{name}` allowed_tools: duplicate tool `{tool}`"
-            )),
-            None => {
-                by_wire.insert(wire, tool);
-            },
-        }
+        errors.extend(
+            check_tool_alias(&mut by_wire, tool, config.output_schema.is_some())
+                .map(|reason| format!("agent `{name}`: {reason}")),
+        );
     }
 }
 
-/// What an `allowed_tools` entry may refer to.
+enum GeneratedTool<'a> {
+    Subagent(&'a str, &'a AgentConfig),
+    Command(&'a CommandSpec),
+    Callback(&'a CallbackToolSpec),
+    Mcp(&'a McpServerConfig),
+}
+
+impl PipelineSpec {
+    /// Resolve generated tools and MCP selections against their actual declarations.
+    fn generated_tool<'a>(&'a self, tool: &'a str) -> Option<GeneratedTool<'a>> {
+        if let Some(name) = tool.strip_prefix("subagent.") {
+            self.agents
+                .get(name)
+                .map(|config| GeneratedTool::Subagent(name, config))
+        } else if let Some(name) = tool.strip_prefix("cmd.") {
+            self.commands
+                .get(name)
+                .filter(|cmd| cmd.tool.is_some())
+                .map(GeneratedTool::Command)
+        } else if let Some(name) = tool.strip_prefix("callback.") {
+            self.callback_tools.get(name).map(GeneratedTool::Callback)
+        } else {
+            let (server, _) = mcp_tool_parts(tool)?;
+            self.mcp_servers.get(server).map(GeneratedTool::Mcp)
+        }
+    }
+
+    fn delegated_children<'a>(
+        &'a self,
+        config: &'a AgentConfig,
+    ) -> impl Iterator<Item = (&'a str, &'a AgentConfig)> {
+        config
+            .allowed_tools
+            .iter()
+            .filter_map(|tool| match self.generated_tool(tool) {
+                Some(GeneratedTool::Subagent(name, child)) => Some((name, child)),
+                _ => None,
+            })
+    }
+}
+
 struct Declared<'a> {
-    agents: &'a BTreeMap<String, AgentConfig>,
-    mcp_servers: &'a BTreeMap<String, McpServerConfig>,
-    commands: &'a BTreeMap<String, CommandSpec>,
-    callback_tools: &'a BTreeMap<String, CallbackToolSpec>,
+    spec: &'a PipelineSpec,
     custom_tools: BTreeMap<&'a str, &'a ToolDescriptor>,
 }
 
@@ -698,78 +721,61 @@ fn validate_tool(
     declared: &Declared<'_>,
     errors: &mut Vec<String>,
 ) {
-    if let Some(descriptor) =
-        builtin_descriptor(tool).or_else(|| declared.custom_tools.get(tool).copied())
-    {
-        if descriptor.requires_jail && config.policy.roots.is_empty() {
-            errors.push(format!(
-                "agent `{agent}`: `policy.roots` must be non-empty for `{tool}`, which resolves paths against it"
-            ));
-        }
-        check_effect(agent, tool, descriptor.effects, &config.policy, errors);
-    } else if let Some(child_name) = tool.strip_prefix("subagent.") {
-        match declared.agents.get(child_name) {
-            Some(child) => validate_compose_down(agent, config, child_name, child, errors),
-            None => errors.push(format!(
-                "agent `{agent}` allowed_tools: `{tool}` references undeclared agent `{child_name}`"
-            )),
-        }
-    } else if tool.starts_with("mcp.") {
-        validate_mcp_tool(agent, &config.policy, tool, declared.mcp_servers, errors);
-    } else if let Some(command) = tool.strip_prefix("cmd.") {
-        match declared.commands.get(command).map(|cmd| cmd.tool.as_ref()) {
-            Some(Some(cmd_tool)) => check_effect(
-                agent,
-                tool,
-                ToolEffect::from(cmd_tool.effect).into(),
-                &config.policy,
-                errors,
-            ),
-            Some(None) => errors.push(format!(
-                "agent `{agent}` allowed_tools: `{tool}` needs a `tool` block on \
-                 `commands.{command}` to offer the command to agents"
-            )),
-            None => errors.push(format!(
-                "agent `{agent}` allowed_tools: `{tool}` references undeclared command `{command}`"
-            )),
-        }
-    } else if let Some(callback) = tool.strip_prefix("callback.") {
-        let spec = declared.callback_tools.get(callback);
-        validate_callback_reference(agent, &config.policy, callback, spec, errors);
+    let effects = match declared.spec.generated_tool(tool) {
+        Some(GeneratedTool::Subagent(child_name, child)) => {
+            validate_compose_down(agent, config, child_name, child, errors);
+            return;
+        },
+        Some(GeneratedTool::Command(command)) => command.tool.as_ref()
+            .map(|tool| ToolEffect::from(tool.effect).into()),
+        Some(GeneratedTool::Callback(spec)) => Some(ToolEffect::from(spec.effect).into()),
+        Some(GeneratedTool::Mcp(cfg)) => Some(ToolEffect::from(cfg.effect()).into()),
+        None => builtin_descriptor(tool)
+            .or_else(|| declared.custom_tools.get(tool).copied())
+            .map(|descriptor| {
+                if descriptor.requires_jail && config.policy.roots.is_empty() {
+                    errors.push(format!(
+                        "agent `{agent}`: `policy.roots` must be non-empty for `{tool}`, which resolves paths against it"
+                    ));
+                }
+                descriptor.effects
+            }),
+    };
+    if let Some(effects) = effects {
+        check_effect(agent, tool, effects, &config.policy, errors);
     } else {
         errors.push(format!(
-            "agent `{agent}` allowed_tools: `{tool}` is not a known builtin, subagent reference, \
-             mcp tool, command tool (`cmd.<name>`), or callback tool (`callback.<name>`)"
+            "agent `{agent}` allowed_tools: {}",
+            unregistered_tool(tool, declared.spec)
         ));
     }
 }
 
-fn validate_mcp_tool(
-    agent: &str,
-    policy: &AgentPolicy,
-    tool: &str,
-    servers: &BTreeMap<String, McpServerConfig>,
-    errors: &mut Vec<String>,
-) {
-    match mcp_tool_parts(tool) {
-        Some((server, _)) => match servers.get(server) {
-            // The server runs out of process, so the author's declared
-            // effect is the only grant; it defaults to both gates, like Bash.
-            Some(cfg) => check_effect(
-                agent,
-                tool,
-                ToolEffect::from(cfg.effect()).into(),
-                policy,
-                errors,
-            ),
-            None => errors.push(format!(
-                "agent `{agent}` allowed_tools: `{tool}` references undeclared MCP server `{server}`"
-            )),
-        },
-        _ => errors.push(format!(
-            "agent `{agent}` allowed_tools: `{tool}` is not a valid mcp tool reference \
-             (expected `mcp.<server>.<tool>` or `mcp.<server>.*`)"
-        )),
+fn unregistered_tool(tool: &str, spec: &PipelineSpec) -> String {
+    if let Some(child) = tool.strip_prefix("subagent.") {
+        format!("`{tool}` references undeclared agent `{child}`")
+    } else if let Some(command) = tool.strip_prefix("cmd.") {
+        if spec.commands.contains_key(command) {
+            format!(
+                "`{tool}` needs a `tool` block on `commands.{command}` to offer the command to agents"
+            )
+        } else {
+            format!("`{tool}` references undeclared command `{command}`")
+        }
+    } else if let Some(callback) = tool.strip_prefix("callback.") {
+        format!(
+            "`{tool}` references undeclared callback tool `{callback}`; declare it under `callback_tools`"
+        )
+    } else if let Some((server, _)) = mcp_tool_parts(tool) {
+        format!("`{tool}` references undeclared MCP server `{server}`")
+    } else if tool.starts_with("mcp.") {
+        format!(
+            "`{tool}` is not a valid mcp tool reference (expected `mcp.<server>.<tool>` or `mcp.<server>.*`)"
+        )
+    } else {
+        format!(
+            "`{tool}` is not a known builtin, subagent reference, mcp tool, command tool (`cmd.<name>`), or callback tool (`callback.<name>`)"
+        )
     }
 }
 
@@ -803,30 +809,6 @@ pub(crate) fn validate_callback_tools(
         if tool.timeout_secs == Some(0) {
             errors.push(format!("{at}.timeout_secs must be greater than zero"));
         }
-    }
-}
-
-/// The host function runs outside orno, so its declared effect is the grant.
-fn validate_callback_reference(
-    agent: &str,
-    policy: &AgentPolicy,
-    callback: &str,
-    spec: Option<&CallbackToolSpec>,
-    errors: &mut Vec<String>,
-) {
-    let tool = format!("callback.{callback}");
-    match spec {
-        Some(spec) => check_effect(
-            agent,
-            &tool,
-            ToolEffect::from(spec.effect).into(),
-            policy,
-            errors,
-        ),
-        None => errors.push(format!(
-            "agent `{agent}` allowed_tools: `{tool}` references undeclared callback tool \
-             `{callback}`; declare it under `callback_tools`"
-        )),
     }
 }
 
@@ -998,41 +980,44 @@ fn validate_command_roots(
     spec: &PipelineSpec,
     errors: &mut Vec<String>,
 ) {
-    let ro_roots = roots
+    let commands = caller
+        .allowed_tools
+        .iter()
+        .filter_map(|tool| match spec.generated_tool(tool) {
+            Some(GeneratedTool::Command(command)) => Some((tool, command)),
+            _ => None,
+        });
+    let mut commands = commands.peekable();
+    if commands.peek().is_none() {
+        return;
+    }
+    let locate = |path: &Path| canonical_or_absolute(path, path.canonicalize());
+    let ro_roots: Vec<_> = roots
         .iter()
         .filter(|root| root.mode() == RootMode::Ro)
-        .map(Root::path)
-        .collect::<Vec<_>>();
-    let Some(first) = ro_roots.first() else {
+        .map(|root| (root.path(), locate(root.path())))
+        .collect();
+    if ro_roots.is_empty() {
         return;
-    };
-    for tool in &caller.allowed_tools {
-        let Some(command) = tool
-            .strip_prefix("cmd.")
-            .and_then(|name| spec.commands.get(name))
-            .filter(|command| command.tool.is_some())
-        else {
-            continue;
-        };
-        let Some(sandbox) = &command.sandbox else {
-            errors.push(format!(
-                "{at}: `{tool}` needs a `sandbox` to keep the read-only root `{}` read-only",
-                first.display()
-            ));
-            continue;
-        };
-        for mount in &sandbox.rw {
-            let resolved = canonical_or_absolute(mount, mount.canonicalize());
-            if let Some(ro) = ro_roots.iter().find(|ro| {
-                overlaps_ro_root(&resolved, &canonical_or_absolute(ro, ro.canonicalize()))
-            }) {
-                errors.push(format!(
-                    "{at}: `{tool}` sandbox `rw` path `{}` overlaps the read-only root `{}`",
-                    mount.display(),
-                    ro.display()
-                ));
-            }
-        }
+    }
+    let cwd = std::env::current_dir().ok().map(|path| locate(&path));
+    for (tool, command) in commands {
+        let mounts = command.sandbox.as_ref().map(|sandbox| {
+            sandbox
+                .rw
+                .iter()
+                .filter_map(|mount| {
+                    let resolved = locate(mount);
+                    // A command bound to a worktree moves these mounts at invocation time.
+                    (!cwd.as_ref().is_some_and(|cwd| resolved.starts_with(cwd)))
+                        .then_some((mount.as_path(), resolved))
+                })
+                .collect::<Vec<_>>()
+        });
+        errors.extend(
+            command_root_violations(&ro_roots, mounts.as_deref())
+                .map(|violation| format!("{at}: {}", violation.reason(tool))),
+        );
     }
 }
 
@@ -1046,14 +1031,7 @@ fn validate_transitive_roots(spec: &PipelineSpec, errors: &mut Vec<String>) {
         let mut seen = BTreeSet::from([ancestor.as_str()]);
         let mut queue = VecDeque::from([(config, Vec::<&str>::new())]);
         while let Some((delegator, through)) = queue.pop_front() {
-            let children = delegator
-                .allowed_tools
-                .iter()
-                .filter_map(|tool| tool.strip_prefix("subagent."));
-            for child_name in children {
-                let Some(child) = agents.get(child_name) else {
-                    continue;
-                };
+            for (child_name, child) in spec.delegated_children(delegator) {
                 if !seen.insert(child_name) {
                     continue;
                 }

@@ -19,40 +19,47 @@ pub struct CompressionSettings {}
 const JSON_OMISSION_KEY: &str = "_orno_omitted_repeats";
 const LOG_OMISSION_PREFIX: &str = "[orno: omitted ";
 
-/// Compress eligible tool results on a request copy when the policy enables it.
-///
-/// `protected_prefix_len` is the number of leading history messages kept
-/// byte-for-byte for cache stability. The system prompt, task, message order,
-/// tool definitions and tool-call identities are always preserved.
-/// Handlers can preserve their output verbatim. Eligible outputs are checked for
-/// exact runs within a level-prefixed log stream or round-trippable JSON array.
-/// Returns the number of tool results changed.
+#[cfg(test)]
 pub(crate) fn apply(
     request: &mut LlmRequest,
     _settings: CompressionSettings,
     protected_prefix_len: usize,
     skip_output_compression: impl Fn(&str) -> bool,
 ) -> usize {
-    let verbatim: HashSet<_> = request
-        .messages
-        .iter()
-        .filter_map(|message| match message {
-            OrnoChatMessage::ToolCalls { calls, .. } => Some(calls),
-            _ => None,
-        })
-        .flatten()
-        .filter(|call| skip_output_compression(&call.fn_name))
-        .map(|call| call.call_id.clone())
-        .collect();
+    apply_to_history(request, protected_prefix_len, 0, |name, _| {
+        skip_output_compression(name)
+    })
+}
+
+/// Compress eligible tool results without changing the prefix reserved for prompt caching.
+pub(crate) fn apply_to_history(
+    request: &mut LlmRequest,
+    protected_prefix_len: usize,
+    seeded_prefix_len: usize,
+    skip_output_compression: impl Fn(&str, bool) -> bool,
+) -> usize {
+    let mut verbatim = HashSet::new();
     let mut changed = 0;
-    for index in protected_prefix_len..request.messages.len() {
-        let OrnoChatMessage::ToolResult {
-            call_id, content, ..
-        } = &request.messages[index]
-        else {
-            continue;
+    for index in 0..request.messages.len() {
+        let (call_id, content) = match &request.messages[index] {
+            OrnoChatMessage::ToolCalls { calls, .. } => {
+                verbatim.clear();
+                verbatim.extend(
+                    calls
+                        .iter()
+                        .filter(|call| {
+                            skip_output_compression(&call.fn_name, index < seeded_prefix_len)
+                        })
+                        .map(|call| call.call_id.clone()),
+                );
+                continue;
+            },
+            OrnoChatMessage::ToolResult {
+                call_id, content, ..
+            } => (call_id, content),
+            _ => continue,
         };
-        if verbatim.contains(call_id) {
+        if index < protected_prefix_len || verbatim.contains(call_id) {
             continue;
         }
         let Some(replacement) = compress_payload(content) else {

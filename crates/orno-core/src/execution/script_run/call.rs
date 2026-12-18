@@ -12,7 +12,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tracing::instrument::WithSubscriber;
 
-use crate::agent::BudgetScope;
+use crate::agent::{AgentPublications, BudgetScope};
 use crate::error::{AgentError, NodeError, ToolError};
 use crate::events::redactor::RedactionSnapshot;
 use crate::events::{
@@ -1041,20 +1041,31 @@ impl CallEnv {
         exec: &Arc<dyn NodeExecutor>,
         mut request: NodeRequest,
     ) -> Result<Result<NodeResponse, NodeError>, Duration> {
-        let Some(limit) = timeout_of(&call.payload) else {
-            return Ok(exec.execute(&self.run_id, node_id, request).await);
-        };
+        let limit = timeout_of(&call.payload);
         let started = Instant::now();
-        if let NodeRequest::Agent(agent) = &mut request {
+        if let NodeRequest::Agent(agent) = &mut request
+            && let Some(limit) = limit
+        {
             agent.deadline = started.checked_add(limit);
         }
-        if let Ok(inner) =
-            tokio::time::timeout(limit, exec.execute(&self.run_id, node_id, request)).await
-        {
-            return Ok(inner);
+        let (result, publications) = AgentPublications::scope(async {
+            let execution = exec.execute(&self.run_id, node_id, request);
+            if let Some(limit) = limit {
+                tokio::time::timeout(limit, execution)
+                    .await
+                    .map_err(|_| limit)
+            } else {
+                Ok(execution.await)
+            }
+        })
+        .await;
+        let elapsed = started.elapsed();
+        // Once the executor settles, paired events must lead the node's terminal event.
+        publications.settle().await;
+        if let Err(limit) = result {
+            self.record_timeout(node_id, limit, elapsed).await;
         }
-        self.record_timeout(node_id, limit, started.elapsed()).await;
-        Err(limit)
+        result
     }
 
     /// The shell request for declared command `name` called with `payload`,

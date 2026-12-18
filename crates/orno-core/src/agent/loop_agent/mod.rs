@@ -588,6 +588,34 @@ pub fn wire_name(tool_name: &str) -> String {
     }
 }
 
+/// Register one provider alias, keeping the first name for further diagnostics.
+pub(crate) fn check_tool_alias<'a>(
+    names: &mut std::collections::HashMap<String, &'a str>,
+    name: &'a str,
+    has_output_schema: bool,
+) -> impl Iterator<Item = String> {
+    use std::collections::hash_map::Entry;
+
+    let wire = wire_name(name);
+    let reserved = (has_output_schema && wire == super::output_schema::RESPOND_TOOL)
+        .then(|| format!("allowed tool `{name}` is reserved by output_schema"));
+    let duplicate = match names.entry(wire) {
+        Entry::Occupied(first) if *first.get() == name => {
+            Some(format!("duplicate tool `{name}` in allowed_tools"))
+        },
+        Entry::Occupied(first) => Some(format!(
+            "allowed_tools `{}` and `{name}` both map to tool name `{}`",
+            first.get(),
+            first.key()
+        )),
+        Entry::Vacant(entry) => {
+            entry.insert(name);
+            None
+        },
+    };
+    [reserved, duplicate].into_iter().flatten()
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     mod arc_invariant;

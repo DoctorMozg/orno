@@ -2002,3 +2002,50 @@ fn u11_command_mounts_respect_roots_at_each_depth(#[case] hops: usize) {
         assert!(err.contains("cmd.check") && err.contains("vendor"), "{err}");
     }
 }
+
+// U11 grouped repair 1 test region
+#[rstest]
+#[case::direct(0)]
+#[case::transitive(2)]
+fn repair_u11_workspace_deferral_keeps_known_overlaps(#[case] hops: usize) {
+    let temp = tempfile::tempdir().expect("roots outside the process workspace");
+    let root = temp.path().join("read-only");
+    std::fs::create_dir(&root).expect("read-only root");
+    let cwd = std::env::current_dir().expect("process workspace");
+    let names = ["root", "middle", "leaf"];
+    let mut agents = json!({});
+    for level in 0..=hops {
+        let tool = if level == hops {
+            "cmd.local".to_owned()
+        } else {
+            format!("subagent.{}", names[level + 1])
+        };
+        agents[names[level]] = agent_with(
+            &[&tool],
+            json!({"max_subagent_depth": hops - level, "allow_mutations": true}),
+        );
+    }
+    agents["root"]["policy"]["roots"] = json!([temp.path(), {"path":root, "mode":"ro"}]);
+    let mut plan = spec(agents, json!({}));
+    plan["commands"]["local"] = json!({
+        "argv": ["unused"],
+        "sandbox": {"rw": [&cwd], "network": false},
+        "tool": {"description": "Local fixture", "effect": "mutations"}
+    });
+    check(plan.clone()).expect("the initial mount does not overlap");
+    plan["commands"]["local"]["sandbox"]["rw"] = json!([cwd, root]);
+
+    let err = rejection(plan);
+    assert!(
+        err.contains("cmd.local") && err.contains("overlaps"),
+        "{err}"
+    );
+    assert!(
+        err.contains(root.to_str().expect("fixture path is UTF-8")),
+        "{err}"
+    );
+    if hops > 0 {
+        assert!(err.contains("leaf") && err.contains("root"), "{err}");
+    }
+}
+// End U11 grouped repair 1 test region
