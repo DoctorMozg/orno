@@ -510,6 +510,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn truncated_search_keeps_an_exact_small_footer() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::write(tmp.path().join("a.rs"), "hit\nhit\n").unwrap();
+        std::fs::write(tmp.path().join(".gitignore"), "z/ignored.rs\n").unwrap();
+        let later = tmp.path().join("z");
+        std::fs::create_dir(&later).unwrap();
+        std::fs::write(later.join("ignored.rs"), "hit\n").unwrap();
+
+        let out = grep(
+            &roots_of(&[&tmp]),
+            json!({"pattern": "hit", "max_results": 1}),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            out,
+            "a.rs:1:hit\n[truncated: showing first 1 matches; narrow `pattern`, `path` or `glob`]\n(1 paths skipped by ignore rules)\n"
+        );
+    }
+
+    #[tokio::test]
     async fn requested_limit_is_clamped_to_the_hard_cap() {
         let tmp = TempDir::new().unwrap();
         std::fs::write(tmp.path().join("many.txt"), "hit\n".repeat(2100)).unwrap();

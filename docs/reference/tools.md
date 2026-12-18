@@ -185,7 +185,9 @@ The agent's `policy.search` decides which files the walk visits, for `Grep` and 
 
 Only ignore files in the searched directory (`path`, or `roots[0]`) and below it count. Since 3.0, ignore files above it no longer apply, so a `*` rule in a parent directory does not hide the tree. When `respect_ignore` is on, the count covers ignored files that pass `glob`, whatever their contents, and includes hidden ones only when `hidden` is on. The count stops at 10,000 matches. Across all ignored subtrees, the probe also stops after 1,024 raw `read_dir` entries, including files and directories before filtering.
 
-The footer comes last, after any matches, truncation note, or `No matches found.` An exact positive count reads `(N paths skipped by ignore rules)`. A capped positive count reads `(N+ paths skipped by ignore rules)`. If the probe hits its entry budget with zero matches, it reads `(ignored-path count incomplete)`. Exact zero and `respect_ignore: false` omit the footer.
+After `Grep` finds more matches than it can show, any remaining walk for the footer allows up to 100,000 directory opens and entry reads combined, separate from the ignored-subtree probe.
+
+The footer comes last, after any matches, truncation note, or `No matches found.` An exact positive count reads `(N paths skipped by ignore rules)`. A capped positive count reads `(N+ paths skipped by ignore rules)`. If either walk budget is reached with zero skipped matches, it reads `(ignored-path count incomplete)`. Exact zero and `respect_ignore: false` omit the footer.
 
 ```json
 { "pattern": "TODO\\(", "glob": "*.rs", "path": "crates" }

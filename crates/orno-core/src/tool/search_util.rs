@@ -19,6 +19,9 @@ pub(super) const SKIPPED_COUNT_CAP: usize = 10_000;
 /// Raw directory entries the optional count may inspect across all ignored subtrees.
 const IGNORED_ENTRY_LIMIT: usize = 1_024;
 
+/// Directory opens and entry reads allowed in the normal walk after ordered results stop.
+const FOOTER_WALK_LIMIT: usize = 100_000;
+
 /// Paths the ignore rules kept out of a search.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(super) struct Skipped {
@@ -115,9 +118,10 @@ impl Search<'_> {
             .policy
             .respect_ignore
             .then(|| ignore_matcher(self.root));
-        let mut probe = IgnoredProbe {
+        let mut probe = SkippedProbe {
             search: self,
             entries_left: IGNORED_ENTRY_LIMIT,
+            footer_steps_left: None,
             count_cap,
             skipped: Skipped::default(),
         };
@@ -126,23 +130,22 @@ impl Search<'_> {
             kind,
             hidden_ancestor: false,
         }];
-        let mut visiting = true;
         while let Some(entry) = pending.pop() {
             if entry.kind.is_dir() {
                 let first_child = pending.len();
                 self.push_children(&entry, &mut ignore, &mut probe, &mut pending);
-                if !visiting && probe.skipped.capped {
+                if probe.footer_steps_left.is_some() && probe.skipped.capped {
                     break;
                 }
-                if ordered && visiting {
+                if ordered && probe.footer_steps_left.is_none() {
                     // The stack yields siblings in ascending component order.
                     pending[first_child..].sort_unstable_by(|a, b| b.path.cmp(&a.path));
                 }
-            } else if visiting {
-                visiting = visit(entry.path);
-                if !visiting && (!self.policy.respect_ignore || probe.skipped.capped) {
+            } else if probe.footer_steps_left.is_none() && !visit(entry.path) {
+                if !self.policy.respect_ignore || probe.skipped.capped {
                     break;
                 }
+                probe.footer_steps_left = Some(FOOTER_WALK_LIMIT);
             }
         }
         debug!(
@@ -157,14 +160,23 @@ impl Search<'_> {
         &self,
         dir: &WalkEntry,
         ignore: &mut Option<IncrementalIgnore>,
-        probe: &mut IgnoredProbe<'_>,
+        probe: &mut SkippedProbe<'_>,
         pending: &mut Vec<WalkEntry>,
     ) {
-        for (entry, kind) in read_dir(&dir.path)
-            .into_iter()
-            .flatten()
-            .filter_map(search_entry)
+        if !probe.take_walk_step() {
+            return;
+        }
+        let Some(mut entries) = read_dir(&dir.path) else {
+            return;
+        };
+        while probe.take_walk_step()
+            && let Some(raw) = entries.next()
         {
+            #[cfg(all(test, debug_assertions))]
+            NORMAL_READ_DIR_ENTRIES.set(NORMAL_READ_DIR_ENTRIES.get() + 1);
+            let Some((entry, kind)) = search_entry(raw) else {
+                continue;
+            };
             let path = entry.path();
             let relative = path
                 .strip_prefix(self.root)
@@ -193,7 +205,7 @@ impl Search<'_> {
                     }
                 }
             } else if (!hidden || rule.is_some_and(|rule| rule.is_whitelist()))
-                && (kind.is_dir() || self.select_file(&path))
+                && (kind.is_dir() || (probe.footer_steps_left.is_none() && self.select_file(&path)))
             {
                 pending.push(WalkEntry {
                     path,
@@ -234,14 +246,29 @@ fn ignore_matcher(root: &Path) -> IncrementalIgnore {
         .expect("one matcher for one search root")
 }
 
-struct IgnoredProbe<'a> {
+struct SkippedProbe<'a> {
     search: &'a Search<'a>,
     entries_left: usize,
+    footer_steps_left: Option<usize>,
     count_cap: usize,
     skipped: Skipped,
 }
 
-impl IgnoredProbe<'_> {
+impl SkippedProbe<'_> {
+    fn take_walk_step(&mut self) -> bool {
+        let Some(left) = &mut self.footer_steps_left else {
+            return true;
+        };
+        if *left == 0 {
+            self.skipped.capped = true;
+        }
+        if self.skipped.capped {
+            return false;
+        }
+        *left -= 1;
+        true
+    }
+
     fn visit(&mut self, dir: PathBuf) {
         if self.skipped.capped {
             return;
@@ -327,6 +354,11 @@ fn is_hidden(entry: &DirEntry) -> bool {
         }
     }
     entry.file_name().as_encoded_bytes().starts_with(b".")
+}
+
+#[cfg(all(test, debug_assertions))]
+thread_local! {
+    static NORMAL_READ_DIR_ENTRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -495,16 +527,17 @@ pub(super) mod fixtures {
         let tmp = TempDir::new().expect("create footer fixture");
         std::fs::write(tmp.path().join("kept.rs"), "needle\n").unwrap();
         std::fs::write(tmp.path().join(".gitignore"), "ignored/\n").unwrap();
-        let mut dir = tmp.path().join("ignored");
+        let dir = tmp.path().join("ignored");
         std::fs::create_dir(&dir).unwrap();
         std::fs::write(dir.join("nonmatch.txt"), "needle\n").unwrap();
         if capped {
-            // Every path to the sentinel spends the whole budget on directories first.
-            for _ in 0..super::IGNORED_ENTRY_LIMIT {
-                dir.push("d");
-                std::fs::create_dir(&dir).unwrap();
+            // The probe exhausts its budget reading the parent before opening any child.
+            for index in 0..super::IGNORED_ENTRY_LIMIT {
+                std::fs::write(dir.join(format!("{index}.txt")), "").unwrap();
             }
-            std::fs::write(dir.join("sentinel.rs"), "needle\n").unwrap();
+            let child = dir.join("later");
+            std::fs::create_dir(&child).unwrap();
+            std::fs::write(child.join("sentinel.rs"), "needle\n").unwrap();
         }
         tmp
     }
@@ -884,6 +917,61 @@ mod tests {
                 .events()
                 .contains(inotify::ReadFlags::OPEN)
         );
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn stopped_ordered_search_bounds_footer_only_directory_entries() {
+        let tree = tree_of(&["a.rs"]);
+        let later = tree.path().join("z");
+        std::fs::create_dir(&later).unwrap();
+        for file in 0..100_002 {
+            std::fs::write(later.join(format!("{file}.txt")), "").unwrap();
+        }
+
+        let mut visited = Vec::new();
+        super::NORMAL_READ_DIR_ENTRIES.set(0);
+        let skipped =
+            super::visit_ordered_files(tree.path(), SearchPolicy::default(), None, |file| {
+                visited.push(file);
+                false
+            });
+        let enumerated = super::NORMAL_READ_DIR_ENTRIES.get() - 3;
+
+        assert_eq!(visited, [tree.path().join("a.rs")]);
+        assert_eq!(enumerated, 99_999, "one step opened the directory");
+        assert_eq!(
+            skipped,
+            Skipped {
+                paths: 0,
+                capped: true
+            }
+        );
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn stopped_ordered_search_stops_reading_the_directory_when_the_count_caps() {
+        let tree = tree_of(&["a.rs", "z/one.rs", "z/two.rs", "z/three.rs", "z/four.rs"]);
+        std::fs::write(tree.path().join(".gitignore"), "z/*.rs\n").unwrap();
+        let search = super::Search {
+            root: tree.path(),
+            matcher: None,
+            policy: SearchPolicy::default(),
+        };
+
+        super::NORMAL_READ_DIR_ENTRIES.set(0);
+        let skipped = search.walk(true, 2, |_| false);
+        let enumerated = super::NORMAL_READ_DIR_ENTRIES.get() - 3;
+
+        assert_eq!(
+            skipped,
+            Skipped {
+                paths: 2,
+                capped: true
+            }
+        );
+        assert_eq!(enumerated, 2, "entries in the footer-only directory");
     }
 
     #[test]
