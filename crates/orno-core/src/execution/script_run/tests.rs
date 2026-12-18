@@ -3955,6 +3955,274 @@ mod u11_nested_cutoff {
         );
         assert_paired_agent_replies(&events, "run_test", "lens#1", 3);
     }
+    // Begin nested callback lifecycle tests
+
+    fn sdk_callback_runner(
+        sink: Arc<dyn EventSink>,
+        hub: Arc<CallbackHub>,
+        wrap: impl FnOnce(Arc<LoopAgent>) -> Arc<dyn Agent>,
+    ) -> (ScriptRunner, ScriptRunInputs) {
+        let script = fixture();
+        let lookup = CallbackToolHandler::new("lookup", &script.spec.callback_tools["lookup"], hub);
+        let (agent, middleware) =
+            test_loop_agent(model(), &sink, &script.spec, vec![Arc::new(lookup)]);
+        let mut registry = NodeRegistry::new();
+        registry.register(
+            "agent",
+            Arc::new(AgentExecutor::from_agent(wrap(agent)).with_middleware(middleware)),
+        );
+        let runner = ScriptRunner::new(
+            sink,
+            Arc::new(registry),
+            Arc::new(Redactor::default()),
+            RunnerConfig::default(),
+        );
+        let inputs = ScriptRunInputs {
+            run_id: "run_test".into(),
+            plan_value: script.spec.to_plan_value().expect("plan serializes"),
+            spec: Arc::new(script.spec),
+            env: BTreeMap::new(),
+            clock_ms: 0.0,
+            tape: ScriptTape::default(),
+            started_at: Instant::now(),
+        };
+        (runner, inputs)
+    }
+
+    fn assert_callback_agent_terminals(sink: &InMemorySink) {
+        let events = sink.snapshot();
+        assert_eq!(
+            failed_descendant_lifecycle(&events, "run_test", "lens#1"),
+            [
+                ("start", "middle", 1),
+                ("start", "leaf", 2),
+                ("failure", "leaf", 2),
+                ("failure", "middle", 1),
+            ]
+        );
+        assert_paired_agent_replies(&events, "run_test", "lens#1", 3);
+        let order: Vec<_> = events
+            .iter()
+            .filter_map(|entry| match &entry.event {
+                Event::SubagentFailed { child_agent, .. } => Some(child_agent.as_str()),
+                Event::NodeFinished { node_id, ok, .. } => {
+                    assert_eq!(node_id, "lens#1");
+                    assert!(!ok);
+                    Some("node")
+                },
+                Event::RunFinished { .. } => Some("run"),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(order, ["leaf", "middle", "node", "run"]);
+    }
+
+    #[track_caller]
+    fn assert_wall_clock_timeout(outcome: &ScriptRunOutcome) {
+        assert!(
+            matches!(
+                outcome.error,
+                Some(RunFailure::BudgetExceeded {
+                    budget_kind: BudgetKind::WallClock
+                })
+            ),
+            "{outcome:?}"
+        );
+    }
+
+    #[derive(Default)]
+    struct RootTerminalGate {
+        events: InMemorySink,
+        parked: Notify,
+        resume: Notify,
+    }
+
+    impl RootTerminalGate {
+        async fn release_cutoff(&self, cutoff: crate::tool::DispatchCutoff) -> bool {
+            let release = cutoff.release();
+            tokio::pin!(release);
+            // Poll release first if it and the parked node write are both ready.
+            let released_early = tokio::select! {
+                biased;
+                () = &mut release => {
+                    self.parked.notified().await;
+                    true
+                }
+                () = self.parked.notified() => false,
+            };
+            self.resume.notify_one();
+            if !released_early {
+                release.await;
+            }
+            released_early
+        }
+    }
+
+    #[async_trait]
+    impl EventSink for RootTerminalGate {
+        async fn record(&self, event: Event) {
+            if matches!(&event, Event::NodeFinished { node_id, .. } if node_id == "lens#1") {
+                self.parked.notify_one();
+                self.resume.notified().await;
+            }
+            self.events.record(event).await;
+        }
+    }
+
+    struct CutoffWitness {
+        root: ObservedRootAgent,
+        runner_cancel: tokio::sync::mpsc::UnboundedSender<CancelSignal>,
+    }
+
+    #[async_trait]
+    impl Agent for CutoffWitness {
+        async fn run(&self, run_id: &str, node_id: &str, req: AgentRequest) -> AgentRun {
+            self.runner_cancel
+                .send(AgentPublications::runner_cancel().expect("runner owns cancellation"))
+                .expect("the SDK host observes the cutoff");
+            self.root.run(run_id, node_id, req).await
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn repair3_run_timeout_pairs_children_while_sdk_callback_release_is_held() {
+        let (hub, mut callbacks) = CallbackHub::new();
+        let sink = Arc::new(RootTerminalGate::default());
+        let settled = Arc::new(Notify::new());
+        let (runner_cancel, mut cancelled) = tokio::sync::mpsc::unbounded_channel();
+        let (runner, inputs) = sdk_callback_runner(sink.clone(), hub.clone(), |inner| {
+            Arc::new(CutoffWitness {
+                root: ObservedRootAgent {
+                    inner,
+                    settled: settled.clone(),
+                },
+                runner_cancel,
+            })
+        });
+        let (events, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (replies, _reply) = tokio::sync::mpsc::unbounded_channel();
+        events
+            .send(ScriptEvent::Call(sdk_lens_call(1, 1, &replies)))
+            .expect("queue the SDK call");
+        let host = async {
+            let call = callbacks.recv().await.expect("the leaf queues a callback");
+            hub.mark_sent(call.id);
+            let cutoff = hub.close_dispatch();
+            hub.finish_dispatch();
+            settled.notified().await;
+            cutoff.seal_admission();
+            cancelled
+                .recv()
+                .await
+                .expect("observe the runner's cancellation at the node")
+                .cancelled()
+                .await;
+            // The paused clock lets ready cutoff work run while release stays closed.
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            assert_eq!(
+                failed_descendant_lifecycle(&sink.events.snapshot(), "run_test", "lens#1"),
+                [("start", "middle", 1), ("start", "leaf", 2)],
+                "child failures wait for SDK release after the run deadline",
+            );
+            sink.release_cutoff(cutoff).await
+        };
+        let (outcome, released_early) = tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::join!(
+                runner.run_with(inputs, |_| Ok(ScriptRun::external(receiver))),
+                host
+            )
+        })
+        .await
+        .expect("the timeout and SDK release both settle");
+
+        assert_callback_agent_terminals(&sink.events);
+        assert!(
+            !released_early,
+            "SDK release must wait for the root node terminal event to be recorded"
+        );
+        assert_wall_clock_timeout(&outcome);
+    }
+
+    struct AgentWithOwnCancel {
+        inner: Arc<LoopAgent>,
+        cancel: CancelSignal,
+    }
+
+    #[async_trait]
+    impl Agent for AgentWithOwnCancel {
+        async fn run(&self, run_id: &str, node_id: &str, mut req: AgentRequest) -> AgentRun {
+            req.cancel = Some(self.cancel.clone());
+            let run = self.inner.run(run_id, node_id, req).await;
+            assert!(
+                matches!(run.result, Err(AgentError::Cancelled)),
+                "{:?}",
+                run.result
+            );
+            run
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::wrapper_signal(true)]
+    #[case::runner_deadline(false)]
+    #[tokio::test(start_paused = true)]
+    async fn repair3_either_cancel_source_stops_a_wrapped_loop_with_a_parked_delegate(
+        #[case] cancel_wrapper: bool,
+    ) {
+        let (handle, cancel) = crate::agent::cancel_pair();
+        let (hub, mut callbacks) = CallbackHub::new();
+        let sink = Arc::new(InMemorySink::new());
+        let (runner, inputs) = sdk_callback_runner(sink.clone(), hub.clone(), |inner| {
+            Arc::new(AgentWithOwnCancel { inner, cancel })
+        });
+        let (events, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (replies, mut reply) = tokio::sync::mpsc::unbounded_channel();
+        events
+            .send(ScriptEvent::Call(sdk_lens_call(1, 1, &replies)))
+            .expect("queue the SDK call");
+        let host = async {
+            let call = callbacks
+                .recv()
+                .await
+                .expect("the leaf parks on its callback");
+            assert!(hub.is_pending(call.id));
+            if cancel_wrapper {
+                handle.cancel();
+                let answer = tokio::time::timeout(Duration::from_secs(1), reply.recv())
+                    .await
+                    .expect("the wrapper's signal cancels the parked loop before the run deadline")
+                    .expect("the SDK call receives a reply");
+                assert!(!answer.ok);
+                assert_eq!(answer.value["kind"], "cancelled");
+                events
+                    .send(ScriptEvent::Finished(Ok(None)))
+                    .expect("the SDK run is still active");
+            } else {
+                events.closed().await;
+            }
+            call.id
+        };
+        let (outcome, callback_id) = tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::join!(
+                runner.run_with(inputs, |_| Ok(ScriptRun::external(receiver))),
+                host
+            )
+        })
+        .await
+        .expect("the parked delegate stops");
+
+        if cancel_wrapper {
+            assert!(outcome.ok, "{outcome:?}");
+        } else {
+            assert_wall_clock_timeout(&outcome);
+        }
+        assert!(
+            !hub.is_pending(callback_id),
+            "cancellation clears the pending callback entry"
+        );
+        assert_callback_agent_terminals(&sink);
+    }
+    // End nested callback lifecycle tests
 }
 // END U11 nested callback cutoff pairing
 // End U11 grouped repair 1 test region

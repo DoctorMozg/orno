@@ -43,6 +43,32 @@ type PendingEvent = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 tokio::task_local! {
     static AGENT_PUBLICATIONS: RefCell<AgentPublications>;
+    static LOOP_CANCELLATION: Arc<LoopCancellation>;
+}
+
+struct LoopCancellation {
+    caller: CancelSignal,
+    runner: CancelSignal,
+    handle: CancelHandle,
+    signal: CancelSignal,
+    parent: Option<Arc<Self>>,
+}
+
+impl LoopCancellation {
+    fn relay(&self) -> bool {
+        if self.signal.is_cancelled() {
+            return true;
+        }
+        // A nested checkpoint can run before its parent's relay is polled again.
+        if self.caller.is_cancelled()
+            || self.runner.is_cancelled()
+            || self.parent.as_deref().is_some_and(Self::relay)
+        {
+            self.handle.cancel();
+            return true;
+        }
+        false
+    }
 }
 
 /// Keeps outstanding lifecycle writes in call order during cancellation.
@@ -81,9 +107,51 @@ impl AgentPublications {
             .flatten()
     }
 
+    pub(crate) async fn with_runner_cancel<F: Future>(
+        caller: Option<CancelSignal>,
+        run: impl FnOnce(Option<CancelSignal>) -> F,
+    ) -> F::Output {
+        let parent = LOOP_CANCELLATION.try_with(Arc::clone).ok();
+        let Some(runner) = parent
+            .as_ref()
+            .map(|parent| parent.signal.clone())
+            .or_else(Self::runner_cancel)
+        else {
+            return run(caller).await;
+        };
+        let Some(caller) = caller else {
+            return run(Some(runner)).await;
+        };
+        let (handle, merged) = cancel_pair();
+        let scope = Arc::new(LoopCancellation {
+            caller: caller.clone(),
+            runner: runner.clone(),
+            handle,
+            signal: merged.clone(),
+            parent,
+        });
+        LOOP_CANCELLATION
+            .scope(scope, async move {
+                let work = run(Some(merged));
+                tokio::pin!(work);
+                tokio::select! {
+                    biased;
+                    () = caller.cancelled() => {},
+                    () = runner.cancelled() => {},
+                    output = &mut work => return output,
+                }
+                LOOP_CANCELLATION.with(|scope| scope.relay());
+                work.await
+            })
+            .await
+    }
+
     pub(crate) fn cancel_requested(cancel: Option<&CancelSignal>) -> bool {
         // A policy or hook can signal cancellation before its current executor poll returns.
         cancel.is_some_and(CancelSignal::is_cancelled)
+            || LOOP_CANCELLATION
+                .try_with(|scope| scope.relay())
+                .unwrap_or(false)
             || AGENT_PUBLICATIONS
                 .try_with(|scope| {
                     scope

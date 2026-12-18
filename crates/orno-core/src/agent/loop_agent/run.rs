@@ -380,29 +380,29 @@ impl Agent for LoopAgent {
         ),
     )]
     async fn run(&self, run_id: &str, node_id: &str, mut req: AgentRequest) -> AgentRun {
-        if let Some(cancel) = AgentPublications::runner_cancel() {
-            req.cancel = Some(cancel);
-        }
-        // One buffer per `run`: a subagent's `run` gets its own, so child
-        // state never leaks into the parent.
-        let state_buffer = Mutex::new(Value::Object(Map::new()));
-        let started = self
-            .validate_request(&req)
-            .and_then(|names| self.new_run_state(run_id, node_id, &req, (&state_buffer, names)));
-        let mut st = match started {
-            Ok(st) => st,
-            Err(err) => {
-                return AgentRun {
-                    transcript: opening_turns(&req),
-                    result: Err(err),
-                };
-            },
-        };
-        let result = AgentPublications::run(self.drive(&mut st)).await;
-        AgentRun {
-            transcript: st.transcript,
-            result,
-        }
+        AgentPublications::with_runner_cancel(req.cancel.take(), |cancel| async move {
+            req.cancel = cancel;
+            // A subagent owns its own state buffer so it cannot change its parent's state.
+            let state_buffer = Mutex::new(Value::Object(Map::new()));
+            let started = self.validate_request(&req).and_then(|names| {
+                self.new_run_state(run_id, node_id, &req, (&state_buffer, names))
+            });
+            let mut st = match started {
+                Ok(st) => st,
+                Err(err) => {
+                    return AgentRun {
+                        transcript: opening_turns(&req),
+                        result: Err(err),
+                    };
+                },
+            };
+            let result = Box::pin(AgentPublications::run(self.drive(&mut st))).await;
+            AgentRun {
+                transcript: st.transcript,
+                result,
+            }
+        })
+        .await
     }
 }
 

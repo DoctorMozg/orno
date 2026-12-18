@@ -699,6 +699,63 @@ mod workspace_loader_tests {
         }
         Ok(())
     }
+    // Begin SDK loader tests for managed Git roots
+
+    #[tokio::test]
+    async fn repair3_sdk_loader_rejects_direct_overlap_retained_by_managed_git() -> Result<()> {
+        check_managed_overlap(false).await
+    }
+
+    #[tokio::test]
+    async fn repair3_sdk_loader_rejects_delegated_overlap_retained_by_managed_git() -> Result<()> {
+        check_managed_overlap(true).await
+    }
+
+    async fn check_managed_overlap(delegated: bool) -> Result<()> {
+        use crate::commands::script::workspace_loader_tests::{
+            managed_loader_child, managed_overlap_plan,
+        };
+
+        if in_loader_child() {
+            return run_sdk().await;
+        }
+
+        let dir = tempfile::tempdir().expect("create an isolated process workspace");
+        let cwd = dir
+            .path()
+            .canonicalize()
+            .expect("resolve the fixture checkout");
+        let plan = managed_overlap_plan(&cwd, delegated);
+        let start = json!({"type": "start", "plan": plan, "env": {}, "secrets": {}});
+        let output = managed_loader_child(&cwd)
+            .write_stdin(format!("{start}\n"))
+            .output()
+            .expect("run the SDK Worker fixture");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(!output.status.success(), "{stdout}\n{stderr}");
+        assert!(stdout.contains(r#""type":"ready""#), "{stdout}\n{stderr}");
+        assert!(
+            !stdout.contains(r#""type":"started""#),
+            "{stdout}\n{stderr}"
+        );
+        for message in [
+            "validating the SDK pipeline plan",
+            "`cmd.local`",
+            "overlaps the read-only root",
+            cwd.join(".git").to_str().expect("fixture path is UTF-8"),
+        ] {
+            assert!(stderr.contains(message), "missing {message:?} in {stderr}");
+        }
+        if delegated {
+            assert!(
+                stderr.contains("agent `leaf` delegates from rooted agent `parent`"),
+                "{stderr}"
+            );
+        }
+        Ok(())
+    }
+    // End SDK loader tests for managed Git roots
 }
 // U11 B3 SDK worker loader tests end
 
