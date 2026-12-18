@@ -21,7 +21,6 @@ pub(crate) mod web_fetch;
 pub(crate) mod write;
 
 use std::fmt;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -375,19 +374,6 @@ fn deadline_expired(name: &str) -> ToolError {
         kind: crate::error::RecoverableKind::Timeout,
         message: "not started: the calling agent's deadline has passed".to_string(),
     }
-}
-
-async fn jail_mutation_target(
-    inv: &ToolInvocation<'_>,
-    requested: &str,
-) -> Result<PathBuf, ToolError> {
-    let resolution = path_guard::jail_file(inv.roots, requested, path_guard::Access::Write).await;
-    if !inv.has_identity_protection() {
-        return resolution;
-    }
-    let target = resolution.map_err(|error| protect_jail_diagnostic(inv, error))?;
-    inv.check_effect_identity(&target.to_string_lossy())?;
-    Ok(target)
 }
 
 fn protect_jail_diagnostic(inv: &ToolInvocation<'_>, error: ToolError) -> ToolError {

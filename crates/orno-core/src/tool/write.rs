@@ -6,8 +6,8 @@ use serde::Deserialize;
 use serde_json::Value;
 use tracing::{debug, instrument};
 
-use super::fs_util::{atomic_write, run_blocking};
-use super::{ToolEffect, ToolHandler, ToolInvocation, jail_mutation_target};
+use super::fs_util::{CommitIdentity, Mutation, mutate_file};
+use super::{ToolEffect, ToolHandler, ToolInvocation};
 use crate::error::ToolError;
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -47,20 +47,37 @@ impl ToolHandler for WriteHandler {
 
     #[instrument(skip(self, args), fields(tool.name = "Write", tool.call_id = %inv.call_id))]
     async fn invoke(&self, inv: ToolInvocation<'_>, args: Value) -> Result<String, ToolError> {
+        Self::write(&inv, args, CommitIdentity::Observed).await
+    }
+}
+
+impl WriteHandler {
+    #[cfg(all(test, unix))]
+    async fn invoke_with_identity_mismatch(
+        &self,
+        inv: ToolInvocation<'_>,
+        args: Value,
+    ) -> Result<String, ToolError> {
+        Self::write(&inv, args, CommitIdentity::Mismatch).await
+    }
+
+    async fn write(
+        inv: &ToolInvocation<'_>,
+        args: Value,
+        identity: CommitIdentity,
+    ) -> Result<String, ToolError> {
         let WriteArgs { path, content } =
             serde_json::from_value(args).map_err(|e| ToolError::InvalidArgs {
                 name: "Write".to_string(),
                 message: e.to_string(),
             })?;
 
-        // Parent directory creation is also an effect of the checked target.
-        let target = jail_mutation_target(&inv, &path).await?;
-        let target_name = target.display().to_string();
         let bytes = content.len();
-        run_blocking("Write", move || {
-            atomic_write("Write", &target, content.as_bytes())
+        let target = mutate_file(inv, path, Mutation::Write, identity, move |_, _| {
+            Ok(content.into_bytes())
         })
         .await?;
+        let target_name = target.display();
         debug!(file.path = %target_name, file.bytes = bytes, call_id = %inv.call_id, "wrote file");
         Ok(format!("Wrote {bytes} bytes to {target_name}"))
     }
@@ -476,4 +493,170 @@ mod tests {
         assert_read_only_root(&err);
         assert!(!gen_dir.exists());
     }
+
+    // File boundary regression tests
+    #[cfg(unix)]
+    #[rstest::rstest]
+    #[case::dangling_ancestor("missing", "link/child.txt")]
+    #[case::cyclic("link", "link")]
+    #[tokio::test]
+    async fn jailed_write_denies_static_symlinks(
+        #[case] link_target: &str,
+        #[case] requested: &str,
+    ) {
+        let tmp = TempDir::new().unwrap();
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(link_target, &link).unwrap();
+        let roots = [Root::rw(tmp.path())];
+
+        let err = WriteHandler
+            .invoke(
+                ToolInvocation::for_test_with_roots("call-1", &roots),
+                json!({ "path": requested, "content": "updated" }),
+            )
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(
+                err,
+                ToolError::Denied {
+                    code: ToolDenialCode::Symlink,
+                    ..
+                }
+            ),
+            "got {err:?}"
+        );
+        assert_eq!(
+            std::fs::read_link(link).unwrap(),
+            std::path::Path::new(link_target)
+        );
+        assert_eq!(entries(tmp.path()).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn jailed_write_rejects_regular_file_as_directory() {
+        let tmp = TempDir::new().unwrap();
+        let file = tmp.path().join("ordinary.txt");
+        std::fs::write(&file, "original").unwrap();
+        let roots = [Root::rw(tmp.path())];
+
+        let err = WriteHandler
+            .invoke(
+                ToolInvocation::for_test_with_roots("call-1", &roots),
+                json!({ "path": "ordinary.txt/child.txt", "content": "updated" }),
+            )
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(
+                err,
+                ToolError::Denied {
+                    code: ToolDenialCode::InvalidPath,
+                    ..
+                }
+            ),
+            "got {err:?}"
+        );
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "original");
+        assert_eq!(entries(tmp.path()).len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn write_unix_commit_identity_refuses_mismatch_and_commits_matching_target() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let source = root.join("source.txt");
+        let outside = tmp.path().join("sentinel.txt");
+        std::fs::write(&source, "original").unwrap();
+        std::fs::write(&outside, "sentinel").unwrap();
+        let roots = [Root::rw(&root)];
+        let inv = ToolInvocation::for_test_with_roots("call-1", &roots);
+        let args = json!({ "path": "source.txt", "content": "updated" });
+
+        let err = WriteHandler
+            .invoke_with_identity_mismatch(inv.clone(), args.clone())
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, ToolError::Denied { .. }), "got {err:?}");
+        assert_eq!(std::fs::read_to_string(&source).unwrap(), "original");
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "sentinel");
+        assert_eq!(entries(&root), [std::ffi::OsString::from("source.txt")]);
+
+        WriteHandler.invoke(inv, args).await.unwrap();
+        assert_eq!(std::fs::read_to_string(&source).unwrap(), "updated");
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "sentinel");
+        assert_eq!(entries(&root), [std::ffi::OsString::from("source.txt")]);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn write_windows_file_mutations_commit_in_rw_and_preserve_ro_sentinel() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("root");
+        let ro = root.join("vendor");
+        std::fs::create_dir_all(&ro).unwrap();
+        let sentinel = ro.join("sentinel.txt");
+        let outside = tmp.path().join("outside.txt");
+        std::fs::write(&sentinel, "original").unwrap();
+        std::fs::write(&outside, "outside sentinel").unwrap();
+        let roots = [Root::rw(&root), Root::ro(&ro)];
+        let inv = ToolInvocation::for_test_with_roots("call-1", &roots);
+
+        let err = WriteHandler
+            .invoke(
+                inv.clone(),
+                json!({ "path": "vendor/sentinel.txt", "content": "updated" }),
+            )
+            .await
+            .unwrap_err();
+        assert_read_only_root(&err);
+        let err = WriteHandler
+            .invoke(
+                inv.clone(),
+                json!({ "path": outside.to_str().unwrap(), "content": "updated" }),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ToolError::Denied {
+                    code: ToolDenialCode::OutsideRoots,
+                    ..
+                }
+            ),
+            "got {err:?}"
+        );
+        WriteHandler
+            .invoke(
+                inv.clone(),
+                json!({ "path": "generated/nested.txt", "content": "first write" }),
+            )
+            .await
+            .unwrap();
+        let generated = root.join("generated/nested.txt");
+        assert_eq!(std::fs::read_to_string(&generated).unwrap(), "first write");
+
+        WriteHandler
+            .invoke(
+                inv,
+                json!({ "path": "generated/nested.txt", "content": "updated" }),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(std::fs::read_to_string(generated).unwrap(), "updated");
+        assert_eq!(std::fs::read_to_string(sentinel).unwrap(), "original");
+        assert_eq!(
+            std::fs::read_to_string(outside).unwrap(),
+            "outside sentinel"
+        );
+        assert_eq!(entries(&ro), [std::ffi::OsString::from("sentinel.txt")]);
+    }
+    // End file boundary regression tests
 }
