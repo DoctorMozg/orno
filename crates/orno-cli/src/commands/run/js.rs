@@ -755,6 +755,49 @@ mod workspace_loader_tests {
         }
         Ok(())
     }
+    // Begin U11 repair 4 SDK loader regression
+    #[tokio::test]
+    async fn repair4_sdk_loader_admits_relocation_with_invalid_inner_git_metadata() -> Result<()> {
+        use crate::commands::script::workspace_loader_tests::{
+            invalid_inner_git_plan, managed_loader_child,
+        };
+
+        if in_loader_child() {
+            return run_sdk().await;
+        }
+
+        let dir = tempfile::tempdir().expect("create an isolated process workspace");
+        let cwd = dir
+            .path()
+            .canonicalize()
+            .expect("resolve the fixture checkout");
+        let plan = invalid_inner_git_plan(&cwd);
+        let system_path = std::env::var_os("PATH").expect("PATH for the fixture Git binary");
+        let git_name = format!("git{}", std::env::consts::EXE_SUFFIX);
+        let git = std::env::split_paths(&system_path)
+            .map(|path| path.join(&git_name))
+            .find(|path| path.is_file())
+            .expect("find the fixture Git binary");
+        std::fs::copy(git, cwd.join(git_name))
+            .expect("keep Git available without a sandbox backend");
+        let start = json!({"type": "start", "plan": plan, "env": {}, "secrets": {}});
+        let output = managed_loader_child(&cwd)
+            .env("PATH", &cwd)
+            .write_stdin(format!("{start}\n"))
+            .output()
+            .expect("run the SDK worker fixture");
+
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(!output.status.success(), "{stdout}\n{stderr}");
+        assert!(stdout.contains(r#""type":"ready""#), "{stdout}\n{stderr}");
+        assert!(
+            stderr.contains("the run needs a sandbox it cannot set up"),
+            "the plan must pass SDK admission and reach sandbox setup: {stderr}"
+        );
+        Ok(())
+    }
+    // End U11 repair 4 SDK loader regression
     // End SDK loader tests for managed Git roots
 }
 // U11 B3 SDK worker loader tests end

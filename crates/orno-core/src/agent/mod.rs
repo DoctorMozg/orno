@@ -185,6 +185,11 @@ impl AgentPublications {
         }
     }
 
+    #[cfg(feature = "script")]
+    pub(crate) fn defer(sink: Arc<dyn EventSink>, event: Event) {
+        Self::enqueue(Box::pin(async move { sink.record(event).await }));
+    }
+
     pub(crate) async fn record(
         sink: &Arc<dyn EventSink>,
         event: Event,
@@ -207,6 +212,10 @@ impl AgentPublications {
             }
         }
         // Keep the already-polled write. Retrying it can duplicate an observed event.
+        Self::enqueue(publication);
+    }
+
+    fn enqueue(publication: PendingEvent) {
         AGENT_PUBLICATIONS.with(|queue| queue.borrow_mut().pending.push(publication));
     }
 }

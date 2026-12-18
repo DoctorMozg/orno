@@ -458,6 +458,61 @@ pub(in crate::commands) mod workspace_loader_tests {
             "{error:#}"
         );
     }
+    // Begin U11 repair 4 file loader regression
+    pub(in crate::commands) fn invalid_inner_git_plan(workspace: &Path) -> Value {
+        let mut plan = managed_overlap_plan(workspace, false);
+        let inner = workspace.join("inner");
+        let metadata = inner.join(".git");
+        let mount = metadata.join("fixture-mount");
+        for directory in [
+            mount.as_path(),
+            &metadata.join("objects"),
+            &metadata.join("refs"),
+        ] {
+            std::fs::create_dir_all(directory).expect("create the inner fixture directories");
+        }
+        std::fs::write(metadata.join("HEAD"), "invalid HEAD\n")
+            .expect("write the deliberately invalid inner metadata");
+        let mut probe = assert_cmd::Command::new("git");
+        isolate_fixture_git(&mut probe, workspace);
+        let discovered = probe
+            .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+            .current_dir(&inner)
+            .timeout(Duration::from_secs(5))
+            .assert()
+            .success();
+        let common = String::from_utf8_lossy(&discovered.get_output().stdout);
+        assert_eq!(
+            Path::new(common.trim())
+                .canonicalize()
+                .expect("Git's discovered common directory"),
+            workspace
+                .join(".git")
+                .canonicalize()
+                .expect("the enclosing common directory"),
+        );
+
+        plan["git"]["repo"] = json!("inner");
+        plan["agents"]["parent"]["policy"]["roots"][1]["path"] = json!(metadata);
+        plan["commands"]["local"]["sandbox"]["rw"] = json!([mount]);
+        plan
+    }
+
+    #[tokio::test]
+    async fn repair4_file_loader_admits_relocation_with_invalid_inner_git_metadata() {
+        if !in_loader_child() {
+            let dir = tempfile::tempdir().expect("create an isolated process workspace");
+            managed_loader_child(dir.path()).assert().success();
+            return;
+        }
+
+        let cwd = std::env::current_dir().expect("fixture process workspace");
+        let plan = invalid_inner_git_plan(&cwd);
+        load_fixture_plan(&cwd.join("pipeline.mjs"), &plan)
+            .await
+            .unwrap_or_else(|error| panic!("Git selects the enclosing repository: {error:#}"));
+    }
+    // End U11 repair 4 file loader regression
     // End file loader tests for managed Git roots
 }
 // U11 B3 file loader tests end

@@ -1,6 +1,7 @@
 //! Semantic checks behind [`super::PipelineSpec::validate`]. Every function
 //! appends to a shared error list so one run reports every problem at once.
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io::ErrorKind;
 use std::net::IpAddr;
@@ -14,6 +15,7 @@ use crate::sandbox::{canonical_or_absolute, overlaps_ro_root};
 use crate::tool::command::command_root_violations;
 use crate::tool::net_guard::{is_blocked_ip, literal_ip};
 use crate::tool::{ToolDescriptor, ToolEffect, ToolEffects, builtin_descriptor};
+use crate::util::child_env;
 
 use super::schema::{
     AgentConfig, AgentPolicy, MAX_RECOVERY_RETRIES, McpAuthConfig, McpDefaults, McpServerConfig,
@@ -316,6 +318,7 @@ pub(crate) fn validate_agents(
         spec,
         options,
         custom_tools,
+        managed_root: OnceCell::new(),
     };
     for (name, config) in agents {
         config.middleware.validate(
@@ -730,6 +733,7 @@ struct Declared<'a> {
     spec: &'a PipelineSpec,
     options: &'a ValidationOptions,
     custom_tools: BTreeMap<&'a str, &'a ToolDescriptor>,
+    managed_root: OnceCell<Option<PathBuf>>,
 }
 
 fn validate_tool(
@@ -1028,13 +1032,15 @@ fn validate_command_roots(
         .is_some_and(|root| root.mode() == RootMode::Ro);
     let retained_roots = &ro_roots[usize::from(primary_is_read_only)..];
     let cwd = std::env::current_dir().ok().map(|path| locate(&path));
-    let managed_root = cwd
-        .as_deref()
-        .zip(declared.options.managed_git(declared.spec))
-        .and_then(|(cwd, git)| managed_worktree_root(&cwd.join(&git.repo)));
     let protects_workspaces = retained_roots.iter().any(|(_, resolved)| {
         resolved == Path::new(std::path::MAIN_SEPARATOR_STR)
-            || managed_root
+            || declared
+                .managed_root
+                .get_or_init(|| {
+                    cwd.as_deref()
+                        .zip(declared.options.managed_git(declared.spec))
+                        .and_then(|(cwd, git)| managed_worktree_root(&cwd.join(&git.repo)))
+                })
                 .as_ref()
                 .is_some_and(|workspace| workspace.starts_with(resolved))
     });
@@ -1061,20 +1067,14 @@ fn validate_command_roots(
     }
 }
 
-/// Recognizes a local checkout without requiring Git or a repository at validation time.
+/// Infers placement only for a standard checkout confirmed by local Git discovery.
 fn managed_worktree_root(repo: &Path) -> Option<PathBuf> {
-    for dir in repo.canonicalize().ok()?.ancestors() {
+    let repo = repo.canonicalize().ok()?;
+    for dir in repo.ancestors() {
         let git_dir = dir.join(".git");
         match git_dir.symlink_metadata() {
             Ok(metadata) if metadata.is_dir() => {
-                if !git_dir.join("HEAD").is_file()
-                    || !git_dir.join("objects").is_dir()
-                    || !git_dir.join("refs").is_dir()
-                    || !matches!(
-                        git_dir.join("commondir").symlink_metadata(),
-                        Err(error) if error.kind() == ErrorKind::NotFound
-                    )
-                {
+                if git_common_dir(&repo)? != git_dir {
                     return None;
                 }
                 let worktrees = git_dir.join("orno-worktrees");
@@ -1088,12 +1088,23 @@ fn managed_worktree_root(repo: &Path) -> Option<PathBuf> {
             Err(error) if error.kind() == ErrorKind::NotFound => {},
             _ => return None,
         }
-        if dir.join("HEAD").try_exists().ok()? {
-            // A closer bare repository can take precedence over the enclosing checkout.
-            return None;
-        }
     }
     None
+}
+
+fn git_common_dir(repo: &Path) -> Option<PathBuf> {
+    let mut command = tokio::process::Command::new("git");
+    // Match runtime discovery even when validation is called inside a Git hook.
+    child_env::scrub(&mut command, false);
+    command
+        .arg("-C")
+        .arg(repo)
+        .args(["rev-parse", "--git-common-dir"]);
+    let output = command.into_std().output().ok()?;
+    output.status.success().then_some(())?;
+    repo.join(String::from_utf8_lossy(&output.stdout).trim())
+        .canonicalize()
+        .ok()
 }
 
 /// Holds every descendant to each rooted ancestor's roots, not just its direct parent's,
