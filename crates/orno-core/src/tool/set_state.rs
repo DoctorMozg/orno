@@ -16,7 +16,9 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use schemars::JsonSchema;
 use serde::Deserialize;
-use serde_json::{Map, Value};
+#[cfg(test)]
+use serde_json::Map;
+use serde_json::Value;
 use tracing::{debug, instrument};
 
 use super::{ToolEffect, ToolHandler, ToolInvocation};
@@ -128,7 +130,7 @@ impl ToolHandler for SetStateHandler {
             source: "state buffer mutex poisoned".into(),
         })?;
 
-        let map = as_object_mut(&mut guard).ok_or_else(|| ToolError::Invocation {
+        let map = guard.as_object_mut().ok_or_else(|| ToolError::Invocation {
             name: TOOL_NAME.to_string(),
             source: "state buffer is not a JSON object — LoopAgent initializer invariant violated"
                 .into(),
@@ -138,24 +140,22 @@ impl ToolHandler for SetStateHandler {
         // roll back if it exceeds the cap. Keeping the rollback inline
         // avoids a full clone of the map on the happy path.
         let previous = map.insert(key.clone(), redacted.clone());
-        let serialized_len = serde_json::to_string(&*guard)
-            .map(|s| s.len())
-            .map_err(|e| ToolError::Invocation {
-                name: TOOL_NAME.to_string(),
-                source: Box::new(e),
-            })?;
+        let serialized_len =
+            serde_json::to_string(&*map)
+                .map(|s| s.len())
+                .map_err(|e| ToolError::Invocation {
+                    name: TOOL_NAME.to_string(),
+                    source: Box::new(e),
+                })?;
 
         if serialized_len > self.max_bytes {
-            // Re-borrow as object for rollback; we already validated shape.
-            if let Some(map) = as_object_mut(&mut guard) {
-                match previous {
-                    Some(prev) => {
-                        map.insert(key.clone(), prev);
-                    },
-                    None => {
-                        map.remove(&key);
-                    },
-                }
+            match previous {
+                Some(prev) => {
+                    map.insert(key.clone(), prev);
+                },
+                None => {
+                    map.remove(&key);
+                },
             }
             return Err(ToolError::StateTooLarge {
                 name: TOOL_NAME.to_string(),
@@ -204,13 +204,6 @@ fn validate_key(k: &str) -> Result<(), ToolError> {
         }
     }
     Ok(())
-}
-
-fn as_object_mut(v: &mut Value) -> Option<&mut Map<String, Value>> {
-    match v {
-        Value::Object(m) => Some(m),
-        _ => None,
-    }
 }
 
 #[cfg(test)]

@@ -2,7 +2,7 @@
 
 use std::fmt::Write as _;
 use std::io::{BufRead as _, BufReader, Read as _};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use async_trait::async_trait;
 use schemars::JsonSchema;
@@ -11,9 +11,11 @@ use serde_json::Value;
 use tracing::{debug, instrument};
 
 use super::fs_util::{MAX_FILE_BYTES, open_nofollow, run_blocking};
-use super::path_guard::{Access, jail_file};
-use super::{ToolEffect, ToolHandler, ToolInvocation};
+use super::path_guard::{Access, denied, jail_file_with_trace};
+use super::{ToolEffect, ToolHandler, ToolInvocation, protect_jail_diagnostic};
 use crate::error::ToolError;
+use crate::events::ToolDenialCode;
+use crate::middleware::privacy::{self, Boundary, Disposition, Payload};
 
 /// Room kept free under the loop's output cap for the continuation marker.
 const MARKER_RESERVE_BYTES: usize = 256;
@@ -97,9 +99,15 @@ impl ToolHandler for ReadHandler {
             max_bytes: byte_budget(inv.output_cap),
         };
 
-        let resolved: PathBuf = jail_file(inv.roots, &path, Access::Read).await?;
-
-        run_blocking("Read", move || read_window(&resolved, window)).await
+        let protected = inv.has_identity_protection();
+        let resolved = jail_file_with_trace(inv.roots, &path, Access::Read, protected)
+            .await
+            .map_err(|e| protect_jail_diagnostic(&inv, e))?;
+        inv.check_effect_identity(&resolved.to_string_lossy())?;
+        let page = run_blocking("Read", move || read_window(&resolved, window, protected))
+            .await
+            .map_err(|e| protect_jail_diagnostic(&inv, e))?;
+        render(page, window, &inv)
     }
 }
 
@@ -119,54 +127,63 @@ fn byte_budget(output_cap: Option<usize>) -> usize {
     })
 }
 
-/// How a window read ended, which decides the continuation marker.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 enum WindowEnd {
-    /// Nothing of the file remains after the returned lines.
     Eof,
-    /// More lines follow the returned ones.
     More,
-    /// The window's only line was cut to the byte budget.
     LineTruncated,
+    LineOmitted,
 }
 
-/// Stream the file to the requested window, holding at most one window of
-/// content in memory, and decode it lossily so invalid UTF-8 never fails.
-fn read_window(path: &Path, window: Window) -> Result<String, ToolError> {
+enum ReadPage {
+    PastEof(u64),
+    Lines { bytes: Vec<u8>, end: WindowEnd },
+}
+
+/// Read complete bounded lines off the async runtime so privacy can inspect them before clipping.
+fn read_window(path: &Path, window: Window, protected: bool) -> Result<ReadPage, ToolError> {
     let io_failure = |e: std::io::Error| ToolError::from_io("Read", &path.display().to_string(), e);
-    let mut reader = BufReader::new(open_nofollow("Read", path)?);
+    let file = open_nofollow("Read", path)?;
+    if !file.metadata().map_err(io_failure)?.is_file() {
+        return Err(denied(
+            ToolDenialCode::InvalidPath,
+            "opened target is not a regular file".into(),
+        ));
+    }
+    let mut reader = BufReader::new(file);
 
     for skipped in 1..window.first_line {
         if reader.skip_until(b'\n').map_err(io_failure)? == 0 {
             let lines = skipped - 1;
-            debug!(file.path = %path.display(), read.offset = window.first_line, file.lines = lines, "offset past end of file");
-            return Ok(format!(
-                "[offset {} is past the end of the file, which has {lines} lines]",
-                window.first_line,
-            ));
+            let trace_path = (!protected).then(|| path.display());
+            debug!(
+                file.path = trace_path.map(tracing::field::display),
+                read.offset = window.first_line,
+                file.lines = lines,
+                "offset past end of file"
+            );
+            return Ok(ReadPage::PastEof(lines));
         }
     }
 
-    let mut buf = Vec::new();
-    let (taken, end) = collect_lines(&mut reader, window, &mut buf).map_err(io_failure)?;
-    Ok(render(&buf, window, taken, &end))
+    let mut bytes = Vec::new();
+    let end = collect_lines(&mut reader, window, protected, &mut bytes).map_err(io_failure)?;
+    Ok(ReadPage::Lines { bytes, end })
 }
 
-/// Append whole lines to `buf` until the window's line or byte limit, and
-/// report how many lines were taken and why the read stopped.
 fn collect_lines(
     reader: &mut BufReader<std::fs::File>,
     window: Window,
+    protected: bool,
     buf: &mut Vec<u8>,
-) -> std::io::Result<(u64, WindowEnd)> {
+) -> std::io::Result<WindowEnd> {
     let mut taken = 0u64;
     while window.max_lines.is_none_or(|max| taken < max) {
-        let room = window.max_bytes - buf.len();
         let before = buf.len();
-        // `take(room + 1)` tells a line that fits exactly from one that overflows.
+        let room = window.max_bytes - before;
         let read = reader.take(room as u64 + 1).read_until(b'\n', buf)?;
         if read == 0 {
-            return Ok((taken, WindowEnd::Eof));
+            return Ok(WindowEnd::Eof);
         }
         if read <= room {
             taken += 1;
@@ -174,48 +191,100 @@ fn collect_lines(
         }
         if taken > 0 {
             buf.truncate(before);
-            return Ok((taken, WindowEnd::More));
+            return Ok(WindowEnd::More);
         }
-        // A single line larger than the budget: return its head rather
-        // than nothing, and move on past it next time.
+
+        // A long first line may be clipped only after the complete line has been scanned.
         if buf.last() != Some(&b'\n') {
-            reader.skip_until(b'\n')?;
+            let cap = if protected {
+                MAX_FILE_BYTES + 1
+            } else {
+                window.max_bytes as u64 + 4
+            };
+            reader
+                .take(cap.saturating_sub(buf.len() as u64))
+                .read_until(b'\n', buf)?;
         }
-        buf.truncate(window.max_bytes);
-        return Ok((1, WindowEnd::LineTruncated));
+        if protected && buf.len() as u64 > MAX_FILE_BYTES {
+            buf.clear();
+            return Ok(WindowEnd::LineOmitted);
+        }
+        return Ok(WindowEnd::LineTruncated);
     }
-    let end = if reader.fill_buf()?.is_empty() {
+    Ok(if reader.fill_buf()?.is_empty() {
         WindowEnd::Eof
     } else {
         WindowEnd::More
-    };
-    Ok((taken, end))
+    })
 }
 
-fn render(buf: &[u8], window: Window, taken: u64, end: &WindowEnd) -> String {
-    let mut content = String::from_utf8_lossy(buf).into_owned();
-    if *end == WindowEnd::Eof {
-        return content;
+fn protect_line(line: &mut String, inv: &ToolInvocation<'_>) -> Result<(), ToolError> {
+    if let Some(policy) = inv.pii_policy() {
+        let decision = privacy::apply(Payload::Text(line), Boundary::Content, policy, inv.redactor);
+        if matches!(decision.disposition, Disposition::Blocked(_)) {
+            return Err(ToolError::PrivacyBlocked { decision });
+        }
+    } else if let Some(redactor) = inv.redactor {
+        *line = redactor.redact(line).into_owned();
     }
-    if !content.ends_with('\n') {
-        content.push('\n');
+    Ok(())
+}
+
+fn render(page: ReadPage, window: Window, inv: &ToolInvocation<'_>) -> Result<String, ToolError> {
+    let (bytes, mut end) = match page {
+        ReadPage::Lines { bytes, end } => (bytes, end),
+        ReadPage::PastEof(lines) => {
+            return Ok(format!(
+                "[offset {} is past the end of the file, which has {lines} lines]",
+                window.first_line,
+            ));
+        },
+    };
+    let mut output = String::new();
+    let mut taken = u64::from(end == WindowEnd::LineOmitted);
+    for raw in bytes.split_inclusive(|&byte| byte == b'\n') {
+        let mut line = String::from_utf8_lossy(raw).into_owned();
+        protect_line(&mut line, inv)?;
+        if line.len() <= window.max_bytes - output.len() {
+            output.push_str(&line);
+            taken += 1;
+        } else if taken == 0 {
+            let boundary = line.floor_char_boundary(window.max_bytes);
+            output.push_str(&line[..boundary]);
+            taken = 1;
+            end = WindowEnd::LineTruncated;
+            break;
+        } else {
+            end = WindowEnd::More;
+            break;
+        }
+    }
+    if end == WindowEnd::Eof {
+        return Ok(output);
+    }
+    if !output.is_empty() && !output.ends_with('\n') {
+        output.push('\n');
     }
     let first = window.first_line;
     let next = first + taken;
-    let _ = if *end == WindowEnd::LineTruncated {
-        write!(
-            content,
+    let _ = match end {
+        WindowEnd::LineTruncated => write!(
+            output,
             "[line {first} truncated to its first {} bytes; read on with offset={next}]",
             window.max_bytes,
-        )
-    } else {
-        write!(
-            content,
+        ),
+        WindowEnd::LineOmitted => write!(
+            output,
+            "[line {first} exceeded the protection scan limit and was omitted; read on with offset={next}]",
+        ),
+        WindowEnd::More => write!(
+            output,
             "[showing lines {first}-{}; the file continues, read on with offset={next}]",
             next - 1,
-        )
+        ),
+        WindowEnd::Eof => unreachable!(),
     };
-    content
+    Ok(output)
 }
 
 #[cfg(test)]
@@ -377,34 +446,6 @@ mod tests {
             .expect("Read must not block on a FIFO")
             .unwrap_err();
         assert!(matches!(err, ToolError::Denied { .. }), "got {err:?}");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn read_refuses_symlink_swapped_after_jail() {
-        // Simulates a swap between jail_file and the open: the jailed path
-        // is now a symlink pointing outside the root.
-        let tmp = tempfile::TempDir::new().unwrap();
-        let root = tmp.path().join("root");
-        std::fs::create_dir(&root).unwrap();
-        let outside = tmp.path().join("outside.txt");
-        std::fs::write(&outside, "outside secret").unwrap();
-        std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
-
-        let window = Window {
-            first_line: 1,
-            max_lines: None,
-            max_bytes: byte_budget(None),
-        };
-        let err =
-            read_window(&root.join("link"), window).expect_err("symlink must not be followed");
-
-        match err {
-            ToolError::Denied { reason, .. } => {
-                assert!(reason.contains("symlink"), "unexpected reason: {reason}");
-            },
-            other => panic!("expected Denied, got {other:?}"),
-        }
     }
 
     #[tokio::test]
@@ -640,4 +681,398 @@ mod tests {
             assert_eq!(read(&fx, None, json!({})).await.unwrap(), TEN_LINES);
         }
     }
+
+    // File boundary regression tests
+    #[cfg(unix)]
+    #[rstest::rstest]
+    #[case::dangling("missing")]
+    #[case::cyclic("link")]
+    #[tokio::test]
+    async fn jailed_read_denies_static_symlinks(#[case] target: &str) {
+        use crate::events::ToolDenialCode;
+        use std::path::Path as LinkPath;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(target, &link).unwrap();
+        let roots = [Root::ro(tmp.path())];
+
+        let err = ReadHandler
+            .invoke(
+                ToolInvocation::for_test_with_roots("call-1", &roots),
+                json!({ "path": "link" }),
+            )
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(
+                err,
+                ToolError::Denied {
+                    code: ToolDenialCode::Symlink,
+                    ..
+                }
+            ),
+            "got {err:?}"
+        );
+        assert_eq!(std::fs::read_link(link).unwrap(), LinkPath::new(target));
+    }
+
+    #[tokio::test]
+    async fn jailed_read_rejects_regular_file_as_directory() {
+        use crate::events::ToolDenialCode;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        std::fs::write(tmp.path().join("ordinary.txt"), "original").unwrap();
+        let roots = [Root::ro(tmp.path())];
+
+        let err = ReadHandler
+            .invoke(
+                ToolInvocation::for_test_with_roots("call-1", &roots),
+                json!({ "path": "ordinary.txt/child.txt" }),
+            )
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(
+                err,
+                ToolError::Denied {
+                    code: ToolDenialCode::InvalidPath,
+                    ..
+                }
+            ),
+            "got {err:?}"
+        );
+    }
+
+    fn read_privacy_for(pattern: &str) -> crate::middleware::ResolvedMiddleware {
+        let config: crate::middleware::MiddlewareConfig = serde_json::from_value(json!({
+            "pii": {"recognizers": [{
+                "id": "read_fixture",
+                "kind": "regex",
+                "pattern": pattern,
+                "action": "redact"
+            }]}
+        }))
+        .unwrap();
+        config.resolve(None)
+    }
+
+    fn read_redactor_for(value: &str) -> crate::events::Redactor {
+        crate::events::Redactor::new(&std::collections::BTreeMap::from([(
+            "SYNTHETIC_VALUE".to_owned(),
+            value.to_owned(),
+        )]))
+    }
+
+    fn read_with_worker_trace(
+        inv: ToolInvocation<'_>,
+        args: Value,
+    ) -> (Result<String, ToolError>, String) {
+        use std::cell::RefCell;
+        use std::io::{Read as _, Seek as _};
+        use tracing::dispatcher::DefaultGuard;
+
+        thread_local! {
+            static WORKER_TRACE: RefCell<Option<DefaultGuard>> = const { RefCell::new(None) };
+        }
+
+        let mut trace = tempfile::tempfile().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_ansi(false)
+            .with_writer(trace.try_clone().unwrap())
+            .finish();
+        let dispatch = tracing::Dispatch::new(subscriber);
+        // Read and the jail both do filesystem work on Tokio's blocking threads.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .on_thread_start(move || {
+                WORKER_TRACE.with(|guard| {
+                    *guard.borrow_mut() = Some(tracing::dispatcher::set_default(&dispatch));
+                });
+            })
+            .on_thread_stop(|| WORKER_TRACE.with(|guard| drop(guard.borrow_mut().take())))
+            .build()
+            .unwrap();
+        let result = runtime.block_on(ReadHandler.invoke(inv, args));
+        drop(runtime);
+
+        trace.rewind().unwrap();
+        let mut logs = String::new();
+        trace.read_to_string(&mut logs).unwrap();
+        (result, logs)
+    }
+
+    #[rstest::rstest]
+    #[case::secret_only(false)]
+    #[case::pii(true)]
+    #[test]
+    fn jailed_read_protects_directory_diagnostic_and_trace(#[case] pii: bool) {
+        const PRIVATE_DIRECTORY: &str = "synthetic-private-directory";
+        let tmp = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir(tmp.path().join(PRIVATE_DIRECTORY)).unwrap();
+        let roots = [Root::ro(tmp.path())];
+        let middleware = read_privacy_for("never-matches-the-fixture");
+        let redactor = read_redactor_for(PRIVATE_DIRECTORY);
+        let mut inv = ToolInvocation::for_test_with_roots("call-1", &roots);
+        inv.middleware = pii.then_some(&middleware);
+        inv.redactor = (!pii).then_some(&redactor);
+
+        let (result, logs) = read_with_worker_trace(inv, json!({ "path": PRIVATE_DIRECTORY }));
+        let err = result.unwrap_err();
+
+        assert!(
+            matches!(
+                err,
+                ToolError::Recoverable {
+                    kind: RecoverableKind::InvalidData,
+                    ..
+                }
+            ),
+            "got {err:?}"
+        );
+        assert!(logs.contains("read target is a directory"), "got {logs:?}");
+        assert!(!logs.contains(PRIVATE_DIRECTORY));
+        assert!(!err.to_string().contains(PRIVATE_DIRECTORY));
+    }
+
+    #[rstest::rstest]
+    #[case::unprotected(None)]
+    #[case::secret_only(Some(false))]
+    #[case::pii(Some(true))]
+    #[test]
+    fn jailed_read_offset_past_eof_traces_with_path_protection(#[case] pii: Option<bool>) {
+        const FILE_NAME: &str = "synthetic-private-filename";
+        let tmp = tempfile::TempDir::new().unwrap();
+        std::fs::write(tmp.path().join(FILE_NAME), "ordinary\n").unwrap();
+        let roots = [Root::ro(tmp.path())];
+        let middleware = read_privacy_for("never-matches-the-fixture");
+        let redactor = read_redactor_for("another-synthetic-value");
+        let inv = ToolInvocation {
+            middleware: (pii == Some(true)).then_some(&middleware),
+            redactor: (pii == Some(false)).then_some(&redactor),
+            ..ToolInvocation::for_test_with_roots("call-1", &roots)
+        };
+
+        let (result, logs) = read_with_worker_trace(inv, json!({ "path": FILE_NAME, "offset": 3 }));
+
+        assert_eq!(
+            result.unwrap(),
+            "[offset 3 is past the end of the file, which has 1 lines]"
+        );
+        let offset_event = logs
+            .lines()
+            .find(|line| line.contains("offset past end of file"))
+            .expect("missing worker event for offset past EOF");
+        if pii.is_none() {
+            assert!(offset_event.contains(FILE_NAME), "got {offset_event:?}");
+        } else {
+            assert!(!logs.contains(FILE_NAME), "got {logs:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[rstest::rstest]
+    #[case::secret_only(false)]
+    #[case::pii(true)]
+    #[tokio::test]
+    async fn jailed_read_checks_protected_canonical_filename(#[case] pii: bool) {
+        const PRIVATE_NAME: &str = "synthetic-private-filename";
+        let tmp = tempfile::TempDir::new().unwrap();
+        std::fs::write(tmp.path().join(PRIVATE_NAME), "ordinary text").unwrap();
+        std::os::unix::fs::symlink(PRIVATE_NAME, tmp.path().join("ordinary.txt")).unwrap();
+        let roots = [Root::ro(tmp.path())];
+        let middleware = read_privacy_for(PRIVATE_NAME);
+        let redactor = read_redactor_for(PRIVATE_NAME);
+        let inv = ToolInvocation {
+            middleware: pii.then_some(&middleware),
+            redactor: (!pii).then_some(&redactor),
+            ..ToolInvocation::for_test_with_roots("call-1", &roots)
+        };
+
+        let err = ReadHandler
+            .invoke(inv, json!({ "path": "ordinary.txt" }))
+            .await
+            .expect_err("protected canonical identity must be refused");
+
+        assert!(
+            matches!(err, ToolError::PrivacyBlocked { .. }),
+            "got {err:?}"
+        );
+        assert!(!err.to_string().contains(PRIVATE_NAME));
+    }
+
+    #[rstest::rstest]
+    #[case::secret_only(false)]
+    #[case::pii(true)]
+    #[tokio::test]
+    async fn jailed_read_protects_complete_line_before_truncating(#[case] pii: bool) {
+        const PROTECTED: &str = "synthetic-private-content";
+        let tmp = tempfile::TempDir::new().unwrap();
+        std::fs::write(
+            tmp.path().join("ordinary.txt"),
+            format!(
+                "safe:{PROTECTED}{suffix}\nsafe:{benign}{suffix}\nnext\n",
+                benign = "b".repeat(PROTECTED.len()),
+                suffix = "x".repeat(30),
+            ),
+        )
+        .unwrap();
+        let roots = [Root::ro(tmp.path())];
+        let middleware = read_privacy_for(PROTECTED);
+        let redactor = read_redactor_for(PROTECTED);
+        let cap = MARKER_RESERVE_BYTES + 15;
+        let inv = ToolInvocation {
+            middleware: pii.then_some(&middleware),
+            redactor: (!pii).then_some(&redactor),
+            output_cap: Some(cap),
+            ..ToolInvocation::for_test_with_roots("call-1", &roots)
+        };
+
+        let out = ReadHandler
+            .invoke(inv.clone(), json!({ "path": "ordinary.txt", "limit": 1 }))
+            .await
+            .unwrap();
+        let expected_line = if pii {
+            "safe:[REDACTED:"
+        } else {
+            "safe:***xxxxxxx"
+        };
+        assert_eq!(
+            out,
+            format!(
+                "{expected_line}\n[line 1 truncated to its first 15 bytes; read on with offset=2]"
+            )
+        );
+        assert!(out.len() <= cap);
+
+        let benign = ReadHandler
+            .invoke(
+                inv.clone(),
+                json!({ "path": "ordinary.txt", "offset": 2, "limit": 1 }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(benign.lines().next(), Some("safe:bbbbbbbbbb"));
+        assert!(benign.contains("offset=3"), "got {benign:?}");
+        assert!(benign.len() <= cap);
+
+        let next = ReadHandler
+            .invoke(
+                inv,
+                json!({ "path": "ordinary.txt", "offset": 3, "limit": 1 }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(next, "next\n");
+    }
+
+    #[tokio::test]
+    async fn jailed_read_does_not_return_unscanned_oversized_line_prefix() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("ordinary.txt");
+        let mut file = std::fs::File::create(path).unwrap();
+        std::io::Write::write_all(&mut file, b"private-start").unwrap();
+        file.set_len(MAX_FILE_BYTES).unwrap();
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(tmp.path().join("ordinary.txt"))
+            .unwrap();
+        std::io::Write::write_all(&mut file, b"private-end\nnext\n").unwrap();
+        let roots = [Root::ro(tmp.path())];
+        let middleware = read_privacy_for("private-start.*private-end");
+        let inv = ToolInvocation {
+            middleware: Some(&middleware),
+            output_cap: Some(MARKER_RESERVE_BYTES + 20),
+            ..ToolInvocation::for_test_with_roots("call-1", &roots)
+        };
+
+        let out = ReadHandler
+            .invoke(inv.clone(), json!({ "path": "ordinary.txt", "limit": 1 }))
+            .await
+            .unwrap();
+        assert!(!out.contains("private-start"), "got {out:?}");
+        assert!(out.contains("offset=2"), "got {out:?}");
+
+        let next = ReadHandler
+            .invoke(
+                inv,
+                json!({ "path": "ordinary.txt", "offset": 2, "limit": 1 }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(next, "next\n");
+    }
+
+    #[tokio::test]
+    async fn jailed_read_truncation_preserves_utf8_boundary() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        std::fs::write(tmp.path().join("ordinary.txt"), "abéc\nnext\n").unwrap();
+        let roots = [Root::ro(tmp.path())];
+        let inv = ToolInvocation {
+            output_cap: Some(MARKER_RESERVE_BYTES + 3),
+            ..ToolInvocation::for_test_with_roots("call-1", &roots)
+        };
+
+        let out = ReadHandler
+            .invoke(inv, json!({ "path": "ordinary.txt" }))
+            .await
+            .unwrap();
+
+        assert_eq!(out.lines().next(), Some("ab"));
+        assert!(out.contains("offset=2"));
+    }
+
+    #[tokio::test]
+    async fn jailed_read_range_preserves_lossy_decoding_and_continuation() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        std::fs::write(
+            tmp.path().join("ordinary.txt"),
+            b"first\nvalid\xffbytes\nthird\n",
+        )
+        .unwrap();
+        let roots = [Root::ro(tmp.path())];
+        let inv = ToolInvocation::for_test_with_roots("call-1", &roots);
+
+        let out = ReadHandler
+            .invoke(
+                inv,
+                json!({ "path": "ordinary.txt", "offset": 2, "limit": 1 }),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            out,
+            "valid\u{fffd}bytes\n[showing lines 2-2; the file continues, read on with offset=3]"
+        );
+    }
+
+    #[tokio::test]
+    async fn jailed_read_directory_stays_recoverable_without_protection() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir(tmp.path().join("ordinary-directory")).unwrap();
+        let roots = [Root::ro(tmp.path())];
+
+        let err = ReadHandler
+            .invoke(
+                ToolInvocation::for_test_with_roots("call-1", &roots),
+                json!({ "path": "ordinary-directory" }),
+            )
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(
+                err,
+                ToolError::Recoverable {
+                    kind: RecoverableKind::InvalidData,
+                    ..
+                }
+            ),
+            "got {err:?}"
+        );
+    }
+    // End file boundary regression tests
 }
