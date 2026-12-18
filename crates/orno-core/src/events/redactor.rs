@@ -405,6 +405,15 @@ fn lower_hex(bytes: &[u8]) -> String {
 /// Read-only matcher for validating a payload and its wire bytes before admission.
 pub struct RedactionSnapshot<'a>(&'a Patterns);
 
+/// Frozen matcher for sizing a Read page on the blocking worker.
+pub(crate) struct ReadMatcher(Arc<Patterns>);
+
+impl ReadMatcher {
+    pub(crate) fn snapshot(&self) -> RedactionSnapshot<'_> {
+        RedactionSnapshot(&self.0)
+    }
+}
+
 impl RedactionSnapshot<'_> {
     /// Longest raw or derived matcher pattern, in bytes.
     pub(crate) fn max_secret_len(&self) -> usize {
@@ -538,6 +547,11 @@ impl Redactor {
     pub fn with_snapshot<T>(&self, admit: impl FnOnce(&RedactionSnapshot<'_>) -> T) -> T {
         let patterns = self.read_patterns();
         admit(&RedactionSnapshot(&patterns))
+    }
+
+    /// Freeze the matcher for Read's blocking page sizing. Admission uses the live matcher.
+    pub(crate) fn snapshot_for_read(&self) -> ReadMatcher {
+        ReadMatcher(self.current())
     }
 
     /// Build a redactor from the run's secret values. Duplicate

@@ -18,7 +18,7 @@ use super::path_guard::{Access, denied, jail_file_with_trace};
 use super::{ToolEffect, ToolHandler, ToolInvocation, protect_jail_diagnostic};
 use crate::error::ToolError;
 use crate::events::ToolDenialCode;
-use crate::events::redactor::RedactionSnapshot;
+use crate::events::redactor::{ReadMatcher, RedactionSnapshot};
 use crate::middleware::privacy::{self, BlockReason, Decision, Disposition, ReadSpan};
 
 /// Room kept free under the loop's output cap for the continuation marker.
@@ -111,7 +111,11 @@ impl ToolHandler for ReadHandler {
         let scan = if inv.pii_policy().is_some() {
             Scan::Configured
         } else if let Some(redactor) = inv.redactor.filter(|_| protected) {
-            Scan::Credentials(credential_context(redactor.max_secret_len())?)
+            let matcher = redactor.snapshot_for_read();
+            Scan::Credentials {
+                context: credential_context(matcher.snapshot().max_secret_len())?,
+                matcher,
+            }
         } else {
             Scan::Plain
         };
@@ -157,11 +161,13 @@ enum ReadPage {
     Credentials(CredentialPage),
 }
 
-#[derive(Clone, Copy)]
 enum Scan {
     Plain,
     Configured,
-    Credentials(usize),
+    Credentials {
+        context: usize,
+        matcher: ReadMatcher,
+    },
 }
 
 struct CredentialPage {
@@ -170,6 +176,29 @@ struct CredentialPage {
     start_of_file: bool,
     end_of_file: bool,
     end: WindowEnd,
+}
+
+impl CredentialPage {
+    fn settle_eof(
+        &mut self,
+        reader: &mut BufReader<std::fs::File>,
+        scanned: usize,
+        context: usize,
+    ) -> std::io::Result<bool> {
+        // Retain lookahead bytes for the next probe.
+        let lookahead = scanned + context + 1;
+        if !self.end_of_file && self.bytes.len() < lookahead {
+            let room = lookahead - self.bytes.len();
+            reader.take(room as u64).read_to_end(&mut self.bytes)?;
+            self.end_of_file = self.bytes.len() < lookahead;
+        }
+        if self.end_of_file && scanned == self.bytes.len() {
+            self.selected.end = scanned;
+            self.end = WindowEnd::Eof;
+            return Ok(true);
+        }
+        Ok(false)
+    }
 }
 
 fn read_window(path: &Path, window: Window, scan: Scan) -> Result<ReadPage, ToolError> {
@@ -209,10 +238,17 @@ fn read_window(path: &Path, window: Window, scan: Scan) -> Result<ReadPage, Tool
         skipped_bytes += size as u64;
     }
 
-    if let Scan::Credentials(context) = scan {
-        return read_credentials(&mut reader, window, skipped_bytes, context)
-            .map(ReadPage::Credentials)
-            .map_err(io_failure);
+    if let Scan::Credentials { context, matcher } = scan {
+        return read_credentials(
+            &mut reader,
+            window,
+            skipped_bytes,
+            context,
+            &matcher.snapshot(),
+        )
+        .map_err(io_failure)?
+        .map(ReadPage::Credentials)
+        .ok_or_else(|| protection_error(BlockReason::Limit));
     }
 
     let end = collect_lines(&mut reader, window, &mut bytes).map_err(io_failure)?;
@@ -232,60 +268,69 @@ fn read_credentials(
     window: Window,
     skipped_bytes: u64,
     context: usize,
-) -> std::io::Result<CredentialPage> {
+    secrets: &RedactionSnapshot<'_>,
+) -> std::io::Result<Option<CredentialPage>> {
     let left = context.min(usize::try_from(skipped_bytes).unwrap_or(usize::MAX));
     reader.seek_relative(-i64::try_from(left).expect("bounded credential context"))?;
-    let mut bytes = vec![0; left];
-    reader.read_exact(&mut bytes)?;
-
-    // Room for the safe suffix revealed by replacing a match near the byte cap.
-    let mut page = reader.take((window.max_bytes + context + 1) as u64);
-    let mut lines = 0;
-    let mut last_newline = left;
-    while window.max_lines.is_none_or(|max| lines < max) {
-        if page.read_until(b'\n', &mut bytes)? == 0 {
-            break;
-        }
-        lines += 1;
-        if bytes.last() == Some(&b'\n') {
-            last_newline = bytes.len();
-        }
-    }
-    let page_end = bytes.len();
-    let more = !reader.fill_buf()?.is_empty();
-    reader.take(context as u64).read_to_end(&mut bytes)?;
-    let end_of_file = reader.fill_buf()?.is_empty();
-    let (right, end) = if !more {
-        (page_end, WindowEnd::Eof)
-    } else if last_newline == page_end || last_newline > left {
-        (last_newline, WindowEnd::More)
-    } else {
-        // The scan boundary may split a scalar, so keep that scalar in context.
-        (
-            utf8_prefix_boundary(&bytes, page_end),
-            WindowEnd::LineTruncated,
-        )
-    };
-    Ok(CredentialPage {
-        bytes,
-        selected: left..right,
+    let mut page = CredentialPage {
+        bytes: vec![0; left],
+        selected: left..left,
         start_of_file: skipped_bytes == left as u64,
-        end_of_file,
-        end,
-    })
-}
+        end_of_file: false,
+        end: WindowEnd::More,
+    };
+    reader.read_exact(&mut page.bytes)?;
 
-fn utf8_prefix_boundary(bytes: &[u8], end: usize) -> usize {
-    let continues = |byte: u8| byte & 0xc0 == 0x80;
-    if bytes.get(end).copied().is_some_and(continues)
-        && let Some(start) = (end.saturating_sub(3)..end)
-            .rev()
-            .find(|&i| !continues(bytes[i]))
-        && std::str::from_utf8(&bytes[start..end]).is_err_and(|error| error.error_len().is_none())
-    {
-        return start;
+    let cap = byte_budget(None);
+    let mut probe = (window.max_bytes + context + 1).min(cap);
+    let mut scanned = left;
+    let mut lines = 0;
+    loop {
+        let target = left + probe;
+        while scanned < target && window.max_lines != Some(lines) {
+            if !page.end_of_file && scanned == page.bytes.len() {
+                let room = target - scanned;
+                let read = reader
+                    .take(room as u64)
+                    .read_until(b'\n', &mut page.bytes)?;
+                page.end_of_file = read < room && (read == 0 || page.bytes.last() != Some(&b'\n'));
+            }
+            let available = page.bytes.len().min(target);
+            if scanned == available {
+                break;
+            }
+            if let Some(newline) = page.bytes[scanned..available]
+                .iter()
+                .position(|b| *b == b'\n')
+            {
+                scanned += newline + 1;
+                page.selected.end = scanned;
+                lines += 1;
+            } else {
+                scanned = available;
+            }
+        }
+
+        if page.settle_eof(reader, scanned, context)? || window.max_lines == Some(lines) {
+            return Ok(Some(page));
+        }
+        if !page.selected.is_empty() {
+            let Ok(rendered) = render_credential_window(&page, window, secrets) else {
+                return Ok(None);
+            };
+            if rendered.taken < lines
+                || rendered.end == WindowEnd::LineTruncated
+                || rendered.output.len() == window.max_bytes
+            {
+                return Ok(Some(page));
+            }
+        }
+        if probe == cap {
+            return Ok(None);
+        }
+        // Scale work with the source needed to settle the rendered page.
+        probe = (probe * 2).min(cap);
     }
-    end
 }
 
 fn past_eof(path: Option<&Path>, window: Window, lines: u64) -> ReadPage {
@@ -429,25 +474,69 @@ fn render_credentials(
     window: Window,
     secrets: &RedactionSnapshot<'_>,
 ) -> Result<String, ToolError> {
+    Ok(render_credential_window(page, window, secrets)?.format(window))
+}
+
+fn render_credential_window(
+    page: &CredentialPage,
+    window: Window,
+    secrets: &RedactionSnapshot<'_>,
+) -> Result<RenderedWindow, ToolError> {
     let context = credential_context(secrets.max_secret_len())?;
-    if (!page.start_of_file && page.selected.start < context)
+    if page.selected.start > page.selected.end
+        || page.selected.end > page.bytes.len()
+        || (page.end == WindowEnd::Eof && !page.end_of_file)
+        || (page.selected.is_empty()
+            && (page.end != WindowEnd::Eof || page.selected.end != page.bytes.len()))
+        || (!page.start_of_file && page.selected.start < context)
         || (!page.end_of_file && page.bytes.len() - page.selected.end < context)
     {
         return Err(protection_error(BlockReason::Limit));
     }
     let text = String::from_utf8_lossy(&page.bytes);
-    let start = String::from_utf8_lossy(&page.bytes[..page.selected.start]).len();
-    let end = start + String::from_utf8_lossy(&page.bytes[page.selected.clone()]).len();
+    let selected = match &text {
+        Cow::Borrowed(text) => text
+            .get(page.selected.clone())
+            .map(|_| page.selected.clone()),
+        Cow::Owned(text) => lossy_range(&page.bytes, &page.selected, text.len()),
+    }
+    .ok_or_else(|| protection_error(BlockReason::Limit))?;
     let spans: Vec<_> = secrets
         .read_spans(&text)
         .into_iter()
         .map(ReadSpan::credential)
         .collect();
-    Ok(render_lines(
-        protected_lines(&text, start..end, &spans, Some(secrets)),
+    Ok(select_lines(
+        protected_lines(&text, selected, &spans, Some(secrets)),
         window,
         page.end,
     ))
+}
+
+fn lossy_range(bytes: &[u8], selected: &Range<usize>, decoded_len: usize) -> Option<Range<usize>> {
+    let raw = [selected.start, selected.end];
+    let mut mapped = raw.map(|offset| (offset == bytes.len()).then_some(decoded_len));
+    let mut source = 0;
+    let mut decoded = 0;
+    for chunk in bytes.utf8_chunks() {
+        let valid = chunk.valid();
+        for (offset, boundary) in raw.into_iter().zip(&mut mapped) {
+            if let Some(within) = offset.checked_sub(source)
+                && valid.is_char_boundary(within)
+            {
+                *boundary = Some(decoded + within);
+            }
+        }
+        source += valid.len() + chunk.invalid().len();
+        decoded += valid.len();
+        if !chunk.invalid().is_empty() {
+            decoded += char::REPLACEMENT_CHARACTER.len_utf8();
+        }
+        if source > selected.end {
+            break;
+        }
+    }
+    Some(mapped[0]?..mapped[1]?)
 }
 
 fn merge_read_spans(mut spans: Vec<ReadSpan>) -> Vec<ReadSpan> {
@@ -519,8 +608,22 @@ fn protect_line<'a>(
 fn render_lines(
     lines: impl Iterator<Item = impl AsRef<str>>,
     window: Window,
-    mut end: WindowEnd,
+    end: WindowEnd,
 ) -> String {
+    select_lines(lines, window, end).format(window)
+}
+
+struct RenderedWindow {
+    output: String,
+    taken: u64,
+    end: WindowEnd,
+}
+
+fn select_lines(
+    lines: impl Iterator<Item = impl AsRef<str>>,
+    window: Window,
+    mut end: WindowEnd,
+) -> RenderedWindow {
     let mut output = String::new();
     let mut taken = 0;
     for line in lines {
@@ -543,28 +646,39 @@ fn render_lines(
             break;
         }
     }
-    if end == WindowEnd::Eof {
-        return output;
+    RenderedWindow { output, taken, end }
+}
+
+impl RenderedWindow {
+    fn format(self, window: Window) -> String {
+        let Self {
+            mut output,
+            taken,
+            end,
+        } = self;
+        if end == WindowEnd::Eof {
+            return output;
+        }
+        if !output.is_empty() && !output.ends_with('\n') {
+            output.push('\n');
+        }
+        let first = window.first_line;
+        let next = first + taken;
+        let _ = match end {
+            WindowEnd::LineTruncated => write!(
+                output,
+                "[line {first} truncated to its first {} bytes; read on with offset={next}]",
+                window.max_bytes,
+            ),
+            WindowEnd::More => write!(
+                output,
+                "[showing lines {first}-{}; the file continues, read on with offset={next}]",
+                next - 1,
+            ),
+            WindowEnd::Eof => unreachable!(),
+        };
+        output
     }
-    if !output.is_empty() && !output.ends_with('\n') {
-        output.push('\n');
-    }
-    let first = window.first_line;
-    let next = first + taken;
-    let _ = match end {
-        WindowEnd::LineTruncated => write!(
-            output,
-            "[line {first} truncated to its first {} bytes; read on with offset={next}]",
-            window.max_bytes,
-        ),
-        WindowEnd::More => write!(
-            output,
-            "[showing lines {first}-{}; the file continues, read on with offset={next}]",
-            next - 1,
-        ),
-        WindowEnd::Eof => unreachable!(),
-    };
-    output
 }
 #[cfg(test)]
 mod tests {
@@ -1792,4 +1906,186 @@ mod tests {
         assert!(decision.rules.is_empty());
     }
     // U12 protected Read repair tests end.
+
+    // U12 review-0079 credential paging tests begin.
+    #[rstest::rstest]
+    #[case::eof("")]
+    #[case::continuation("\nnext\n")]
+    #[tokio::test]
+    async fn review_0079_credential_page_keeps_the_safe_suffix(#[case] following: &str) {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let label = "fixture-registration-label";
+        let source = format!("before\n{} inventory café{following}", [label; 5].join(" "));
+        std::fs::write(tmp.path().join("ordinary.txt"), source).unwrap();
+        let roots = [Root::ro(tmp.path())];
+        let redactor = read_redactor_for(label);
+        let inv = ToolInvocation {
+            redactor: Some(&redactor),
+            output_cap: Some(MARKER_RESERVE_BYTES + "*** *** *** *** *** inventory café\n".len()),
+            ..ToolInvocation::for_test_with_roots("call-1", &roots)
+        };
+
+        let out = u12_protected_read_page(inv.clone(), 2, 1).await.unwrap();
+        if following.is_empty() {
+            assert_eq!(out, "*** *** *** *** *** inventory café");
+        } else {
+            assert_eq!(
+                out,
+                "*** *** *** *** *** inventory café\n[showing lines 2-2; the file continues, read on with offset=3]"
+            );
+            assert_eq!(u12_protected_read_page(inv, 3, 1).await.unwrap(), "next\n");
+        }
+    }
+
+    #[tokio::test]
+    async fn review_0079_credential_page_only_truncates_rendered_overflow() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        std::fs::write(
+            tmp.path().join("ordinary.txt"),
+            "tag fixture-registration-label catalog\nnext\n",
+        )
+        .unwrap();
+        let roots = [Root::ro(tmp.path())];
+        let redactor = read_redactor_for("fixture-registration-label");
+        let inv = ToolInvocation {
+            redactor: Some(&redactor),
+            output_cap: Some(MARKER_RESERVE_BYTES + 10),
+            ..ToolInvocation::for_test_with_roots("call-1", &roots)
+        };
+
+        assert_eq!(
+            u12_protected_read_page(inv.clone(), 1, 1).await.unwrap(),
+            "tag *** ca\n[line 1 truncated to its first 10 bytes; read on with offset=2]"
+        );
+        let plain = ToolInvocation {
+            redactor: None,
+            ..inv
+        };
+        assert_eq!(
+            u12_protected_read_page(plain.clone(), 1, 1).await.unwrap(),
+            "tag fixtur\n[line 1 truncated to its first 10 bytes; read on with offset=2]"
+        );
+        assert_eq!(
+            u12_protected_read_page(plain, 2, 1).await.unwrap(),
+            "next\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn review_0079_credential_page_blocks_an_unsettled_line_at_the_scan_limit() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("ordinary.txt");
+        std::fs::write(&path, vec![b'a'; byte_budget(None) + 1]).unwrap();
+        let roots = [Root::ro(tmp.path())];
+        let redactor = read_redactor_for("aaaa");
+        let inv = ToolInvocation {
+            redactor: Some(&redactor),
+            output_cap: Some(MARKER_RESERVE_BYTES + 8),
+            ..ToolInvocation::for_test_with_roots("call-1", &roots)
+        };
+
+        let result = u12_protected_read_page(inv, 1, 1).await;
+        assert_review_0079_protection_limit(&result);
+    }
+
+    fn assert_review_0079_protection_limit(result: &Result<String, ToolError>) {
+        assert!(
+            matches!(
+                result,
+                Err(ToolError::PrivacyBlocked {
+                    decision: Decision {
+                        disposition: Disposition::Blocked(BlockReason::Limit),
+                        ..
+                    }
+                })
+            ),
+            "expected a typed protection limit, got {result:?}"
+        );
+    }
+
+    fn render_review_0079_credential_page(page: &CredentialPage) -> Result<String, ToolError> {
+        let window = Window {
+            first_line: 3,
+            max_lines: Some(1),
+            max_bytes: 80,
+        };
+        crate::events::Redactor::default()
+            .with_snapshot(|secrets| render_credentials(page, window, secrets))
+    }
+
+    #[rstest::rstest]
+    #[case::valid("aé界z".as_bytes(), 1..6, "é界")]
+    #[case::lossy(b"a\xff\xc3\xa9\xf0\x9f!", 1..6, "\u{fffd}é\u{fffd}")]
+    fn review_0079_credential_page_decodes_complete_units(
+        #[case] bytes: &[u8],
+        #[case] selected: Range<usize>,
+        #[case] expected: &str,
+    ) {
+        let page = CredentialPage {
+            bytes: bytes.to_vec(),
+            selected,
+            start_of_file: true,
+            end_of_file: true,
+            end: WindowEnd::Eof,
+        };
+        assert_eq!(render_review_0079_credential_page(&page).unwrap(), expected);
+    }
+
+    #[rstest::rstest]
+    #[case::split_scalar_at_start("aéwxyz".as_bytes(), 2..3)]
+    #[case::split_scalar_at_end("abcézwx".as_bytes(), 0..4)]
+    #[case::split_malformed_unit(b"a\xf0\x9fxyz", 2..3)]
+    fn review_0079_credential_page_rejects_split_decoded_units(
+        #[case] bytes: &[u8],
+        #[case] selected: Range<usize>,
+    ) {
+        let page = CredentialPage {
+            bytes: bytes.to_vec(),
+            selected,
+            start_of_file: true,
+            end_of_file: true,
+            end: WindowEnd::Eof,
+        };
+        assert_review_0079_protection_limit(&render_review_0079_credential_page(&page));
+    }
+
+    #[test]
+    fn review_0079_credential_page_handles_empty_eof() {
+        let page = CredentialPage {
+            bytes: b"before\n".to_vec(),
+            selected: 7..7,
+            start_of_file: true,
+            end_of_file: true,
+            end: WindowEnd::Eof,
+        };
+        assert_eq!(render_review_0079_credential_page(&page).unwrap(), "");
+    }
+
+    #[test]
+    fn review_0079_credential_page_rejects_empty_continuation() {
+        let page = CredentialPage {
+            bytes: b"next\n".to_vec(),
+            selected: 0..0,
+            start_of_file: true,
+            end_of_file: false,
+            end: WindowEnd::More,
+        };
+        assert_review_0079_protection_limit(&render_review_0079_credential_page(&page));
+    }
+
+    #[test]
+    fn review_0079_credential_page_keeps_a_progressing_continuation() {
+        let page = CredentialPage {
+            bytes: "café\nnext\n".as_bytes().to_vec(),
+            selected: 0..6,
+            start_of_file: true,
+            end_of_file: false,
+            end: WindowEnd::More,
+        };
+        assert_eq!(
+            render_review_0079_credential_page(&page).unwrap(),
+            "café\n[showing lines 3-3; the file continues, read on with offset=4]"
+        );
+    }
+    // U12 review-0079 credential paging tests end.
 }
