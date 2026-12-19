@@ -11,10 +11,8 @@
 //! run orchestration in `orno-cli/src/commands/run/mod.rs`, NOT inside the
 //! client — the client's job is protocol, not observability.
 
-#[cfg(feature = "mcp-auth")]
-mod oauth;
 #[cfg(feature = "mcp")]
-pub mod rmcp_client;
+mod rmcp_client;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
