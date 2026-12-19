@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode};
-use orno_core::events::Redactor;
+use orno_core::events::{DeltaRedactor, Redactor};
 use orno_core::mcp::{McpClient, RmcpClient};
 use orno_core::pipeline::schema::{JwtAlgorithm, McpAuthConfig, McpHttpConfig};
 use orno_core::{McpAuthFailure, McpError};
@@ -528,6 +528,194 @@ async fn short_lived_token_is_renewed_before_it_expires() {
     mcp.shutdown().await.expect("shutdown");
 
     assert!(fake.token_requests() >= 2);
+}
+
+#[tokio::test]
+async fn reissued_bearer_refreshes_expiry_without_consuming_history_slots() {
+    let fake = Fake::with_renewal(Verify::Secret(SECRET), 5, |_| {
+        ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "tok-1",
+            "token_type": "Bearer",
+            "expires_in": 5,
+        }))
+    })
+    .await;
+    let (trace, dispatch) = capture_traces(tracing::Level::DEBUG);
+    let _capture = tracing::dispatcher::set_default(&dispatch);
+    let redactor = Arc::new(Redactor::default());
+    let mut mcp = client(fake.url(), secret_auth(SECRET)).with_redactor(Arc::clone(&redactor));
+    mcp.initialize().await.expect("handshake succeeds");
+    let mut history = DeltaRedactor::new(redactor);
+    let mut output = history.push("seen tok-");
+
+    for renewals in 1..=65 {
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(3)).await;
+        tokio::time::resume();
+        tokio::time::timeout(WAIT, async {
+            loop {
+                let logs = std::fs::read_to_string(trace.path()).expect("trace output");
+                assert!(!logs.contains("capacity exhausted"), "reissue refused");
+                if logs.matches("oauth token renewed").count() >= renewals {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("same bearer is renewed each time");
+    }
+    mcp.call_tool("echo", json!({}))
+        .await
+        .expect("the reissued bearer is still valid past its original expiry");
+    output.push_str(&history.push("1 here"));
+    output.push_str(&history.finish());
+    assert_eq!(output, "seen *** here");
+    mcp.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn startup_reclaims_slots_retired_by_prior_clients() {
+    let fake = Fake::start(Verify::Secret(SECRET), 3600).await;
+    let redactor = Arc::new(Redactor::default());
+    for _ in 0..65 {
+        let mut mcp = client(fake.url(), secret_auth(SECRET)).with_redactor(Arc::clone(&redactor));
+        mcp.initialize()
+            .await
+            .expect("shared redactor can register the next token");
+        mcp.shutdown().await.expect("shutdown");
+    }
+    assert_eq!(fake.token_requests(), 65);
+    assert_eq!(redactor.redact("tok-65"), "***");
+}
+
+#[rstest]
+#[case::unauthorized(401)]
+#[case::forbidden(403)]
+#[tokio::test]
+async fn resource_auth_challenge_is_redacted_and_bounded(#[case] status: u16) {
+    let fake = Fake::start(Verify::Secret(SECRET), 3600).await;
+    let challenge = format!(
+        "Bearer scope=\"{SECRET}\" error_description=\"tok-1 {}\"",
+        "X".repeat(8192)
+    );
+    Mock::given(method("POST"))
+        .and(path("/mcp"))
+        .respond_with(ResponseTemplate::new(status).insert_header("www-authenticate", challenge))
+        .with_priority(1)
+        .mount(&fake.server)
+        .await;
+    let redactor = Arc::new(Redactor::new(&BTreeMap::from([(
+        "client_secret".to_string(),
+        SECRET.to_string(),
+    )])));
+    let (trace, dispatch) = capture_traces(tracing::Level::DEBUG);
+    let _capture = tracing::dispatcher::set_default(&dispatch);
+    let mut mcp = client(fake.url(), secret_auth(SECRET)).with_redactor(redactor);
+    let error = mcp
+        .initialize()
+        .await
+        .expect_err("MCP resource rejected the bearer");
+    let diagnostic = format!("{} {error:?}", chain(&error));
+    let logged = tokio::time::timeout(
+        WAIT,
+        find_trace_line(&trace, |line| line.contains("worker quit")),
+    )
+    .await
+    .expect("worker logged the failed handshake");
+
+    for (surface, text, cap) in [("error", diagnostic, 4096), ("trace", logged, 2048)] {
+        assert!(!text.contains("tok-1"), "bearer leaked in {surface}");
+        assert!(!text.contains(SECRET), "static secret leaked in {surface}");
+        assert!(text.len() < cap, "oversized auth challenge in {surface}");
+    }
+}
+
+struct RenewalGate {
+    registrations: AtomicUsize,
+    entered: Mutex<Option<oneshot::Sender<()>>>,
+    release: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for RenewalGate {
+    type Writer = &'a Self;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        self
+    }
+}
+
+impl std::io::Write for &RenewalGate {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if String::from_utf8_lossy(bytes).contains("registering oauth access token")
+            && self.registrations.fetch_add(1, Ordering::Relaxed) == 1
+        {
+            self.entered
+                .lock()
+                .expect("lock")
+                .take()
+                .expect("gate armed")
+                .send(())
+                .expect("test waiting");
+            self.release
+                .lock()
+                .expect("lock")
+                .recv_timeout(WAIT)
+                .expect("test releases renewal");
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn startup_timeout_joins_in_flight_renewal_before_returning() {
+    let fake = Fake::start(Verify::Secret(SECRET), 1).await;
+    Mock::given(method("POST"))
+        .and(path("/mcp"))
+        .and(|req: &Request| {
+            serde_json::from_slice::<Value>(&req.body).expect("MCP request")["method"]
+                == "tools/list"
+        })
+        .respond_with(ResponseTemplate::new(500).set_delay(Duration::from_secs(60)))
+        .with_priority(1)
+        .mount(&fake.server)
+        .await;
+    let (entered, waiting) = oneshot::channel();
+    let (release, released) = std::sync::mpsc::channel();
+    let dispatch = tracing::Dispatch::new(
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(RenewalGate {
+                registrations: AtomicUsize::new(0),
+                entered: Mutex::new(Some(entered)),
+                release: Mutex::new(released),
+            })
+            .finish(),
+    );
+    let mut mcp = client(fake.url(), secret_auth(SECRET));
+    let startup = mcp.initialize().with_subscriber(dispatch);
+    tokio::pin!(startup);
+    tokio::select! {
+        result = &mut startup => panic!("startup finished before renewal: {result:?}"),
+        result = tokio::time::timeout(WAIT, waiting) => {
+            result.expect("renewal reaches registration").expect("driver is waiting");
+        },
+    }
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(11)).await;
+    tokio::time::resume();
+    let early = tokio::time::timeout(Duration::from_millis(100), &mut startup).await;
+    release.send(()).expect("renewal still at the gate");
+    assert!(
+        early.is_err(),
+        "startup returned before its renewal driver exited"
+    );
+    let error = startup.await.expect_err("startup timed out");
+    assert!(chain(&error).contains("startup_timeout_secs"));
 }
 
 #[tokio::test]

@@ -61,7 +61,7 @@ pub(crate) enum Keep {
 pub struct Redactor {
     patterns: RwLock<Arc<Patterns>>,
     #[cfg(feature = "mcp-auth")]
-    oauth_history: Arc<()>,
+    oauth: std::sync::Mutex<OAuthRegistry>,
     #[cfg(feature = "mcp-auth")]
     oauth_egress: RwLock<Arc<Patterns>>,
 }
@@ -76,8 +76,6 @@ struct Patterns {
     max_secret_len: usize,
     marker_right_overlap: usize,
     generation: usize,
-    #[cfg(feature = "mcp-auth")]
-    oauth: Vec<OAuthPatterns>,
 }
 
 #[derive(Clone)]
@@ -89,10 +87,74 @@ struct Pattern {
 }
 
 #[cfg(feature = "mcp-auth")]
-#[derive(Clone)]
+#[derive(Default)]
+struct OAuthRegistry {
+    entries: Vec<OAuthPatterns>,
+    history: Arc<()>,
+}
+
+#[cfg(feature = "mcp-auth")]
 struct OAuthPatterns {
-    lease: std::sync::Weak<()>,
+    bearer: String,
+    // Permanently covered bearers join the egress matcher without taking a slot.
+    lease: Option<std::sync::Weak<()>>,
     values: Vec<String>,
+}
+
+#[cfg(feature = "mcp-auth")]
+impl OAuthRegistry {
+    fn reuse(&mut self, bearer: &str) -> Option<Arc<()>> {
+        let entry = self
+            .entries
+            .iter_mut()
+            .find(|entry| entry.bearer == bearer)?;
+        let Some(registered) = &mut entry.lease else {
+            return Some(Arc::new(()));
+        };
+        if let Some(lease) = registered.upgrade() {
+            return Some(lease);
+        }
+        let lease = Arc::new(());
+        *registered = Arc::downgrade(&lease);
+        Some(lease)
+    }
+
+    fn slot_count(&self) -> usize {
+        self.entries
+            .iter()
+            .filter(|entry| entry.lease.is_some())
+            .count()
+    }
+
+    fn contains_pattern(&self, value: &str) -> bool {
+        self.entries.iter().any(|entry| {
+            entry
+                .values
+                .binary_search_by(|pattern| pattern.as_str().cmp(value))
+                .is_ok()
+        })
+    }
+
+    fn make_room(&mut self, values: &mut Vec<Pattern>) -> Option<()> {
+        if self.slot_count() < MAX_OAUTH_REGISTRATIONS {
+            return Some(());
+        }
+        // An open history can contain bytes from a credential whose lease has ended.
+        if Arc::strong_count(&self.history) > 1 {
+            return None;
+        }
+        self.entries.retain(|entry| {
+            entry
+                .lease
+                .as_ref()
+                .is_none_or(|lease| lease.strong_count() != 0)
+        });
+        if self.slot_count() == MAX_OAUTH_REGISTRATIONS {
+            return None;
+        }
+        values.retain(|pattern| pattern.permanent || self.contains_pattern(&pattern.value));
+        Some(())
+    }
 }
 
 #[cfg(feature = "mcp-auth")]
@@ -133,8 +195,6 @@ impl Patterns {
             max_secret_len,
             marker_right_overlap,
             generation,
-            #[cfg(feature = "mcp-auth")]
-            oauth: Vec::new(),
         }
     }
 
@@ -640,7 +700,7 @@ impl Redactor {
         Self {
             patterns: RwLock::new(Arc::new(Patterns::compile(patterns, 0))),
             #[cfg(feature = "mcp-auth")]
-            oauth_history: Arc::default(),
+            oauth: std::sync::Mutex::default(),
             #[cfg(feature = "mcp-auth")]
             oauth_egress: RwLock::default(),
         }
@@ -693,15 +753,7 @@ impl Redactor {
         let generation = guard.generation + 1;
         let mut values = guard.values.clone();
         add_patterns(&mut values, expanded, generation, true);
-        #[cfg(not(feature = "mcp-auth"))]
-        let patterns = Patterns::compile(values, generation);
-        #[cfg(feature = "mcp-auth")]
-        let patterns = {
-            let mut patterns = Patterns::compile(values, generation);
-            patterns.oauth.clone_from(&guard.oauth);
-            patterns
-        };
-        *guard = Arc::new(patterns);
+        *guard = Arc::new(Patterns::compile(values, generation));
     }
 
     #[cfg(all(test, feature = "mcp-auth"))]
@@ -736,45 +788,38 @@ impl Redactor {
             return None;
         }
 
-        let mut oauth = guard.oauth.clone();
+        let mut oauth = self.oauth.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(lease) = oauth.reuse(secret) {
+            return Some(lease);
+        }
+
+        let expanded = Self::expand_encodings(&[secret]);
+        let permanent = expanded.iter().all(|value| {
+            guard
+                .values
+                .binary_search_by(|pattern| pattern.value.cmp(value))
+                .is_ok_and(|index| guard.values[index].permanent)
+        });
         let mut values = guard.values.clone();
-        if oauth.len() == MAX_OAUTH_REGISTRATIONS {
-            // Open histories can still contain bytes from credentials already retired by a caller.
-            if Arc::strong_count(&self.oauth_history) > 1 {
-                return None;
-            }
-            oauth.retain(|entry| entry.lease.strong_count() != 0);
-            if oauth.len() == MAX_OAUTH_REGISTRATIONS {
-                return None;
-            }
-            values.retain(|pattern| {
-                pattern.permanent
-                    || oauth
-                        .iter()
-                        .any(|entry| entry.values.binary_search(&pattern.value).is_ok())
-            });
+        if !permanent {
+            oauth.make_room(&mut values)?;
         }
 
         let lease = Arc::new(());
-        let expanded = Self::expand_encodings(&[secret]);
-        add_patterns(&mut values, expanded.clone(), guard.generation + 1, false);
-        oauth.push(OAuthPatterns {
-            lease: Arc::downgrade(&lease),
+        let generation = guard.generation + 1;
+        add_patterns(&mut values, expanded.clone(), generation, false);
+        oauth.entries.push(OAuthPatterns {
+            bearer: secret.to_owned(),
+            lease: (!permanent).then(|| Arc::downgrade(&lease)),
             values: expanded,
         });
         let egress = values
             .iter()
-            .filter(|pattern| {
-                oauth
-                    .iter()
-                    .any(|entry| entry.values.binary_search(&pattern.value).is_ok())
-            })
+            .filter(|pattern| oauth.contains_pattern(&pattern.value))
             .cloned()
             .collect();
-        let egress = Patterns::compile(egress, guard.generation + 1);
-        let mut patterns = Patterns::compile(values, guard.generation + 1);
-        patterns.oauth = oauth;
-        *guard = Arc::new(patterns);
+        let egress = Patterns::compile(egress, generation);
+        *guard = Arc::new(Patterns::compile(values, generation));
         *self
             .oauth_egress
             .write()
@@ -784,7 +829,13 @@ impl Redactor {
 
     #[cfg(feature = "mcp-auth")]
     pub(crate) fn protect_oauth_history(&self) -> Arc<()> {
-        Arc::clone(&self.oauth_history)
+        Arc::clone(
+            &self
+                .oauth
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .history,
+        )
     }
 
     #[cfg(feature = "mcp-auth")]
@@ -1484,6 +1535,37 @@ mod tests {
             assert_eq!(redactor.redact(token), "***");
         }
         assert_eq!(redactor.redact(static_token), "***");
+    }
+
+    #[cfg(feature = "mcp-auth")]
+    #[test]
+    fn oauth_reuses_live_and_retired_bearers_at_capacity() {
+        let permanent = "permanent-bearer-fixture";
+        let redactor = redactor_with(&[("static", permanent)]);
+        let bearer = "shared-bearer-fixture";
+        let original = redactor.register_oauth(bearer).expect("first lease");
+        let _other_leases: Vec<_> = (1..MAX_OAUTH_REGISTRATIONS)
+            .map(|index| {
+                redactor
+                    .register_oauth(&format!("different-bearer-{index:06}"))
+                    .expect("distinct bearer fits")
+            })
+            .collect();
+        let _history = redactor.protect_oauth_history();
+
+        let shared = redactor.register_oauth(bearer).expect("reuse live slot");
+        assert!(Arc::ptr_eq(&original, &shared));
+        drop((original, shared));
+        let _reissued = redactor.register_oauth(bearer).expect("reuse retired slot");
+        let _static = redactor.register_oauth(permanent).expect("no slot needed");
+        assert_eq!(
+            redactor
+                .oauth_matcher()
+                .snapshot()
+                .redact_read_output(permanent),
+            "***"
+        );
+        assert!(redactor.register_oauth("extra-bearer-fixture").is_none());
     }
 
     #[cfg(feature = "mcp-auth")]
