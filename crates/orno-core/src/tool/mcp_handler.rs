@@ -90,9 +90,9 @@ impl McpToolHandler {
             middleware,
             Some(&self.config.redactor),
         );
-        if matches!(decision.disposition, Disposition::Blocked(_)) {
+        if let Disposition::Blocked(reason) = decision.disposition {
             tracing::warn!(
-                privacy.disposition = ?decision.disposition,
+                privacy.reason = ?reason,
                 privacy.rule_count = decision.rules.len(),
                 "MCP payload blocked by privacy policy"
             );
@@ -146,8 +146,10 @@ impl McpToolHandler {
             return Err(self.malformed_payload(middleware));
         }
         let mut has_structured_copy = false;
+        let mut canonical = content.clone();
         for (before, protected) in documents.iter().zip(protected_documents).rev() {
-            let value = self.protect_document(&before.value, protected.value, middleware)?;
+            let value =
+                self.protect_document(&before.value, protected.value.clone(), middleware)?;
             has_structured_copy |= original_structured.as_ref() == Some(&before.value)
                 || reply.structured_content.as_ref() == Some(&value);
             if before.value.is_number() {
@@ -160,15 +162,30 @@ impl McpToolHandler {
                 }
                 continue;
             }
-            content.replace_range(protected.range, &value.to_string());
+            let serialized = value.to_string();
+            canonical.replace_range(protected.range.clone(), &serialized);
+            if value != protected.value {
+                content.replace_range(protected.range, &serialized);
+            }
         }
         if let Some(value) = reply.structured_content
             && !has_structured_copy
         {
-            if !reply.text_blocks.is_empty() {
-                content.push('\n');
+            let serialized = value.to_string();
+            let has_text = !reply.text_blocks.is_empty();
+            append_structured(&mut content, &serialized, has_text);
+            append_structured(&mut canonical, &serialized, has_text);
+        }
+
+        // Keep checking the compact form that downstream processing may produce.
+        if canonical != content {
+            let mut checked = canonical.clone();
+            self.protect_payload(Payload::Text(&mut checked), middleware)?;
+            check_rendered_json(&canonical, &checked, middleware, &self.config.redactor)
+                .map_err(|decision| ToolError::PrivacyBlocked { decision })?;
+            if checked != canonical {
+                content = checked;
             }
-            content.push_str(&value.to_string());
         }
 
         // A recognizer may first match after serialization or across
@@ -227,20 +244,6 @@ impl McpToolHandler {
             McpError::CallTimedOut { server, tool, .. } => {
                 protect(server);
                 protect(tool);
-            },
-            McpError::ToolError {
-                server,
-                tool,
-                message,
-            } => {
-                protect(server);
-                protect(tool);
-                let reply = McpToolReply {
-                    ok: false,
-                    text_blocks: vec![std::mem::take(message)],
-                    structured_content: None,
-                };
-                *message = self.protect_reply(reply, middleware)?.content;
             },
         }
         Ok(if metadata_only {
@@ -305,6 +308,31 @@ impl McpToolHandler {
             client,
             sink,
         }
+    }
+}
+
+fn append_structured(content: &mut String, serialized: &str, has_text: bool) {
+    if has_text {
+        content.push('\n');
+    }
+    content.push_str(serialized);
+}
+
+pub(crate) fn flatten_reply(reply: McpToolReply) -> McpToolCallResult {
+    let mut content = reply.text_blocks.join("\n");
+    if let Some(value) = reply.structured_content
+        && !json_documents(&content)
+            .is_ok_and(|documents| documents.iter().any(|document| document.value == value))
+    {
+        append_structured(
+            &mut content,
+            &value.to_string(),
+            !reply.text_blocks.is_empty(),
+        );
+    }
+    McpToolCallResult {
+        ok: reply.ok,
+        content,
     }
 }
 
@@ -627,7 +655,10 @@ impl ToolHandler for McpToolHandler {
                 .await
                 .map(|reply| self.protect_reply(reply, middleware))
         } else {
-            self.client.call_tool(&self.config.tool, args).await.map(Ok)
+            self.client
+                .call_tool_with_content(&self.config.tool, args)
+                .await
+                .map(|reply| Ok(flatten_reply(reply)))
         };
 
         match result {
@@ -734,7 +765,7 @@ mod tests {
         fn server_name(&self) -> &str {
             &self.server_name
         }
-        async fn initialize(&mut self) -> Result<Vec<McpTool>, McpError> {
+        async fn initialize(&self) -> Result<Vec<McpTool>, McpError> {
             Ok(vec![])
         }
         async fn call_tool(
@@ -747,16 +778,13 @@ mod tests {
                 content: "hello from mcp".to_string(),
             })
         }
-        async fn shutdown(&mut self) -> Result<(), McpError> {
+        async fn shutdown(&self) -> Result<(), McpError> {
             Ok(())
         }
     }
 
-    const LEGACY_ERROR_JSON: &str = r#"{ "label" : "legacy-synthetic-json" }"#;
-
     struct AlwaysErrClient {
         server_name: String,
-        tool_reported: bool,
     }
 
     impl std::fmt::Debug for AlwaysErrClient {
@@ -770,7 +798,7 @@ mod tests {
         fn server_name(&self) -> &str {
             &self.server_name
         }
-        async fn initialize(&mut self) -> Result<Vec<McpTool>, McpError> {
+        async fn initialize(&self) -> Result<Vec<McpTool>, McpError> {
             Ok(vec![])
         }
         async fn call_tool(
@@ -778,20 +806,13 @@ mod tests {
             _tool: &str,
             _args: Value,
         ) -> Result<McpToolCallResult, McpError> {
-            if self.tool_reported {
-                return Err(McpError::ToolError {
-                    server: self.server_name.clone(),
-                    tool: "read_file".to_owned(),
-                    message: LEGACY_ERROR_JSON.to_owned(),
-                });
-            }
             Err(McpError::CallFailed {
                 server: "fs".to_string(),
                 tool: "read_file".to_string(),
                 source: Box::new(std::io::Error::other("connection refused")),
             })
         }
-        async fn shutdown(&mut self) -> Result<(), McpError> {
+        async fn shutdown(&self) -> Result<(), McpError> {
             Ok(())
         }
     }
@@ -809,7 +830,7 @@ mod tests {
         fn server_name(&self) -> &str {
             "fs"
         }
-        async fn initialize(&mut self) -> Result<Vec<McpTool>, McpError> {
+        async fn initialize(&self) -> Result<Vec<McpTool>, McpError> {
             Ok(vec![])
         }
         async fn call_tool(
@@ -822,7 +843,7 @@ mod tests {
                 content: "no such directory".to_string(),
             })
         }
-        async fn shutdown(&mut self) -> Result<(), McpError> {
+        async fn shutdown(&self) -> Result<(), McpError> {
             Ok(())
         }
     }
@@ -883,7 +904,6 @@ mod tests {
     async fn transport_error_emits_completed_ok_false_and_returns_tool_error() {
         let client: Arc<dyn McpClient> = Arc::new(AlwaysErrClient {
             server_name: "fs".to_string(),
-            tool_reported: false,
         });
         let (handler, sink) = make_handler(client);
 
@@ -901,64 +921,6 @@ mod tests {
             events[1].event,
             Event::McpToolCallCompleted { ok: false, .. }
         ));
-    }
-
-    #[tokio::test]
-    async fn legacy_json_tool_error_keeps_the_typed_privacy_refusal() {
-        let middleware = ResolvedMiddleware {
-            pii: Some(serde_json::from_value(json!({"recognizers":[{
-                "id":"fixture_legacy_json","kind":"regex","action":"redact","pattern":r#""label" :"#
-            }]})).unwrap()),
-            ..ResolvedMiddleware::default()
-        };
-        for pii in [None, Some(&middleware)] {
-            let (handler, sink) = make_handler(Arc::new(AlwaysErrClient {
-                server_name: "fs".to_string(),
-                tool_reported: true,
-            }));
-            let err = handler
-                .invoke(
-                    ToolInvocation {
-                        middleware: pii,
-                        ..ToolInvocation::for_test("legacy-json")
-                    },
-                    json!({}),
-                )
-                .await
-                .unwrap_err();
-            let events = sink.snapshot();
-            assert_eq!(events.len(), 2);
-            let Event::McpToolCallCompleted {
-                ok,
-                output_excerpt,
-                call_id,
-                ..
-            } = &events[1].event
-            else {
-                panic!("expected failed completion");
-            };
-            assert!(!ok);
-            assert_eq!(call_id, "legacy-json");
-            if pii.is_some() {
-                assert!(matches!(err, ToolError::PrivacyBlocked { .. }), "{err:?}");
-                assert!(!format!("{err:?}").contains("legacy-synthetic-json"));
-                assert!(output_excerpt.is_empty());
-            } else {
-                let ToolError::Invocation { source, .. } = err else {
-                    panic!("expected the legacy invocation error");
-                };
-                let source = source.downcast_ref::<McpError>().unwrap();
-                assert!(
-                    matches!(source, McpError::ToolError { message, .. } if message == LEGACY_ERROR_JSON)
-                );
-                assert_eq!(
-                    output_excerpt,
-                    &format!(
-                        "MCP server `fs` tool `read_file` reported error: {LEGACY_ERROR_JSON}"
-                    )
-                );
-            }
-        }
     }
 
     #[tokio::test]
@@ -1002,7 +964,6 @@ mod tests {
             },
             Arc::new(AlwaysErrClient {
                 server_name: "fs".to_string(),
-                tool_reported: false,
             }),
             sink.clone(),
         );
@@ -1062,7 +1023,7 @@ mod tests {
         fn server_name(&self) -> &str {
             "fs"
         }
-        async fn initialize(&mut self) -> Result<Vec<McpTool>, McpError> {
+        async fn initialize(&self) -> Result<Vec<McpTool>, McpError> {
             Ok(vec![])
         }
         async fn has_time_left(&self) -> bool {
@@ -1079,7 +1040,7 @@ mod tests {
                 after_secs: self.after_secs,
             })
         }
-        async fn shutdown(&mut self) -> Result<(), McpError> {
+        async fn shutdown(&self) -> Result<(), McpError> {
             Ok(())
         }
     }
@@ -1161,7 +1122,6 @@ mod tests {
     async fn mcp_transport_failure_stays_a_terminal_invocation_error() {
         let (handler, _sink) = make_handler(Arc::new(AlwaysErrClient {
             server_name: "fs".to_string(),
-            tool_reported: false,
         }));
 
         let err = handler

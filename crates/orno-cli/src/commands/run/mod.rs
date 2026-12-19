@@ -5,7 +5,7 @@
 //! - `js`        — the run itself: planning, wiring, the signal race
 //! - `js_tape`   — `--record` / `--resume` recordings
 //! - `agent`     — builtin tools, sandbox preparation, `LoopAgent` wiring
-//! - `mcp`       — MCP server spawn, tool handlers and shutdown
+//! - `mcp`       — MCP startup failure reporting
 //! - `sdk_hooks` — loop hooks answered by the SDK host
 //! - `sdk_out`   — ordered, bounded SDK stdout queue drained by one writer thread
 //! - `secrets`   — dotenv parsing, inline `-e` handling, `resolve_declared`
@@ -26,7 +26,6 @@ use std::path::PathBuf;
 use orno_core::execution::RunnerConfig;
 
 pub use js::{run_script, run_sdk};
-use mcp::{ExcerptPolicy, McpLaunch, drain_mcp_servers, referenced_servers, spawn_mcp_servers};
 
 impl From<crate::cli::EnvArgs> for RunFlags {
     /// Flags for `validate` / `plan`, which take only the env bindings.

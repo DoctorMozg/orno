@@ -136,7 +136,7 @@ async fn rmcp_client_initialize_returns_tools() {
     }
 
     let cfg = fake_server_config();
-    let mut client = RmcpClient::new_stdio("fake".to_string(), &cfg, None).expect("client builds");
+    let client = RmcpClient::new_stdio("fake".to_string(), &cfg, None).expect("client builds");
     let tools = client
         .initialize()
         .await
@@ -157,7 +157,7 @@ async fn rmcp_client_call_tool_returns_content() {
     }
 
     let cfg = fake_server_config();
-    let mut client = RmcpClient::new_stdio("fake".to_string(), &cfg, None).expect("client builds");
+    let client = RmcpClient::new_stdio("fake".to_string(), &cfg, None).expect("client builds");
     client
         .initialize()
         .await
@@ -205,8 +205,7 @@ async fn startup_timeout_bounds_handshake_and_tool_listing_together() {
         cfg
     };
 
-    let mut tight =
-        RmcpClient::new_stdio("fake".to_string(), &slow_steps(1), None).expect("builds");
+    let tight = RmcpClient::new_stdio("fake".to_string(), &slow_steps(1), None).expect("builds");
     let err = tight
         .initialize()
         .await
@@ -217,8 +216,7 @@ async fn startup_timeout_bounds_handshake_and_tool_listing_together() {
         "{err:?}"
     );
 
-    let mut roomy =
-        RmcpClient::new_stdio("fake".to_string(), &slow_steps(5), None).expect("builds");
+    let roomy = RmcpClient::new_stdio("fake".to_string(), &slow_steps(5), None).expect("builds");
     roomy.initialize().await.expect("1.4s of steps fit in 5s");
     roomy.shutdown().await.expect("shutdown");
 }
@@ -230,7 +228,7 @@ async fn rmcp_client_non_object_args_return_error() {
         return;
     }
 
-    let mut client = RmcpClient::new_stdio("fake".to_string(), &fake_server_config(), None)
+    let client = RmcpClient::new_stdio("fake".to_string(), &fake_server_config(), None)
         .expect("client builds");
     client.initialize().await.expect("initialize");
 
@@ -256,7 +254,7 @@ async fn rmcp_client_image_only_result_yields_placeholder() {
         return;
     }
 
-    let mut client = RmcpClient::new_stdio("fake".to_string(), &extra_tools_config(None), None)
+    let client = RmcpClient::new_stdio("fake".to_string(), &extra_tools_config(None), None)
         .expect("client builds");
     client.initialize().await.expect("initialize");
 
@@ -278,7 +276,7 @@ async fn rmcp_client_repeated_initialize_returns_cached_tools() {
         return;
     }
 
-    let mut client = RmcpClient::new_stdio("fake".to_string(), &fake_server_config(), None)
+    let client = RmcpClient::new_stdio("fake".to_string(), &fake_server_config(), None)
         .expect("client builds");
     let first = client.initialize().await.expect("first initialize");
     let second = client.initialize().await.expect("second initialize");
@@ -312,7 +310,7 @@ async fn rmcp_client_call_timeout_is_configurable() {
         return;
     }
 
-    let mut client = RmcpClient::new_stdio("fake".to_string(), &extra_tools_config(Some(1)), None)
+    let client = RmcpClient::new_stdio("fake".to_string(), &extra_tools_config(Some(1)), None)
         .expect("client builds");
     client.initialize().await.expect("initialize");
 
@@ -481,7 +479,7 @@ async fn mcp_call_after_run_deadline_never_reaches_the_server() {
 
     // Control: an empty log below only proves something if the recorder sees a real call.
     let control_log = dir.path().join("control.log");
-    let mut control = logged_client(&control_log);
+    let control = logged_client(&control_log);
     control.initialize().await.expect("initialize");
     assert!(control.has_time_left().await);
     control
@@ -492,9 +490,9 @@ async fn mcp_call_after_run_deadline_never_reaches_the_server() {
     assert_eq!(recorded_calls(&control_log), ["echo"]);
 
     let late_log = dir.path().join("late.log");
-    let mut late = logged_client(&late_log);
+    let late = logged_client(&late_log);
     late.initialize().await.expect("initialize");
-    let mut late = late.with_run_deadline(Instant::now());
+    let late = late.with_run_deadline(Instant::now());
     assert!(
         !late.has_time_left().await,
         "a passed run deadline must leave no time"
@@ -525,7 +523,7 @@ async fn mcp_server_exiting_mid_call_is_call_failed_not_a_timeout() {
     let mut cfg = extra_tools_config(Some(30));
     cfg.env
         .insert("FAKE_MCP_EXIT_ON_CALL".to_string(), "1".to_string().into());
-    let mut client = RmcpClient::new_stdio("fake".to_string(), &cfg, None).expect("client builds");
+    let client = RmcpClient::new_stdio("fake".to_string(), &cfg, None).expect("client builds");
     client.initialize().await.expect("initialize");
 
     let err = client
@@ -558,7 +556,7 @@ async fn rmcp_client_call_tool_before_initialize_returns_error() {
 #[tokio::test]
 async fn rmcp_client_empty_command_returns_spawn_error() {
     let cfg = McpStdioConfig::new(vec![]);
-    let mut client = RmcpClient::new_stdio("empty".to_string(), &cfg, None).expect("client builds");
+    let client = RmcpClient::new_stdio("empty".to_string(), &cfg, None).expect("client builds");
     let err = client.initialize().await.unwrap_err();
     let msg = err.to_string();
     assert!(
@@ -610,7 +608,7 @@ async fn rmcp_client_from_pipes_serves_a_host_spawned_server_without_signaling_i
         return;
     }
     let mut child = host_spawned_server(&[]);
-    let mut client = client_over_host_pipes("host", &mut child);
+    let client = client_over_host_pipes("host", &mut child);
 
     let tools = client
         .initialize()
@@ -644,10 +642,9 @@ async fn rmcp_client_from_pipes_serves_a_host_spawned_server_without_signaling_i
 #[tokio::test]
 async fn rmcp_client_from_pipes_are_spent_after_a_failed_handshake() {
     // An immediate EOF fails the handshake without any server process.
-    let mut client =
-        RmcpClient::from_pipes("spent".to_string(), tokio::io::empty(), tokio::io::sink())
-            .with_startup_timeout(Some(Duration::from_secs(2)))
-            .expect("a non-zero startup timeout is accepted");
+    let client = RmcpClient::from_pipes("spent".to_string(), tokio::io::empty(), tokio::io::sink())
+        .with_startup_timeout(Some(Duration::from_secs(2)))
+        .expect("a non-zero startup timeout is accepted");
 
     let first = tokio::time::timeout(Duration::from_secs(10), client.initialize())
         .await
@@ -668,7 +665,7 @@ async fn rmcp_client_from_pipes_handshake_is_bounded_by_the_startup_timeout() {
         return;
     }
     let mut child = host_spawned_server(&[("FAKE_MCP_NEVER_ANSWER", "1")]);
-    let mut client = client_over_host_pipes("host-silent", &mut child)
+    let client = client_over_host_pipes("host-silent", &mut child)
         .with_startup_timeout(Some(Duration::from_secs(1)))
         .expect("a non-zero startup timeout is accepted");
 
@@ -710,7 +707,7 @@ async fn rmcp_client_timeout_off_startup_setter_wins_over_the_config() {
         eprintln!("skipping mcp_fake: python3 not available");
         return;
     }
-    let mut client = RmcpClient::new_stdio("fake".to_string(), &slow_start_config("1.5", 30), None)
+    let client = RmcpClient::new_stdio("fake".to_string(), &slow_start_config("1.5", 30), None)
         .expect("client builds")
         .with_startup_timeout(Some(Duration::from_secs(1)))
         .expect("a non-zero startup timeout is accepted");
@@ -739,7 +736,7 @@ async fn rmcp_client_timeout_sub_second_startup_reports_whole_second() {
         eprintln!("skipping mcp_fake: python3 not available");
         return;
     }
-    let mut client = RmcpClient::new_stdio("fake".to_string(), &slow_start_config("1.5", 30), None)
+    let client = RmcpClient::new_stdio("fake".to_string(), &slow_start_config("1.5", 30), None)
         .expect("client builds")
         .with_startup_timeout(Some(Duration::from_millis(500)))
         .expect("a sub-second startup timeout is accepted");
@@ -768,7 +765,7 @@ async fn rmcp_client_timeout_off_startup_none_lets_a_slow_server_start() {
         return;
     }
     // The config's 1s alone would fail this start (see the startup_timeout test above).
-    let mut client = RmcpClient::new_stdio("fake".to_string(), &slow_start_config("0.7", 1), None)
+    let client = RmcpClient::new_stdio("fake".to_string(), &slow_start_config("0.7", 1), None)
         .expect("client builds")
         .with_startup_timeout(None)
         .expect("None switches the startup timeout off");
@@ -787,7 +784,7 @@ async fn rmcp_client_timeout_off_call_none_waits_for_the_slow_tool() {
         eprintln!("skipping mcp_fake: python3 not available");
         return;
     }
-    let mut client = RmcpClient::new_stdio("fake".to_string(), &extra_tools_config(Some(1)), None)
+    let client = RmcpClient::new_stdio("fake".to_string(), &extra_tools_config(Some(1)), None)
         .expect("client builds")
         .with_call_timeout(None)
         .expect("None switches the call timeout off");
@@ -808,7 +805,7 @@ async fn rmcp_client_timeout_off_call_setter_wins_over_a_longer_config() {
         eprintln!("skipping mcp_fake: python3 not available");
         return;
     }
-    let mut client = RmcpClient::new_stdio("fake".to_string(), &extra_tools_config(Some(30)), None)
+    let client = RmcpClient::new_stdio("fake".to_string(), &extra_tools_config(Some(30)), None)
         .expect("client builds")
         .with_call_timeout(Some(Duration::from_secs(1)))
         .expect("a non-zero call timeout is accepted");
@@ -832,12 +829,12 @@ async fn rmcp_client_timeout_off_call_is_still_cut_by_the_run_deadline() {
         eprintln!("skipping mcp_fake: python3 not available");
         return;
     }
-    let mut client = RmcpClient::new_stdio("fake".to_string(), &extra_tools_config(Some(30)), None)
+    let client = RmcpClient::new_stdio("fake".to_string(), &extra_tools_config(Some(30)), None)
         .expect("client builds")
         .with_call_timeout(None)
         .expect("None switches the call timeout off");
     client.initialize().await.expect("initialize");
-    let mut client = client.with_run_deadline(Instant::now() + Duration::from_secs(1));
+    let client = client.with_run_deadline(Instant::now() + Duration::from_secs(1));
 
     let started = Instant::now();
     let err = client
@@ -923,7 +920,7 @@ mod http_transport {
 
         let cfg = McpHttpConfig::new(format!("{}/mcp", server.uri()));
 
-        let mut client =
+        let client =
             RmcpClient::new_http("http-server".to_string(), &cfg, None).expect("client builds");
         let err = client
             .initialize()
@@ -954,7 +951,7 @@ mod http_transport {
             token: "test-token-abc".into(),
         });
 
-        let mut client =
+        let client =
             RmcpClient::new_http("http-bearer".to_string(), &cfg, None).expect("client builds");
         // We expect the handshake to fail (server returned 500). The real
         // assertion is on `MockServer::drop` — the `.expect(1u64..)` matcher
@@ -983,7 +980,7 @@ mod http_transport {
         let mut cfg = McpHttpConfig::new(format!("{}/mcp", server.uri()));
         cfg.headers = headers;
 
-        let mut client =
+        let client =
             RmcpClient::new_http("http-headers".to_string(), &cfg, None).expect("client builds");
         assert!(
             client.initialize().await.is_err(),
@@ -1009,7 +1006,7 @@ mod http_transport {
             password: "p".into(),
         });
 
-        let mut client =
+        let client =
             RmcpClient::new_http("http-basic".to_string(), &cfg, None).expect("client builds");
         assert!(
             client.initialize().await.is_err(),
@@ -1028,7 +1025,7 @@ mod http_transport {
         let mut cfg = McpHttpConfig::new("http://127.0.0.1:1/mcp".to_string());
         cfg.headers = headers;
 
-        let mut client =
+        let client =
             RmcpClient::new_http("http-bad-header".to_string(), &cfg, None).expect("client builds");
         let err = client
             .initialize()
@@ -1131,7 +1128,7 @@ mod grandchild {
         let dir = tempfile::tempdir().expect("tempdir");
         let pid_file = dir.path().join("grandchild.pid");
 
-        let mut client = RmcpClient::new_stdio(
+        let client = RmcpClient::new_stdio(
             "fake".to_string(),
             &grandchild_config(&pid_file, false),
             None,
@@ -1158,7 +1155,7 @@ mod grandchild {
         let dir = tempfile::tempdir().expect("tempdir");
         let pid_file = dir.path().join("grandchild.pid");
 
-        let mut client = RmcpClient::new_stdio(
+        let client = RmcpClient::new_stdio(
             "fake".to_string(),
             &grandchild_config(&pid_file, false),
             None,
@@ -1205,8 +1202,7 @@ mod grandchild {
         cfg.env
             .insert("FAKE_MCP_EXIT_ON_CALL".to_string(), "1".to_string().into());
 
-        let mut client =
-            RmcpClient::new_stdio("fake".to_string(), &cfg, None).expect("client builds");
+        let client = RmcpClient::new_stdio("fake".to_string(), &cfg, None).expect("client builds");
         client.initialize().await.expect("initialize");
         let helper = read_pid(&pid_file).await;
         // Not `ReapOnDrop`: once reaped, this pid may belong to someone else.
@@ -1247,8 +1243,7 @@ mod grandchild {
         cfg.env
             .insert("FAKE_MCP_NEVER_ANSWER".to_string(), "1".into());
         cfg.startup_timeout_secs = Some(1);
-        let mut client =
-            RmcpClient::new_stdio("fake".to_string(), &cfg, None).expect("client builds");
+        let client = RmcpClient::new_stdio("fake".to_string(), &cfg, None).expect("client builds");
 
         let started = std::time::Instant::now();
         let err = client
@@ -1288,7 +1283,7 @@ mod grandchild {
         let dir = tempfile::tempdir().expect("tempdir");
         let pid_file = dir.path().join("grandchild.pid");
 
-        let mut client = RmcpClient::new_stdio(
+        let client = RmcpClient::new_stdio(
             "fake".to_string(),
             &grandchild_config(&pid_file, true),
             None,

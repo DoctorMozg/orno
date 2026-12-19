@@ -452,17 +452,6 @@ pub enum McpError {
         tool: String,
         after_secs: u64,
     },
-
-    /// MCP-protocol-level tool error (server returned `isError: true`).
-    /// This is data, not a transport failure — the tool ran but reported
-    /// an error payload. Distinct from `CallFailed` which is a wire/transport
-    /// failure.
-    #[error("MCP server `{server}` tool `{tool}` reported error: {message}")]
-    ToolError {
-        server: String,
-        tool: String,
-        message: String,
-    },
 }
 
 fn call_timed_out_reason(after_secs: u64) -> String {

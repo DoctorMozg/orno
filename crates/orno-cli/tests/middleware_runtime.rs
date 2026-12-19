@@ -1727,6 +1727,10 @@ from pathlib import Path
 import sys
 
 path, mode = Path(sys.argv[1]), sys.argv[2]
+if mode == "stderr_invalid":
+    sys.stderr.buffer.write(b"bad \xff line\n" + b"x" * (1024 * 1024) +
+                            b"OVERSIZED_STDERR_TAIL\nSTDERR_AFTER_INVALID\n")
+    sys.stderr.buffer.flush()
 print("server-stderr-canary@example.test", file=sys.stderr, flush=True)
 for line in sys.stdin:
     msg = json.loads(line)
@@ -1842,6 +1846,10 @@ for line in sys.stdin:
             if mode == "field_copies":
                 result["structuredContent"] = {"private_id":"MCP_SYNTHETIC_DISTINCT_STRUCTURED_ID",
                                                "label":"distinct structured neighbor"}
+        if mode in ("layout_distinct", "layout_copy"):
+            result = {"content":[{"type":"text","text":"  preserved prose  "},
+                                 {"type":"text","text":' { "b": 2, "a": 1 }  '}],
+                      "structuredContent":{"a":1,"b":2} if mode == "layout_copy" else {"a":3}}
     else:
         continue
     print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":result}), flush=True)
@@ -1856,6 +1864,71 @@ fn mcp_plan(url: &str, dir: &Path, mode: &str) -> Value {
         "fake":{"transport":"stdio","command":["python3",script,dir.join("mcp.jsonl"),mode]}
     });
     plan
+}
+
+#[test]
+#[cfg(unix)]
+fn mcp_stderr_drains_invalid_and_oversized_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = Upstream::start();
+    let mut plan = mcp_plan(&upstream.url, dir.path(), "stderr_invalid");
+    plan["mcp_servers"]["fake"]["startup_timeout_secs"] = json!(3);
+    let result = run(
+        upstream,
+        &plan,
+        vec![
+            tool("stderr", "mcp_fake_echo", &json!({"message":"hi"})),
+            text("done", 4, 2),
+        ],
+        dir.path(),
+    );
+    result.require_success();
+    assert!(result.stderr.contains("bad � line"));
+    assert!(result.stderr.contains("STDERR_AFTER_INVALID"));
+    assert!(!result.stderr.contains("OVERSIZED_STDERR_TAIL"));
+    assert!(result.stderr.lines().all(|line| line.len() < 16 * 1024));
+    assert_eq!(result.events("mcp_server_exited").len(), 1);
+}
+
+#[test]
+#[cfg(unix)]
+fn mcp_structured_result_keeps_layout_with_and_without_privacy() {
+    for (mode, expected) in [
+        (
+            "layout_copy",
+            "  preserved prose  \n { \"b\": 2, \"a\": 1 }  ",
+        ),
+        (
+            "layout_distinct",
+            "  preserved prose  \n { \"b\": 2, \"a\": 1 }  \n{\"a\":3}",
+        ),
+    ] {
+        for private in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let upstream = Upstream::start();
+            let mut plan = mcp_plan(&upstream.url, dir.path(), mode);
+            if private {
+                plan["middleware"] = json!({"pii":{"recognizers":[
+                    {"id":"email","kind":"email","action":"redact"}
+                ]}});
+            }
+            let result = run(
+                upstream,
+                &plan,
+                vec![
+                    tool("layout", "mcp_fake_echo", &json!({"message":"hi"})),
+                    text("done", 4, 2),
+                ],
+                dir.path(),
+            );
+            result.require_success();
+            assert_eq!(
+                result.events("mcp_tool_call_completed")[0]["output_excerpt"],
+                expected,
+                "{mode}, privacy = {private}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -5401,7 +5474,7 @@ fn assert_mcp_reply_fields_blocked(mode: &str) {
 
 #[test]
 #[cfg(unix)]
-fn mcp_reply_fields_privacy_off_keeps_legacy_joined_text() {
+fn mcp_reply_fields_privacy_off_keeps_joined_text_and_distinct_structured_value() {
     let result = run_mcp_reply_fields("field_copies", None);
     result.require_success();
     assert_eq!(result.requests.len(), 2);
@@ -5412,6 +5485,8 @@ fn mcp_reply_fields_privacy_off_keeps_legacy_joined_text() {
         r#"{"private_id": "MCP_SYNTHETIC_COPY_ID", "label": "distinct text copy neighbor"}"#,
         "\n",
         r#"{"private_id": "MCP_SYNTHETIC_TEXT_ID", "label": "text neighbor"}"#,
+        "\n",
+        r#"{"private_id":"MCP_SYNTHETIC_DISTINCT_STRUCTURED_ID","label":"distinct structured neighbor"}"#,
     );
     let [completed]: [&Value; 1] = result.events("mcp_tool_call_completed").try_into().unwrap();
     assert_eq!(completed["ok"], true);
