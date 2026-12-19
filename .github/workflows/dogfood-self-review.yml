@@ -37,10 +37,12 @@ jobs:
   # The job id stays `self-review` so branch protection keeps matching it.
   self-review:
     name: self-review
-    # Skip fork PRs: secrets are not exposed to forked-pull-request runs,
-    # so the provider keys would be empty and the run would fail anyway.
-    # The explicit guard short-circuits to `Skipped` instead of `Failed`.
-    if: github.event.pull_request.head.repo.full_name == github.repository
+    # Skip fork and Dependabot PRs: GitHub hides repository secrets from both
+    # (and gives Dependabot a read-only GITHUB_TOKEN), so the run would fail on
+    # missing provider keys anyway. Short-circuit to `Skipped` instead of `Failed`.
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.actor != 'dependabot[bot]'
     runs-on: ubuntu-latest
     permissions:
       contents: read
