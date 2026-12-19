@@ -1846,6 +1846,19 @@ for line in sys.stdin:
             if mode == "field_copies":
                 result["structuredContent"] = {"private_id":"MCP_SYNTHETIC_DISTINCT_STRUCTURED_ID",
                                                "label":"distinct structured neighbor"}
+        if mode in ("layout_ambiguous", "layout_precision", "layout_equal", "layout_redacted", "layout_true_copy", "layout_compact"):
+            blocks, structured = {
+                "layout_ambiguous": (['{"x":1,"x":2}', '{"a":1}'], {"a":1}),
+                "layout_precision": (['{"amount":1.00000000000000001}'], {"amount":1.0}),
+                "layout_equal": (['{"amount":1.00}'], {"amount":1.0}),
+                "layout_redacted": (['{"id":"A"}'], {"id":"B"}),
+                "layout_true_copy": (['{"id":"A"}'], {"id":"A"}),
+                "layout_compact": ([r'{ "label": "\u000aMCP_SYNTHETIC_RENDER_MARKER" }',
+                                    '{\n  "other" : 42\n}'], None),
+            }[mode]
+            result = {"content":[{"type":"text","text":block} for block in blocks]}
+            if structured is not None:
+                result["structuredContent"] = structured
         if mode in ("layout_distinct", "layout_copy"):
             result = {"content":[{"type":"text","text":"  preserved prose  "},
                                  {"type":"text","text":' { "b": 2, "a": 1 }  '}],
@@ -1928,6 +1941,105 @@ fn mcp_structured_result_keeps_layout_with_and_without_privacy() {
                 "{mode}, privacy = {private}"
             );
         }
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn mcp_reply_regression_ambiguous() {
+    assert_mcp_reply_layout(
+        "layout_ambiguous",
+        false,
+        Some("{\"x\":1,\"x\":2}\n{\"a\":1}"),
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn mcp_reply_regression_ambiguous_private() {
+    assert_mcp_reply_layout("layout_ambiguous", true, None);
+}
+
+#[test]
+#[cfg(unix)]
+fn mcp_reply_regression_precise_plain() {
+    assert_mcp_reply_layout(
+        "layout_precision",
+        false,
+        Some("{\"amount\":1.00000000000000001}\n{\"amount\":1.0}"),
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn mcp_reply_regression_precise_private() {
+    assert_mcp_reply_layout(
+        "layout_precision",
+        true,
+        Some("{\"amount\":1.00000000000000001}\n{\"amount\":1.0}"),
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn mcp_reply_regression_equal_plain() {
+    assert_mcp_reply_layout("layout_equal", false, Some(r#"{"amount":1.00}"#));
+}
+
+#[test]
+#[cfg(unix)]
+fn mcp_reply_regression_equal_private() {
+    assert_mcp_reply_layout("layout_equal", true, Some(r#"{"amount":1.00}"#));
+}
+
+#[test]
+#[cfg(unix)]
+fn mcp_reply_regression_redacted() {
+    assert_mcp_reply_layout(
+        "layout_redacted",
+        true,
+        Some("{\"id\":\"[REDACTED:FIELD]\"}\n{\"id\":\"[REDACTED:FIELD]\"}"),
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn mcp_reply_regression_true_copy() {
+    assert_mcp_reply_layout(
+        "layout_true_copy",
+        true,
+        Some(r#"{"id":"[REDACTED:FIELD]"}"#),
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn mcp_reply_regression_compact() {
+    assert_mcp_reply_layout(
+        "layout_compact",
+        true,
+        Some("{\"label\":\"[REDACTED:REGEX]\"}\n{\n  \"other\" : 42\n}"),
+    );
+}
+
+#[cfg(unix)]
+fn assert_mcp_reply_layout(mode: &str, private: bool, expected: Option<&str>) {
+    let pii = private.then(|| {
+        json!({
+            "fields":[{"id":"fixture_id","pointer":"/id","action":"redact"}],
+            "recognizers":[{
+                "id":"fixture_escape","kind":"regex","action":"redact",
+                "pattern":r"\\nMCP_SYNTHETIC_RENDER_MARKER"
+            }]
+        })
+    });
+    let (result, _) = excerpted_mcp_run_with_cap(mode, None, pii, false, 512);
+    if let Some(expected) = expected {
+        result.require_success();
+        assert_eq!(tool_result(&result.requests[1], "mcp-call"), expected);
+    } else {
+        result.require_privacy_failure();
+        assert_eq!(result.requests.len(), 1);
     }
 }
 

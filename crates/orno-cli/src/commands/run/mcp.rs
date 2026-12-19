@@ -2,8 +2,19 @@
 
 use std::sync::Arc;
 
-use orno_core::events::{Event, EventSink, ORNO_VERSION, RunFailure, RunUsage};
-use orno_core::mcp::McpSessionStartError;
+use orno_core::events::{Event, EventSink, ORNO_VERSION, RunFailure, RunUsage, StreamingSink};
+use orno_core::mcp::{McpSessionPool, McpSessionStartError};
+
+pub(super) async fn check_startup_output(
+    pool: McpSessionPool,
+    streaming_sink: Option<&StreamingSink>,
+) -> anyhow::Result<McpSessionPool> {
+    if streaming_sink.is_some_and(StreamingSink::is_broken) {
+        pool.shutdown().await;
+        anyhow::bail!(super::js::STREAM_WRITE_FAILED);
+    }
+    Ok(pool)
+}
 
 pub(super) async fn report_startup_failure(
     sink: &Arc<dyn EventSink>,
@@ -42,7 +53,7 @@ mod tests {
     use std::time::Duration;
 
     use orno_core::events::{InMemorySink, Redactor};
-    use orno_core::mcp::{McpSessionConfig, McpSessionPool};
+    use orno_core::mcp::McpSessionConfig;
     use orno_core::pipeline::PipelineSpec;
     use serde_json::json;
     use tokio::time::Instant;
@@ -83,6 +94,52 @@ for line in sys.stdin:
             &[],
         )
         .expect("valid MCP fixture plan")
+    }
+
+    #[tokio::test]
+    async fn file_mode_broken_stdout_at_pool_handoff_refuses_script_and_drains() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut spec = startup_plan(&dir.path().join("initializing"));
+        spec.mcp_servers.remove("pending");
+        spec.agents
+            .get_mut("a")
+            .unwrap()
+            .allowed_tools
+            .retain(|tool| tool != "mcp.pending.*");
+        let events = Arc::new(InMemorySink::new());
+        let (host, writer) = UnixStream::pair().unwrap();
+        let stream = StreamingSink::new(Box::new(writer));
+        let pool = McpSessionPool::start(
+            &mut spec,
+            McpSessionConfig {
+                run_id: "run_fixture".into(),
+                started_at: Instant::now(),
+                sink: events.clone(),
+                redactor: Arc::new(Redactor::default()),
+                body_excerpt_max_bytes: 1024,
+                metadata_only: false,
+            },
+            std::future::pending(),
+        )
+        .await
+        .unwrap();
+
+        // Model the writer acknowledgement arriving before the next cancellation poll.
+        host.shutdown(Shutdown::Read).unwrap();
+        stream.record(events.snapshot().pop().unwrap().event).await;
+        assert!(stream.is_broken());
+        let result = check_startup_output(pool, Some(&stream)).await;
+        assert_eq!(
+            result
+                .err()
+                .expect("file script must be refused")
+                .to_string(),
+            crate::commands::run::js::STREAM_WRITE_FAILED
+        );
+        assert!(matches!(
+            events.snapshot().last().unwrap().event,
+            Event::McpServerExited { .. }
+        ));
     }
 
     #[tokio::test]

@@ -29,7 +29,7 @@ use super::agent::{
     build_registry, prepare_sandboxes,
 };
 use super::js_tape::{HeaderInputs, open_resume, start_recording};
-use super::mcp::report_startup_failure;
+use super::mcp::{check_startup_output, report_startup_failure};
 use super::sdk;
 use super::sdk_hooks::SdkHooks;
 use super::sdk_out::{DrainGuard, SdkOut};
@@ -430,7 +430,7 @@ async fn run_prepared(
     )
     .await
     {
-        Ok(pool) => pool,
+        Ok(pool) => check_startup_output(pool, streaming_sink.as_deref()).await?,
         Err(McpSessionStartError::Cancelled) => match abort.expect("startup cancellation source") {
             StartupAbort::Signal(sig) => {
                 let kept = kept_worktrees(git.as_ref(), &run_id).await;

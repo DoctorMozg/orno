@@ -5,7 +5,7 @@
 //! The effect class is the one the pipeline declares for the server (default
 //! `MutationsAndNetwork`): orno cannot inspect an MCP server's internals.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -13,6 +13,7 @@ use async_trait::async_trait;
 use serde::de::{
     Deserialize, DeserializeOwned, Error as _, IgnoredAny, MapAccess, SeqAccess, Visitor,
 };
+use serde_json::value::RawValue;
 use serde_json::{Deserializer, Value};
 use tracing::instrument;
 
@@ -150,8 +151,9 @@ impl McpToolHandler {
         for (before, protected) in documents.iter().zip(protected_documents).rev() {
             let value =
                 self.protect_document(&before.value, protected.value.clone(), middleware)?;
-            has_structured_copy |= original_structured.as_ref() == Some(&before.value)
-                || reply.structured_content.as_ref() == Some(&value);
+            has_structured_copy |= original_structured.as_ref().is_some_and(|structured| {
+                matches_structured_copy(&original[before.range.clone()], structured)
+            });
             if before.value.is_number() {
                 // A finite number can round during Value decoding. Preserve
                 // the checked text token instead of serializing that Value.
@@ -177,15 +179,8 @@ impl McpToolHandler {
             append_structured(&mut canonical, &serialized, has_text);
         }
 
-        // Keep checking the compact form that downstream processing may produce.
         if canonical != content {
-            let mut checked = canonical.clone();
-            self.protect_payload(Payload::Text(&mut checked), middleware)?;
-            check_rendered_json(&canonical, &checked, middleware, &self.config.redactor)
-                .map_err(|decision| ToolError::PrivacyBlocked { decision })?;
-            if checked != canonical {
-                content = checked;
-            }
+            self.protect_compact_reply(&mut content, &canonical, middleware)?;
         }
 
         // A recognizer may first match after serialization or across
@@ -198,6 +193,27 @@ impl McpToolHandler {
             ok: reply.ok,
             content,
         })
+    }
+
+    fn protect_compact_reply(
+        &self,
+        content: &mut String,
+        canonical: &str,
+        middleware: &ResolvedMiddleware,
+    ) -> Result<(), ToolError> {
+        // Text rules can match only after downstream serialization.
+        let mut checked = canonical.to_owned();
+        self.protect_payload(Payload::Text(&mut checked), middleware)?;
+        if checked != canonical {
+            check_rendered_json(canonical, &checked, middleware, &self.config.redactor)
+                .map_err(|decision| ToolError::PrivacyBlocked { decision })?;
+            let patched = apply_compact_edits(content, canonical, &checked)
+                .map_err(|decision| ToolError::PrivacyBlocked { decision })?;
+            check_rendered_json(content, &patched, middleware, &self.config.redactor)
+                .map_err(|decision| ToolError::PrivacyBlocked { decision })?;
+            *content = patched;
+        }
+        Ok(())
     }
 
     fn protect_error(
@@ -321,8 +337,11 @@ fn append_structured(content: &mut String, serialized: &str, has_text: bool) {
 pub(crate) fn flatten_reply(reply: McpToolReply) -> McpToolCallResult {
     let mut content = reply.text_blocks.join("\n");
     if let Some(value) = reply.structured_content
-        && !json_documents(&content)
-            .is_ok_and(|documents| documents.iter().any(|document| document.value == value))
+        && !scan_json_documents(&content, false).is_ok_and(|documents| {
+            documents
+                .into_iter()
+                .any(|document| matches_structured_copy(&content[document.range], &value))
+        })
     {
         append_structured(
             &mut content,
@@ -334,6 +353,103 @@ pub(crate) fn flatten_reply(reply: McpToolReply) -> McpToolCallResult {
         ok: reply.ok,
         content,
     }
+}
+
+fn matches_structured_copy(text: &str, structured: &Value) -> bool {
+    match structured {
+        Value::Object(object) => serde_json::from_str::<BTreeMap<String, &RawValue>>(text)
+            .is_ok_and(|raw| {
+                raw.len() == object.len()
+                    && object.iter().all(|(key, value)| {
+                        raw.get(key)
+                            .is_some_and(|raw| matches_structured_copy(raw.get(), value))
+                    })
+            }),
+        Value::Array(array) => serde_json::from_str::<Vec<&RawValue>>(text).is_ok_and(|raw| {
+            raw.len() == array.len()
+                && raw
+                    .iter()
+                    .zip(array)
+                    .all(|(raw, value)| matches_structured_copy(raw.get(), value))
+        }),
+        Value::Number(number) => {
+            let rendered = number.to_string();
+            text == rendered
+                || exact_decimal(text)
+                    .is_some_and(|decimal| exact_decimal(&rendered).as_ref() == Some(&decimal))
+        },
+        _ => serde_json::from_str::<Value>(text).is_ok_and(|raw| raw == *structured),
+    }
+}
+
+fn exact_decimal(text: &str) -> Option<(bool, String, i64)> {
+    // Compare coefficient and scale before Value decoding can round the wire digits.
+    let (negative, unsigned) = text
+        .strip_prefix('-')
+        .map_or((false, text), |rest| (true, rest));
+    let (mantissa, exponent) = match unsigned.split_once(['e', 'E']) {
+        Some((mantissa, exponent)) => (mantissa, exponent.parse::<i64>().ok()?),
+        None => (unsigned, 0),
+    };
+    let (integer, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    if integer.is_empty()
+        || !integer
+            .bytes()
+            .chain(fraction.bytes())
+            .all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let digits = format!("{integer}{fraction}");
+    let significant = digits.trim_start_matches('0').trim_end_matches('0');
+    if significant.is_empty() {
+        return Some((false, String::new(), 0));
+    }
+    let trailing = i64::try_from(digits.len() - digits.trim_end_matches('0').len()).ok()?;
+    let scale = exponent
+        .checked_sub(i64::try_from(fraction.len()).ok()?)?
+        .checked_add(trailing)?;
+    Some((negative, significant.to_owned(), scale))
+}
+
+fn apply_compact_edits(content: &str, compact: &str, checked: &str) -> Result<String, Decision> {
+    let documents = json_documents(content)?;
+    let compact_docs = json_documents(compact)?;
+    let checked_docs = json_documents(checked)?;
+    if documents.len() != compact_docs.len() || compact_docs.len() != checked_docs.len() {
+        return Err(malformed());
+    }
+
+    let mut result = content.to_owned();
+    let (mut content_end, mut compact_end, mut checked_end) =
+        (content.len(), compact.len(), checked.len());
+    for ((original, compact_doc), checked_doc) in documents
+        .into_iter()
+        .zip(compact_docs)
+        .zip(checked_docs)
+        .rev()
+    {
+        let gap = &compact[compact_doc.range.end..compact_end];
+        if content[original.range.end..content_end] != *gap
+            || checked[checked_doc.range.end..checked_end] != *gap
+        {
+            return Err(malformed());
+        }
+        (content_end, compact_end, checked_end) = (
+            original.range.start,
+            compact_doc.range.start,
+            checked_doc.range.start,
+        );
+        if compact[compact_doc.range] != checked[checked_doc.range.clone()] {
+            result.replace_range(original.range, &checked[checked_doc.range]);
+        }
+    }
+    if content[..content_end] != compact[..compact_end]
+        || checked[..checked_end] != compact[..compact_end]
+    {
+        return Err(malformed());
+    }
+    Ok(result)
 }
 
 /// Validate the JSON documents in rewritten or bounded MCP feedback.
@@ -407,6 +523,10 @@ fn malformed() -> Decision {
 }
 
 fn json_documents(text: &str) -> Result<Vec<JsonDocument>, Decision> {
+    scan_json_documents(text, true)
+}
+
+fn scan_json_documents(text: &str, strict: bool) -> Result<Vec<JsonDocument>, Decision> {
     let mut documents = Vec::new();
     let mut offset = 0;
     // Charge bytes read by both decoders, including failed attempts at
@@ -423,16 +543,16 @@ fn json_documents(text: &str) -> Result<Vec<JsonDocument>, Decision> {
                 Ok(value) => {
                     let start =
                         offset + (line.len() - body.len()) + (body.len() - body.trim_start().len());
-                    check_unique_keys(candidate, &value)?;
-                    documents.push(JsonDocument {
-                        range: start..start + candidate.len(),
-                        value,
-                    });
+                    push_unique_document(&mut documents, candidate, start, value, strict)?;
                     offset += line.len() + 1;
                     continue;
                 },
                 Err(_) if serde_json::from_str::<IgnoredAny>(candidate).is_ok() => {
-                    return Err(malformed());
+                    if strict {
+                        return Err(malformed());
+                    }
+                    offset += line.len() + 1;
+                    continue;
                 },
                 Err(_) => {},
             }
@@ -450,22 +570,37 @@ fn json_documents(text: &str) -> Result<Vec<JsonDocument>, Decision> {
         let remaining = &text[offset..];
         if let Some((value, length)) = scan_prefix::<Value>(remaining, &mut scan_bytes)? {
             let end = offset + length;
-            check_unique_keys(&text[offset..end], &value)?;
-            documents.push(JsonDocument {
-                range: offset..end,
-                value,
-            });
+            push_unique_document(&mut documents, &text[offset..end], offset, value, strict)?;
             offset = end;
-        } else {
-            // Syntax can be valid even when Value cannot represent a number
-            // or nested shape. Such a document cannot safely use text rules alone.
-            if scan_prefix::<IgnoredAny>(remaining, &mut scan_bytes)?.is_some() {
+        } else if let Some((_, length)) = scan_prefix::<IgnoredAny>(remaining, &mut scan_bytes)? {
+            // A document outside Value's range cannot safely use text rules alone.
+            if strict {
                 return Err(malformed());
             }
+            offset += length;
+        } else {
             offset += 1;
         }
     }
     Ok(documents)
+}
+
+fn push_unique_document(
+    documents: &mut Vec<JsonDocument>,
+    text: &str,
+    start: usize,
+    value: Value,
+    strict: bool,
+) -> Result<(), Decision> {
+    match check_unique_keys(text, &value) {
+        Ok(()) => documents.push(JsonDocument {
+            range: start..start + text.len(),
+            value,
+        }),
+        Err(decision) if strict => return Err(decision),
+        Err(_) => {},
+    }
+    Ok(())
 }
 
 fn scan_prefix<T: DeserializeOwned>(
@@ -948,8 +1083,7 @@ mod tests {
 
     #[tokio::test]
     async fn event_excerpts_are_redacted() {
-        let secrets =
-            std::collections::BTreeMap::from([("t".to_string(), "tok-abcdef123".to_string())]);
+        let secrets = BTreeMap::from([("t".to_string(), "tok-abcdef123".to_string())]);
         let sink = Arc::new(InMemorySink::new());
         let handler = McpToolHandler::new(
             McpToolHandlerConfig {
