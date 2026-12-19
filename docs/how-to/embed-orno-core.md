@@ -241,6 +241,10 @@ Three trait methods have defaults written for in-process transports. A transport
 - **`resolve_effort(req, policy)`** reports the effort level sent for `req`. Probe an endpoint you did not prepare only when `policy.allows_unprepared_probe()` is true, which is the case without `pii`.
 - **`estimate_input_bytes(req)`** sizes a request for the context budget. The default is `middleware::budget::wire_input_bytes`, the OpenAI-compatible wire shape. Override it when your wire format is much larger or smaller, so history eviction and the final estimate use the same number. `GenAiTransport` uses the Anthropic shape for `anthropic` and the default for the others.
 
+To show a validated plan in an inspector, use `PipelineSpec::to_plan_display_value`.
+If your host knows the declared values, pass them and the declared names to
+`to_plan_display_value_with` so credentials in free text are masked too.
+
 ## Build the agent and the request
 
 ### Register tools on the agent, allow them per request

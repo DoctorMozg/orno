@@ -183,6 +183,35 @@ pub(crate) fn provider_key_values<'a>(
     out
 }
 
+/// Establish a redactor before validating any potentially secret-bearing plan fields.
+pub(crate) fn preliminary_redactor(
+    plan: &serde_json::Value,
+    known: &BTreeMap<String, String>,
+    declared: &[String],
+) -> orno_core::events::Redactor {
+    let providers = plan["agents"].as_object().into_iter().flat_map(|agents| {
+        agents
+            .values()
+            .filter_map(|agent| agent["provider"].as_str())
+    });
+    let known = provider_key_values(known, providers, |name| std::env::var(name).ok());
+    serde_json::from_value::<PipelineSpec>(plan.clone()).map_or_else(
+        |_| orno_core::events::Redactor::new(&known),
+        |spec| spec.inspection_redactor(&known, declared),
+    )
+}
+
+/// Scrub the full displayed chain while preserving the signal-based exit code.
+pub(crate) fn redacted_error(
+    redactor: &orno_core::events::Redactor,
+    error: anyhow::Error,
+) -> anyhow::Error {
+    if error.is::<crate::commands::Interrupted>() {
+        return error;
+    }
+    anyhow::Error::msg(redactor.redact(&format!("{error:#}")).into_owned())
+}
+
 const MAX_DOTENV_BYTES: usize = 1024 * 1024;
 
 #[derive(Clone, Copy)]
