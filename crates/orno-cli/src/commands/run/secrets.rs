@@ -8,7 +8,9 @@ use std::io::Read;
 use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail};
+use serde_json::Value;
 
+use orno_core::events::Redactor;
 use orno_core::pipeline::secret::opaque_env_value;
 use orno_core::pipeline::{PipelineSpec, credential_env_key};
 
@@ -185,10 +187,10 @@ pub(crate) fn provider_key_values<'a>(
 
 /// Establish a redactor before validating any potentially secret-bearing plan fields.
 pub(crate) fn preliminary_redactor(
-    plan: &serde_json::Value,
+    plan: &Value,
     known: &BTreeMap<String, String>,
     declared: &[String],
-) -> orno_core::events::Redactor {
+) -> Redactor {
     let providers = plan["agents"].as_object().into_iter().flat_map(|agents| {
         agents
             .values()
@@ -196,16 +198,59 @@ pub(crate) fn preliminary_redactor(
     });
     let known = provider_key_values(known, providers, |name| std::env::var(name).ok());
     serde_json::from_value::<PipelineSpec>(plan.clone()).map_or_else(
-        |_| orno_core::events::Redactor::new(&known),
+        |_| {
+            let mut literals: BTreeSet<_> = known.values().map(String::as_str).collect();
+            for section in ["agents", "commands", "mcp_servers"] {
+                for item in plan[section]
+                    .as_object()
+                    .into_iter()
+                    .flat_map(serde_json::Map::values)
+                {
+                    let credential_sites = [
+                        item.get("headers"),
+                        item.get("env"),
+                        item.pointer("/policy/bash_env/set"),
+                        item.get("auth"),
+                    ];
+                    for value in credential_sites.into_iter().flatten() {
+                        collect_raw_credentials(value, &mut literals);
+                    }
+                }
+            }
+            Redactor::new(
+                &literals
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, text)| (i.to_string(), text.to_owned()))
+                    .collect(),
+            )
+        },
         |spec| spec.inspection_redactor(&known, declared),
     )
 }
 
+// Malformed credential fields can contain nested strings that serde would reject.
+fn collect_raw_credentials<'a>(value: &'a Value, values: &mut BTreeSet<&'a str>) {
+    match value {
+        Value::String(text) => {
+            values.insert(text);
+        },
+        Value::Array(items) => {
+            for item in items {
+                collect_raw_credentials(item, values);
+            }
+        },
+        Value::Object(fields) => {
+            for value in fields.values() {
+                collect_raw_credentials(value, values);
+            }
+        },
+        _ => {},
+    }
+}
+
 /// Scrub the full displayed chain while preserving the signal-based exit code.
-pub(crate) fn redacted_error(
-    redactor: &orno_core::events::Redactor,
-    error: anyhow::Error,
-) -> anyhow::Error {
+pub(crate) fn redacted_error(redactor: &Redactor, error: anyhow::Error) -> anyhow::Error {
     if error.is::<crate::commands::Interrupted>() {
         return error;
     }
@@ -576,8 +621,8 @@ mod provider_key_tests {
 mod header_redaction_tests {
     use super::*;
 
-    fn spec_with_headers(headers: &[(&str, serde_json::Value)]) -> PipelineSpec {
-        let headers: serde_json::Map<String, serde_json::Value> = headers
+    fn spec_with_headers(headers: &[(&str, Value)]) -> PipelineSpec {
+        let headers: serde_json::Map<String, Value> = headers
             .iter()
             .map(|(k, v)| ((*k).to_string(), v.clone()))
             .collect();
@@ -614,7 +659,7 @@ mod header_redaction_tests {
     #[test]
     fn redactor_scrubs_a_literal_header_value_from_event_text() {
         let spec = spec_with_headers(&[("X-Literal", serde_json::json!("literal-hdr-value"))]);
-        let redactor = orno_core::events::Redactor::new(&redaction_values(&spec, &BTreeMap::new()));
+        let redactor = Redactor::new(&redaction_values(&spec, &BTreeMap::new()));
 
         let redacted = redactor.redact("upstream said: bad header literal-hdr-value");
 
@@ -698,7 +743,7 @@ mod bash_pass_redaction_tests {
 
     use super::*;
 
-    fn agent(pass: &[&str]) -> serde_json::Value {
+    fn agent(pass: &[&str]) -> Value {
         serde_json::json!({
             "model": "m", "provider": "ollama",
             "policy": {
@@ -817,8 +862,8 @@ mod bash_pass_redaction_tests {
             values.get("OWN").map(String::as_str),
             Some("own-secret-value")
         );
-        let redacted = orno_core::events::Redactor::new(&values)
-            .redact("bash printed ghp_abc123 and own-secret-value");
+        let redacted =
+            Redactor::new(&values).redact("bash printed ghp_abc123 and own-secret-value");
         assert!(!redacted.contains("ghp_abc123"), "{redacted}");
         assert!(!redacted.contains("own-secret-value"), "{redacted}");
     }

@@ -132,6 +132,88 @@ export async function run() {}
     assert!(repair_errors[1].contains("use https or http://localhost"));
 }
 
+#[test]
+fn draft_masks_auth_credentials_in_repair_prompts_for_invalid_shapes() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let requests = root.path().join("requests.ndjson");
+    let invalid = r#"
+export function plan() {
+    return { mcp_servers: { fixture: {
+        transport: "http", url: "https://mcp.example.invalid/rpc",
+        auth: { kind: "oauth_client_secret", client_id: "fixture-shape-client",
+                client_secret: "fixture-shape-secret" },
+    } } };
+}
+export async function run() {}
+"#;
+    let result = draft(root.path(), &[invalid, invalid, invalid])
+        .env("ORNO_TEST_SCRIPTED_REQUESTS", &requests)
+        .assert()
+        .failure();
+    let recorded = fs::read_to_string(requests).expect("scripted request log");
+    let stderr = String::from_utf8_lossy(&result.get_output().stderr);
+    assert!(stderr.contains("budget"), "{stderr}");
+    let repair: Value = serde_json::from_str(
+        serde_json::from_str::<Value>(recorded.lines().nth(1).expect("repair request"))
+            .expect("request frame")["prompt"]
+            .as_str()
+            .expect("prompt text"),
+    )
+    .expect("repair prompt");
+    assert!(
+        repair["validation_error"]
+            .as_str()
+            .expect("validation detail")
+            .contains("budget")
+    );
+    assert!(
+        repair["previous_source"]
+            .as_str()
+            .expect("previous source")
+            .contains("export function plan")
+    );
+    for marker in ["fixture-shape-client", "fixture-shape-secret"] {
+        assert!(
+            !recorded.contains(marker) && !stderr.contains(marker),
+            "draft emits {marker}"
+        );
+    }
+}
+
+#[test]
+fn draft_omits_unclassified_source_and_errors_before_a_plan_is_returned() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let requests = root.path().join("requests.ndjson");
+    let module_error = r#"
+const auth = { client_secret: "fixture-module-credential" };
+throw new Error(JSON.stringify(auth));
+export function plan() {}
+export async function run() {}
+"#;
+    let plan_error = r#"
+export function plan() {
+    const auth = { client_secret: "fixture-plan-credential" };
+    throw new Error(JSON.stringify(auth));
+}
+export async function run() {}
+"#;
+    let result = draft(root.path(), &[module_error, plan_error, plan_error])
+        .env("ORNO_TEST_SCRIPTED_REQUESTS", &requests)
+        .assert()
+        .failure();
+    let recorded = fs::read_to_string(requests).expect("scripted request log");
+    let stderr = String::from_utf8_lossy(&result.get_output().stderr);
+    for marker in ["fixture-module-credential", "fixture-plan-credential"] {
+        assert!(
+            !recorded.contains(marker) && !stderr.contains(marker),
+            "draft emits {marker}"
+        );
+    }
+    assert!(recorded.contains("module load failed"));
+    assert!(recorded.contains("plan() failed"));
+    assert!(stderr.contains("JavaScript exception"));
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn draft_ctrl_c_cleans_staging_and_exits_130() {

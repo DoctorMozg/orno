@@ -35,6 +35,60 @@ fn spec(agents: Value, mcp_servers: Value) -> Value {
     })
 }
 
+#[test]
+fn plan_masks_oauth_scope_and_preserves_local_schema_pointer() {
+    let mut cfg = agent(&[]);
+    cfg["output_schema"] = json!({
+        "type": "object",
+        "properties": { "result": { "type": "string" }, "copy": { "$ref": "#/properties/result" } }
+    });
+    let plan = spec(
+        json!({ "fixture": cfg }),
+        json!({
+            "fixture": { "transport": "http", "url": "https://mcp.example.invalid/rpc",
+                         "auth": { "kind": "oauth_client_secret", "client_id": "fixture-client",
+                                   "client_secret": "fixture-secret", "scopes": ["properties"] } }
+        }),
+    );
+    let displayed = check(plan)
+        .expect("valid plan")
+        .to_plan_display_value()
+        .expect("display plan");
+    assert_eq!(
+        displayed["mcp_servers"]["fixture"]["auth"]["scopes"][0],
+        "***"
+    );
+    let schema = &displayed["agents"]["fixture"]["output_schema"];
+    let reference = schema["properties"]["copy"]["$ref"]
+        .as_str()
+        .expect("reference");
+    assert_eq!(reference, "#/properties/result");
+    assert_eq!(
+        schema.pointer(&reference[1..]),
+        Some(&json!({"type": "string"}))
+    );
+}
+
+#[test]
+fn masked_schema_errors_hide_dynamic_instance_keys() {
+    let canary = "fixture-sensitive-map-key";
+    let mut cfg = agent(&[]);
+    cfg["model"] = json!(42);
+    let plan = spec(json!({ canary: cfg }), json!({}));
+    let error = PipelineSpec::from_plan_value_with(
+        plan,
+        &[],
+        &super::ValidationOptions::default().with_masked_schema_errors(),
+    )
+    .expect_err("invalid model")
+    .to_string();
+    assert!(!error.contains(canary), "diagnostic exposes the map key");
+    assert!(
+        error.contains("model") && error.contains("string"),
+        "{error}"
+    );
+}
+
 fn stdio() -> Value {
     json!({ "transport": "stdio", "command": ["srv"] })
 }

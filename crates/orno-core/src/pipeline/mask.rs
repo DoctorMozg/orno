@@ -33,7 +33,7 @@ impl PipelineSpec {
         known: &BTreeMap<String, String>,
         declared: &[String],
     ) -> Result<Value, serde_json::Error> {
-        let redactor = self.inspection_redactor(known, declared);
+        let (redactor, reference_redactor) = self.plan_display_redactors(known, declared);
         let mut visible = self.clone();
         visible.middleware = MiddlewareConfig::default();
         for agent in visible.agents.values_mut() {
@@ -68,7 +68,12 @@ impl PipelineSpec {
             });
         }
         let configured = value.get("middleware").is_some();
-        mask_plan_values(&redactor, &mut value, configured);
+        mask_plan_values(
+            &redactor,
+            reference_redactor.as_ref().unwrap_or(&redactor),
+            &mut value,
+            configured,
+        );
         value.sort_all_objects();
         Ok(value)
     }
@@ -80,34 +85,84 @@ impl PipelineSpec {
         known: &BTreeMap<String, String>,
         declared: &[String],
     ) -> Redactor {
-        let mut patterns: Vec<_> = known.values().cloned().collect();
-        patterns.extend(self.literal_credentials().into_values());
+        let credentials = self.inspection_credentials(known, declared);
+        Redactor::from_secret_values(
+            credentials
+                .iter()
+                .map(Cow::as_ref)
+                .chain(self.inspection_metadata()),
+        )
+    }
+
+    fn plan_display_redactors(
+        &self,
+        known: &BTreeMap<String, String>,
+        declared: &[String],
+    ) -> (Redactor, Option<Redactor>) {
+        let credentials = self.inspection_credentials(known, declared);
+        let metadata = self.inspection_metadata();
+        let redactor = Redactor::from_secret_values(
+            credentials
+                .iter()
+                .map(Cow::as_ref)
+                .chain(metadata.iter().copied()),
+        );
+        let reference_redactor = metadata
+            .iter()
+            .any(|text| standard_schema_keyword(text))
+            .then(|| {
+                Redactor::from_secret_values(
+                    credentials.iter().map(Cow::as_ref).chain(
+                        metadata
+                            .into_iter()
+                            .filter(|text| !standard_schema_keyword(text)),
+                    ),
+                )
+            });
+        (redactor, reference_redactor)
+    }
+
+    fn inspection_credentials<'a>(
+        &'a self,
+        known: &'a BTreeMap<String, String>,
+        declared: &[String],
+    ) -> Vec<Cow<'a, str>> {
+        let mut patterns: Vec<_> = known
+            .values()
+            .map(|value| Cow::Borrowed(value.as_str()))
+            .collect();
+        patterns.extend(self.literal_credentials().into_values().map(Cow::Owned));
         self.visit_secret_strings(|_, site, value| {
             match value {
                 SecretString::Literal(text) if matches!(site, SecretSite::Env(key) if declared.iter().any(|name| name == key)) => {
-                    patterns.push(text.clone());
+                    patterns.push(Cow::Borrowed(text));
                 },
                 SecretString::Secret(handle) if matches!(site, SecretSite::Auth) => {
-                    patterns.extend(handle.prefix.clone());
+                    patterns.extend(handle.prefix.as_deref().map(Cow::Borrowed));
                 },
                 _ => {},
             }
         });
+        patterns
+    }
+
+    fn inspection_metadata(&self) -> Vec<&str> {
+        let mut patterns = Vec::new();
         for server in self.mcp_servers.values() {
             let McpServerConfig::Http(http) = server else {
                 continue;
             };
             match &http.auth {
-                Some(McpAuthConfig::Basic { user, .. }) => patterns.push(user.clone()),
+                Some(McpAuthConfig::Basic { user, .. }) => patterns.push(user.as_str()),
                 Some(McpAuthConfig::OauthClientSecret {
                     client_id,
                     scopes,
                     resource,
                     ..
                 }) => {
-                    patterns.push(client_id.clone());
-                    patterns.extend(scopes.iter().cloned());
-                    patterns.extend(resource.clone());
+                    patterns.push(client_id.as_str());
+                    patterns.extend(scopes.iter().map(String::as_str));
+                    patterns.extend(resource.as_deref());
                 },
                 Some(McpAuthConfig::OauthPrivateKeyJwt {
                     client_id,
@@ -116,15 +171,15 @@ impl PipelineSpec {
                     audience,
                     ..
                 }) => {
-                    patterns.push(client_id.clone());
-                    patterns.extend(scopes.iter().cloned());
-                    patterns.extend(resource.clone());
-                    patterns.extend(audience.clone());
+                    patterns.push(client_id.as_str());
+                    patterns.extend(scopes.iter().map(String::as_str));
+                    patterns.extend(resource.as_deref());
+                    patterns.extend(audience.as_deref());
                 },
                 _ => {},
             }
         }
-        Redactor::from_secret_values(patterns.iter().map(String::as_str))
+        patterns
     }
 }
 
@@ -148,7 +203,12 @@ fn tool_selector_aliases(redactor: &Redactor, plan: &Value) -> BTreeMap<String, 
     key_aliases(redactor, tool_names)
 }
 
-fn mask_plan_values(redactor: &Redactor, plan: &mut Value, configured: bool) {
+fn mask_plan_values(
+    redactor: &Redactor,
+    reference_redactor: &Redactor,
+    plan: &mut Value,
+    configured: bool,
+) {
     let tool_aliases = tool_selector_aliases(redactor, plan);
     // Declaration IDs and protocol values have their own roles in the inspection.
     if let Some(agents) = plan["agents"].as_object_mut() {
@@ -164,7 +224,7 @@ fn mask_plan_values(redactor: &Redactor, plan: &mut Value, configured: bool) {
                 mask_credentials(redactor, bash_env, "set", configured);
             }
             if let Some(schema) = agent.get_mut("output_schema") {
-                mask_output_schema(redactor, schema);
+                mask_output_schema(redactor, reference_redactor, schema);
             }
             for pointer in ["/allowed_tools", "/middleware/context_budget/tools"] {
                 if let Some(tools) = agent.pointer_mut(pointer) {
@@ -192,7 +252,7 @@ fn mask_plan_values(redactor: &Redactor, plan: &mut Value, configured: bool) {
             mask_credentials(redactor, command, "env", configured);
         }
     }
-    mask_callback_tools(redactor, plan);
+    mask_callback_tools(redactor, reference_redactor, plan);
     if let Some(git) = plan.get_mut("git") {
         mask_fields(redactor, git, &["repo", "merge_into"]);
     }
@@ -211,7 +271,7 @@ fn mask_auth_metadata(auth: &mut Value) {
     }
 }
 
-fn mask_callback_tools(redactor: &Redactor, plan: &mut Value) {
+fn mask_callback_tools(redactor: &Redactor, reference_redactor: &Redactor, plan: &mut Value) {
     let Some(tools) = plan
         .get_mut("callback_tools")
         .and_then(Value::as_object_mut)
@@ -221,7 +281,7 @@ fn mask_callback_tools(redactor: &Redactor, plan: &mut Value) {
     for tool in tools.values_mut() {
         mask_fields(redactor, tool, &["description"]);
         if let Some(schema) = tool.get_mut("input_schema") {
-            mask_output_schema(redactor, schema);
+            mask_output_schema(redactor, reference_redactor, schema);
         }
     }
 }
@@ -307,7 +367,7 @@ fn rename_keys(
     }
 }
 
-fn mask_output_schema(redactor: &Redactor, schema: &mut Value) {
+fn mask_output_schema(redactor: &Redactor, reference_redactor: &Redactor, schema: &mut Value) {
     if redactor.is_noop() {
         return;
     }
@@ -319,6 +379,7 @@ fn mask_output_schema(redactor: &Redactor, schema: &mut Value) {
     let original = schema.clone();
     let mut inspection = SchemaMask {
         redactor,
+        reference_redactor,
         aliases: &aliases,
         original: &original,
         resources: BTreeMap::new(),
@@ -449,6 +510,7 @@ fn mask_name(redactor: &Redactor, aliases: &BTreeMap<String, String>, value: &mu
 
 struct SchemaMask<'a> {
     redactor: &'a Redactor,
+    reference_redactor: &'a Redactor,
     aliases: &'a BTreeMap<String, String>,
     original: &'a Value,
     resources: BTreeMap<String, SchemaSite>,
@@ -651,6 +713,7 @@ impl SchemaMask<'_> {
     }
 
     fn mask_reference(&self, reference: &mut String, path: &str, rewrite: bool) {
+        let mut redactor = self.redactor;
         if rewrite
             && let Some((resource, fragment)) = split_reference(reference)
             && let Some(base) = self.local_base(path, resource)
@@ -660,13 +723,24 @@ impl SchemaMask<'_> {
             } else {
                 self.aliases.get(&fragment).cloned()
             };
-            if let Some(masked) = masked.filter(|masked| *masked != fragment) {
-                *reference = format!("{resource}{}", encode_pointer_fragment(&masked));
+            if let Some(masked) = masked {
+                // A resolved pointer keeps schema keywords. Its dynamic keys already use aliases.
+                if fragment.starts_with('/')
+                    && matches!(self.redactor.redact(resource), Cow::Borrowed(_))
+                    && decode_fragment(resource).is_some_and(|resource| {
+                        matches!(self.redactor.redact(&resource), Cow::Borrowed(_))
+                    })
+                {
+                    redactor = self.reference_redactor;
+                }
+                if masked != fragment {
+                    *reference = format!("{resource}{}", encode_pointer_fragment(&masked));
+                }
             }
         }
         // An alias can still leave a credential spanning multiple pointer tokens.
         // Rewriting those tokens independently could point at a different schema.
-        let contains_secret = |text: &str| matches!(self.redactor.redact(text), Cow::Owned(_));
+        let contains_secret = |text: &str| matches!(redactor.redact(text), Cow::Owned(_));
         if contains_secret(reference)
             || decode_fragment(reference)
                 .as_deref()
