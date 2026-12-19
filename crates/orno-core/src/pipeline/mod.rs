@@ -2,6 +2,7 @@
 
 pub mod checks;
 pub mod git;
+mod mask;
 pub mod schema;
 pub mod secret;
 pub mod spec;

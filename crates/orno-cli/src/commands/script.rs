@@ -37,7 +37,7 @@ impl LoadedScript {
             return Ok(());
         }
         let mut context = serde_json::json!({ "env": self.env });
-        let policy = self.spec.middleware.resolve(None);
+        let policy = self.spec.default_middleware();
         let decision = privacy::apply(
             Payload::Json(&mut context),
             Boundary::Identity,
@@ -102,6 +102,7 @@ pub async fn load_script_deferred(path: &Path, flags: &RunFlags) -> Result<Loade
             .context("starting the script binding reader")?,
     );
     let resolved = answer.await.context("script binding reader stopped")??;
+    let redactor = Redactor::new(&resolved.secrets);
     let env = declared
         .env
         .iter()
@@ -114,24 +115,46 @@ pub async fn load_script_deferred(path: &Path, flags: &RunFlags) -> Result<Loade
             })?;
             Ok((name.clone(), value.clone()))
         })
-        .collect::<Result<BTreeMap<_, _>>>()?;
+        .collect::<Result<BTreeMap<_, _>>>()
+        .map_err(|err| super::run::secrets::redacted_error(&redactor, err))?;
 
     let options = ValidationOptions::default().with_git_only_workspaces();
     plan_loaded(vm, env, resolved.secrets, &options).await
 }
 
 /// Validate a model-generated draft without binding any process inputs.
-pub(super) async fn load_draft_spec(path: &Path) -> Result<PipelineSpec> {
-    let vm = load_vm(path).await?;
+pub(super) async fn load_draft_spec(
+    path: &Path,
+    known: &BTreeMap<String, String>,
+    source_for_repair: &mut String,
+) -> Result<PipelineSpec> {
+    let preliminary = Redactor::new(known);
+    let vm = ScriptVm::load_async(path, &ScriptLimits::default())
+        .await
+        .context("pipeline module load failed")
+        .map_err(|err| super::run::secrets::redacted_error(&preliminary, err))?;
     let declared = vm.declared();
     ensure!(
         declared.env.is_empty() && declared.secrets.is_empty(),
         "add environment and secret declarations after reviewing the draft"
     );
-    let options = ValidationOptions::default().with_git_only_workspaces();
-    Ok(plan_loaded(vm, BTreeMap::new(), BTreeMap::new(), &options)
-        .await?
-        .spec)
+    let value = vm
+        .plan_async(BTreeMap::new())
+        .await
+        .context("pipeline plan() failed")
+        .map_err(|err| super::run::secrets::redacted_error(&preliminary, err))?;
+    let options = ValidationOptions::default()
+        .with_git_only_workspaces()
+        .with_masked_schema_errors();
+    let redactor = super::run::secrets::preliminary_redactor(&value, known, &[]);
+    if let Cow::Owned(masked) = redactor.redact(source_for_repair) {
+        *source_for_repair = masked;
+    }
+    let spec = PipelineSpec::from_plan_value_with(value, &[], &options)
+        .context("pipeline plan validation failed")
+        .map_err(|err| super::run::secrets::redacted_error(&redactor, err))?;
+    require_run_export(declared.exports_run)?;
+    Ok(spec)
 }
 
 /// `load_script` for a replay: `env` comes from the recording and every
@@ -202,11 +225,7 @@ async fn plan_loaded(
             "pipeline plan validation failed. Use `orno schema` to check supported fields and types"
         )
     })?;
-    if !declared.exports_run {
-        bail!(
-            "pipeline does not export a `run` function. Add `export async function run(ctx) {{ ... }}`"
-        );
-    }
+    require_run_export(declared.exports_run)?;
     Ok(LoadedScript {
         entry_blake3: vm.entry_blake3().to_owned(),
         vm,
@@ -216,7 +235,17 @@ async fn plan_loaded(
     })
 }
 
-/// `load_script` for callers that only want the spec.
+fn require_run_export(exports_run: bool) -> Result<()> {
+    if !exports_run {
+        bail!(
+            "pipeline does not export a `run` function. Add `export async function run(ctx) {{ ... }}`"
+        );
+    }
+    Ok(())
+}
+
+/// `load_script` for tests that only want the spec.
+#[cfg(test)]
 pub async fn load_spec(path: &Path, flags: &RunFlags) -> Result<PipelineSpec> {
     Ok(load_script(path, flags).await?.spec)
 }

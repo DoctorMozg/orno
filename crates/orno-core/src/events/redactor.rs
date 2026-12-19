@@ -559,10 +559,13 @@ impl Redactor {
     /// zero-width match would corrupt every position in the haystack.
     #[must_use]
     pub fn new(secrets: &BTreeMap<String, String>) -> Self {
-        let raw: Vec<&str> = secrets
-            .values()
-            .map(String::as_str)
-            .filter(|v| !v.is_empty())
+        Self::from_secret_values(secrets.values().map(String::as_str))
+    }
+
+    pub(crate) fn from_secret_values<'a>(values: impl IntoIterator<Item = &'a str>) -> Self {
+        let raw: Vec<_> = values
+            .into_iter()
+            .filter(|value| !value.is_empty())
             .collect();
         Self::from_values(Self::expand_encodings(&raw))
     }

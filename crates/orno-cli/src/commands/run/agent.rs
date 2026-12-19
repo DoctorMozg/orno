@@ -137,9 +137,9 @@ pub(crate) fn build_agent_executor(args: BuildLoopAgentArgs<'_>) -> AgentExecuto
     } = args;
     let middleware: BTreeMap<_, _> = spec
         .agents
-        .iter()
-        .map(|(name, config)| {
-            let resolved = spec.middleware.resolve(Some(&config.middleware));
+        .keys()
+        .map(|name| {
+            let resolved = spec.resolved_middleware(name).expect("agent is declared");
             (name.clone(), Arc::new(resolved))
         })
         .collect();

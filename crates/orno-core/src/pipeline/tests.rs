@@ -864,6 +864,51 @@ mod literal_credentials {
     }
 
     #[test]
+    fn env_display_and_credential_census_agree_across_sites() {
+        let env = json!({
+            "MODE": "read-only-ordinary-label",
+            "API_TOKEN": "fixture-env-token",
+            "UPSTREAM": "k9Fq2LzP0wXa7RtY",
+        });
+        let mut value = spec(
+            json!({ "a": agent_with(&["Bash"], json!({
+                "allow_mutations": true, "allow_network": true, "bash_env": { "set": env },
+            })) }),
+            stdio_env(env.clone()),
+        );
+        value["commands"] = json!({ "c": { "argv": ["true"], "env": env } });
+        let parsed = check(value).expect("valid spec");
+        let census = parsed.literal_credentials();
+        let display = parsed.to_plan_display_value().expect("plan display");
+
+        for (site, shown) in [
+            (
+                "agents.a.policy.bash_env.set",
+                &display["agents"]["a"]["policy"]["bash_env"]["set"],
+            ),
+            ("mcp_servers.s.env", &display["mcp_servers"]["s"]["env"]),
+            ("commands.c.env", &display["commands"]["c"]["env"]),
+        ] {
+            assert!(
+                !census.contains_key(&format!("{site}.MODE")),
+                "{site} classifies MODE as a credential"
+            );
+            assert_eq!(
+                shown["MODE"], env["MODE"],
+                "{site} obscures an ordinary env value"
+            );
+            for key in ["API_TOKEN", "UPSTREAM"] {
+                let found = census.get(&format!("{site}.{key}")).map(String::as_str);
+                assert!(
+                    found == env[key].as_str(),
+                    "{site} omits {key} from the census"
+                );
+                assert!(shown[key] == "***", "{site} exposes {key}");
+            }
+        }
+    }
+
+    #[test]
     fn secret_handles_contribute_no_literal() {
         let env = json!({ "GITHUB_TOKEN": { "$secret": "GH" } });
         assert!(credentials_of(stdio_env(env), json!({})).is_empty());

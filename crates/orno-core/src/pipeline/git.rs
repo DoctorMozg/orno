@@ -13,6 +13,7 @@ use crate::error::PipelineError;
 /// worktree or merge calls.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct GitSpec {
     /// Repository path, relative to the working directory.
     pub repo: PathBuf,
@@ -21,6 +22,18 @@ pub struct GitSpec {
     /// Ref globs a merge may move, such as `orno/*`. Empty allows no merge.
     #[serde(default)]
     pub merge_into: Vec<String>,
+}
+
+impl GitSpec {
+    /// Allow worktrees in a repository. Merge targets start empty.
+    #[must_use]
+    pub fn new(repo: impl Into<PathBuf>, max_worktrees: u32) -> Self {
+        Self {
+            repo: repo.into(),
+            max_worktrees,
+            merge_into: Vec::new(),
+        }
+    }
 }
 
 impl GitSpec {
@@ -50,7 +63,7 @@ impl GitSpec {
     /// branches.
     ///
     /// Errors: `PipelineError::Validation` for a glob that does not compile.
-    pub fn merge_matcher(&self) -> Result<GlobSet, PipelineError> {
+    pub(crate) fn merge_matcher(&self) -> Result<GlobSet, PipelineError> {
         let mut set = GlobSetBuilder::new();
         for pattern in &self.merge_into {
             let glob = GlobBuilder::new(pattern)

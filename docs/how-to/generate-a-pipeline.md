@@ -15,7 +15,7 @@ JSON without writing any files.' \
   --provider openrouter --model "$ORNO_DRAFT_MODEL" --output pipeline.js
 ```
 
-The command reports the resolved plan and how many drafting attempts it took.
+The command reports a masked plan preview and how many drafting attempts it took. Review the generated file before running it.
 
 ## Review it
 

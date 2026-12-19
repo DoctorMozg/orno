@@ -77,16 +77,20 @@ pub async fn run_script(path: &Path, flags: RunFlags) -> Result<()> {
         result = load_script_deferred(path, &flags) => result?,
     };
     refuse_callback_tools(&loaded.spec)?;
+    let preliminary = Redactor::new(&secrets::redaction_values(&loaded.spec, &loaded.secrets));
     let spec = loaded
         .spec
         .resolve_secrets(&loaded.secrets)
-        .with_context(|| format!("resolving secrets of `{}`", path.display()))?;
+        .with_context(|| format!("resolving secrets of `{}`", path.display()))
+        .map_err(|err| secrets::redacted_error(&preliminary, err))?;
     let redactor = Arc::new(Redactor::new(&secrets::redaction_values(
         &spec,
         &loaded.secrets,
     )));
     if flags.record.is_some() || flags.resume.is_some() {
-        loaded.check_tape_env(&redactor)?;
+        loaded
+            .check_tape_env(&redactor)
+            .map_err(|err| secrets::redacted_error(&redactor, err))?;
     }
     let prepared = Prepared {
         plan: loaded.spec,
@@ -116,7 +120,9 @@ pub async fn run_script(path: &Path, flags: RunFlags) -> Result<()> {
     {
         tracing::error!(%error, "recording finalization failed");
     }
-    result.and(finished)
+    result
+        .and(finished)
+        .map_err(|err| secrets::redacted_error(&redactor, err))
 }
 
 async fn finish_recording(recorder: Option<&TapeRecorder>, redactor: &Redactor) -> Result<()> {
@@ -125,14 +131,9 @@ async fn finish_recording(recorder: Option<&TapeRecorder>, redactor: &Redactor) 
             .finish()
             .await
             .context("finishing the recording")
-            .map_err(|error| redacted_error(redactor, &error))?;
+            .map_err(|error| secrets::redacted_error(redactor, error))?;
     }
     Ok(())
-}
-
-/// Render the whole error chain once, then scrub registered secrets from it.
-fn redacted_error(redactor: &Redactor, error: &anyhow::Error) -> anyhow::Error {
-    anyhow::Error::msg(redactor.redact(&format!("{error:#}")).into_owned())
 }
 
 pub async fn run_sdk() -> Result<()> {
@@ -157,16 +158,23 @@ async fn run_sdk_session(out: SdkOut) -> Result<()> {
             .all(|name| !request.env.contains_key(name)),
         "SDK pipeline secrets cannot also appear in env"
     );
-    let flags = request.run_flags()?;
+    let declared: Vec<String> = request.secrets.keys().cloned().collect();
+    let preliminary = secrets::preliminary_redactor(&request.plan, &request.secrets, &declared);
+    let flags = request
+        .run_flags()
+        .map_err(|err| secrets::redacted_error(&preliminary, err))?;
     // The SDK sends values, so the worker never reads secrets from its environment.
     let secrets = request.secrets;
-    let declared: Vec<String> = secrets.keys().cloned().collect();
-    let options = ValidationOptions::default().with_git_only_workspaces();
+    let options = ValidationOptions::default()
+        .with_git_only_workspaces()
+        .with_masked_schema_errors();
     let plan = PipelineSpec::from_plan_value_with(request.plan, &declared, &options)
-        .context("validating the SDK pipeline plan")?;
+        .context("validating the SDK pipeline plan")
+        .map_err(|err| secrets::redacted_error(&preliminary, err))?;
     let spec = plan
         .resolve_secrets(&secrets)
-        .context("resolving secrets of the SDK pipeline")?;
+        .context("resolving secrets of the SDK pipeline")
+        .map_err(|err| secrets::redacted_error(&preliminary, err))?;
     let redactor = Arc::new(Redactor::new(&secrets::redaction_values(&spec, &secrets)));
     session.hooks = (!request.hooks.is_empty())
         .then(|| Arc::new(SdkHooks::new(request.hooks, session.out.clone())));
@@ -176,11 +184,13 @@ async fn run_sdk_session(out: SdkOut) -> Result<()> {
         spec,
         env: request.env,
         secrets,
-        redactor,
+        redactor: Arc::clone(&redactor),
         callbacks: Some(callbacks),
         hooks,
     };
-    run_prepared(signals, Runtime::Sdk(session), prepared, flags).await
+    run_prepared(signals, Runtime::Sdk(session), prepared, flags)
+        .await
+        .map_err(|err| secrets::redacted_error(&redactor, err))
 }
 
 struct Prepared {
@@ -309,7 +319,7 @@ async fn run_prepared(
             event_sink.clone(),
         )
         .await
-        .map_err(|error| redacted_error(&redactor, &error))?;
+        .map_err(|error| secrets::redacted_error(&redactor, error))?;
         (**recording).clone_from(&recorder);
         recorder
     } else {
@@ -320,7 +330,7 @@ async fn run_prepared(
         None => event_sink,
     };
     let (git, sink) = if let Some((repo, spec)) = git_setup {
-        let defaults = plan.middleware.resolve(None);
+        let defaults = plan.default_middleware();
         let private = defaults.pii.is_some() || !redactor.is_noop();
         let sink: Arc<dyn EventSink> = if private {
             Arc::new(GitEventSink::new(sink, defaults, Arc::clone(&redactor)))
@@ -353,13 +363,7 @@ async fn run_prepared(
 
     // MCP connections are shared across agents, and their background diagnostics
     // do not have a calling policy to attribute them to.
-    let mcp_metadata_only = spec.middleware.resolve(None).pii.is_some()
-        || spec.agents.values().any(|agent| {
-            spec.middleware
-                .resolve(Some(&agent.middleware))
-                .pii
-                .is_some()
-        });
+    let mcp_metadata_only = spec.has_any_pii();
     if mcp_metadata_only {
         crate::suppress_mcp_dependency_tracing();
     }
@@ -411,7 +415,7 @@ async fn run_prepared(
             runner_config.max_node_output_bytes,
             Arc::clone(&redactor),
         )
-        .with_private_capture(spec.middleware.resolve(None).pii.is_some())
+        .with_private_capture(spec.default_middleware().pii.is_some())
         .with_sandbox(sandbox_backend.clone()),
     );
     let builtin_tools = assemble_builtin_tools(ToolAssembly {

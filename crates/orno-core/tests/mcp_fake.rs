@@ -10,7 +10,7 @@
 
 use orno_core::error::McpError;
 use orno_core::mcp::{InvalidMcpTimeout, McpClient, RmcpClient};
-use orno_core::pipeline::schema::{DeclaredEffect, McpDefaults, McpHttpConfig, McpStdioConfig};
+use orno_core::pipeline::schema::{McpDefaults, McpHttpConfig, McpStdioConfig};
 use rstest::rstest;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
@@ -121,17 +121,11 @@ fn tool_available(bin: &str) -> bool {
 }
 
 fn fake_server_config() -> McpStdioConfig {
-    McpStdioConfig {
-        command: vec![
-            "python3".to_string(),
-            "-c".to_string(),
-            FAKE_MCP_SCRIPT.to_string(),
-        ],
-        env: std::collections::BTreeMap::new(),
-        call_timeout_secs: None,
-        startup_timeout_secs: None,
-        effect: DeclaredEffect::default(),
-    }
+    McpStdioConfig::new(vec![
+        "python3".to_string(),
+        "-c".to_string(),
+        FAKE_MCP_SCRIPT.to_string(),
+    ])
 }
 
 #[tokio::test]
@@ -351,17 +345,10 @@ fn mcp_client_resolves_the_call_timeout_for_both_transports(
     #[case] default_secs: Option<u64>,
     #[case] expected_secs: u64,
 ) {
-    let defaults = McpDefaults {
-        call_timeout_secs: default_secs,
-    };
-    let http_cfg = McpHttpConfig {
-        url: "http://127.0.0.1:9/mcp".to_string(),
-        auth: None,
-        headers: std::collections::BTreeMap::new(),
-        call_timeout_secs: server_secs,
-        startup_timeout_secs: None,
-        effect: DeclaredEffect::default(),
-    };
+    let mut defaults = McpDefaults::default();
+    defaults.call_timeout_secs = default_secs;
+    let mut http_cfg = McpHttpConfig::new("http://127.0.0.1:9/mcp");
+    http_cfg.call_timeout_secs = server_secs;
     let stdio = RmcpClient::new_stdio(
         "fake".to_string(),
         &extra_tools_config(server_secs),
@@ -384,9 +371,8 @@ async fn time_out_slow_call(
     default_secs: Option<u64>,
     deadline_in: Option<Duration>,
 ) -> (McpError, Duration) {
-    let defaults = McpDefaults {
-        call_timeout_secs: default_secs,
-    };
+    let mut defaults = McpDefaults::default();
+    defaults.call_timeout_secs = default_secs;
     let mut client = RmcpClient::new_stdio(
         "fake".to_string(),
         &extra_tools_config(server_secs),
@@ -571,13 +557,7 @@ async fn rmcp_client_call_tool_before_initialize_returns_error() {
 
 #[tokio::test]
 async fn rmcp_client_empty_command_returns_spawn_error() {
-    let cfg = McpStdioConfig {
-        command: vec![],
-        env: std::collections::BTreeMap::new(),
-        call_timeout_secs: None,
-        startup_timeout_secs: None,
-        effect: DeclaredEffect::default(),
-    };
+    let cfg = McpStdioConfig::new(vec![]);
     let mut client = RmcpClient::new_stdio("empty".to_string(), &cfg, None).expect("client builds");
     let err = client.initialize().await.unwrap_err();
     let msg = err.to_string();
@@ -914,7 +894,7 @@ fn rmcp_client_timeout_off_rejects_zero_startup_timeout() {
 
 mod http_transport {
     use orno_core::mcp::{McpClient, RmcpClient};
-    use orno_core::pipeline::schema::{DeclaredEffect, McpAuthConfig, McpHttpConfig};
+    use orno_core::pipeline::schema::{McpAuthConfig, McpHttpConfig};
     use std::collections::BTreeMap;
     use std::error::Error as _;
     use wiremock::matchers::{header, method, path};
@@ -941,14 +921,7 @@ mod http_transport {
             .mount(&server)
             .await;
 
-        let cfg = McpHttpConfig {
-            url: format!("{}/mcp", server.uri()),
-            auth: None,
-            headers: BTreeMap::new(),
-            call_timeout_secs: None,
-            startup_timeout_secs: None,
-            effect: DeclaredEffect::default(),
-        };
+        let cfg = McpHttpConfig::new(format!("{}/mcp", server.uri()));
 
         let mut client =
             RmcpClient::new_http("http-server".to_string(), &cfg, None).expect("client builds");
@@ -976,16 +949,10 @@ mod http_transport {
             .mount(&server)
             .await;
 
-        let cfg = McpHttpConfig {
-            url: format!("{}/mcp", server.uri()),
-            auth: Some(McpAuthConfig::Bearer {
-                token: "test-token-abc".into(),
-            }),
-            headers: BTreeMap::new(),
-            call_timeout_secs: None,
-            startup_timeout_secs: None,
-            effect: DeclaredEffect::default(),
-        };
+        let mut cfg = McpHttpConfig::new(format!("{}/mcp", server.uri()));
+        cfg.auth = Some(McpAuthConfig::Bearer {
+            token: "test-token-abc".into(),
+        });
 
         let mut client =
             RmcpClient::new_http("http-bearer".to_string(), &cfg, None).expect("client builds");
@@ -1013,14 +980,8 @@ mod http_transport {
         let mut headers = BTreeMap::new();
         headers.insert("X-Orno-Test".to_string(), "demo-123".into());
 
-        let cfg = McpHttpConfig {
-            url: format!("{}/mcp", server.uri()),
-            auth: None,
-            headers,
-            call_timeout_secs: None,
-            startup_timeout_secs: None,
-            effect: DeclaredEffect::default(),
-        };
+        let mut cfg = McpHttpConfig::new(format!("{}/mcp", server.uri()));
+        cfg.headers = headers;
 
         let mut client =
             RmcpClient::new_http("http-headers".to_string(), &cfg, None).expect("client builds");
@@ -1042,17 +1003,11 @@ mod http_transport {
             .mount(&server)
             .await;
 
-        let cfg = McpHttpConfig {
-            url: format!("{}/mcp", server.uri()),
-            auth: Some(McpAuthConfig::Basic {
-                user: "u".to_string(),
-                password: "p".into(),
-            }),
-            headers: BTreeMap::new(),
-            call_timeout_secs: None,
-            startup_timeout_secs: None,
-            effect: DeclaredEffect::default(),
-        };
+        let mut cfg = McpHttpConfig::new(format!("{}/mcp", server.uri()));
+        cfg.auth = Some(McpAuthConfig::Basic {
+            user: "u".to_string(),
+            password: "p".into(),
+        });
 
         let mut client =
             RmcpClient::new_http("http-basic".to_string(), &cfg, None).expect("client builds");
@@ -1070,14 +1025,8 @@ mod http_transport {
         let mut headers = BTreeMap::new();
         headers.insert("Bad Header".to_string(), "value".into());
 
-        let cfg = McpHttpConfig {
-            url: "http://127.0.0.1:1/mcp".to_string(),
-            auth: None,
-            headers,
-            call_timeout_secs: None,
-            startup_timeout_secs: None,
-            effect: DeclaredEffect::default(),
-        };
+        let mut cfg = McpHttpConfig::new("http://127.0.0.1:1/mcp".to_string());
+        cfg.headers = headers;
 
         let mut client =
             RmcpClient::new_http("http-bad-header".to_string(), &cfg, None).expect("client builds");

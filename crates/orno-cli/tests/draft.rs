@@ -19,17 +19,18 @@ export async function run(ctx) {
 }
 "#;
 
-fn draft(root: &Path, responses: &[&str]) -> Command {
+fn draft_command(root: &Path, responses: &[&str]) -> std::process::Command {
     let tape = root.join("response.json");
     let responses: Vec<_> = responses
         .iter()
         .map(|text| json!({"content": text}))
         .collect();
     fs::write(&tape, serde_json::to_vec(&responses).expect("serialize")).expect("write tape");
-    let mut cmd = Command::cargo_bin("orno").expect("orno binary");
+    let mut cmd = std::process::Command::new(assert_cmd::cargo::cargo_bin!("orno"));
     cmd.current_dir(root)
         .env("ORNO_TEST_LLM_TRANSPORT", "scripted")
         .env("ORNO_TEST_SCRIPTED_TAPE", tape)
+        .env_remove("ORNO_TEST_SCRIPTED_REQUESTS")
         .args([
             "draft",
             "Write a test workflow",
@@ -41,6 +42,10 @@ fn draft(root: &Path, responses: &[&str]) -> Command {
             "review.js",
         ]);
     cmd
+}
+
+fn draft(root: &Path, responses: &[&str]) -> Command {
+    Command::from_std(draft_command(root, responses))
 }
 
 #[test]
@@ -69,6 +74,127 @@ fn repairs_a_draft_and_publishes_without_executing_it() {
         result["plan"],
         serde_json::from_slice::<Value>(&plan.stdout).expect("plan JSON")
     );
+}
+
+#[test]
+fn repair_prompts_keep_safe_exception_and_validation_details() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let requests = root.path().join("requests.ndjson");
+    let canary = "fixture-draft-credential";
+    let throws = r#"
+export function plan() {
+    throw new Error("repair marker: missing a test budget for " + "fixture-draft-" + "credential");
+}
+export async function run() {}
+"#;
+    let invalid = r#"
+export function plan() {
+    return { budget: { max_agent_calls: 1, timeout_secs: 30 }, mcp_servers: {
+        fixture: { transport: "http", url: "fixture-draft-" + "credential://example.invalid" },
+    } };
+}
+export async function run() {}
+"#;
+    let result = draft(root.path(), &[throws, invalid, VALID_SOURCE])
+        .env("OPENAI_API_KEY", canary)
+        .env("ORNO_TEST_SCRIPTED_REQUESTS", &requests)
+        .assert()
+        .success();
+    let recorded = fs::read_to_string(requests).expect("scripted transport request log");
+    assert!(
+        !recorded.contains(canary),
+        "the repair request exposes a fixture credential"
+    );
+    for stream in [&result.get_output().stdout, &result.get_output().stderr] {
+        assert!(
+            !String::from_utf8_lossy(stream).contains(canary),
+            "draft exposes a fixture credential"
+        );
+    }
+    let requests: Vec<Value> = recorded
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("request frame"))
+        .collect();
+    assert_eq!(requests.len(), 3);
+    let repair_errors: Vec<String> = requests[1..]
+        .iter()
+        .map(|request| {
+            let prompt = request["prompt"].as_str().expect("prompt text");
+            let repair: Value = serde_json::from_str(prompt).expect("repair prompt");
+            repair["validation_error"]
+                .as_str()
+                .expect("validation detail")
+                .to_owned()
+        })
+        .collect();
+    assert!(repair_errors[0].contains("repair marker: missing a test budget"));
+    assert!(repair_errors[1].contains("url scheme"));
+    assert!(repair_errors[1].contains("use https or http://localhost"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn draft_ctrl_c_cleans_staging_and_exits_130() {
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    use rustix::process::{Pid, Signal, kill_process};
+    use tokio::time::{sleep, timeout};
+
+    const SPIN: &str = "export function plan() { while (true) {} } export async function run() {}";
+    let root = tempfile::tempdir().expect("tempdir");
+    let staged_dirs = || {
+        fs::read_dir(root.path())
+            .expect("list draft directory")
+            .map(|entry| entry.expect("read draft directory entry"))
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".orno-draft-")
+            })
+    };
+    let mut child = tokio::process::Command::from(draft_command(root.path(), &[SPIN]))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("start draft");
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if staged_dirs().any(|dir| {
+                fs::read_dir(dir.path()).is_ok_and(|mut files| {
+                    files.any(|file| {
+                        file.is_ok_and(|file| {
+                            fs::read_to_string(file.path()).is_ok_and(|text| text == SPIN)
+                        })
+                    })
+                })
+            }) {
+                break;
+            }
+            assert!(child.try_wait().expect("check draft child").is_none());
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("draft staged the scripted response");
+    let id = i32::try_from(child.id().expect("draft is running")).expect("child PID fits i32");
+    kill_process(Pid::from_raw(id).expect("nonzero child PID"), Signal::INT)
+        .expect("interrupt draft");
+    let output = timeout(Duration::from_secs(10), child.wait_with_output())
+        .await
+        .expect("draft shuts down")
+        .expect("collect draft output");
+
+    assert!(!root.path().join("review.js").exists());
+    assert_eq!(
+        staged_dirs().count(),
+        0,
+        "interrupt left a draft staging directory"
+    );
+    assert_eq!(output.status.code(), Some(130), "{output:?}");
+    assert!(output.stdout.is_empty());
 }
 
 #[test]

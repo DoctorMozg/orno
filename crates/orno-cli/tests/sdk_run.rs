@@ -234,6 +234,41 @@ fn refuses_an_invalid_plan_before_starting_the_callback() {
     assert!(!child.wait().expect("wait for Orno").success());
 }
 
+#[test]
+fn sdk_redacts_declared_secret_values_from_plan_setup_errors() {
+    let canary = "fixture-sdk-secret-scheme";
+    let mut plan = small_budget();
+    plan["mcp_servers"]["fixture"] = json!({
+        "transport": "http",
+        "url": format!("{canary}://example.invalid"),
+    });
+    let start = start_frame(&plan, &json!({"SDK_TEST_TOKEN": canary}));
+    let output = assert_cmd::Command::from_std(sdk_command())
+        .timeout(Duration::from_secs(5))
+        .write_stdin(format!("{start}\n"))
+        .output()
+        .expect("run SDK worker");
+    assert_eq!(output.status.code(), Some(1), "worker refused the setup");
+
+    let stdout = String::from_utf8(output.stdout).expect("UTF-8 SDK stdout");
+    let mut lines = stdout.lines();
+    let ready: Value =
+        serde_json::from_str(lines.next().expect("SDK ready frame")).expect("SDK ready frame JSON");
+    assert_eq!(ready["type"], "ready");
+    assert!(
+        lines.next().is_none(),
+        "setup failed before the run started"
+    );
+    let stderr = String::from_utf8(output.stderr).expect("UTF-8 SDK stderr");
+    assert!(
+        !stderr.contains(canary),
+        "SDK startup diagnostics exposed a declared secret value"
+    );
+    assert!(stderr.contains("validating the SDK pipeline plan"));
+    assert!(stderr.contains("url scheme"));
+    assert!(stderr.contains("use https or http://localhost"));
+}
+
 #[cfg(unix)]
 #[test]
 fn closing_the_client_during_mcp_startup_stops_the_run() {

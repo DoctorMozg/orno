@@ -30,6 +30,7 @@ pub enum SecretString {
 /// The handle form of a secret reference.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct SecretRef {
     /// Name declared in `export const secrets`.
     #[serde(rename = "$secret")]
@@ -39,14 +40,23 @@ pub struct SecretRef {
     pub prefix: Option<String>,
 }
 
+impl SecretRef {
+    /// Create a `SecretRef` with its optional fields set to their defaults.
+    #[must_use]
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            prefix: None,
+        }
+    }
+}
+
 impl SecretString {
     /// A reference to the secret `name`.
     #[must_use]
-    pub fn secret(name: impl Into<String>) -> Self {
-        Self::Secret(SecretRef {
-            name: name.into(),
-            prefix: None,
-        })
+    #[cfg(test)]
+    pub(crate) fn secret(name: impl Into<String>) -> Self {
+        Self::Secret(SecretRef::new(name))
     }
 
     /// The referenced secret's name, `None` for literal text.
