@@ -320,7 +320,14 @@ fn parse_dotenv_quoted<'a>(
                 value
             });
         }
-        value.push_str(line);
+        if quote == '"'
+            && let Some(part) = line.strip_suffix("\r\n")
+        {
+            value.push_str(part);
+            value.push('\n');
+        } else {
+            value.push_str(line);
+        }
     }
     bail!("unterminated {quote_name}-quoted value")
 }
