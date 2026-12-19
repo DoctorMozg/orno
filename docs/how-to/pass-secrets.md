@@ -86,17 +86,11 @@ Sources, lowest to highest precedence:
 1. The process environment.
 2. `--secrets-file <path>`, repeatable, later files win.
 
-A `--env-file` entry whose name is declared in `secrets` is routed to secrets too. `-e NAME=value` refuses a secret name, because argv ends up in shell history and `ps`.
+A private `--env-file` can supply a name declared in `secrets`. `-e NAME=value` refuses a secret name because argv ends up in shell history and `ps`.
 
-A multi-line value such as a PEM key can only come from the process environment, because a dotenv line holds one line. Export it with `MCP_SIGNING_KEY="$(cat key.pem)"`.
+On Unix, use mode `0600` for `--secrets-file` and any `--env-file` that supplies a declared secret. A file with mode `0644` can supply declared environment values. If it contains a declared secret, Orno rejects the file even when a later private file overrides that binding.
 
-Both dotenv flags need file mode `0600` on Unix, or the run stops before it starts:
-
-```
-error: env file `.env.secrets` has permissions 0o644 — secrets files must be 0600 (run: chmod 600 .env.secrets)
-```
-
-The dialect is `KEY=VAL` lines, `#` comments, an optional `export ` prefix, and single or double quotes. There is no escape processing and no `$VAR` expansion. A key in `--secrets-file` that the script does not declare is an error, so a stale file cannot silently carry extra credentials.
+Each dotenv file is limited to 1 MiB. The dialect supports `KEY=VAL` lines, `#` comments, an optional `export ` prefix, and single or double quotes across multiple lines. Single quotes preserve their contents literally. In double quotes, `\n` represents a newline. Orno does not expand variables. A key in `--secrets-file` that the script does not declare is an error.
 
 A secret that the plan references but has no value fails at run start:
 
