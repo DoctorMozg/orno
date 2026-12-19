@@ -26,6 +26,7 @@ use tracing::instrument::WithSubscriber as _;
 use super::{McpTool, McpToolReply, expose};
 use crate::error::{McpAuthFailure, McpError};
 use crate::events::Redactor;
+use crate::events::redactor::Keep;
 use crate::execution::render_error_chain;
 use crate::middleware::privacy::Boundary;
 use crate::pipeline::schema::{JwtAlgorithm, McpAuthConfig};
@@ -39,6 +40,7 @@ const RETRY_DELAY: Duration = Duration::from_secs(5);
 const MIN_RENEWAL_DELAY: Duration = Duration::from_millis(250);
 /// Hops the transport follows, as in rmcp's own default client.
 const MAX_REDIRECTS: usize = 10;
+const MAX_AUTH_DIAGNOSTIC_BYTES: usize = 512;
 
 /// The rmcp config for an `oauth_*` auth block, or `None` for other kinds.
 ///
@@ -101,6 +103,10 @@ impl RenewalTask {
     pub(super) async fn stop(&mut self) {
         self.cancel.take();
         let _ = (&mut self.done).await;
+        self.join();
+    }
+
+    fn join(&mut self) {
         if self
             .thread
             .take()
@@ -111,17 +117,21 @@ impl RenewalTask {
     }
 }
 
-pub(super) struct Authorized {
-    pub client: AuthorizedHttpClient,
-    pub renewal: RenewalTask,
+impl Drop for RenewalTask {
+    fn drop(&mut self) {
+        // An aborted startup cannot await stop, but must still reap the driver.
+        self.cancel.take();
+        self.join();
+    }
 }
 
 pub(super) async fn authorize(
     server: &str,
     url: &str,
     config: ClientCredentialsConfig,
-    redactor: Option<Arc<Redactor>>,
-) -> Result<Authorized, McpError> {
+    redactor: Arc<Redactor>,
+    renewal: &mut Option<RenewalTask>,
+) -> Result<AuthorizedHttpClient, McpError> {
     let fail = |failure: McpAuthFailure| McpError::HandshakeFailed {
         server: server.to_string(),
         source: Box::new(failure),
@@ -129,7 +139,6 @@ pub(super) async fn authorize(
     let (cancel, cancelled) = oneshot::channel();
     let (finished, done) = oneshot::channel();
     let (ready, authorized) = oneshot::channel();
-    let redactor = redactor.unwrap_or_default();
     let driver = Driver {
         url: url.to_string(),
         config,
@@ -158,22 +167,21 @@ pub(super) async fn authorize(
                 "could not start the OAuth driver",
             ))
         })?;
-    let mut renewal = RenewalTask {
+    *renewal = Some(RenewalTask {
         cancel: Some(cancel),
         done,
         thread: Some(thread),
         redactor,
-    };
-    match authorized.await {
-        Ok(Ok(client)) => Ok(Authorized { client, renewal }),
-        result => {
-            renewal.stop().await;
-            Err(fail(match result {
-                Ok(Err(failure)) => failure,
-                _ => auth_failure("discovery", "the OAuth driver stopped before authorization"),
-            }))
-        },
-    }
+    });
+    authorized
+        .await
+        .unwrap_or_else(|_| {
+            Err(auth_failure(
+                "discovery",
+                "the OAuth driver stopped before authorization",
+            ))
+        })
+        .map_err(fail)
 }
 
 fn auth_failure(phase: &'static str, detail: &str) -> McpAuthFailure {
@@ -257,6 +265,7 @@ impl Driver {
                 AuthorizedHttpClient {
                     http: http_client(),
                     installed: InstalledCredentials::default(),
+                    redactor: Arc::clone(&self.redactor),
                 },
             ))
         };
@@ -354,6 +363,39 @@ type Headers = HashMap<HeaderName, HeaderValue>;
 pub(super) struct AuthorizedHttpClient {
     http: reqwest::Client,
     installed: InstalledCredentials,
+    redactor: Arc<Redactor>,
+}
+
+impl AuthorizedHttpClient {
+    fn protect_http_error(&self, error: HttpError) -> HttpError {
+        let redact = |text: &str| auth_diagnostic(&self.redactor, text);
+        match error {
+            StreamableHttpError::AuthRequired(mut auth) => {
+                auth.www_authenticate_header = redact(&auth.www_authenticate_header);
+                StreamableHttpError::AuthRequired(auth)
+            },
+            StreamableHttpError::InsufficientScope(mut auth) => {
+                auth.www_authenticate_header = redact(&auth.www_authenticate_header);
+                auth.required_scope = auth.required_scope.as_deref().map(redact);
+                StreamableHttpError::InsufficientScope(auth)
+            },
+            StreamableHttpError::Client(client)
+                if client.status().is_some_and(|status| {
+                    matches!(
+                        status,
+                        reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+                    )
+                }) =>
+            {
+                StreamableHttpError::Client(client.without_url())
+            },
+            error => error,
+        }
+    }
+}
+
+fn auth_diagnostic(redactor: &Redactor, text: &str) -> String {
+    redactor.redact_bounded(text, MAX_AUTH_DIAGNOSTIC_BYTES, Keep::Head)
 }
 
 impl StreamableHttpClient for AuthorizedHttpClient {
@@ -398,7 +440,8 @@ impl StreamableHttpClient for AuthorizedHttpClient {
                 custom_headers,
                 limits,
             )
-            .await?;
+            .await
+            .map_err(|error| self.protect_http_error(error))?;
         Ok(match reply {
             StreamableHttpPostResponse::Sse(stream, session_id) => {
                 StreamableHttpPostResponse::Sse(protect_stream(stream, lease), session_id)
@@ -418,6 +461,7 @@ impl StreamableHttpClient for AuthorizedHttpClient {
         self.http
             .delete_session(uri, session_id, Some(bearer), custom_headers)
             .await
+            .map_err(|error| self.protect_http_error(error))
     }
 
     async fn get_stream(
@@ -432,7 +476,8 @@ impl StreamableHttpClient for AuthorizedHttpClient {
         let stream = self
             .http
             .get_stream(uri, session_id, last_event_id, Some(bearer), custom_headers)
-            .await?;
+            .await
+            .map_err(|error| self.protect_http_error(error))?;
         Ok(protect_stream(stream, lease))
     }
 
@@ -456,7 +501,8 @@ impl StreamableHttpClient for AuthorizedHttpClient {
                 custom_headers,
                 max_sse_event_size,
             )
-            .await?;
+            .await
+            .map_err(|error| self.protect_http_error(error))?;
         Ok(protect_stream(stream, lease))
     }
 }
@@ -526,25 +572,23 @@ pub(super) fn protect_failure(mut error: McpError, redactor: &Redactor) -> McpEr
     else {
         return error;
     };
-    let matcher = redactor.oauth_matcher();
-    let snapshot = matcher.snapshot();
     if let Some(rmcp::ServiceError::McpError(protocol)) =
         source.downcast_mut::<rmcp::ServiceError>()
     {
-        if let std::borrow::Cow::Owned(clean) = snapshot.redact_read_output(&protocol.message) {
-            protocol.message = clean.into();
-        }
+        protocol.message = auth_diagnostic(redactor, &protocol.message).into();
         if let Some(data) = &mut protocol.data {
-            snapshot.protect_json(data, Boundary::Content);
+            redactor.redact_json(data);
         }
-    } else {
-        let detail = render_error_chain(source.as_ref());
-        let clean = snapshot.redact_read_output(&detail);
-        if matches!(clean, std::borrow::Cow::Owned(_))
-            || snapshot.has_read_match(&format!("{source:?}"))
-        {
-            *source = Box::new(std::io::Error::other(clean.into_owned()));
-        }
+    }
+    let detail = render_error_chain(source.as_ref());
+    let clean = auth_diagnostic(redactor, &detail);
+    if clean != detail
+        || matches!(
+            redactor.redact(&format!("{source:?}")),
+            std::borrow::Cow::Owned(_)
+        )
+    {
+        *source = Box::new(std::io::Error::other(clean));
     }
     error
 }
