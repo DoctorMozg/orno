@@ -29,7 +29,9 @@ use super::agent::{
     build_registry, prepare_sandboxes,
 };
 use super::js_tape::{HeaderInputs, open_resume, start_recording};
-use super::mcp::{check_startup_output, report_startup_failure};
+use super::mcp::{
+    McpStartupOutput, check_startup_output, report_startup_failure, report_startup_interrupt,
+};
 use super::sdk;
 use super::sdk_hooks::SdkHooks;
 use super::sdk_out::{DrainGuard, SdkOut};
@@ -310,6 +312,9 @@ async fn run_prepared(
         .clone()
         .map(|out| sdk::SdkEventSink::new(out, Some(redactor.clone())));
     let sink: Arc<dyn EventSink> = match &streaming_sink {
+        Some(sink) if !spec.mcp_servers.is_empty() => Arc::new(
+            McpStartupOutput::new(Arc::clone(sink)).context("starting the MCP stdout writer")?,
+        ),
         Some(sink) => sink.clone(),
         None => sdk_sink.clone().expect("SDK runtime has an event sink"),
     };
@@ -434,8 +439,9 @@ async fn run_prepared(
         Err(McpSessionStartError::Cancelled) => match abort.expect("startup cancellation source") {
             StartupAbort::Signal(sig) => {
                 let kept = kept_worktrees(git.as_ref(), &run_id).await;
-                emit_interrupted(&sink, &run_id, false, kept).await;
-                return Err(Interrupted(sig).into());
+                return Err(report_startup_interrupt(&sink, &run_id, sig, kept)
+                    .await
+                    .into());
             },
             StartupAbort::Disconnected => {
                 bail!("SDK client disconnected before the callback started")

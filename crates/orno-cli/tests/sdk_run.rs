@@ -486,6 +486,119 @@ fn sigterm_during_failed_mcp_startup_drain_wins() {
 }
 
 #[cfg(unix)]
+#[test]
+fn stalled_file_stdout_keeps_startup_failure_exit() {
+    assert_stalled_file_startup_exit(None, 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn stalled_file_stdout_keeps_sigint_exit() {
+    assert_stalled_file_startup_exit(Some("-INT"), 130);
+}
+
+#[cfg(unix)]
+#[test]
+fn stalled_file_stdout_keeps_sigterm_exit() {
+    assert_stalled_file_startup_exit(Some("-TERM"), 143);
+}
+
+#[cfg(unix)]
+fn assert_stalled_file_startup_exit(signal: Option<&str>, expected: i32) {
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+
+    let dir = tempfile::tempdir().unwrap();
+    let entered = dir.path().join("entered");
+    let release = dir.path().join("release");
+    let mut plan = failed_mcp_startup_plan(&entered, &release);
+    plan["mcp_servers"]["first"]["command"] = json!([
+        "sh",
+        "-c",
+        "read -r line && touch \"$1\"; while [ ! -e \"$2\" ]; do sleep 0.02; done",
+        "fixture",
+        entered,
+        release,
+    ]);
+    let path = dir.path().join("pipeline.js");
+    std::fs::write(
+        &path,
+        format!("export function plan() {{ return {plan}; }} export async function run() {{}}"),
+    )
+    .unwrap();
+    let (_unread, mut writer) = UnixStream::pair().unwrap();
+    let stdout = Stdio::from(OwnedFd::from(writer.try_clone().unwrap()));
+    let mut child = Command::new(env!("CARGO_BIN_EXE_orno"))
+        .arg("run")
+        .arg(path)
+        .env("ORNO_TEST_LLM_TRANSPORT", "dummy")
+        .stdout(stdout)
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    stall_stdout_during_mcp_handshake(&mut child, &entered, &mut writer);
+    if let Some(signal) = signal {
+        assert!(
+            Command::new("kill")
+                .args([signal, &child.id().to_string()])
+                .status()
+                .unwrap()
+                .success()
+        );
+    } else {
+        std::fs::write(release, "").unwrap();
+    }
+    let status = exit_within(&mut child, Duration::from_secs(12))
+        .expect("Orno must exit while stdout stays full and open");
+    assert_eq!(status.code(), Some(expected));
+    if signal.is_none() {
+        let mut stderr = String::new();
+        child
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut stderr)
+            .unwrap();
+        assert!(
+            stderr.contains("MCP server `first` failed to initialize"),
+            "{stderr}"
+        );
+    }
+}
+
+#[cfg(unix)]
+fn stall_stdout_during_mcp_handshake(
+    child: &mut Child,
+    entered: &std::path::Path,
+    writer: &mut std::os::unix::net::UnixStream,
+) {
+    let deadline = Instant::now() + FRAME_WAIT;
+    while !entered.exists() {
+        if let Some(status) = child.try_wait().unwrap() {
+            panic!("Orno exited before the MCP handshake: {status}");
+        }
+        if Instant::now() >= deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("MCP handshake did not start");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // Fill the still-open stdout socket while the server holds its initialize reply.
+    writer.set_nonblocking(true).unwrap();
+    let padding = [b' '; 8192];
+    loop {
+        match writer.write(&padding) {
+            Ok(n) => assert!(n > 0),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(error) => panic!("could not fill stdout: {error}"),
+        }
+    }
+    writer.set_nonblocking(false).unwrap();
+}
+
+#[cfg(unix)]
 fn assert_host_signal_during_failed_mcp_startup_drain(signal: &str, code: i32) {
     let dir = tempfile::tempdir().unwrap();
     let first = dir.path().join("first.py");

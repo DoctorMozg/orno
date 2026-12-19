@@ -1853,7 +1853,10 @@ for line in sys.stdin:
                 "layout_equal": (['{"amount":1.00}'], {"amount":1.0}),
                 "layout_redacted": (['{"id":"A"}'], {"id":"B"}),
                 "layout_true_copy": (['{"id":"A"}'], {"id":"A"}),
-                "layout_compact": ([r'{ "label": "\u000aMCP_SYNTHETIC_RENDER_MARKER" }',
+                "layout_compact": (['{\n'
+                                    '  "amount": 1.00000000000000001,\n'
+                                    '  "nested" : { "keep" : [ 1, 2 ] },\n'
+                                    r'  "label": "\u000aMCP_SYNTHETIC_RENDER_MARKER"' '\n}',
                                     '{\n  "other" : 42\n}'], None),
             }[mode]
             result = {"content":[{"type":"text","text":block} for block in blocks]}
@@ -2018,7 +2021,9 @@ fn mcp_reply_regression_compact() {
     assert_mcp_reply_layout(
         "layout_compact",
         true,
-        Some("{\"label\":\"[REDACTED:REGEX]\"}\n{\n  \"other\" : 42\n}"),
+        Some(
+            "{\n  \"amount\": 1.00000000000000001,\n  \"nested\" : { \"keep\" : [ 1, 2 ] },\n  \"label\": \"[REDACTED:REGEX]\"\n}\n{\n  \"other\" : 42\n}",
+        ),
     );
 }
 

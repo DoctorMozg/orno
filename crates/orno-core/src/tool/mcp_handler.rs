@@ -209,7 +209,8 @@ impl McpToolHandler {
                 .map_err(|decision| ToolError::PrivacyBlocked { decision })?;
             let patched = apply_compact_edits(content, canonical, &checked)
                 .map_err(|decision| ToolError::PrivacyBlocked { decision })?;
-            check_rendered_json(content, &patched, middleware, &self.config.redactor)
+            // Only the mapper may retain source layout in a rewritten document.
+            verify_rendered_json(content, &patched, middleware, &self.config.redactor, false)
                 .map_err(|decision| ToolError::PrivacyBlocked { decision })?;
             *content = patched;
         }
@@ -337,11 +338,11 @@ fn append_structured(content: &mut String, serialized: &str, has_text: bool) {
 pub(crate) fn flatten_reply(reply: McpToolReply) -> McpToolCallResult {
     let mut content = reply.text_blocks.join("\n");
     if let Some(value) = reply.structured_content
-        && !scan_json_documents(&content, false).is_ok_and(|documents| {
-            documents
-                .into_iter()
-                .any(|document| matches_structured_copy(&content[document.range], &value))
-        })
+        && !reply
+            .text_blocks
+            .iter()
+            .any(|block| contains_structured_copy(block, &value))
+        && !(reply.text_blocks.len() > 1 && contains_structured_copy(&content, &value))
     {
         append_structured(
             &mut content,
@@ -353,6 +354,13 @@ pub(crate) fn flatten_reply(reply: McpToolReply) -> McpToolCallResult {
         ok: reply.ok,
         content,
     }
+}
+
+fn contains_structured_copy(text: &str, structured: &Value) -> bool {
+    scan_json_documents(text, false, |document| {
+        matches_structured_copy(&text[document.range], structured)
+    })
+    .unwrap_or(false)
 }
 
 fn matches_structured_copy(text: &str, structured: &Value) -> bool {
@@ -441,7 +449,26 @@ fn apply_compact_edits(content: &str, compact: &str, checked: &str) -> Result<St
             checked_doc.range.start,
         );
         if compact[compact_doc.range] != checked[checked_doc.range.clone()] {
-            result.replace_range(original.range, &checked[checked_doc.range]);
+            if original.value != compact_doc.value
+                || !same_json_shape(&compact_doc.value, &checked_doc.value)
+            {
+                return Err(malformed());
+            }
+            let source = &content[original.range.clone()];
+            let mut edits = Vec::new();
+            collect_compact_edits(source, &compact_doc.value, &checked_doc.value, &mut edits)?;
+            let base = source.as_ptr() as usize;
+            let mut edits: Vec<_> = edits
+                .into_iter()
+                .map(|(leaf, replacement)| {
+                    let start = original.range.start + (leaf.as_ptr() as usize - base);
+                    (start..start + leaf.len(), replacement)
+                })
+                .collect();
+            edits.sort_unstable_by_key(|(range, _)| std::cmp::Reverse(range.start));
+            for (range, replacement) in edits {
+                result.replace_range(range, &replacement);
+            }
         }
     }
     if content[..content_end] != compact[..compact_end]
@@ -452,12 +479,59 @@ fn apply_compact_edits(content: &str, compact: &str, checked: &str) -> Result<St
     Ok(result)
 }
 
+fn collect_compact_edits<'a>(
+    source: &'a str,
+    before: &Value,
+    after: &Value,
+    edits: &mut Vec<(&'a str, String)>,
+) -> Result<(), Decision> {
+    if before == after {
+        return Ok(());
+    }
+
+    // RawValue borrows the exact wire span, including any original escapes.
+    match (before, after) {
+        (Value::Object(before), Value::Object(after)) => {
+            let members: BTreeMap<String, &RawValue> =
+                serde_json::from_str(source).map_err(|_| malformed())?;
+            for (key, raw) in members {
+                let before = before.get(&key).ok_or_else(malformed)?;
+                let after = after.get(&key).ok_or_else(malformed)?;
+                collect_compact_edits(raw.get(), before, after, edits)?;
+            }
+        },
+        (Value::Array(before), Value::Array(after)) => {
+            let elements: Vec<&RawValue> = serde_json::from_str(source).map_err(|_| malformed())?;
+            for ((raw, before), after) in elements.into_iter().zip(before).zip(after) {
+                collect_compact_edits(raw.get(), before, after, edits)?;
+            }
+        },
+        _ => {
+            if before.is_number() && !matches_structured_copy(source, before) {
+                return Err(malformed());
+            }
+            edits.push((source, after.to_string()));
+        },
+    }
+    Ok(())
+}
+
 /// Validate the JSON documents in rewritten or bounded MCP feedback.
 pub(crate) fn check_rendered_json(
     rendered: &str,
     protected: &str,
     middleware: &ResolvedMiddleware,
     redactor: &Redactor,
+) -> Result<(), Decision> {
+    verify_rendered_json(rendered, protected, middleware, redactor, true)
+}
+
+fn verify_rendered_json(
+    rendered: &str,
+    protected: &str,
+    middleware: &ResolvedMiddleware,
+    redactor: &Redactor,
+    require_canonical: bool,
 ) -> Result<(), Decision> {
     if rendered == protected {
         return Ok(());
@@ -486,7 +560,9 @@ pub(crate) fn check_rendered_json(
             return Err(decision);
         }
         let canonical = value.to_string();
-        if decision.disposition == Disposition::Redacted || canonical != candidate {
+        if decision.disposition == Disposition::Redacted
+            || (require_canonical && canonical != candidate)
+        {
             decision.disposition = Disposition::Blocked(BlockReason::Unstable);
             return Err(decision);
         }
@@ -523,11 +599,22 @@ fn malformed() -> Decision {
 }
 
 fn json_documents(text: &str) -> Result<Vec<JsonDocument>, Decision> {
-    scan_json_documents(text, true)
+    let mut documents = Vec::new();
+    scan_json_documents(text, true, |document| {
+        documents.push(document);
+        false
+    })?;
+    Ok(documents)
 }
 
-fn scan_json_documents(text: &str, strict: bool) -> Result<Vec<JsonDocument>, Decision> {
-    let mut documents = Vec::new();
+fn scan_json_documents(
+    text: &str,
+    strict: bool,
+    mut visit: impl FnMut(JsonDocument) -> bool,
+) -> Result<bool, Decision> {
+    let mut visit_unique = |range: Range<usize>, value| {
+        visit_unique_document(text, JsonDocument { range, value }, strict, &mut visit)
+    };
     let mut offset = 0;
     // Charge bytes read by both decoders, including failed attempts at
     // overlapping openers. Line checks and successful spans are disjoint.
@@ -543,7 +630,9 @@ fn scan_json_documents(text: &str, strict: bool) -> Result<Vec<JsonDocument>, De
                 Ok(value) => {
                     let start =
                         offset + (line.len() - body.len()) + (body.len() - body.trim_start().len());
-                    push_unique_document(&mut documents, candidate, start, value, strict)?;
+                    if visit_unique(start..start + candidate.len(), value)? {
+                        return Ok(true);
+                    }
                     offset += line.len() + 1;
                     continue;
                 },
@@ -570,7 +659,9 @@ fn scan_json_documents(text: &str, strict: bool) -> Result<Vec<JsonDocument>, De
         let remaining = &text[offset..];
         if let Some((value, length)) = scan_prefix::<Value>(remaining, &mut scan_bytes)? {
             let end = offset + length;
-            push_unique_document(&mut documents, &text[offset..end], offset, value, strict)?;
+            if visit_unique(offset..end, value)? {
+                return Ok(true);
+            }
             offset = end;
         } else if let Some((_, length)) = scan_prefix::<IgnoredAny>(remaining, &mut scan_bytes)? {
             // A document outside Value's range cannot safely use text rules alone.
@@ -582,25 +673,20 @@ fn scan_json_documents(text: &str, strict: bool) -> Result<Vec<JsonDocument>, De
             offset += 1;
         }
     }
-    Ok(documents)
+    Ok(false)
 }
 
-fn push_unique_document(
-    documents: &mut Vec<JsonDocument>,
+fn visit_unique_document(
     text: &str,
-    start: usize,
-    value: Value,
+    document: JsonDocument,
     strict: bool,
-) -> Result<(), Decision> {
-    match check_unique_keys(text, &value) {
-        Ok(()) => documents.push(JsonDocument {
-            range: start..start + text.len(),
-            value,
-        }),
-        Err(decision) if strict => return Err(decision),
-        Err(_) => {},
+    visit: &mut impl FnMut(JsonDocument) -> bool,
+) -> Result<bool, Decision> {
+    match check_unique_keys(&text[document.range.clone()], &document.value) {
+        Ok(()) => Ok(visit(document)),
+        Err(decision) if strict => Err(decision),
+        Err(_) => Ok(false),
     }
-    Ok(())
 }
 
 fn scan_prefix<T: DeserializeOwned>(
@@ -858,6 +944,46 @@ mod tests {
     use crate::error::McpError;
     use crate::events::InMemorySink;
     use crate::mcp::{McpTool, McpToolCallResult};
+
+    #[rstest::rstest]
+    #[case::copy_before_stalled_scan(true)]
+    #[case::copy_after_stalled_scan(false)]
+    fn plain_reply_deduplicates_across_scan_limits(#[case] copy_first: bool) {
+        let copy = r#"{"a":1}"#.to_owned();
+        let malformed = "[".repeat(4096);
+        let mut text_blocks = vec![copy, malformed];
+        if !copy_first {
+            text_blocks.reverse();
+        }
+        let expected = text_blocks.join("\n");
+        let reply = flatten_reply(McpToolReply {
+            ok: true,
+            text_blocks,
+            structured_content: Some(json!({"a": 1})),
+        });
+        assert!(reply.content == expected, "structured copy was appended");
+    }
+
+    #[test]
+    fn plain_reply_deduplicates_before_a_scan_limit_in_the_same_block() {
+        let expected = format!("copy {{\"a\":1}} {}", "[".repeat(4096));
+        let reply = flatten_reply(McpToolReply {
+            ok: true,
+            text_blocks: vec![expected.clone()],
+            structured_content: Some(json!({"a": 1})),
+        });
+        assert!(reply.content == expected, "structured copy was appended");
+    }
+
+    #[test]
+    fn plain_reply_deduplicates_a_document_split_across_blocks() {
+        let reply = flatten_reply(McpToolReply {
+            ok: true,
+            text_blocks: vec!["{".into(), "  \"a\": 1".into(), "}".into()],
+            structured_content: Some(json!({"a": 1})),
+        });
+        assert_eq!(reply.content, "{\n  \"a\": 1\n}");
+    }
 
     #[test]
     fn failed_value_and_syntax_checks_share_the_same_read_budget() {
