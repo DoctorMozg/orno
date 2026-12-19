@@ -425,7 +425,7 @@ async fn read_response(mut response: reqwest::Response) -> Result<String, ToolEr
         buf.extend_from_slice(&chunk[..take]);
         if take < chunk.len() {
             truncated = true;
-            drop_valid_cutoff_scalar(&mut response, &mut buf, &chunk[take..]).await?;
+            drop_valid_cutoff_scalar(&mut response, &mut buf, &chunk[take..]).await;
             break;
         }
     }
@@ -442,11 +442,11 @@ async fn drop_valid_cutoff_scalar(
     response: &mut reqwest::Response,
     buf: &mut Vec<u8>,
     overflow: &[u8],
-) -> Result<(), ToolError> {
+) {
     let cut = utf8_safe_len(buf);
     let suffix = &buf[cut..];
     if !std::str::from_utf8(suffix).is_err_and(|error| error.error_len().is_none()) {
-        return Ok(());
+        return;
     }
 
     let mut scalar = Vec::with_capacity(4);
@@ -459,14 +459,15 @@ async fn drop_valid_cutoff_scalar(
             match std::str::from_utf8(&scalar) {
                 Ok(_) => {
                     buf.truncate(cut);
-                    return Ok(());
+                    return;
                 },
-                Err(error) if error.error_len().is_some() => return Ok(()),
+                Err(error) if error.error_len().is_some() => return,
                 Err(_) => {},
             }
         }
-        let Some(chunk) = response.chunk().await.map_err(request_failure)? else {
-            return Ok(());
+        // The captured prefix is usable even if optional lookahead fails.
+        let Ok(Some(chunk)) = response.chunk().await else {
+            return;
         };
         next_chunk = chunk;
         remaining = &next_chunk;
@@ -1470,6 +1471,7 @@ mod tests {
     async fn u14_body_fixture(
         chunks: Vec<Vec<u8>>,
         body_delay: Duration,
+        terminator: &'static [u8],
     ) -> (
         String,
         tokio::sync::oneshot::Receiver<()>,
@@ -1508,7 +1510,7 @@ mod tests {
                 body.extend_from_slice(&chunk);
                 body.extend_from_slice(b"\r\n");
             }
-            body.extend_from_slice(b"0\r\n\r\n");
+            body.extend_from_slice(terminator);
             let _ = write_started.send(std::time::Instant::now());
             socket.write_all(&body).await
         });
@@ -1544,8 +1546,12 @@ mod tests {
         use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
 
         // All four waits total 3.45 s. Omitting any one leaves at most 2.60 s.
-        let (body_url, headers_sent, write_started, mut body_task) =
-            u14_body_fixture(vec![b"ready".to_vec()], Duration::from_millis(900)).await;
+        let (body_url, headers_sent, write_started, mut body_task) = u14_body_fixture(
+            vec![b"ready".to_vec()],
+            Duration::from_millis(900),
+            b"0\r\n\r\n",
+        )
+        .await;
         let server = MockServer::start().await;
         Mock::given(path("/summary"))
             .respond_with(
@@ -1881,7 +1887,7 @@ mod tests {
         first_chunk.push(0xe2);
         let remainder = vec![0x82, 0xac, 0xf0, 0x9f, 0x98, 0x80];
         let (url, _, _, task) =
-            u14_body_fixture(vec![first_chunk, remainder], Duration::ZERO).await;
+            u14_body_fixture(vec![first_chunk, remainder], Duration::ZERO, b"0\r\n\r\n").await;
         let result = loopback_handler()
             .invoke(ToolInvocation::for_test("utf8-cap"), json!({"url": url}))
             .await
@@ -1904,6 +1910,7 @@ mod tests {
         let (url, _, _, task) = u14_body_fixture(
             vec![vec![b'a', 0xff, 0xe2], vec![0x82, 0xac, 0xf0]],
             Duration::ZERO,
+            b"0\r\n\r\n",
         )
         .await;
         let result = loopback_handler()
@@ -1933,7 +1940,7 @@ mod tests {
         prefix.extend_from_slice(b"\xff\xf0");
         let mut chunks = vec![prefix];
         chunks.extend(overflow.iter().map(|part| part.to_vec()));
-        let (url, _, _, task) = u14_body_fixture(chunks, Duration::ZERO).await;
+        let (url, _, _, task) = u14_body_fixture(chunks, Duration::ZERO, b"0\r\n\r\n").await;
         let result = loopback_handler()
             .invoke(ToolInvocation::for_test("utf8-cap"), json!({"url": url}))
             .await
@@ -1946,6 +1953,47 @@ mod tests {
         );
         assert_eq!(result.len(), expected.len());
         assert!(result == expected, "unexpected bytes at the response cap");
+    }
+
+    #[tokio::test]
+    async fn u14_body_framing_error_after_cap_keeps_truncated_prefix() {
+        let mut chunk = vec![b'a'; MAX_BODY_BYTES - 1];
+        chunk.extend_from_slice(b"\xf0\x9f");
+        let (url, _, _, task) = u14_body_fixture(vec![chunk], Duration::ZERO, b"").await;
+        let result = loopback_handler()
+            .invoke(
+                ToolInvocation::for_test("interrupted-lookahead"),
+                json!({"url": url}),
+            )
+            .await;
+        task.await.unwrap().unwrap();
+
+        let result = result.expect("the capped body must survive a lookahead error");
+        let expected = format!(
+            "status: 200\ncontent-type: text/plain\n\n{}�\n[truncated at 1 MiB]",
+            "a".repeat(MAX_BODY_BYTES - 1)
+        );
+        assert_eq!(result.len(), expected.len());
+        assert!(
+            result == expected,
+            "unexpected bytes in the capped response"
+        );
+    }
+
+    #[tokio::test]
+    async fn u14_body_framing_error_before_cap_fails_the_fetch() {
+        let (url, _, _, task) =
+            u14_body_fixture(vec![b"partial".to_vec()], Duration::ZERO, b"").await;
+        let result = loopback_handler()
+            .invoke(
+                ToolInvocation::for_test("interrupted-body"),
+                json!({"url": url}),
+            )
+            .await;
+        task.await.unwrap().unwrap();
+
+        let error = result.expect_err("a pre-cap body read must propagate framing errors");
+        assert!(matches!(error, ToolError::Invocation { ref name, .. } if name == "WebFetch"));
     }
 
     #[rstest]
