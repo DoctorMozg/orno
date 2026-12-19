@@ -14,7 +14,7 @@ use super::net_guard::{
     BlockedResolution, DomainRules, DomainVerdict, GuardedDns, SystemResolver, is_blocked_ip,
     literal_ip,
 };
-use super::{ToolEffect, ToolHandler, ToolInvocation};
+use super::{ToolEffect, ToolHandler, ToolInvocation, request_timed_out};
 use crate::error::{RecoverableKind, ToolError};
 use crate::events::ToolDenialCode;
 use crate::middleware::privacy::{self, BlockReason, Boundary, Decision, Disposition, Payload};
@@ -34,6 +34,10 @@ const MAX_BODY_BYTES: usize = 1_048_576;
 const DEFAULT_TIMEOUT_SECS: u64 = 30;
 const MIN_TIMEOUT_SECS: u64 = 1;
 const MAX_TIMEOUT_SECS: u64 = 600;
+
+fn valid_timeout_secs(secs: u64) -> bool {
+    (MIN_TIMEOUT_SECS..=MAX_TIMEOUT_SECS).contains(&secs)
+}
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -242,6 +246,13 @@ impl ToolHandler for WebFetchHandler {
     fn effect(&self) -> ToolEffect {
         ToolEffect::Network
     }
+    fn request_timeout(&self, args: &Value) -> Option<Duration> {
+        let secs = args
+            .get("timeout_secs")
+            .and_then(Value::as_u64)
+            .filter(|secs| valid_timeout_secs(*secs));
+        Some(secs.map_or(self.default_timeout, Duration::from_secs))
+    }
     fn check_argument_target(
         &self,
         inv: &ToolInvocation<'_>,
@@ -254,7 +265,7 @@ impl ToolHandler for WebFetchHandler {
     }
 
     #[instrument(skip(self, inv, args), fields(tool.name = "WebFetch", tool.call_id = %inv.call_id))]
-    async fn invoke(&self, inv: ToolInvocation<'_>, args: Value) -> Result<String, ToolError> {
+    async fn invoke(&self, mut inv: ToolInvocation<'_>, args: Value) -> Result<String, ToolError> {
         // Retain the args' field names (not values) so the error message
         // pins the offending field even when serde only reports a
         // type-level mismatch. Values are omitted to avoid echoing
@@ -268,9 +279,7 @@ impl ToolHandler for WebFetchHandler {
         Self::check_target_privacy(&url, &inv)
             .map_err(|decision| ToolError::PrivacyBlocked { decision })?;
 
-        if let Some(secs) = timeout_secs
-            && !(MIN_TIMEOUT_SECS..=MAX_TIMEOUT_SECS).contains(&secs)
-        {
+        if timeout_secs.is_some_and(|secs| !valid_timeout_secs(secs)) {
             return Err(ToolError::InvalidArgs {
                 name: "WebFetch".to_string(),
                 message: format!(
@@ -287,12 +296,15 @@ impl ToolHandler for WebFetchHandler {
         Self::check_url(&current_url, inv.domains)?;
 
         let result = match inv.effective_timeout(self.name(), Some(request_timeout)) {
-            Ok(timeout) => tokio::time::timeout(
-                timeout.unwrap_or(request_timeout),
-                self.fetch(current_url, &inv),
-            )
-            .await
-            .unwrap_or_else(|_| Err(fetch_timeout())),
+            Ok(timeout) => {
+                let deadline = inv.cap_deadline(request_timeout);
+                let fetch = self.fetch(current_url, &inv);
+                match deadline {
+                    Some(deadline) => tokio::time::timeout_at(deadline.into(), fetch).await,
+                    None => tokio::time::timeout(timeout.unwrap_or(request_timeout), fetch).await,
+                }
+                .unwrap_or_else(|_| Err(request_timed_out(self.name())))
+            },
             Err(error) => Err(error),
         };
         result.inspect_err(|error| {
@@ -402,34 +414,16 @@ async fn read_response(mut response: reqwest::Response) -> Result<String, ToolEr
         .unwrap_or("unknown")
         .to_string();
 
-    // Stream body in chunks up to MAX_BODY_BYTES. Loading the full body
-    // before capping would let a large response allocate hundreds of MiB
-    // before truncation fires; stopping at the cap closes the connection
-    // early and bounds RSS.
+    // Stream the capped prefix and inspect only enough overflow to classify a cut-off scalar.
     let mut buf = Vec::with_capacity(MAX_BODY_BYTES.min(65_536));
     let mut truncated = false;
-    loop {
-        match response.chunk().await.map_err(request_failure)? {
-            None => break,
-            Some(chunk) => {
-                let remaining = MAX_BODY_BYTES.saturating_sub(buf.len());
-                if remaining == 0 {
-                    truncated = true;
-                    break;
-                }
-                let take = chunk.len().min(remaining);
-                buf.extend_from_slice(&chunk[..take]);
-                if take < chunk.len() {
-                    truncated = true;
-                    break;
-                }
-            },
-        }
-    }
-    if truncated {
-        let cut = utf8_safe_len(&buf);
-        if std::str::from_utf8(&buf[cut..]).is_err_and(|error| error.error_len().is_none()) {
-            buf.truncate(cut);
+    while let Some(chunk) = response.chunk().await.map_err(request_failure)? {
+        let take = chunk.len().min(MAX_BODY_BYTES - buf.len());
+        buf.extend_from_slice(&chunk[..take]);
+        if take < chunk.len() {
+            truncated = true;
+            drop_valid_cutoff_scalar(&mut response, &mut buf, &chunk[take..]).await?;
+            break;
         }
     }
     let body = String::from_utf8_lossy(&buf);
@@ -441,17 +435,44 @@ async fn read_response(mut response: reqwest::Response) -> Result<String, ToolEr
     Ok(out)
 }
 
+async fn drop_valid_cutoff_scalar(
+    response: &mut reqwest::Response,
+    buf: &mut Vec<u8>,
+    overflow: &[u8],
+) -> Result<(), ToolError> {
+    let cut = utf8_safe_len(buf);
+    let suffix = &buf[cut..];
+    if !std::str::from_utf8(suffix).is_err_and(|error| error.error_len().is_none()) {
+        return Ok(());
+    }
+
+    let mut scalar = Vec::with_capacity(4);
+    scalar.extend_from_slice(suffix);
+    let mut remaining = overflow;
+    let mut next_chunk;
+    loop {
+        for &byte in remaining {
+            scalar.push(byte);
+            match std::str::from_utf8(&scalar) {
+                Ok(_) => {
+                    buf.truncate(cut);
+                    return Ok(());
+                },
+                Err(error) if error.error_len().is_some() => return Ok(()),
+                Err(_) => {},
+            }
+        }
+        let Some(chunk) = response.chunk().await.map_err(request_failure)? else {
+            return Ok(());
+        };
+        next_chunk = chunk;
+        remaining = &next_chunk;
+    }
+}
+
 fn diagnostic_host(url: &reqwest::Url) -> &str {
     let host = url.host_str().unwrap_or_default();
     &host[..host.floor_char_boundary(253)]
-}
-
-fn fetch_timeout() -> ToolError {
-    ToolError::Recoverable {
-        name: "WebFetch".to_owned(),
-        kind: RecoverableKind::Timeout,
-        message: "request timed out".to_owned(),
-    }
 }
 
 /// A request timeout is something the model can retry with a longer
@@ -459,7 +480,7 @@ fn fetch_timeout() -> ToolError {
 /// every other transport failure stays terminal.
 fn request_failure(err: reqwest::Error) -> ToolError {
     if err.is_timeout() {
-        return fetch_timeout();
+        return request_timed_out("WebFetch");
     }
     let blocked = std::iter::successors(std::error::Error::source(&err), |e| e.source())
         .find_map(|e| e.downcast_ref::<BlockedResolution>());
@@ -1680,6 +1701,156 @@ mod tests {
         assert!(message.len() <= 256, "timeout error exceeds 256 bytes");
     }
 
+    #[derive(Debug)]
+    struct DeadlineFixtureDns {
+        delay: Duration,
+        answer: Option<IpAddr>,
+        entered: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait]
+    impl HostResolver for DeadlineFixtureDns {
+        async fn resolve(&self, host: &str) -> std::io::Result<Vec<IpAddr>> {
+            assert_eq!(host, "fixture.test");
+            self.entered
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            tokio::time::sleep(self.delay).await;
+            self.answer
+                .map(|ip| vec![ip])
+                .ok_or_else(|| std::io::Error::other("fixture lookup failure"))
+        }
+    }
+
+    #[rstest]
+    #[case::expired(true)]
+    #[case::unrepresentable_default(false)]
+    #[tokio::test]
+    async fn u14_repair_direct_fetch_preserves_timeout_edges(#[case] expired: bool) {
+        let dns = Arc::new(DeadlineFixtureDns {
+            delay: Duration::ZERO,
+            answer: None,
+            entered: Default::default(),
+        });
+        let handler = WebFetchHandler::build(Some(Duration::MAX), GuardedDns::new(dns.clone()));
+        let mut inv = ToolInvocation::for_test("direct-fetch");
+        inv.deadline = expired.then(std::time::Instant::now);
+
+        let error = handler
+            .invoke(inv, json!({"url": "http://fixture.test/summary"}))
+            .await
+            .expect_err("the deadline or the fake resolver refuses the request");
+
+        assert_eq!(
+            dns.entered.load(std::sync::atomic::Ordering::Relaxed),
+            !expired
+        );
+        if expired {
+            assert_eq!(
+                u14_timeout(error),
+                "not started: the calling agent's deadline has passed"
+            );
+        } else {
+            assert!(matches!(error, ToolError::Invocation { .. }), "{error:?}");
+        }
+    }
+
+    #[rstest]
+    #[case::explicit((1500, None), Some(1), None, None)]
+    #[case::default((500, None), None, None, None)]
+    #[case::agent_deadline((1500, None), Some(4), Some(500), None)]
+    #[case::shared((1300, Some(1300)), Some(2), None, None)]
+    #[case::dns_failure((0, None), Some(1), None, Some(ToolDenialCode::DnsFailed))]
+    #[tokio::test]
+    async fn u14_repair_agent_policy_dns_uses_the_fetch_deadline(
+        #[case] dns_delays: (u64, Option<u64>),
+        #[case] timeout_secs: Option<u64>,
+        #[case] agent_deadline_ms: Option<u64>,
+        #[case] reason_code: Option<ToolDenialCode>,
+    ) {
+        use crate::agent::loop_agent::tests::helpers;
+        use crate::agent::{Agent, LoopAgent, LoopAgentConfig};
+        use crate::events::{Event, InMemorySink, Redactor};
+        use crate::llm::ScriptedTransport;
+        use std::sync::atomic::Ordering;
+
+        let (policy_ms, connect_ms) = dns_delays;
+        let policy_dns = Arc::new(DeadlineFixtureDns {
+            delay: Duration::from_millis(policy_ms),
+            answer: connect_ms.map(|_| IpAddr::from([93, 184, 216, 34])),
+            entered: Default::default(),
+        });
+        let connect_dns = Arc::new(DeadlineFixtureDns {
+            delay: Duration::from_millis(connect_ms.unwrap_or_default()),
+            answer: None,
+            entered: Default::default(),
+        });
+        let handler = WebFetchHandler::build(
+            Some(Duration::from_millis(100)),
+            GuardedDns::new(connect_dns.clone()),
+        );
+        let mut args = json!({"url": "http://fixture.test/summary"});
+        if let Some(secs) = timeout_secs {
+            args["timeout_secs"] = json!(secs);
+        }
+        let sink = Arc::new(InMemorySink::new());
+        let transport = ScriptedTransport::new(vec![
+            ScriptedTransport::tool_call_response("fetch", "WebFetch", args),
+            ScriptedTransport::text_response("done"),
+        ]);
+        let agent = LoopAgent::new(LoopAgentConfig {
+            transport: Arc::new(transport),
+            sink: sink.clone(),
+            redactor: Arc::new(Redactor::default()),
+            body_excerpt_max_bytes: 256,
+            tools: vec![Arc::new(handler)],
+        })
+        .with_resolver(policy_dns.clone());
+        let mut req = helpers::request();
+        req.policy.allow_network = true;
+        req.policy.max_iterations = 2;
+        req.policy.max_tool_calls = 1;
+        req.allowed_tools = vec!["WebFetch".into()];
+        req.deadline =
+            agent_deadline_ms.map(|ms| std::time::Instant::now() + Duration::from_millis(ms));
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(4),
+            agent.run("fetch_run", "fetch_node", req),
+        )
+        .await
+        .expect("the agent should settle")
+        .result;
+
+        assert!(policy_dns.entered.load(Ordering::Relaxed));
+        assert_eq!(
+            connect_dns.entered.load(Ordering::Relaxed),
+            connect_ms.is_some()
+        );
+        assert_eq!(result.expect("the loop continues").content, "done");
+        let events = sink.snapshot();
+        let denials: Vec<_> = events
+            .iter()
+            .filter_map(|envelope| match &envelope.event {
+                Event::ToolDenied {
+                    reason_code,
+                    terminal,
+                    ..
+                } => Some((*reason_code, *terminal)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(denials, reason_code.map(|code| (code, false)).as_slice());
+        assert!(events.iter().any(|envelope| matches!(
+            &envelope.event,
+            Event::ToolCallRecorded { tool_name, output_excerpt, reason_code: recorded, .. }
+                if tool_name == "WebFetch" && *recorded == reason_code
+                    && match reason_code {
+                        Some(_) => output_excerpt.starts_with("denied: tool `WebFetch`"),
+                        None => output_excerpt == "error: request timed out",
+                    }
+        )));
+    }
+
     #[tokio::test]
     async fn u14_body_cap_keeps_the_exact_complete_utf8_prefix() {
         let mut first_chunk = vec![b'a'; MAX_BODY_BYTES - 5];
@@ -1721,6 +1892,36 @@ mod tests {
 
         task.await.unwrap().unwrap();
         assert_eq!(result, "status: 200\ncontent-type: text/plain\n\na�€�");
+    }
+
+    #[rstest]
+    #[case::valid_scalar(&[b"\x9f".as_slice(), b"\x98\x80\xff".as_slice()], "\n[truncated at 1 MiB]")]
+    #[case::invalid_first_overflow_byte(&[b"a".as_slice()], "�\n[truncated at 1 MiB]")]
+    #[case::invalid_later_overflow_byte(&[b"\x9f".as_slice(), b"a".as_slice()], "�\n[truncated at 1 MiB]")]
+    #[case::incomplete_at_eof(&[b"\x9f".as_slice()], "�\n[truncated at 1 MiB]")]
+    #[case::exact_cap_at_eof(&[], "�")]
+    #[tokio::test]
+    async fn u14_repair_body_cap_distinguishes_incomplete_and_malformed_scalars(
+        #[case] overflow: &[&[u8]],
+        #[case] ending: &str,
+    ) {
+        let mut prefix = vec![b'a'; MAX_BODY_BYTES - 2];
+        prefix.extend_from_slice(b"\xff\xf0");
+        let mut chunks = vec![prefix];
+        chunks.extend(overflow.iter().map(|part| part.to_vec()));
+        let (url, _, _, task) = u14_body_fixture(chunks, Duration::ZERO).await;
+        let result = loopback_handler()
+            .invoke(ToolInvocation::for_test("utf8-cap"), json!({"url": url}))
+            .await
+            .unwrap();
+
+        task.await.unwrap().unwrap();
+        let expected = format!(
+            "status: 200\ncontent-type: text/plain\n\n{}�{ending}",
+            "a".repeat(MAX_BODY_BYTES - 2)
+        );
+        assert_eq!(result.len(), expected.len());
+        assert!(result == expected, "unexpected bytes at the response cap");
     }
 
     #[rstest]
