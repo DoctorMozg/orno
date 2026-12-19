@@ -247,11 +247,14 @@ impl ToolHandler for WebFetchHandler {
         ToolEffect::Network
     }
     fn request_timeout(&self, args: &Value) -> Option<Duration> {
-        let secs = args
-            .get("timeout_secs")
-            .and_then(Value::as_u64)
-            .filter(|secs| valid_timeout_secs(*secs));
-        Some(secs.map_or(self.default_timeout, Duration::from_secs))
+        let Ok(WebFetchArgs { timeout_secs, .. }) = WebFetchArgs::deserialize(args) else {
+            return None;
+        };
+        match timeout_secs {
+            None => Some(self.default_timeout),
+            Some(secs) if valid_timeout_secs(secs) => Some(Duration::from_secs(secs)),
+            Some(_) => None,
+        }
     }
     fn check_argument_target(
         &self,
@@ -1755,17 +1758,21 @@ mod tests {
     }
 
     #[rstest]
-    #[case::explicit((1500, None), Some(1), None, None)]
-    #[case::default((500, None), None, None, None)]
-    #[case::agent_deadline((1500, None), Some(4), Some(500), None)]
-    #[case::shared((1300, Some(1300)), Some(2), None, None)]
-    #[case::dns_failure((0, None), Some(1), None, Some(ToolDenialCode::DnsFailed))]
+    #[case::explicit((1500, None), Some(1), None, None, false)]
+    #[case::default((500, None), None, None, None, false)]
+    #[case::agent_deadline((1500, None), Some(4), Some(500), None, false)]
+    #[case::shared((1300, Some(1300)), Some(2), None, None, false)]
+    #[case::dns_failure((0, None), Some(1), None, Some(ToolDenialCode::DnsFailed), false)]
+    #[case::invalid_timeout((500, Some(0)), Some(0), None, None, false)]
+    #[case::positional_shared((500, Some(1300)), Some(1), None, None, true)]
+    #[case::positional_invalid_timeout((500, Some(0)), Some(0), None, None, true)]
     #[tokio::test]
     async fn u14_repair_agent_policy_dns_uses_the_fetch_deadline(
         #[case] dns_delays: (u64, Option<u64>),
         #[case] timeout_secs: Option<u64>,
         #[case] agent_deadline_ms: Option<u64>,
         #[case] reason_code: Option<ToolDenialCode>,
+        #[case] positional: bool,
     ) {
         use crate::agent::loop_agent::tests::helpers;
         use crate::agent::{Agent, LoopAgent, LoopAgentConfig};
@@ -1788,10 +1795,18 @@ mod tests {
             Some(Duration::from_millis(100)),
             GuardedDns::new(connect_dns.clone()),
         );
-        let mut args = json!({"url": "http://fixture.test/summary"});
-        if let Some(secs) = timeout_secs {
-            args["timeout_secs"] = json!(secs);
-        }
+        let args = if positional {
+            match timeout_secs {
+                Some(secs) => json!(["http://fixture.test/summary", secs]),
+                None => json!(["http://fixture.test/summary"]),
+            }
+        } else {
+            let mut args = json!({"url": "http://fixture.test/summary"});
+            if let Some(secs) = timeout_secs {
+                args["timeout_secs"] = json!(secs);
+            }
+            args
+        };
         let sink = Arc::new(InMemorySink::new());
         let transport = ScriptedTransport::new(vec![
             ScriptedTransport::tool_call_response("fetch", "WebFetch", args),
@@ -1822,6 +1837,15 @@ mod tests {
         .result;
 
         assert!(policy_dns.entered.load(Ordering::Relaxed));
+        if timeout_secs == Some(0) {
+            assert!(!connect_dns.entered.load(Ordering::Relaxed));
+            assert!(matches!(
+                result,
+                Err(crate::error::AgentError::ParseFailed { tool, error })
+                    if tool == "WebFetch" && error.contains("timeout_secs must be between")
+            ));
+            return;
+        }
         assert_eq!(
             connect_dns.entered.load(Ordering::Relaxed),
             connect_ms.is_some()
