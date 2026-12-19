@@ -91,7 +91,6 @@ export function plan() {
 export async function run() {}
 "#;
 
-#[cfg(feature = "test-transport")]
 const MCP_AUTH_MARKERS: [&str; 10] = [
     "fixture-client-id",
     "fixture-client-secret",
@@ -161,6 +160,69 @@ fn plan_and_draft_mask_oauth_credentials_and_anchors() {
     assert!(
         exposed.is_empty(),
         "{exposed:?} exposed a fixture credential or auth anchor"
+    );
+}
+
+#[test]
+fn plan_masks_auth_metadata_and_handle_prefixes_in_console_records() {
+    let source = MCP_AUTH_SOURCE
+        .replace("return {", "const config = {")
+        .replace(
+            "};",
+            "};\n    console.log(\"planning fixture server\", JSON.stringify(config.mcp_servers));\n    return config;",
+        )
+        .replace(
+            "\"fixture-client-secret\"",
+            r#"secret("MCP_SHARED", { prefix: "fixture-shared-prefix" })"#,
+        );
+    let source = format!(
+        "import {{ secret }} from \"orno\";\nexport const secrets = [\"MCP_SHARED\"];\n{source}"
+    );
+    let (_dir, path) = write_script("oauth-console.js", &source);
+    let result = orno()
+        .arg("plan")
+        .arg(&path)
+        .env("MCP_SHARED", "fixture-resolved-credential")
+        .assert()
+        .success();
+    let stdout = String::from_utf8_lossy(&result.get_output().stdout);
+    let stderr = String::from_utf8_lossy(&result.get_output().stderr);
+    assert!(stderr.contains("planning fixture server"));
+    for marker in MCP_AUTH_MARKERS
+        .into_iter()
+        .chain(["fixture-shared-prefix"])
+    {
+        assert!(
+            !stdout.contains(marker) && !stderr.contains(marker),
+            "plan emits {marker}"
+        );
+    }
+}
+
+#[test]
+fn run_masks_auth_metadata_in_post_resolution_setup_errors() {
+    let (dir, path) = write_script(
+        "missing-repo.js",
+        &MCP_AUTH_SOURCE.replace(
+            "mcp_servers: {",
+            r#"git: { repo: "missing-fixture-client-id", max_worktrees: 1, merge_into: [] },
+        mcp_servers: {"#,
+        ),
+    );
+    let result = orno()
+        .current_dir(dir.path())
+        .arg("run")
+        .arg(path)
+        .assert()
+        .failure();
+    let stderr = String::from_utf8_lossy(&result.get_output().stderr);
+    assert!(
+        stderr.contains("the run needs a git repository"),
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains("fixture-client-id"),
+        "run setup exposes the OAuth client id"
     );
 }
 

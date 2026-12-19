@@ -67,10 +67,12 @@ impl LoadedScript {
 /// `export const env`: the process environment, then `--env-file`, then `-e`.
 pub async fn load_script(path: &Path, flags: &RunFlags) -> Result<LoadedScript> {
     let loaded = load_script_deferred(path, flags).await?;
-    let redactor = Arc::new(Redactor::new(&redaction_values(
-        &loaded.spec,
-        &loaded.secrets,
-    )));
+    let known = redaction_values(&loaded.spec, &loaded.secrets);
+    let redactor = Arc::new(
+        loaded
+            .spec
+            .inspection_redactor(&known, &loaded.vm.declared().secrets),
+    );
     loaded.vm.admit_console_async(&loaded.spec, &redactor).await;
     Ok(loaded)
 }
@@ -129,10 +131,11 @@ pub(super) async fn load_draft_spec(
     source_for_repair: &mut String,
 ) -> Result<PipelineSpec> {
     let preliminary = Redactor::new(known);
+    // Without a plan the source has no credential census.
+    let source = std::mem::take(source_for_repair);
     let vm = ScriptVm::load_async(path, &ScriptLimits::default())
         .await
-        .context("pipeline module load failed")
-        .map_err(|err| super::run::secrets::redacted_error(&preliminary, err))?;
+        .map_err(|error| draft_startup_failure(path, "module load", &error, &preliminary))?;
     let declared = vm.declared();
     ensure!(
         declared.env.is_empty() && declared.secrets.is_empty(),
@@ -141,20 +144,62 @@ pub(super) async fn load_draft_spec(
     let value = vm
         .plan_async(BTreeMap::new())
         .await
-        .context("pipeline plan() failed")
-        .map_err(|err| super::run::secrets::redacted_error(&preliminary, err))?;
+        .map_err(|error| draft_startup_failure(path, "plan()", &error, &preliminary))?;
     let options = ValidationOptions::default()
         .with_git_only_workspaces()
         .with_masked_schema_errors();
     let redactor = super::run::secrets::preliminary_redactor(&value, known, &[]);
-    if let Cow::Owned(masked) = redactor.redact(source_for_repair) {
-        *source_for_repair = masked;
-    }
+    *source_for_repair = match redactor.redact(&source) {
+        Cow::Owned(masked) => masked,
+        Cow::Borrowed(_) => source,
+    };
     let spec = PipelineSpec::from_plan_value_with(value, &[], &options)
         .context("pipeline plan validation failed")
         .map_err(|err| super::run::secrets::redacted_error(&redactor, err))?;
     require_run_export(declared.exports_run)?;
     Ok(spec)
+}
+
+fn draft_startup_failure(
+    path: &Path,
+    phase: &str,
+    error: &ScriptError,
+    redactor: &Redactor,
+) -> anyhow::Error {
+    let failure = startup_failure(phase, error);
+    let ScriptError::Exception { message, stack } = error else {
+        return failure;
+    };
+    let location = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| {
+            stack.lines().find_map(|frame| {
+                let (_, position) = frame.split_once(name)?;
+                let (line, column) = position
+                    .strip_prefix(':')?
+                    .trim_end_matches(')')
+                    .split_once(':')?;
+                Some((line.parse::<u32>().ok()?, column.parse::<u32>().ok()?))
+            })
+        });
+    let failure = if let Some((line, column)) = location {
+        anyhow!("{failure} at line {line}, column {column}")
+    } else {
+        failure
+    };
+    if let Cow::Owned(masked) = redactor.redact(message)
+        && let Some(description) = masked.strip_suffix("***")
+        && description.split_whitespace().count() >= 3
+        && description.len() <= 120
+        && description
+            .bytes()
+            .all(|byte| byte.is_ascii_alphabetic() || b" :.,!?".contains(&byte))
+    {
+        // Retain a short diagnostic description ending at a positively identified secret.
+        return anyhow!("{failure}: {masked}");
+    }
+    failure
 }
 
 /// `load_script` for a replay: `env` comes from the recording and every

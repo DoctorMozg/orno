@@ -626,6 +626,22 @@ impl Redactor {
         self.patterns.read().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Build a snapshot covering the patterns currently in both redactors.
+    #[must_use]
+    pub fn combined_with(&self, other: &Self) -> Self {
+        let left = self.current();
+        let right = other.current();
+        let mut values: Vec<_> = left
+            .values
+            .iter()
+            .chain(&right.values)
+            .map(|pattern| pattern.value.clone())
+            .collect();
+        values.sort_unstable();
+        values.dedup();
+        Self::from_values(values)
+    }
+
     /// Add a secret that only exists after construction, such as an
     /// `OAuth` access token. Secrets registered earlier stay covered, and an empty
     /// one is ignored for the reason [`Self::new`] gives.

@@ -269,6 +269,38 @@ fn sdk_redacts_declared_secret_values_from_plan_setup_errors() {
     assert!(stderr.contains("use https or http://localhost"));
 }
 
+#[test]
+fn sdk_masks_auth_metadata_and_prefix_in_post_resolution_setup_errors() {
+    let mut plan = small_budget();
+    plan["mcp_servers"]["fixture"] = json!({
+        "transport": "http",
+        "url": "https://mcp.example.invalid/rpc",
+        "auth": { "kind": "oauth_client_secret", "client_id": "fixture-sdk-client-id",
+                  "client_secret": { "$secret": "SDK_TEST_TOKEN", "prefix": "fixture-sdk-prefix" } }
+    });
+    plan["git"] = json!({
+        "repo": "missing-fixture-sdk-client-id-fixture-sdk-prefix-fixture-sdk-token",
+        "max_worktrees": 1,
+        "merge_into": []
+    });
+    let refusal = refused_start(&start_frame(
+        &plan,
+        &json!({"SDK_TEST_TOKEN": "fixture-sdk-token"}),
+    ));
+    assert!(
+        refusal.stderr.contains("the run needs a git repository"),
+        "{}",
+        refusal.stderr
+    );
+    for marker in [
+        "fixture-sdk-client-id",
+        "fixture-sdk-prefix",
+        "fixture-sdk-token",
+    ] {
+        assert!(!refusal.stderr.contains(marker), "SDK setup emits {marker}");
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn closing_the_client_during_mcp_startup_stops_the_run() {

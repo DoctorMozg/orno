@@ -77,27 +77,28 @@ pub async fn run_script(path: &Path, flags: RunFlags) -> Result<()> {
         result = load_script_deferred(path, &flags) => result?,
     };
     refuse_callback_tools(&loaded.spec)?;
-    let preliminary = Redactor::new(&secrets::redaction_values(&loaded.spec, &loaded.secrets));
+    let declared = &loaded.vm.declared().secrets;
+    let known = secrets::redaction_values(&loaded.spec, &loaded.secrets);
+    let preliminary = loaded.spec.inspection_redactor(&known, declared);
     let spec = loaded
         .spec
         .resolve_secrets(&loaded.secrets)
         .with_context(|| format!("resolving secrets of `{}`", path.display()))
         .map_err(|err| secrets::redacted_error(&preliminary, err))?;
-    let redactor = Arc::new(Redactor::new(&secrets::redaction_values(
-        &spec,
-        &loaded.secrets,
-    )));
+    let known = secrets::redaction_values(&spec, &loaded.secrets);
+    let redactor = Arc::new(Redactor::new(&known));
+    let setup_redactor = preliminary.combined_with(&spec.inspection_redactor(&known, declared));
     if flags.record.is_some() || flags.resume.is_some() {
         loaded
             .check_tape_env(&redactor)
-            .map_err(|err| secrets::redacted_error(&redactor, err))?;
+            .map_err(|err| secrets::redacted_error(&setup_redactor, err))?;
     }
     let prepared = Prepared {
         plan: loaded.spec,
         spec,
         env: loaded.env,
         secrets: loaded.secrets,
-        redactor: Arc::clone(&redactor),
+        redactor,
         callbacks: None,
         hooks: None,
     };
@@ -114,7 +115,7 @@ pub async fn run_script(path: &Path, flags: RunFlags) -> Result<()> {
         flags,
     )
     .await;
-    let finished = finish_recording(recorder.as_deref(), &redactor).await;
+    let finished = finish_recording(recorder.as_deref(), &setup_redactor).await;
     if result.is_err()
         && let Err(error) = &finished
     {
@@ -122,7 +123,7 @@ pub async fn run_script(path: &Path, flags: RunFlags) -> Result<()> {
     }
     result
         .and(finished)
-        .map_err(|err| secrets::redacted_error(&redactor, err))
+        .map_err(|err| secrets::redacted_error(&setup_redactor, err))
 }
 
 async fn finish_recording(recorder: Option<&TapeRecorder>, redactor: &Redactor) -> Result<()> {
@@ -175,7 +176,9 @@ async fn run_sdk_session(out: SdkOut) -> Result<()> {
         .resolve_secrets(&secrets)
         .context("resolving secrets of the SDK pipeline")
         .map_err(|err| secrets::redacted_error(&preliminary, err))?;
-    let redactor = Arc::new(Redactor::new(&secrets::redaction_values(&spec, &secrets)));
+    let known = secrets::redaction_values(&spec, &secrets);
+    let redactor = Arc::new(Redactor::new(&known));
+    let setup_redactor = preliminary.combined_with(&spec.inspection_redactor(&known, &declared));
     session.hooks = (!request.hooks.is_empty())
         .then(|| Arc::new(SdkHooks::new(request.hooks, session.out.clone())));
     let hooks = session.hooks.clone().map(|hub| hub as Arc<dyn LoopHooks>);
@@ -184,13 +187,13 @@ async fn run_sdk_session(out: SdkOut) -> Result<()> {
         spec,
         env: request.env,
         secrets,
-        redactor: Arc::clone(&redactor),
+        redactor,
         callbacks: Some(callbacks),
         hooks,
     };
     run_prepared(signals, Runtime::Sdk(session), prepared, flags)
         .await
-        .map_err(|err| secrets::redacted_error(&redactor, err))
+        .map_err(|err| secrets::redacted_error(&setup_redactor, err))
 }
 
 struct Prepared {
@@ -318,8 +321,7 @@ async fn run_prepared(
             },
             event_sink.clone(),
         )
-        .await
-        .map_err(|error| secrets::redacted_error(&redactor, error))?;
+        .await?;
         (**recording).clone_from(&recorder);
         recorder
     } else {

@@ -375,8 +375,14 @@ impl PipelineSpec {
             }
         }
         checks::collect_errors(schema_violations(&value, options.masked_schema_errors))?;
-        let spec: Self = serde_json::from_value(value)
-            .map_err(|e| PipelineError::Validation(format!("plan() result: {e}")))?;
+        let spec: Self = serde_json::from_value(value).map_err(|error| {
+            let detail = if options.masked_schema_errors {
+                "plan() result could not be decoded as a pipeline specification".to_owned()
+            } else {
+                format!("plan() result: {error}")
+            };
+            PipelineError::Validation(detail)
+        })?;
         checks::collect_errors(undeclared_secrets(&spec, declared_secrets))?;
         spec.validate_with(options)?;
         Ok(spec)
@@ -777,9 +783,9 @@ fn schema_violations(value: &Value, mask_instances: bool) -> Vec<String> {
         .iter_errors(value)
         .map(|e| {
             let pointer = e.instance_path().to_string();
-            let path = pointer.trim_start_matches('/').replace('/', ".");
+            let path = schema_error_path(&e, mask_instances);
             if is_middleware_path(&pointer) {
-                return middleware_shape_error(&e, &path);
+                return middleware_shape_error(&e, &path, mask_instances);
             }
             let hint = if holds_handle(e.instance()) {
                 "; secret handles go in agent headers and `policy.bash_env.set`, MCP env, headers \
@@ -788,7 +794,7 @@ fn schema_violations(value: &Value, mask_instances: bool) -> Vec<String> {
                 ""
             };
             let detail = if mask_instances {
-                e.masked().to_string()
+                masked_schema_detail(&e)
             } else {
                 e.to_string()
             };
@@ -803,6 +809,56 @@ fn schema_violations(value: &Value, mask_instances: bool) -> Vec<String> {
     found
 }
 
+fn schema_error_path(error: &jsonschema::ValidationError<'_>, masked: bool) -> String {
+    if !masked {
+        return error
+            .instance_path()
+            .as_str()
+            .trim_start_matches('/')
+            .replace('/', ".");
+    }
+
+    // Schema paths contain the spec's declared fields instead of submitted map keys.
+    let mut segments = error.schema_path().as_str().split('/').skip(1);
+    let mut path = Vec::new();
+    while let Some(segment) = segments.next() {
+        match segment {
+            "properties" => path.extend(segments.next()),
+            "additionalProperties" | "patternProperties" | "items"
+                if segments.clone().next().is_some() =>
+            {
+                path.push("*");
+                if segment == "patternProperties" {
+                    segments.next();
+                }
+            },
+            _ => {},
+        }
+    }
+    path.join(".")
+}
+
+fn masked_schema_detail(error: &jsonschema::ValidationError<'_>) -> String {
+    use jsonschema::error::ValidationErrorKind;
+
+    // jsonschema's masked display still prints unexpected property names.
+    match error.kind() {
+        ValidationErrorKind::AdditionalProperties { .. } => {
+            "Additional properties are not allowed".into()
+        },
+        ValidationErrorKind::UnevaluatedProperties { .. } => {
+            "Unevaluated properties are not allowed".into()
+        },
+        ValidationErrorKind::PropertyNames { .. } => "Invalid property name".into(),
+        kind @ (ValidationErrorKind::Referencing(_)
+        | ValidationErrorKind::BacktrackLimitExceeded { .. }
+        | ValidationErrorKind::Custom { .. }) => {
+            format!("failed the {} constraint", kind.keyword())
+        },
+        _ => error.masked().to_string(),
+    }
+}
+
 fn is_middleware_path(pointer: &str) -> bool {
     let mut segments = pointer.split('/').skip(1);
     match segments.next() {
@@ -812,7 +868,11 @@ fn is_middleware_path(pointer: &str) -> bool {
     }
 }
 
-fn middleware_shape_error(error: &jsonschema::ValidationError<'_>, path: &str) -> String {
+fn middleware_shape_error(
+    error: &jsonschema::ValidationError<'_>,
+    path: &str,
+    masked: bool,
+) -> String {
     use jsonschema::error::ValidationErrorKind;
 
     // The first alternative is the plugin settings object. Its nested paths
@@ -821,7 +881,10 @@ fn middleware_shape_error(error: &jsonschema::ValidationError<'_>, path: &str) -
         && error.instance().is_object()
         && let Some(branch) = context.first()
     {
-        let mut paths: Vec<_> = branch.iter().flat_map(middleware_error_paths).collect();
+        let mut paths: Vec<_> = branch
+            .iter()
+            .flat_map(|error| middleware_error_paths(error, masked))
+            .collect();
         paths.sort();
         paths.dedup();
         if !paths.is_empty() {
@@ -831,7 +894,7 @@ fn middleware_shape_error(error: &jsonschema::ValidationError<'_>, path: &str) -
     format!("{path}: invalid middleware declaration")
 }
 
-fn middleware_error_paths(error: &jsonschema::ValidationError<'_>) -> Vec<String> {
+fn middleware_error_paths(error: &jsonschema::ValidationError<'_>, masked: bool) -> Vec<String> {
     use jsonschema::error::ValidationErrorKind;
 
     // A recognizer's tagged union can report errors from unrelated variants.
@@ -844,15 +907,12 @@ fn middleware_error_paths(error: &jsonschema::ValidationError<'_>) -> Vec<String
             })
         })
     {
-        return branch.iter().flat_map(middleware_error_paths).collect();
+        return branch
+            .iter()
+            .flat_map(|error| middleware_error_paths(error, masked))
+            .collect();
     }
-    vec![
-        error
-            .instance_path()
-            .to_string()
-            .trim_start_matches('/')
-            .replace('/', "."),
-    ]
+    vec![schema_error_path(error, masked)]
 }
 
 #[cfg(test)]
