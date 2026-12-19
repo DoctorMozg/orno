@@ -17,10 +17,10 @@ use crate::llm::{ImagePart, OrnoChatToolCall};
 use crate::middleware::ResolvedMiddleware;
 use crate::middleware::privacy::{BlockReason, Boundary, Decision, Disposition, Payload};
 use crate::pipeline::{AgentPolicy, DenialRecovery};
-use crate::tool::net_guard::{is_blocked_ip, literal_ip};
+use crate::tool::net_guard::{first_blocked_ip, is_blocked_ip, literal_ip};
 use crate::tool::{
     DomainRules, DomainVerdict, ToolEffects, ToolHandler, ToolInvocation, ToolOutput,
-    check_json_cap, check_rendered_json,
+    check_json_cap, check_rendered_json, request_timed_out,
 };
 
 use super::LoopAgent;
@@ -384,24 +384,40 @@ impl LoopAgent {
     async fn gate_network_urls(
         &self,
         call: &ToolCall<'_>,
+        inv: &mut ToolInvocation<'_>,
         args: &Value,
-    ) -> Option<(ToolDenialCode, String)> {
+    ) -> Result<Option<(ToolDenialCode, String)>, ToolError> {
         let name = call.handler.name();
-        if !call.handler.gate_network_arguments() {
-            return None;
-        }
-        if call.policy.allowed_domains.is_empty() {
-            tracing::warn!(
-                tool.name = %name,
-                "allow_network=true but allowed_domains is empty; every non-blocked domain is reachable",
-            );
-        }
-        for url in extract_network_urls(args) {
-            if let Some(denial) = self.url_denial(&url, call).await {
-                return Some(denial);
+        let network_check = async {
+            if !call.handler.gate_network_arguments() {
+                return None;
             }
+            if call.policy.allowed_domains.is_empty() {
+                tracing::warn!(
+                    tool.name = %name,
+                    "allow_network=true but allowed_domains is empty; every non-blocked domain is reachable",
+                );
+            }
+            for url in extract_network_urls(args) {
+                if let Some(denial) = self.url_denial(&url, call).await {
+                    return Some(denial);
+                }
+            }
+            None
+        };
+        let deadline = call
+            .handler
+            .request_timeout(args)
+            .and_then(|timeout| inv.cap_deadline(timeout));
+        if let Some(deadline) = deadline {
+            tokio::select! {
+                biased;
+                () = tokio::time::sleep_until(deadline.into()) => Err(request_timed_out(name)),
+                denial = network_check => Ok(denial),
+            }
+        } else {
+            Ok(network_check.await)
         }
-        None
     }
 
     /// Why `url` must not be requested under `policy`, or `None` when it
@@ -454,7 +470,7 @@ impl LoopAgent {
         if literal.is_some() {
             return None;
         }
-        self.resolved_denial(host, verdict, call).await
+        self.resolved_denial(host, verdict).await
     }
 
     /// Pre-resolve so the denial names the offending address. Open
@@ -465,27 +481,24 @@ impl LoopAgent {
         &self,
         host: &str,
         verdict: DomainVerdict,
-        call: &ToolCall<'_>,
     ) -> Option<(ToolDenialCode, String)> {
         match self.resolver.resolve(host).await {
-            Ok(addrs) => addrs.iter().find(|ip| is_blocked_ip(**ip)).map(|ip| {
+            Ok(addrs) => first_blocked_ip(&addrs, is_blocked_ip).map(|ip| {
                 (
                     ToolDenialCode::BlockedAddress,
                     format!("host `{host}` resolved to blocked IP `{ip}`"),
                 )
             }),
-            Err(e) if verdict == DomainVerdict::Allowlisted => {
+            Err(_) if verdict == DomainVerdict::Allowlisted => {
                 tracing::warn!(
-                    net.host = %self.safe_diagnostic(call.middleware, host),
-                    error = %self.safe_diagnostic(call.middleware, &e.to_string()),
+                    net.outcome = "allowlisted_dns_failed",
                     "DNS resolution failed for allowlisted host; allowing request",
                 );
                 None
             },
             Err(e) => {
                 tracing::warn!(
-                    net.host = %self.safe_diagnostic(call.middleware, host),
-                    error = %self.safe_diagnostic(call.middleware, &e.to_string()),
+                    net.outcome = "dns_failed",
                     "DNS resolution failed; denying request",
                 );
                 Some((
@@ -580,7 +593,7 @@ impl LoopAgent {
     async fn check_policy_and_invoke(
         &self,
         call: &ToolCall<'_>,
-        inv: ToolInvocation<'_>,
+        mut inv: ToolInvocation<'_>,
         args: &mut Value,
     ) -> Result<(ToolOutput, Option<ToolDenialCode>), AgentError> {
         let name = call.handler.name();
@@ -595,7 +608,14 @@ impl LoopAgent {
             .map_err(|decision| AgentError::PrivacyBlocked { decision })?;
         self.prepare_arguments(call, args)?;
 
-        if let Some((code, reason)) = self.gate_network_urls(call, args).await {
+        let denial = match self.gate_network_urls(call, &mut inv, args).await {
+            Ok(denial) => denial,
+            Err(error) => {
+                let feedback = self.recoverable_feedback(call, &error)?;
+                return Ok((feedback.into(), None));
+            },
+        };
+        if let Some((code, reason)) = denial {
             let safe = self.safe_diagnostic(call.middleware, &reason);
             let reason = if safe.is_empty() {
                 "network policy"

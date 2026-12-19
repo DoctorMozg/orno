@@ -270,7 +270,7 @@ pub struct ToolInvocation<'a> {
     pub middleware: Option<&'a ResolvedMiddleware>,
     /// Configured credential redaction, applied alongside local privacy.
     pub redactor: Option<&'a Redactor>,
-    /// Wall-clock end of the calling agent call, from `AgentRequest::deadline`.
+    /// Wall-clock end of the calling agent call, possibly shortened by tool dispatch.
     /// `None` outside a `LoopAgent` and for calls without a deadline.
     pub deadline: Option<Instant>,
     /// Embedder cancellation shared with any delegated agent.
@@ -334,6 +334,14 @@ impl<'a> ToolInvocation<'a> {
         }
     }
 
+    /// Shorten the invocation deadline to include work the tool requires before launch.
+    pub(crate) fn cap_deadline(&mut self, timeout: Duration) -> Option<Instant> {
+        if let Some(end) = Instant::now().checked_add(timeout) {
+            self.deadline = Some(self.deadline.map_or(end, |current| current.min(end)));
+        }
+        self.deadline
+    }
+
     fn pii_policy(&self) -> Option<&ResolvedMiddleware> {
         self.middleware.filter(|policy| policy.pii.is_some())
     }
@@ -373,6 +381,15 @@ fn deadline_expired(name: &str) -> ToolError {
         name: name.to_string(),
         kind: crate::error::RecoverableKind::Timeout,
         message: "not started: the calling agent's deadline has passed".to_string(),
+    }
+}
+
+/// A recoverable timeout for a request which could not finish before its deadline.
+pub(crate) fn request_timed_out(name: &str) -> ToolError {
+    ToolError::Recoverable {
+        name: name.to_owned(),
+        kind: crate::error::RecoverableKind::Timeout,
+        message: "request timed out".to_owned(),
     }
 }
 
@@ -563,6 +580,13 @@ pub trait ToolHandler: Send + Sync {
     /// Whether dispatch checks URL arguments against the caller's domain policy.
     fn gate_network_arguments(&self) -> bool {
         self.effects().network
+    }
+
+    /// Total request time, including network policy checks before invocation.
+    /// The loop passes the resulting deadline to `invoke`.
+    #[doc(hidden)]
+    fn request_timeout(&self, _args: &Value) -> Option<Duration> {
+        None
     }
 
     /// Whether a structured result must remain intact when applying privacy and output caps.
