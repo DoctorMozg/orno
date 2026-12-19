@@ -389,6 +389,16 @@ impl AuthorizedHttpClient {
             {
                 StreamableHttpError::Client(client.without_url())
             },
+            StreamableHttpError::UnexpectedServerResponse(message) => {
+                // rmcp includes the response body after the status for unchallenged denials.
+                let diagnostic = match message.split_once(": ") {
+                    Some((status @ ("HTTP 401 Unauthorized" | "HTTP 403 Forbidden"), _)) => {
+                        status.to_owned()
+                    },
+                    _ => redact(&message),
+                };
+                StreamableHttpError::UnexpectedServerResponse(diagnostic.into())
+            },
             error => error,
         }
     }
@@ -514,16 +524,16 @@ fn protect_stream(stream: BoxedSseResponse, lease: Arc<()>) -> BoxedSseResponse 
     })
 }
 
-struct ProtectedStream<S> {
-    stream: S,
+struct ProtectedStream {
+    stream: BoxedSseResponse,
     _lease: Arc<()>,
 }
 
-impl<S: Stream + Unpin> Stream for ProtectedStream<S> {
-    type Item = S::Item;
+impl Stream for ProtectedStream {
+    type Item = <BoxedSseResponse as Stream>::Item;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        Pin::new(&mut self.stream).poll_next(cx)
+        self.stream.as_mut().poll_next(cx)
     }
 }
 
@@ -575,10 +585,13 @@ pub(super) fn protect_failure(mut error: McpError, redactor: &Redactor) -> McpEr
     if let Some(rmcp::ServiceError::McpError(protocol)) =
         source.downcast_mut::<rmcp::ServiceError>()
     {
-        protocol.message = auth_diagnostic(redactor, &protocol.message).into();
+        if let std::borrow::Cow::Owned(clean) = redactor.redact(&protocol.message) {
+            protocol.message = clean.into();
+        }
         if let Some(data) = &mut protocol.data {
             redactor.redact_json(data);
         }
+        return error;
     }
     let detail = render_error_chain(source.as_ref());
     let clean = auth_diagnostic(redactor, &detail);
