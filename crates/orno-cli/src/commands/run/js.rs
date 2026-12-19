@@ -98,7 +98,7 @@ pub async fn run_script(path: &Path, flags: RunFlags) -> Result<()> {
         spec,
         env: loaded.env,
         secrets: loaded.secrets,
-        redactor,
+        redactor: Arc::clone(&redactor),
         callbacks: None,
         hooks: None,
     };
@@ -115,15 +115,14 @@ pub async fn run_script(path: &Path, flags: RunFlags) -> Result<()> {
         flags,
     )
     .await;
-    let finished = finish_recording(recorder.as_deref(), &setup_redactor).await;
-    if result.is_err()
-        && let Err(error) = &finished
-    {
+    let combined = setup_redactor.combined_with(&redactor);
+    let finished = finish_recording(recorder.as_deref(), &combined).await;
+    if let (Err(_), Err(error)) = (&result, &finished) {
         tracing::error!(%error, "recording finalization failed");
     }
     result
         .and(finished)
-        .map_err(|err| secrets::redacted_error(&setup_redactor, err))
+        .map_err(|err| secrets::redacted_error(&combined, err))
 }
 
 async fn finish_recording(recorder: Option<&TapeRecorder>, redactor: &Redactor) -> Result<()> {
@@ -187,13 +186,16 @@ async fn run_sdk_session(out: SdkOut) -> Result<()> {
         spec,
         env: request.env,
         secrets,
-        redactor,
+        redactor: Arc::clone(&redactor),
         callbacks: Some(callbacks),
         hooks,
     };
     run_prepared(signals, Runtime::Sdk(session), prepared, flags)
         .await
-        .map_err(|err| secrets::redacted_error(&setup_redactor, err))
+        .map_err(|err| {
+            let combined = setup_redactor.combined_with(&redactor);
+            secrets::redacted_error(&combined, err)
+        })
 }
 
 struct Prepared {

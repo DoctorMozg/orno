@@ -83,7 +83,7 @@ fn repair_prompts_keep_safe_exception_and_validation_details() {
     let canary = "fixture-draft-credential";
     let throws = r#"
 export function plan() {
-    throw new Error("repair marker: missing a test budget for " + "fixture-draft-" + "credential");
+    throw new Error("repair marker: missing a test budget for " + "fixture-draft-" + "credential before returning");
 }
 export async function run() {}
 "#;
@@ -127,9 +127,62 @@ export async function run() {}
                 .to_owned()
         })
         .collect();
-    assert!(repair_errors[0].contains("repair marker: missing a test budget"));
+    assert!(
+        repair_errors[0].contains("repair marker: missing a test budget for *** before returning")
+    );
     assert!(repair_errors[1].contains("url scheme"));
     assert!(repair_errors[1].contains("use https or http://localhost"));
+}
+
+#[test]
+fn draft_repair_keeps_plain_exceptions_and_masks_unknown_credentials() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let requests = root.path().join("requests.ndjson");
+    let ordinary = r#"
+export function plan() {
+    throw new Error("Missing the retry limit for the summarize step");
+}
+export async function run() {}
+"#;
+    let credential = r#"
+export function plan() {
+    throw new Error("Could not authenticate: client_secret=fixture-unclassified-credential while loading the plan with z7Ax8Ql2Gv9Rm4Ps1Wn and password: plumbrown");
+}
+export async function run() {}
+"#;
+    draft(root.path(), &[ordinary, credential, VALID_SOURCE])
+        .env("ORNO_TEST_SCRIPTED_REQUESTS", &requests)
+        .assert()
+        .success();
+
+    let recorded = fs::read_to_string(requests).expect("scripted request log");
+    for credential in [
+        "fixture-unclassified-credential",
+        "z7Ax8Ql2Gv9Rm4Ps1Wn",
+        "plumbrown",
+    ] {
+        assert!(!recorded.contains(credential), "draft emits {credential}");
+    }
+    let prompts: Vec<Value> = recorded
+        .lines()
+        .skip(1)
+        .map(|line| {
+            let request: Value = serde_json::from_str(line).expect("request frame");
+            serde_json::from_str(request["prompt"].as_str().expect("prompt text"))
+                .expect("repair prompt")
+        })
+        .collect();
+    assert_eq!(prompts.len(), 2);
+    let diagnostic = |index: usize| {
+        prompts[index]["validation_error"]
+            .as_str()
+            .expect("validation detail")
+    };
+    assert!(diagnostic(0).contains("Missing the retry limit for the summarize step"));
+    assert!(
+        diagnostic(1)
+            .contains("Could not authenticate: *** while loading the plan with *** and *** ***")
+    );
 }
 
 #[test]

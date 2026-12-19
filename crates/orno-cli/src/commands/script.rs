@@ -10,7 +10,7 @@ use orno_core::error::ScriptError;
 use orno_core::events::Redactor;
 use orno_core::execution::masked_secrets;
 use orno_core::middleware::privacy::{self, Boundary, Disposition, Payload};
-use orno_core::pipeline::{PipelineSpec, ValidationOptions};
+use orno_core::pipeline::{PipelineSpec, ValidationOptions, credential_env_key};
 use orno_core::script::{ScriptEntry, ScriptLimits, ScriptVm};
 use tokio::sync::oneshot;
 
@@ -188,18 +188,65 @@ fn draft_startup_failure(
     } else {
         failure
     };
-    if let Cow::Owned(masked) = redactor.redact(message)
-        && let Some(description) = masked.strip_suffix("***")
-        && description.split_whitespace().count() >= 3
-        && description.len() <= 120
-        && description
-            .bytes()
-            .all(|byte| byte.is_ascii_alphabetic() || b" :.,!?".contains(&byte))
-    {
-        // Retain a short diagnostic description ending at a positively identified secret.
-        return anyhow!("{failure}: {masked}");
+    let masked = redactor.redact(message);
+    match draft_exception_detail(&masked) {
+        Some(detail) => anyhow!("{failure}: {detail}"),
+        None => failure,
     }
-    failure
+}
+
+fn draft_exception_detail(message: &str) -> Option<String> {
+    const MAX_DETAIL_BYTES: usize = 240;
+    let line = message.lines().next()?.trim();
+    if line.starts_with(['{', '[', '"']) {
+        return None;
+    }
+
+    // Before plan() returns, only short prose words are eligible for repair prompts.
+    let mut detail = String::new();
+    let mut prose_words = 0;
+    let mut mask_next = false;
+    for word in line.split_whitespace() {
+        let value_follows = word.ends_with('=')
+            || word.strip_suffix(':').is_some_and(|label| {
+                label.is_empty() || credential_env_key(&label.replace('-', "_"))
+            })
+            || word.eq_ignore_ascii_case("bearer")
+            || word == "Basic";
+        let bare = word.trim_end_matches([':', '.', ',', '!', '?']);
+        let prose = !mask_next
+            && !value_follows
+            && !bare.is_empty()
+            && bare.len() <= 24
+            && bare.bytes().all(|byte| byte.is_ascii_alphabetic());
+        let fragment = if prose { word } else { "***" };
+        mask_next = value_follows;
+        if detail.len() + fragment.len() + 1 > MAX_DETAIL_BYTES {
+            break;
+        }
+        if !detail.is_empty() {
+            detail.push(' ');
+        }
+        detail.push_str(fragment);
+        prose_words += usize::from(prose);
+
+        let value = word.split_once(['=', ':']).map_or(word, |(_, value)| value);
+        if value.starts_with(['"', '\'', '`']) && !value[1..].contains(&value[..1]) {
+            // An open quoted value can span words that individually look like prose.
+            break;
+        }
+    }
+    let exception_type = detail
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(':');
+    (prose_words >= 3
+        || matches!(
+            exception_type,
+            "ReferenceError" | "SyntaxError" | "TypeError"
+        ))
+    .then_some(detail)
 }
 
 /// `load_script` for a replay: `env` comes from the recording and every
