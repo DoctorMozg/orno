@@ -18,6 +18,7 @@ use super::{ToolEffect, ToolHandler, ToolInvocation};
 use crate::error::{RecoverableKind, ToolError};
 use crate::events::ToolDenialCode;
 use crate::middleware::privacy::{self, BlockReason, Boundary, Decision, Disposition, Payload};
+use crate::util::child_guard::utf8_safe_len;
 
 /// Cap on the number of redirects this client will follow. Lower than
 /// reqwest's default of 10 so a redirect-amplification chain does not
@@ -39,7 +40,9 @@ const MAX_TIMEOUT_SECS: u64 = 600;
 struct WebFetchArgs {
     #[schemars(description = "URL to fetch.")]
     url: String,
-    #[schemars(description = "Per-request timeout in seconds (1-600). Defaults to 30.")]
+    #[schemars(
+        description = "Total timeout across DNS, redirects and body in seconds (1-600). Defaults to 30."
+    )]
     #[serde(default)]
     timeout_secs: Option<u64>,
 }
@@ -87,7 +90,6 @@ impl WebFetchHandler {
         // Some APIs (GitHub's among them) refuse requests that carry no User-Agent.
         let client = reqwest::Client::builder()
             .user_agent(concat!("orno/", env!("CARGO_PKG_VERSION")))
-            .timeout(default_timeout)
             .redirect(reqwest::redirect::Policy::none())
             .dns_resolver(dns)
             .no_proxy()
@@ -278,18 +280,46 @@ impl ToolHandler for WebFetchHandler {
         }
         let request_timeout = timeout_secs.map_or(self.default_timeout, Duration::from_secs);
 
-        let mut current_url = reqwest::Url::parse(&url).map_err(|e| ToolError::Invocation {
+        let current_url = reqwest::Url::parse(&url).map_err(|e| ToolError::Invocation {
             name: "WebFetch".to_string(),
             source: Box::new(e),
         })?;
         Self::check_url(&current_url, inv.domains)?;
 
+        let result = match inv.effective_timeout(self.name(), Some(request_timeout)) {
+            Ok(timeout) => tokio::time::timeout(
+                timeout.unwrap_or(request_timeout),
+                self.fetch(current_url, &inv),
+            )
+            .await
+            .unwrap_or_else(|_| Err(fetch_timeout())),
+            Err(error) => Err(error),
+        };
+        result.inspect_err(|error| {
+            if matches!(
+                error,
+                ToolError::Recoverable {
+                    kind: RecoverableKind::Timeout,
+                    ..
+                }
+            ) {
+                tracing::warn!(fetch.outcome = "timeout", "WebFetch request timed out");
+            }
+        })
+    }
+}
+
+impl WebFetchHandler {
+    async fn fetch(
+        &self,
+        mut current_url: reqwest::Url,
+        inv: &ToolInvocation<'_>,
+    ) -> Result<String, ToolError> {
         let mut hops: usize = 0;
-        let mut response = loop {
+        let response = loop {
             let response = self
                 .client
                 .get(current_url.as_str())
-                .timeout(request_timeout)
                 .send()
                 .await
                 .map_err(request_failure)?;
@@ -307,42 +337,24 @@ impl ToolHandler for WebFetchHandler {
                 });
             }
 
-            let location = response
-                .headers()
-                .get(reqwest::header::LOCATION)
-                .and_then(|v| v.to_str().ok())
-                .ok_or_else(|| ToolError::Invocation {
-                    name: "WebFetch".to_string(),
-                    source: Box::new(std::io::Error::other(
-                        "redirect response missing Location header",
-                    )),
-                })?
-                .to_string();
+            let next_url = redirect_target(&current_url, &response)?;
 
-            let next_url = current_url
-                .join(&location)
-                .map_err(|e| ToolError::Invocation {
-                    name: "WebFetch".to_string(),
-                    source: Box::new(std::io::Error::other(format!(
-                        "invalid redirect Location header: {e}"
-                    ))),
-                })?;
-
-            Self::check_target_privacy(next_url.as_str(), &inv)
+            Self::check_target_privacy(next_url.as_str(), inv)
                 .map_err(|decision| ToolError::PrivacyBlocked { decision })?;
             Self::check_url(&next_url, inv.domains).inspect_err(|err| {
-                // Hosts only: a full URL can carry userinfo or query secrets.
-                tracing::warn!(
-                    redirect.from_host = current_url.host_str().unwrap_or_default(),
-                    redirect.to_host = next_url.host_str().unwrap_or_default(),
-                    error = %err,
-                    "WebFetch redirect denied",
-                );
+                if let ToolError::Denied { code, .. } = err {
+                    tracing::warn!(
+                        redirect.from_host = diagnostic_host(&current_url),
+                        redirect.to_host = diagnostic_host(&next_url),
+                        redirect.reason = ?code,
+                        "WebFetch redirect denied",
+                    );
+                }
             })?;
 
             tracing::debug!(
-                redirect.from_host = current_url.host_str().unwrap_or_default(),
-                redirect.to_host = next_url.host_str().unwrap_or_default(),
+                redirect.from_host = diagnostic_host(&current_url),
+                redirect.to_host = diagnostic_host(&next_url),
                 redirect.hop = hops + 1,
                 "WebFetch following redirect",
             );
@@ -351,45 +363,94 @@ impl ToolHandler for WebFetchHandler {
             hops += 1;
         };
 
-        let status = response.status().as_u16();
-        let content_type = response
-            .headers()
-            .get("content-type")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("unknown")
-            .to_string();
+        read_response(response).await
+    }
+}
 
-        // Stream body in chunks up to MAX_BODY_BYTES. Loading the full body
-        // before capping would let a large response allocate hundreds of MiB
-        // before truncation fires; stopping at the cap closes the connection
-        // early and bounds RSS.
-        let mut buf = Vec::with_capacity(MAX_BODY_BYTES.min(65_536));
-        let mut truncated = false;
-        loop {
-            match response.chunk().await.map_err(request_failure)? {
-                None => break,
-                Some(chunk) => {
-                    let remaining = MAX_BODY_BYTES.saturating_sub(buf.len());
-                    if remaining == 0 {
-                        truncated = true;
-                        break;
-                    }
-                    let take = chunk.len().min(remaining);
-                    buf.extend_from_slice(&chunk[..take]);
-                    if take < chunk.len() {
-                        truncated = true;
-                        break;
-                    }
-                },
-            }
-        }
-        let body = String::from_utf8_lossy(&buf).into_owned();
+fn redirect_target(
+    current_url: &reqwest::Url,
+    response: &reqwest::Response,
+) -> Result<reqwest::Url, ToolError> {
+    let location = response
+        .headers()
+        .get(reqwest::header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| ToolError::Invocation {
+            name: "WebFetch".to_string(),
+            source: Box::new(std::io::Error::other(
+                "redirect response missing Location header",
+            )),
+        })?
+        .to_string();
 
-        let mut out = format!("status: {status}\ncontent-type: {content_type}\n\n{body}");
-        if truncated {
-            out.push_str("\n[truncated at 1 MiB]");
+    current_url
+        .join(&location)
+        .map_err(|e| ToolError::Invocation {
+            name: "WebFetch".to_string(),
+            source: Box::new(std::io::Error::other(format!(
+                "invalid redirect Location header: {e}"
+            ))),
+        })
+}
+
+async fn read_response(mut response: reqwest::Response) -> Result<String, ToolError> {
+    let status = response.status().as_u16();
+    let content_type = response
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("unknown")
+        .to_string();
+
+    // Stream body in chunks up to MAX_BODY_BYTES. Loading the full body
+    // before capping would let a large response allocate hundreds of MiB
+    // before truncation fires; stopping at the cap closes the connection
+    // early and bounds RSS.
+    let mut buf = Vec::with_capacity(MAX_BODY_BYTES.min(65_536));
+    let mut truncated = false;
+    loop {
+        match response.chunk().await.map_err(request_failure)? {
+            None => break,
+            Some(chunk) => {
+                let remaining = MAX_BODY_BYTES.saturating_sub(buf.len());
+                if remaining == 0 {
+                    truncated = true;
+                    break;
+                }
+                let take = chunk.len().min(remaining);
+                buf.extend_from_slice(&chunk[..take]);
+                if take < chunk.len() {
+                    truncated = true;
+                    break;
+                }
+            },
         }
-        Ok(out)
+    }
+    if truncated {
+        let cut = utf8_safe_len(&buf);
+        if std::str::from_utf8(&buf[cut..]).is_err_and(|error| error.error_len().is_none()) {
+            buf.truncate(cut);
+        }
+    }
+    let body = String::from_utf8_lossy(&buf);
+
+    let mut out = format!("status: {status}\ncontent-type: {content_type}\n\n{body}");
+    if truncated {
+        out.push_str("\n[truncated at 1 MiB]");
+    }
+    Ok(out)
+}
+
+fn diagnostic_host(url: &reqwest::Url) -> &str {
+    let host = url.host_str().unwrap_or_default();
+    &host[..host.floor_char_boundary(253)]
+}
+
+fn fetch_timeout() -> ToolError {
+    ToolError::Recoverable {
+        name: "WebFetch".to_owned(),
+        kind: RecoverableKind::Timeout,
+        message: "request timed out".to_owned(),
     }
 }
 
@@ -398,11 +459,7 @@ impl ToolHandler for WebFetchHandler {
 /// every other transport failure stays terminal.
 fn request_failure(err: reqwest::Error) -> ToolError {
     if err.is_timeout() {
-        return ToolError::Recoverable {
-            name: "WebFetch".to_string(),
-            kind: RecoverableKind::Timeout,
-            message: format!("request timed out: {err}"),
-        };
+        return fetch_timeout();
     }
     let blocked = std::iter::successors(std::error::Error::source(&err), |e| e.source())
         .find_map(|e| e.downcast_ref::<BlockedResolution>());
@@ -414,7 +471,7 @@ fn request_failure(err: reqwest::Error) -> ToolError {
     }
     ToolError::Invocation {
         name: "WebFetch".to_string(),
-        source: Box::new(err),
+        source: Box::new(err.without_url()),
     }
 }
 
@@ -1290,4 +1347,419 @@ mod tests {
             "connection refused must stay Invocation, got {err:?}"
         );
     }
+
+    // U14 web fetch regression tests begin
+    #[derive(Debug)]
+    struct SyntheticAnswers {
+        ips: Vec<IpAddr>,
+        delay: Duration,
+        completed: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl HostResolver for SyntheticAnswers {
+        async fn resolve(&self, host: &str) -> std::io::Result<Vec<IpAddr>> {
+            assert!(matches!(host, "fixture.test" | "body.test"), "{host}");
+            tokio::time::sleep(self.delay).await;
+            self.completed
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(self.ips.clone())
+        }
+    }
+
+    #[rstest]
+    #[case::denies_mixed(&["1.1.1.1", "127.0.0.1"], true)]
+    #[case::accepts_safe(&["1.1.1.1", "2606:4700:4700::1111"], false)]
+    #[case::blocks_mapped(&["::ffff:101:101"], true)]
+    #[case::allows_next_to_mapped(&["::1:0:0:0"], false)]
+    #[case::blocks_discard(&["100::ffff:ffff:ffff:ffff"], true)]
+    #[case::allows_next_to_discard(&["100:0:0:1::"], false)]
+    #[case::blocks_benchmark(&["2001:2:0:ffff:ffff:ffff:ffff:ffff"], true)]
+    #[case::allows_next_to_benchmark(&["2001:2:1::"], false)]
+    #[case::blocks_site_local(&["feff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"], true)]
+    #[case::blocks_adjacent_multicast(&["ff00::"], true)]
+    #[case::blocks_documentation(&["3fff:fff:ffff:ffff:ffff:ffff:ffff:ffff"], true)]
+    #[case::allows_next_to_documentation(&["3fff:1000::"], false)]
+    #[tokio::test]
+    async fn u14_policy_classifies_stub_answers(#[case] ips: &[&str], #[case] blocked: bool) {
+        use crate::agent::loop_agent::tests::helpers;
+        use crate::agent::{Agent, LoopAgent, LoopAgentConfig};
+        use crate::events::{Event, InMemorySink, Redactor};
+        use crate::llm::ScriptedTransport;
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+
+        let server = MockServer::start().await;
+        Mock::given(path("/summary"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("fixture response"))
+            .mount(&server)
+            .await;
+        let url = format!("http://fixture.test:{}/summary", server.address().port());
+        let transport = ScriptedTransport::new(vec![
+            ScriptedTransport::tool_call_response("fetch", "WebFetch", json!({"url": url})),
+            ScriptedTransport::text_response("done"),
+        ]);
+        let sink = Arc::new(InMemorySink::new());
+        let agent = LoopAgent::new(LoopAgentConfig {
+            transport: Arc::new(transport),
+            sink: sink.clone(),
+            redactor: Arc::new(Redactor::default()),
+            body_excerpt_max_bytes: 2048,
+            tools: vec![Arc::new(loopback_handler())],
+        })
+        .with_resolver(Arc::new(SyntheticAnswers {
+            ips: ips.iter().map(|ip| ip.parse().unwrap()).collect(),
+            delay: Duration::ZERO,
+            completed: Default::default(),
+        }));
+        let mut request = helpers::request();
+        request.policy.max_iterations = 2;
+        request.policy.max_tool_calls = 1;
+        request.policy.allow_network = true;
+        request.allowed_tools = vec!["WebFetch".into()];
+
+        let result = agent.run("fetch_run", "fetch_node", request).await.result;
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), usize::from(!blocked));
+        let events = sink.snapshot();
+        assert_eq!(
+            events.iter().any(|envelope| matches!(
+                &envelope.event,
+                Event::ToolDenied {
+                    tool_name,
+                    reason_code: ToolDenialCode::BlockedAddress,
+                    ..
+                } if tool_name == "WebFetch"
+            )),
+            blocked
+        );
+        if !blocked {
+            assert_eq!(result.unwrap().content, "done");
+            assert!(events.iter().any(|envelope| matches!(
+                &envelope.event,
+                Event::ToolCallRecorded { tool_name, call_id, output_excerpt, .. }
+                    if tool_name == "WebFetch" && call_id == "fetch"
+                        && output_excerpt.contains("fixture response")
+            )));
+        }
+    }
+
+    async fn u14_body_fixture(
+        chunks: Vec<Vec<u8>>,
+        body_delay: Duration,
+    ) -> (
+        String,
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Receiver<std::time::Instant>,
+        tokio::task::JoinHandle<std::io::Result<()>>,
+    ) {
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "http://body.test:{}/summary",
+            listener.local_addr().unwrap().port()
+        );
+        let (headers_sent, headers_received) = tokio::sync::oneshot::channel();
+        let (write_started, write_received) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await?;
+            let mut socket = BufReader::new(socket);
+            let mut line = String::new();
+            loop {
+                if socket.read_line(&mut line).await? == 0 || line == "\r\n" {
+                    break;
+                }
+                line.clear();
+            }
+
+            let socket = socket.get_mut();
+            socket.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+            ).await?;
+            let _ = headers_sent.send(());
+            tokio::time::sleep(body_delay).await;
+            let mut body = Vec::new();
+            for chunk in chunks {
+                body.extend_from_slice(format!("{:x}\r\n", chunk.len()).as_bytes());
+                body.extend_from_slice(&chunk);
+                body.extend_from_slice(b"\r\n");
+            }
+            body.extend_from_slice(b"0\r\n\r\n");
+            let _ = write_started.send(std::time::Instant::now());
+            socket.write_all(&body).await
+        });
+        (url, headers_received, write_received, task)
+    }
+
+    fn u14_timeout(error: ToolError) -> String {
+        match error {
+            ToolError::Recoverable {
+                name,
+                kind: RecoverableKind::Timeout,
+                message,
+            } => {
+                assert_eq!(name, "WebFetch");
+                message
+            },
+            other => panic!("expected recoverable fetch timeout, got {other:?}"),
+        }
+    }
+
+    #[rstest]
+    #[case::request_shorter(3, 5, true)]
+    #[case::invocation_shorter(5, 3, true)]
+    #[case::sufficient_budget(5, 5, false)]
+    #[tokio::test]
+    async fn u14_deadline_spans_dns_redirect_and_body(
+        #[case] request_secs: u64,
+        #[case] invocation_secs: u64,
+        #[case] expires: bool,
+    ) {
+        use std::sync::atomic::Ordering;
+        use std::time::Instant;
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+
+        // All four waits total 3.45 s. Omitting any one leaves at most 2.60 s.
+        let (body_url, headers_sent, write_started, mut body_task) =
+            u14_body_fixture(vec![b"ready".to_vec()], Duration::from_millis(900)).await;
+        let server = MockServer::start().await;
+        Mock::given(path("/summary"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("Location", body_url)
+                    .set_delay(Duration::from_millis(850)),
+            )
+            .mount(&server)
+            .await;
+        let resolver = Arc::new(SyntheticAnswers {
+            ips: vec![IpAddr::from([127, 0, 0, 1])],
+            delay: Duration::from_millis(850),
+            completed: Default::default(),
+        });
+        let handler = WebFetchHandler::for_test(resolver.clone());
+        let mut inv = ToolInvocation::for_test("shared-fetch-deadline");
+        inv.deadline = Some(Instant::now() + Duration::from_secs(invocation_secs));
+        let fetch = handler.invoke(
+            inv,
+            json!({
+                "url": format!("http://fixture.test:{}/summary", server.address().port()),
+                "timeout_secs": request_secs,
+            }),
+        );
+
+        let outcomes = tokio::time::timeout(Duration::from_secs(7), async {
+            tokio::join!(headers_sent, write_started, &mut body_task, async {
+                (fetch.await, Instant::now())
+            })
+        })
+        .await;
+        let Ok((headers, write, body_result, (result, settled_at))) = outcomes else {
+            if !body_task.is_finished() {
+                body_task.abort();
+                drop(body_task.await);
+            }
+            panic!("fetch and fixture did not settle before the watchdog");
+        };
+        headers.expect("the redirect target must start body streaming");
+        let write_at = write.expect("the body fixture must attempt to write the response");
+        let body_result = body_result.expect("body task must not panic");
+        assert_eq!(resolver.completed.load(Ordering::Relaxed), 2);
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+
+        if expires {
+            assert!(
+                settled_at < write_at,
+                "fetch must expire before the body write"
+            );
+            if let Err(error) = body_result {
+                assert!(
+                    matches!(
+                        error.kind(),
+                        std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+                    ),
+                    "unexpected body write failure: {error}"
+                );
+            }
+            u14_timeout(result.unwrap_err());
+        } else {
+            body_result.unwrap();
+            assert_eq!(
+                result.unwrap(),
+                "status: 200\ncontent-type: text/plain\n\nready"
+            );
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct HeldResolver {
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+        completed: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait]
+    impl HostResolver for HeldResolver {
+        async fn resolve(&self, host: &str) -> std::io::Result<Vec<IpAddr>> {
+            assert_eq!(host, "fixture.test");
+            self.entered.notify_one();
+            self.release.notified().await;
+            self.completed
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            Ok(vec![IpAddr::from([127, 0, 0, 1])])
+        }
+    }
+
+    #[rstest]
+    #[case::request_shorter(1, 4)]
+    #[case::invocation_shorter(4, 1)]
+    #[tokio::test]
+    async fn u14_short_deadline_applies_to_dns_with_safe_diagnostics(
+        #[case] request_secs: u64,
+        #[case] invocation_secs: u64,
+    ) {
+        use std::io::{Read as _, Seek as _};
+        use std::sync::atomic::Ordering;
+        use std::time::Instant;
+        use tracing::instrument::WithSubscriber as _;
+
+        let server = wiremock::MockServer::start().await;
+        let resolver = Arc::new(HeldResolver::default());
+        let handler = WebFetchHandler::for_test(resolver.clone());
+        let mut inv = ToolInvocation::for_test("short-fetch-deadline");
+        let mut trace = tempfile::tempfile().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_env_filter("orno_core=trace")
+            .json()
+            .with_writer(trace.try_clone().unwrap())
+            .finish();
+        inv.deadline = Some(Instant::now() + Duration::from_secs(invocation_secs));
+        let path = format!("path-canary-{}", "x".repeat(1024));
+        let url = format!(
+            "http://username-canary:password-canary@fixture.test:{}/{path}?tag=query-canary#fragment-canary",
+            server.address().port(),
+        );
+        let fetch = handler
+            .invoke(inv, json!({"url": url, "timeout_secs": request_secs}))
+            .with_subscriber(subscriber);
+        let ((), result) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(resolver.entered.notified(), fetch)
+        })
+        .await
+        .expect("the shorter deadline must expire while the lookup is held");
+
+        assert!(!resolver.completed.load(Ordering::Relaxed));
+        assert!(server.received_requests().await.unwrap().is_empty());
+        let message = u14_timeout(result.unwrap_err());
+        trace.rewind().unwrap();
+        let mut logs = String::new();
+        trace.read_to_string(&mut logs).unwrap();
+        let decision = logs
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .find(|record| record["fields"]["fetch.outcome"] == "timeout")
+            .expect("expected structured timeout decision trace");
+        assert_eq!(decision["span"]["tool.name"], "WebFetch");
+        let fields = decision["fields"].as_object().unwrap();
+        assert!(
+            fields
+                .keys()
+                .all(|name| matches!(name.as_str(), "message" | "fetch.outcome")),
+            "unexpected timeout decision fields: {fields:?}"
+        );
+        for canary in [
+            "username-canary",
+            "password-canary",
+            "path-canary",
+            "query-canary",
+            "fragment-canary",
+        ] {
+            assert!(!message.contains(canary), "{message}");
+            assert!(!logs.contains(canary), "{logs}");
+        }
+        assert!(logs.len() <= 1024, "timeout diagnostics exceed 1 KiB");
+        assert!(message.len() <= 256, "timeout error exceeds 256 bytes");
+    }
+
+    #[tokio::test]
+    async fn u14_body_cap_keeps_the_exact_complete_utf8_prefix() {
+        let mut first_chunk = vec![b'a'; MAX_BODY_BYTES - 5];
+        first_chunk.push(0xe2);
+        let remainder = vec![0x82, 0xac, 0xf0, 0x9f, 0x98, 0x80];
+        let (url, _, _, task) =
+            u14_body_fixture(vec![first_chunk, remainder], Duration::ZERO).await;
+        let result = loopback_handler()
+            .invoke(ToolInvocation::for_test("utf8-cap"), json!({"url": url}))
+            .await
+            .unwrap();
+
+        task.await.unwrap().unwrap();
+        let expected = format!(
+            "status: 200\ncontent-type: text/plain\n\n{}€\n[truncated at 1 MiB]",
+            "a".repeat(MAX_BODY_BYTES - 5)
+        );
+        assert_eq!(result.len(), expected.len());
+        assert!(
+            result == expected,
+            "truncation must preserve the exact complete characters"
+        );
+    }
+
+    #[tokio::test]
+    async fn u14_body_uses_lossy_decoding_only_for_malformed_bytes() {
+        let (url, _, _, task) = u14_body_fixture(
+            vec![vec![b'a', 0xff, 0xe2], vec![0x82, 0xac, 0xf0]],
+            Duration::ZERO,
+        )
+        .await;
+        let result = loopback_handler()
+            .invoke(
+                ToolInvocation::for_test("malformed-body"),
+                json!({"url": url}),
+            )
+            .await
+            .unwrap();
+
+        task.await.unwrap().unwrap();
+        assert_eq!(result, "status: 200\ncontent-type: text/plain\n\na�€�");
+    }
+
+    #[rstest]
+    #[case::within_limit(5)]
+    #[case::over_limit(6)]
+    #[tokio::test]
+    async fn u14_preserves_the_redirect_hop_limit(#[case] redirects: usize) {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+
+        let server = MockServer::start().await;
+        for hop in 0..redirects {
+            Mock::given(path(format!("/page/{hop}")))
+                .respond_with(
+                    ResponseTemplate::new(302)
+                        .insert_header("Location", format!("/page/{}", hop + 1)),
+                )
+                .mount(&server)
+                .await;
+        }
+        Mock::given(path(format!("/page/{redirects}")))
+            .respond_with(ResponseTemplate::new(200).set_body_string("last page"))
+            .mount(&server)
+            .await;
+
+        let url = format!("http://fixture.test:{}/page/0", server.address().port());
+        let result = loopback_handler()
+            .invoke(ToolInvocation::for_test("hop-limit"), json!({"url": url}))
+            .await;
+
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 6);
+        if redirects == 5 {
+            assert!(result.unwrap().ends_with("last page"));
+        } else {
+            let error = result.unwrap_err();
+            assert!(matches!(error, ToolError::Invocation { .. }), "{error:?}");
+            assert!(failure_message(error).contains("too many redirects (>5)"));
+        }
+    }
+
+    // U14 web fetch regression tests end
 }

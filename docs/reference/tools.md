@@ -215,11 +215,11 @@ HTTP GET a URL, with effect class **`Network`**. Domain policy (`allowed_domains
 | Field          | Type    | Required | Default | Description                              |
 | -------------- | ------- | -------- | ------- | ---------------------------------------- |
 | `url`          | string  | yes      | —       | Absolute `http` or `https` URL to fetch. |
-| `timeout_secs` | integer | no       | `30`    | Per-request cap, 1 to 600. A value outside the range is a terminal `ToolError::InvalidArgs`. |
+| `timeout_secs` | integer | no       | `30`    | A single deadline of 1 to 600 seconds covers DNS resolution, all redirects and response body streaming. The invoking call's remaining deadline can shorten it. A value outside the range is a terminal `ToolError::InvalidArgs`. |
 
 Returns `status: <code>\ncontent-type: <type>\n\n<body>`. The body is capped at 1 MiB, and oversized responses get a trailing `\n[truncated at 1 MiB]` marker. A timeout is a recoverable `timeout` error. The handler does not retry and never executes JavaScript. Every request sends `User-Agent: orno/<version>`, which APIs such as GitHub's require.
 
-Redirects are followed by a manual loop of at most 5 hops. Every hop, not just the first URL, is re-checked against the scheme, the domain lists and the blocked-address ranges, and a denied hop fails the call as a terminal error. The client ignores `HTTP_PROXY` / `HTTPS_PROXY`, and DNS answers are filtered at connect time, so a name that resolves to a loopback, private, link-local or metadata address cannot be dialed even after an allowlist match.
+Redirects are followed by a manual loop of at most 5 hops. Every hop, not just the first URL, is re-checked against the scheme, the domain lists and the blocked-address ranges, and a denied hop fails the call as a terminal error. The client ignores `HTTP_PROXY` and `HTTPS_PROXY`. Any blocked address in a DNS answer denies the connection, including for allowlisted names.
 
 ```json
 { "url": "https://api.github.com/repos/anthropics/orno", "timeout_secs": 10 }

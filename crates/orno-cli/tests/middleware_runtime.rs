@@ -3673,9 +3673,9 @@ fn external_args_must_still_satisfy_schema_after_privacy_transform() {
 #[cfg(unix)]
 fn mcp_refuses_a_schema_valid_privacy_mutation_of_a_nested_destination() {
     const CANARY: &str = "NESTED_DESTINATION_CANARY";
-    // The fixture records this documentation address as data. A literal
-    // skips DNS in the effect gate, and the stdio server never dials it.
-    const FIXTURE_URL: &str = "https://[3fff::42]/echo";
+    // A permitted literal avoids DNS and reaches the mock stdio server,
+    // which records the URL without connecting to it.
+    const FIXTURE_URL: &str = "https://[2600::42]/echo";
     for (protect, sensitive, deny_domain) in [
         (false, true, false),
         (true, false, false),
@@ -3691,7 +3691,7 @@ fn mcp_refuses_a_schema_valid_privacy_mutation_of_a_nested_destination() {
             }]});
         }
         if deny_domain {
-            plan["agents"]["a"]["policy"]["blocked_domains"] = json!(["[3fff::42]"]);
+            plan["agents"]["a"]["policy"]["blocked_domains"] = json!(["[2600::42]"]);
         }
         let endpoint = if sensitive {
             format!("{FIXTURE_URL}?synthetic={CANARY}")
@@ -3745,10 +3745,10 @@ fn assert_mcp_destination_domain_denied(result: &Run, received: &Path) {
     assert!(result.events("mcp_tool_call_completed").is_empty());
     let [denied]: [&Value; 1] = result.events("tool_denied").try_into().unwrap();
     assert_eq!(denied["tool_name"], "mcp.fake.echo");
-    assert_eq!(denied["reason"], "blocked_domains contains `[3fff::42]`");
+    assert_eq!(denied["reason"], "blocked_domains contains `[2600::42]`");
     assert_eq!(
         tool_result(&result.requests[1], "nested-destination"),
-        "denied: tool `mcp.fake.echo` blocked by blocked_domains contains `[3fff::42]`"
+        "denied: tool `mcp.fake.echo` blocked by blocked_domains contains `[2600::42]`"
     );
 }
 
