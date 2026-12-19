@@ -300,13 +300,11 @@ impl ToolHandler for WebFetchHandler {
 
         let result = match inv.effective_timeout(self.name(), Some(request_timeout)) {
             Ok(timeout) => {
-                let deadline = inv.cap_deadline(request_timeout);
-                let fetch = self.fetch(current_url, &inv);
-                match deadline {
-                    Some(deadline) => tokio::time::timeout_at(deadline.into(), fetch).await,
-                    None => tokio::time::timeout(timeout.unwrap_or(request_timeout), fetch).await,
-                }
-                .unwrap_or_else(|_| Err(request_timed_out(self.name())))
+                let deadline = RequestDeadline {
+                    at: inv.cap_deadline(request_timeout).map(Into::into),
+                    fallback: timeout.unwrap_or(request_timeout),
+                };
+                self.fetch(current_url, &inv, deadline).await
             },
             Err(error) => Err(error),
         };
@@ -324,19 +322,34 @@ impl ToolHandler for WebFetchHandler {
     }
 }
 
+#[derive(Clone, Copy)]
+struct RequestDeadline {
+    at: Option<tokio::time::Instant>,
+    fallback: Duration,
+}
+
+impl RequestDeadline {
+    async fn wait<F: Future>(self, future: F) -> Result<F::Output, tokio::time::error::Elapsed> {
+        match self.at {
+            Some(at) => tokio::time::timeout_at(at, future).await,
+            None => tokio::time::timeout(self.fallback, future).await,
+        }
+    }
+}
+
 impl WebFetchHandler {
     async fn fetch(
         &self,
         mut current_url: reqwest::Url,
         inv: &ToolInvocation<'_>,
+        deadline: RequestDeadline,
     ) -> Result<String, ToolError> {
         let mut hops: usize = 0;
         let response = loop {
-            let response = self
-                .client
-                .get(current_url.as_str())
-                .send()
+            let response = deadline
+                .wait(self.client.get(current_url.as_str()).send())
                 .await
+                .map_err(|_| request_timed_out(self.name()))?
                 .map_err(request_failure)?;
 
             if !response.status().is_redirection() {
@@ -378,7 +391,7 @@ impl WebFetchHandler {
             hops += 1;
         };
 
-        read_response(response).await
+        read_response(response, deadline).await
     }
 }
 
@@ -408,7 +421,10 @@ fn redirect_target(
         })
 }
 
-async fn read_response(mut response: reqwest::Response) -> Result<String, ToolError> {
+async fn read_response(
+    mut response: reqwest::Response,
+    deadline: RequestDeadline,
+) -> Result<String, ToolError> {
     let status = response.status().as_u16();
     let content_type = response
         .headers()
@@ -420,12 +436,17 @@ async fn read_response(mut response: reqwest::Response) -> Result<String, ToolEr
     // Stream the capped prefix and inspect only enough overflow to classify a cut-off scalar.
     let mut buf = Vec::with_capacity(MAX_BODY_BYTES.min(65_536));
     let mut truncated = false;
-    while let Some(chunk) = response.chunk().await.map_err(request_failure)? {
+    while let Some(chunk) = deadline
+        .wait(response.chunk())
+        .await
+        .map_err(|_| request_timed_out("WebFetch"))?
+        .map_err(request_failure)?
+    {
         let take = chunk.len().min(MAX_BODY_BYTES - buf.len());
         buf.extend_from_slice(&chunk[..take]);
         if take < chunk.len() {
             truncated = true;
-            drop_valid_cutoff_scalar(&mut response, &mut buf, &chunk[take..]).await;
+            drop_valid_cutoff_scalar(&mut response, &mut buf, &chunk[take..], deadline).await;
             break;
         }
     }
@@ -442,6 +463,7 @@ async fn drop_valid_cutoff_scalar(
     response: &mut reqwest::Response,
     buf: &mut Vec<u8>,
     overflow: &[u8],
+    deadline: RequestDeadline,
 ) {
     let cut = utf8_safe_len(buf);
     let suffix = &buf[cut..];
@@ -466,7 +488,7 @@ async fn drop_valid_cutoff_scalar(
             }
         }
         // The captured prefix is usable even if optional lookahead fails.
-        let Ok(Some(chunk)) = response.chunk().await else {
+        let Ok(Ok(Some(chunk))) = deadline.wait(response.chunk()).await else {
             return;
         };
         next_chunk = chunk;
@@ -1471,7 +1493,7 @@ mod tests {
     async fn u14_body_fixture(
         chunks: Vec<Vec<u8>>,
         body_delay: Duration,
-        terminator: &'static [u8],
+        terminator: Option<&'static [u8]>,
     ) -> (
         String,
         tokio::sync::oneshot::Receiver<()>,
@@ -1510,9 +1532,13 @@ mod tests {
                 body.extend_from_slice(&chunk);
                 body.extend_from_slice(b"\r\n");
             }
-            body.extend_from_slice(terminator);
+            body.extend_from_slice(terminator.unwrap_or_default());
             let _ = write_started.send(std::time::Instant::now());
-            socket.write_all(&body).await
+            socket.write_all(&body).await?;
+            if terminator.is_none() {
+                std::future::pending::<()>().await;
+            }
+            Ok(())
         });
         (url, headers_received, write_received, task)
     }
@@ -1549,7 +1575,7 @@ mod tests {
         let (body_url, headers_sent, write_started, mut body_task) = u14_body_fixture(
             vec![b"ready".to_vec()],
             Duration::from_millis(900),
-            b"0\r\n\r\n",
+            Some(b"0\r\n\r\n"),
         )
         .await;
         let server = MockServer::start().await;
@@ -1886,8 +1912,12 @@ mod tests {
         let mut first_chunk = vec![b'a'; MAX_BODY_BYTES - 5];
         first_chunk.push(0xe2);
         let remainder = vec![0x82, 0xac, 0xf0, 0x9f, 0x98, 0x80];
-        let (url, _, _, task) =
-            u14_body_fixture(vec![first_chunk, remainder], Duration::ZERO, b"0\r\n\r\n").await;
+        let (url, _, _, task) = u14_body_fixture(
+            vec![first_chunk, remainder],
+            Duration::ZERO,
+            Some(b"0\r\n\r\n"),
+        )
+        .await;
         let result = loopback_handler()
             .invoke(ToolInvocation::for_test("utf8-cap"), json!({"url": url}))
             .await
@@ -1910,7 +1940,7 @@ mod tests {
         let (url, _, _, task) = u14_body_fixture(
             vec![vec![b'a', 0xff, 0xe2], vec![0x82, 0xac, 0xf0]],
             Duration::ZERO,
-            b"0\r\n\r\n",
+            Some(b"0\r\n\r\n"),
         )
         .await;
         let result = loopback_handler()
@@ -1940,7 +1970,7 @@ mod tests {
         prefix.extend_from_slice(b"\xff\xf0");
         let mut chunks = vec![prefix];
         chunks.extend(overflow.iter().map(|part| part.to_vec()));
-        let (url, _, _, task) = u14_body_fixture(chunks, Duration::ZERO, b"0\r\n\r\n").await;
+        let (url, _, _, task) = u14_body_fixture(chunks, Duration::ZERO, Some(b"0\r\n\r\n")).await;
         let result = loopback_handler()
             .invoke(ToolInvocation::for_test("utf8-cap"), json!({"url": url}))
             .await
@@ -1959,7 +1989,7 @@ mod tests {
     async fn u14_body_framing_error_after_cap_keeps_truncated_prefix() {
         let mut chunk = vec![b'a'; MAX_BODY_BYTES - 1];
         chunk.extend_from_slice(b"\xf0\x9f");
-        let (url, _, _, task) = u14_body_fixture(vec![chunk], Duration::ZERO, b"").await;
+        let (url, _, _, task) = u14_body_fixture(vec![chunk], Duration::ZERO, Some(b"")).await;
         let result = loopback_handler()
             .invoke(
                 ToolInvocation::for_test("interrupted-lookahead"),
@@ -1983,7 +2013,7 @@ mod tests {
     #[tokio::test]
     async fn u14_body_framing_error_before_cap_fails_the_fetch() {
         let (url, _, _, task) =
-            u14_body_fixture(vec![b"partial".to_vec()], Duration::ZERO, b"").await;
+            u14_body_fixture(vec![b"partial".to_vec()], Duration::ZERO, Some(b"")).await;
         let result = loopback_handler()
             .invoke(
                 ToolInvocation::for_test("interrupted-body"),
@@ -1994,6 +2024,48 @@ mod tests {
 
         let error = result.expect_err("a pre-cap body read must propagate framing errors");
         assert!(matches!(error, ToolError::Invocation { ref name, .. } if name == "WebFetch"));
+    }
+
+    #[rstest]
+    #[case::after_cap(true)]
+    #[case::before_cap(false)]
+    #[tokio::test]
+    async fn u14_stalled_body_deadline(#[case] crosses_cap: bool) {
+        let chunk = if crosses_cap {
+            let mut chunk = vec![b'a'; MAX_BODY_BYTES - 1];
+            chunk.extend_from_slice(b"\xf0\x9f");
+            chunk
+        } else {
+            b"partial".to_vec()
+        };
+        let (url, _, write_started, task) =
+            u14_body_fixture(vec![chunk], Duration::ZERO, None).await;
+        let handler = loopback_handler();
+        let mut inv = ToolInvocation::for_test("stalled-body");
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        inv.deadline = Some(deadline);
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            handler.invoke(inv, json!({"url": url})),
+        )
+        .await;
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        let result = result.expect("fetch must settle while the socket is held open");
+        assert!(write_started.await.unwrap() < deadline);
+        assert!(std::time::Instant::now() >= deadline);
+
+        if crosses_cap {
+            let body = result.expect("the capped body must survive a lookahead timeout");
+            let expected = format!(
+                "status: 200\ncontent-type: text/plain\n\n{}\u{FFFD}\n[truncated at 1 MiB]",
+                "a".repeat(MAX_BODY_BYTES - 1)
+            );
+            assert!(body == expected, "unexpected bytes in the capped response");
+        } else {
+            let error = result.expect_err("a pre-cap stall must time out");
+            assert_eq!(u14_timeout(error), "request timed out");
+        }
     }
 
     #[rstest]
