@@ -1,9 +1,51 @@
 //! Translate MCP startup failures into CLI run lifecycle events.
 
+use std::future::{Future, poll_fn};
+use std::pin::pin;
 use std::sync::Arc;
 
 use orno_core::events::{Event, EventSink, ORNO_VERSION, RunFailure, RunUsage, StreamingSink};
 use orno_core::mcp::{McpSessionPool, McpSessionStartError};
+use tokio::runtime::{Builder, Runtime};
+
+use super::sdk_out::STDOUT_DRAIN_GRACE;
+use crate::commands::{Interrupted, ShutdownSignal, emit_interrupted};
+
+pub(super) struct McpStartupOutput {
+    sink: Arc<StreamingSink>,
+    runtime: Option<Runtime>,
+}
+
+impl McpStartupOutput {
+    pub(super) fn new(sink: Arc<StreamingSink>) -> std::io::Result<Self> {
+        Ok(Self {
+            sink,
+            runtime: Some(Builder::new_current_thread().build()?),
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl EventSink for McpStartupOutput {
+    async fn record(&self, event: Event) {
+        let mut record = pin!(self.sink.record(event));
+        poll_fn(|cx| {
+            // StreamingSink starts its blocking writer on the runtime that polls it.
+            let _entered = self.runtime.as_ref().expect("stdout runtime").enter();
+            record.as_mut().poll(cx)
+        })
+        .await;
+    }
+}
+
+impl Drop for McpStartupOutput {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.runtime.take() {
+            // An open stdout pipe may still have a writer blocked in the OS.
+            runtime.shutdown_background();
+        }
+    }
+}
 
 pub(super) async fn check_startup_output(
     pool: McpSessionPool,
@@ -16,28 +58,50 @@ pub(super) async fn check_startup_output(
     Ok(pool)
 }
 
+pub(super) async fn report_startup_interrupt(
+    sink: &Arc<dyn EventSink>,
+    run_id: &str,
+    signal: ShutdownSignal,
+    kept_worktrees: Vec<String>,
+) -> Interrupted {
+    publish_startup_events(emit_interrupted(sink, run_id, false, kept_worktrees)).await;
+    Interrupted(signal)
+}
+
+async fn publish_startup_events(events: impl Future<Output = ()>) {
+    if tokio::time::timeout(STDOUT_DRAIN_GRACE, events)
+        .await
+        .is_err()
+    {
+        tracing::warn!("timed out publishing terminal MCP startup events");
+    }
+}
+
 pub(super) async fn report_startup_failure(
     sink: &Arc<dyn EventSink>,
     run_id: &str,
     error: McpSessionStartError,
 ) -> anyhow::Error {
     if let McpSessionStartError::Server { server, reason, .. } = &error {
-        sink.record(Event::RunStarted {
-            run_id: run_id.to_owned(),
-            orno_version: ORNO_VERSION.to_owned(),
-        })
-        .await;
-        sink.record(Event::RunFinished {
-            run_id: run_id.to_owned(),
-            ok: false,
-            failed_nodes: Vec::new(),
-            output: None,
-            error: Some(RunFailure::McpServerFailed {
-                server: server.clone(),
-                reason: reason.clone(),
-            }),
-            kept_worktrees: Vec::new(),
-            usage: RunUsage::default(),
+        publish_startup_events(async {
+            sink.record(Event::RunStarted {
+                run_id: run_id.to_owned(),
+                orno_version: ORNO_VERSION.to_owned(),
+            })
+            .await;
+            sink.record(Event::RunFinished {
+                run_id: run_id.to_owned(),
+                ok: false,
+                failed_nodes: Vec::new(),
+                output: None,
+                error: Some(RunFailure::McpServerFailed {
+                    server: server.clone(),
+                    reason: reason.clone(),
+                }),
+                kept_worktrees: Vec::new(),
+                usage: RunUsage::default(),
+            })
+            .await;
         })
         .await;
     }
@@ -49,7 +113,6 @@ mod tests {
     use std::net::Shutdown;
     use std::os::unix::net::UnixStream;
     use std::path::Path;
-    use std::pin::pin;
     use std::time::Duration;
 
     use orno_core::events::{InMemorySink, Redactor};
