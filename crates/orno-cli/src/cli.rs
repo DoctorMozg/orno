@@ -25,7 +25,8 @@ pub struct EnvArgs {
     pub env: Vec<String>,
 
     /// Dotenv file with values for the script's declared `env` names.
-    /// Repeatable; later files shadow earlier.
+    /// Repeatable. Later files shadow earlier ones. On Unix, a file with
+    /// group or other access may supply only declared environment values.
     #[arg(long = "env-file", value_name = "PATH")]
     pub env_file: Vec<PathBuf>,
 }
@@ -41,18 +42,8 @@ pub enum Command {
         /// Path to the pipeline file (`.js` or `.mjs`).
         pipeline: PathBuf,
 
-        /// Inline `KEY=VAL` binding for a name in the script's
-        /// `export const env`. Repeatable; last flag wins. Refused for names
-        /// in `export const secrets`: argv leaks into shell history; use
-        /// `--secrets-file` for credentials.
-        #[arg(short = 'e', long = "env", value_name = "KEY=VAL")]
-        env: Vec<String>,
-
-        /// Dotenv file with values for the script's declared `env` names.
-        /// Repeatable; later files shadow earlier. A binding whose name is
-        /// declared in `export const secrets` is routed there instead.
-        #[arg(long = "env-file", value_name = "PATH")]
-        env_file: Vec<PathBuf>,
+        #[command(flatten)]
+        env: EnvArgs,
 
         /// Dotenv file with values for the script's declared secrets.
         /// Repeatable; later files shadow earlier.

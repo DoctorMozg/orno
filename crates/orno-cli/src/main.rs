@@ -69,7 +69,6 @@ async fn dispatch(args: Cli) -> Result<()> {
         Command::Run {
             pipeline,
             env,
-            env_file,
             secrets_file,
             verbose,
             stderr_tail_bytes,
@@ -79,21 +78,21 @@ async fn dispatch(args: Cli) -> Result<()> {
             resume,
             progress,
         } => {
+            let defaults = RunnerConfig::default();
             let flags = commands::run::RunFlags {
-                inline_env: env,
-                env_files: env_file,
                 secrets_files: secrets_file,
                 max_output_bytes: stderr_tail_bytes.unwrap_or(if verbose {
                     VERBOSE_DEFAULT_TAIL_BYTES
                 } else {
-                    2048
+                    defaults.max_output_bytes
                 }),
                 max_node_output_bytes: max_node_output_bytes
-                    .unwrap_or(RunnerConfig::default().max_node_output_bytes),
+                    .unwrap_or(defaults.max_node_output_bytes),
                 max_parallel_calls: max_parallel.unwrap_or(DEFAULT_MAX_PARALLEL_CALLS),
                 record,
                 resume,
                 progress,
+                ..commands::run::RunFlags::from(env)
             };
             commands::run::run_script(&pipeline, flags).await
         },

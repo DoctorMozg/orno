@@ -3,6 +3,8 @@
 //! maps a script run receives.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::fs::File;
+use std::io::Read;
 use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -25,11 +27,11 @@ pub(crate) struct ResolvedInputs {
 /// - `env`: the process environment for `env_names` < `--env-file` (later
 ///   files shadow earlier) < `-e KEY=VAL` (last flag wins).
 /// - `secrets`: the process environment for `secret_names` <
-///   `--secrets-file` (later files shadow earlier).
+///   private env files < `--secrets-file` (later files shadow earlier).
 ///
 /// Classification is by name. A binding whose key is declared in
-/// `secret_names` always lands in `secrets`, even when it arrives via an
-/// env file. A secret on `-e` is refused outright: `argv` leaks into
+/// `secret_names` always lands in `secrets`. Only private files may supply
+/// secrets on Unix. A secret on `-e` is refused because `argv` leaks into
 /// `HISTFILE` and `ps`.
 pub(crate) fn resolve_declared(
     env_names: &[String],
@@ -55,7 +57,7 @@ pub(crate) fn resolve_declared(
     }
 
     for file in &flags.env_files {
-        for (k, v) in parse_dotenv(file)? {
+        for (k, v) in read_dotenv(file, DotenvSource::Env(&declared_secrets))? {
             if declared_secrets.contains(k.as_str()) {
                 secrets.insert(k, v);
             } else if declared_env.contains(k.as_str()) {
@@ -72,7 +74,7 @@ pub(crate) fn resolve_declared(
     }
 
     for file in &flags.secrets_files {
-        for (k, v) in parse_dotenv(file)? {
+        for (k, v) in read_dotenv(file, DotenvSource::Secrets)? {
             if !declared_secrets.contains(k.as_str()) {
                 bail!(
                     "`--secrets-file` `{}` contains key `{k}` which is not declared \
@@ -109,7 +111,7 @@ fn parse_inline_env(s: &str) -> Result<(String, String)> {
         bail!("empty key in `-e` argument");
     }
     if v.is_empty() {
-        tracing::warn!(key = %k, "empty value for `-e {k}=` — did you mean to unset this variable?");
+        tracing::warn!(key = %k, "empty value for `-e`");
     }
     Ok((k.to_string(), v.to_string()))
 }
@@ -181,59 +183,78 @@ pub(crate) fn provider_key_values<'a>(
     out
 }
 
-/// Dotenv parser supporting the dialect features common to bash-style
-/// `.env` files: `KEY=VAL` per line, blank lines and full-line `#`
-/// comments skipped, optional `export` prefix stripped, double-quoted
-/// or single-quoted values (literal contents, no escape processing),
-/// and inline `# comment` after an unquoted value when preceded by
-/// whitespace. Variable expansion (`$OTHER`) is intentionally not
-/// supported — the parser must not silently change a secret literal.
-/// Later duplicate keys within the same file win on the consumer side
-/// via `BTreeMap::insert`.
-pub(super) fn parse_dotenv(path: &Path) -> Result<Vec<(String, String)>> {
-    // Refuse to read an env file whose mode allows group/other access:
-    // a secrets-bearing dotenv must be 0600 so a co-tenant on a shared
-    // host cannot tail it. The check is Unix-only — Windows ACLs do not
-    // map cleanly onto a `mode_t` and a plain bitmask check would either
-    // misclassify or impose a meaningless invariant. Operators on
-    // Windows are responsible for ACL hygiene out-of-band.
+const MAX_DOTENV_BYTES: usize = 1024 * 1024;
+
+#[derive(Clone, Copy)]
+enum DotenvSource<'a> {
+    Env(&'a HashSet<&'a str>),
+    Secrets,
+}
+
+fn read_dotenv(path: &Path, source: DotenvSource<'_>) -> Result<Vec<(String, String)>> {
+    let file =
+        File::open(path).with_context(|| format!("opening env file `{}`", path.display()))?;
+
+    // Check the opened object so the permission check covers the bytes we read.
     #[cfg(unix)]
-    {
+    let public_mode = {
         use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(path)
+        let mode = file
+            .metadata()
             .with_context(|| format!("checking permissions of env file `{}`", path.display()))?
             .permissions()
-            .mode();
-        if mode & 0o077 != 0 {
-            anyhow::bail!(
-                "env file `{}` has permissions {:#o} — secrets files must be 0600 \
-                 (run: chmod 600 {})",
-                path.display(),
-                mode & 0o777,
-                path.display()
-            );
-        }
+            .mode()
+            & 0o777;
+        (mode & 0o077 != 0).then_some(mode)
+    };
+    #[cfg(not(unix))]
+    let public_mode = None::<u32>;
+
+    if let (DotenvSource::Secrets, Some(mode)) = (source, public_mode) {
+        bail!(
+            "`--secrets-file` `{}` has permissions {mode:#05o} — secrets files must be 0600",
+            path.display(),
+        );
     }
 
-    let contents = std::fs::read_to_string(path)
+    let mut bytes = Vec::new();
+    file.take(MAX_DOTENV_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
         .with_context(|| format!("reading env file `{}`", path.display()))?;
+    if bytes.len() > MAX_DOTENV_BYTES {
+        bail!(
+            "env file `{}` exceeds the {MAX_DOTENV_BYTES}-byte limit",
+            path.display(),
+        );
+    }
+    let contents = std::str::from_utf8(&bytes)
+        .with_context(|| format!("env file `{}` is not valid UTF-8", path.display()))?;
+    let bindings = parse_dotenv(path, contents)?;
+    if let (DotenvSource::Env(secret_names), Some(mode)) = (source, public_mode)
+        && let Some((key, _)) = bindings
+            .iter()
+            .find(|(key, _)| secret_names.contains(key.as_str()))
+    {
+        bail!(
+            "`--env-file` `{}` has permissions {mode:#05o} and contains declared secret `{key}`; \
+             use a private file with permissions 0600",
+            path.display()
+        );
+    }
+    Ok(bindings)
+}
 
-    // Strip a leading UTF-8 BOM (`U+FEFF`). Some Windows editors prepend
-    // one when saving a file as UTF-8; leaving it in front of the first
-    // line would make the first key parse as `\u{FEFF}KEY`, which the
-    // runner then routes to the wrong env entry.
-    let stripped = contents.strip_prefix('\u{FEFF}').unwrap_or(&contents);
+fn parse_dotenv(path: &Path, contents: &str) -> Result<Vec<(String, String)>> {
+    // Some editors prepend a UTF-8 BOM that would become part of the first key.
+    let stripped = contents.strip_prefix('\u{FEFF}').unwrap_or(contents);
+    let mut lines = stripped.split_inclusive('\n').enumerate();
 
     let mut out = Vec::new();
-    for (lineno, raw) in stripped.lines().enumerate() {
-        let line = raw.trim();
+    while let Some((lineno, raw)) = lines.next() {
+        let line = raw.trim_start();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        // Strip the optional `export ` prefix (literal — a single ASCII
-        // space). Other whitespace (e.g. tabs) between `export` and the
-        // key is uncommon in real .env files and easy to flag as the
-        // user's typo by failing the `KEY=VAL` parse below.
         let body = line.strip_prefix("export ").unwrap_or(line).trim_start();
         let (k, raw_value) = body.split_once('=').ok_or_else(|| {
             anyhow!(
@@ -246,7 +267,7 @@ pub(super) fn parse_dotenv(path: &Path) -> Result<Vec<(String, String)>> {
         if key.is_empty() {
             bail!("`{}` line {}: empty key", path.display(), lineno + 1);
         }
-        let value = parse_dotenv_value(raw_value).with_context(|| {
+        let value = parse_dotenv_value(raw_value, &mut lines).with_context(|| {
             format!(
                 "`{}` line {}: malformed value for `{key}`",
                 path.display(),
@@ -258,48 +279,50 @@ pub(super) fn parse_dotenv(path: &Path) -> Result<Vec<(String, String)>> {
     Ok(out)
 }
 
-/// Decode the right-hand side of a `KEY=VAL` line according to the
-/// dotenv dialect documented on `parse_dotenv`. Single- and
-/// double-quoted forms are literal — no escape sequences are
-/// interpreted, so a secret containing `\n` round-trips byte-for-byte.
-fn parse_dotenv_value(raw: &str) -> Result<String> {
+fn parse_dotenv_value<'a>(
+    raw: &'a str,
+    lines: &mut impl Iterator<Item = (usize, &'a str)>,
+) -> Result<String> {
     let trimmed = raw.trim_start();
-    // Empty value, or value area is only an inline comment.
     if trimmed.is_empty() || trimmed.starts_with('#') {
         return Ok(String::new());
     }
 
-    if let Some(rest) = trimmed.strip_prefix('"') {
-        let end = rest
-            .find('"')
-            .ok_or_else(|| anyhow!("unterminated double-quoted value"))?;
-        let value = &rest[..end];
-        let tail = rest[end + 1..].trim_start();
-        if !tail.is_empty() && !tail.starts_with('#') {
-            bail!("trailing content after closing double-quote");
-        }
-        return Ok(value.to_string());
-    }
-    if let Some(rest) = trimmed.strip_prefix('\'') {
-        let end = rest
-            .find('\'')
-            .ok_or_else(|| anyhow!("unterminated single-quoted value"))?;
-        let value = &rest[..end];
-        let tail = rest[end + 1..].trim_start();
-        if !tail.is_empty() && !tail.starts_with('#') {
-            bail!("trailing content after closing single-quote");
-        }
-        return Ok(value.to_string());
+    if let Some(quote @ ('"' | '\'')) = trimmed.chars().next() {
+        return parse_dotenv_quoted(quote, &trimmed[1..], lines);
     }
 
-    // Unquoted value. An inline comment starts at the first whitespace
-    // followed by `#`; a `#` directly inside the token (e.g. a password
-    // with `#` characters) is preserved.
+    // Preserve hashes inside unquoted values unless separated by whitespace.
     let cut = trimmed
         .find(" #")
         .or_else(|| trimmed.find("\t#"))
         .unwrap_or(trimmed.len());
     Ok(trimmed[..cut].trim_end().to_string())
+}
+
+fn parse_dotenv_quoted<'a>(
+    quote: char,
+    rest: &'a str,
+    lines: &mut impl Iterator<Item = (usize, &'a str)>,
+) -> Result<String> {
+    let quote_name = if quote == '"' { "double" } else { "single" };
+    let mut value = String::new();
+    for line in std::iter::once(rest).chain(lines.map(|(_, line)| line)) {
+        if let Some((part, tail)) = line.split_once(quote) {
+            let tail = tail.trim_start();
+            if !tail.is_empty() && !tail.starts_with('#') {
+                bail!("trailing content after closing {quote_name}-quote");
+            }
+            value.push_str(part);
+            return Ok(if quote == '"' {
+                value.replace("\\n", "\n")
+            } else {
+                value
+            });
+        }
+        value.push_str(line);
+    }
+    bail!("unterminated {quote_name}-quoted value")
 }
 
 #[cfg(test)]
@@ -308,12 +331,12 @@ mod parse_dotenv_tests {
     use std::io::Write;
     use tempfile::NamedTempFile;
 
-    /// Write `body` to a temp file and parse it through `parse_dotenv`,
+    /// Write `body` to a temp file and parse it through `read_dotenv`,
     /// returning the parsed (key, value) pairs.
     fn parse(body: &str) -> Result<Vec<(String, String)>> {
         let mut tmp = NamedTempFile::new().expect("temp file");
         tmp.write_all(body.as_bytes()).expect("write");
-        parse_dotenv(tmp.path())
+        read_dotenv(tmp.path(), DotenvSource::Secrets)
     }
 
     #[test]
@@ -477,7 +500,8 @@ mod parse_dotenv_tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))
             .expect("set permissions");
 
-        let err = parse_dotenv(&path).expect_err("world-readable file must be rejected");
+        let err = read_dotenv(&path, DotenvSource::Secrets)
+            .expect_err("world-readable file must be rejected");
         // The error message should contain the remediation hint from the existing error path.
         let msg = format!("{err}");
         assert!(
@@ -573,7 +597,7 @@ mod resolve_declared_tests {
     }
 
     /// `tempfile` creates files with mode 0600 on Unix, which
-    /// `parse_dotenv` requires.
+    /// `--secrets-file` requires.
     fn write_secrets_file(body: &str) -> NamedTempFile {
         let mut tmp = NamedTempFile::new().expect("temp file");
         tmp.write_all(body.as_bytes()).expect("write");

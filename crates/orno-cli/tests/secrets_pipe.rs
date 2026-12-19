@@ -1,7 +1,9 @@
 //! `orno run --secrets-file /dev/fd/N`: a dotenv fed through a pipe.
 #![cfg(unix)]
 
-use std::process::Command;
+use std::io::Write;
+use std::path::Path;
+use std::process::{Command, Output};
 
 use serde_json::Value;
 
@@ -26,34 +28,76 @@ export async function run(ctx) {
 }
 "#;
 
-#[test]
-fn a_secrets_file_read_from_a_pipe_resolves_and_is_redacted() {
+const DOTENV_LIMIT: usize = 1024 * 1024;
+
+fn dummy_input(size: Option<usize>, malformed: bool) -> tempfile::NamedTempFile {
+    let mut body = format!("TOKEN={SECRET}\n");
+    if let Some(size) = size {
+        if malformed {
+            body.push_str("TOKEN=\"unterminated\n");
+        }
+        body.push('#');
+        body.extend(std::iter::repeat_n(' ', size - body.len()));
+    }
+    let mut file = tempfile::NamedTempFile::new().expect("create private dummy input");
+    file.write_all(body.as_bytes()).expect("write dummy input");
+    file
+}
+
+fn exact_limit_input() -> tempfile::NamedTempFile {
+    let binding = format!("\nTOKEN={SECRET}");
+    let mut body = String::with_capacity(DOTENV_LIMIT);
+    body.push('#');
+    body.extend(std::iter::repeat_n(' ', DOTENV_LIMIT - binding.len() - 1));
+    body.push_str(&binding);
+
+    let mut file = tempfile::NamedTempFile::new().expect("create private exact-limit input");
+    file.write_all(body.as_bytes())
+        .expect("write exact-limit input");
+    file
+}
+
+fn run_secrets(input: &Path, pipe: bool) -> Output {
     let dir = tempfile::tempdir().expect("tempdir");
     let script = dir.path().join("pipeline.js");
     std::fs::write(&script, PIPELINE).expect("write script");
+    let binary = env!("CARGO_BIN_EXE_orno");
 
-    // Process substitution hands orno `/dev/fd/N`, the read end of a pipe.
-    let output = Command::new("bash")
-        .arg("-c")
-        .arg(r#""$0" run "$1" --secrets-file <(printf 'TOKEN=%s\n' "$2")"#)
-        .arg(env!("CARGO_BIN_EXE_orno"))
-        .arg(&script)
-        .arg(SECRET)
-        .env_remove("TOKEN")
-        .output()
-        .expect("run orno through bash");
+    let mut command = if pipe {
+        // Bash feeds the private fixture to orno through /dev/fd.
+        let mut bash = Command::new("bash");
+        bash.args(["-c", r#"exec "$0" run "$1" --secrets-file <(cat -- "$2")"#])
+            .arg(binary)
+            .arg(&script)
+            .arg(input);
+        bash
+    } else {
+        let mut orno = Command::new(binary);
+        orno.arg("run")
+            .arg(&script)
+            .arg("--secrets-file")
+            .arg(input);
+        orno
+    };
+    command.env_remove("TOKEN").output().expect("run orno")
+}
 
-    let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
+fn assert_no_secret_output(output: &Output) {
+    assert!(
+        !String::from_utf8_lossy(&output.stdout).contains(SECRET),
+        "dummy credential appeared in events"
+    );
+    assert!(
+        !String::from_utf8_lossy(&output.stderr).contains(SECRET),
+        "dummy credential appeared in diagnostics"
+    );
+}
+
+fn assert_resolved_and_redacted(output: &Output) {
+    assert_no_secret_output(output);
+    let stdout = std::str::from_utf8(&output.stdout).expect("utf8 stdout");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stderr}\n{stdout}");
-    assert!(
-        !stdout.contains(SECRET),
-        "the secret leaked into events: {stdout}"
-    );
-    assert!(
-        !stderr.contains(SECRET),
-        "the secret leaked into logs: {stderr}"
-    );
     let last: Value = serde_json::from_str(stdout.lines().last().expect("events")).expect("json");
     let finished = &last["event"];
     assert_eq!(finished["type"], "run_finished", "{finished}");
@@ -64,4 +108,56 @@ fn a_secrets_file_read_from_a_pipe_resolves_and_is_redacted() {
         "{finished}"
     );
     assert_eq!(finished["output"]["echoed"], "***", "{finished}");
+}
+
+#[test]
+fn a_secrets_file_read_from_a_pipe_resolves_and_is_redacted() {
+    let file = dummy_input(None, false);
+    assert_resolved_and_redacted(&run_secrets(file.path(), true));
+}
+
+#[test]
+fn private_secrets_file_accepts_exact_byte_limit() {
+    let file = exact_limit_input();
+    assert_resolved_and_redacted(&run_secrets(file.path(), false));
+}
+
+#[test]
+fn piped_secrets_file_accepts_exact_byte_limit() {
+    let file = exact_limit_input();
+    assert_resolved_and_redacted(&run_secrets(file.path(), true));
+}
+
+#[test]
+fn private_secrets_file_rejects_oversize_before_parsing() {
+    assert_oversize_rejected(false);
+}
+
+#[test]
+fn piped_secrets_file_rejects_oversize_before_parsing() {
+    assert_oversize_rejected(true);
+}
+
+fn assert_oversize_rejected(pipe: bool) {
+    for malformed in [false, true] {
+        let file = dummy_input(Some(DOTENV_LIMIT + 1), malformed);
+        let output = run_secrets(file.path(), pipe);
+        assert_no_secret_output(&output);
+        assert!(!output.status.success(), "oversized input was accepted");
+        assert!(output.stdout.is_empty(), "run started with oversized input");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("limit") || stderr.contains("too large") || stderr.contains("exceeds"),
+            "expected an input size error: {stderr}"
+        );
+        assert!(!stderr.contains("unterminated"), "{stderr}");
+        if pipe {
+            assert!(stderr.contains("/dev/fd/"), "{stderr}");
+        } else {
+            assert!(
+                stderr.contains(file.path().to_str().expect("utf8 path")),
+                "{stderr}"
+            );
+        }
+    }
 }
