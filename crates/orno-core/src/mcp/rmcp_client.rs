@@ -40,7 +40,9 @@ use tokio::io::{AsyncBufReadExt as _, AsyncRead, AsyncWrite, BufReader};
 use tracing::instrument;
 
 #[cfg(feature = "mcp-auth")]
-use super::oauth::{self, Authorized, RenewalTask};
+mod oauth;
+#[cfg(feature = "mcp-auth")]
+use self::oauth::{Authorized, RenewalTask};
 use crate::error::{McpError, McpStartupTimeout};
 use crate::events::Redactor;
 use crate::pipeline::schema::{McpAuthConfig, McpDefaults, McpHttpConfig, McpStdioConfig};
@@ -130,7 +132,6 @@ enum State {
         process: Option<ServerProcess>,
         /// Keeps an `OAuth` token fresh; `None` without `OAuth`.
         #[cfg(feature = "mcp-auth")]
-        #[expect(dead_code, reason = "held so dropping the state stops renewal")]
         renewal: Option<RenewalTask>,
     },
     Disconnected,
@@ -404,6 +405,14 @@ impl McpClient for RmcpClient {
 
         // Dropping the startup on timeout drops the half-started process,
         // which kills its group.
+        #[cfg(feature = "mcp-auth")]
+        let _history = match &config {
+            Config::Http(http) if http.oauth.is_some() => http
+                .redactor
+                .as_ref()
+                .map(|redactor| redactor.protect_oauth_history()),
+            _ => None,
+        };
         let start = start_server(&self.server, config);
         let started =
             match self.startup_timeout {
@@ -421,16 +430,7 @@ impl McpClient for RmcpClient {
             }?;
         let peer = started.service.peer().clone();
 
-        let mcp_tools: Vec<McpTool> = started
-            .tools
-            .into_iter()
-            .map(|t| McpTool {
-                name: t.name.to_string(),
-                description: t.description.as_deref().unwrap_or("").to_string(),
-                schema: Value::Object((*t.input_schema).clone()),
-            })
-            .collect();
-
+        let mcp_tools = started.tools;
         tracing::debug!(tool_count = mcp_tools.len(), "mcp server initialized");
         self.state = State::Connected {
             peer,
@@ -500,6 +500,16 @@ impl McpClient for RmcpClient {
 
         // Dropping the in-flight call on timeout makes rmcp send
         // `notifications/cancelled` to the server.
+        #[cfg(feature = "mcp-auth")]
+        let oauth_redactor = match &self.state {
+            State::Connected {
+                renewal: Some(renewal),
+                ..
+            } => Some(&renewal.redactor),
+            _ => None,
+        };
+        #[cfg(feature = "mcp-auth")]
+        let _history = oauth_redactor.map(|redactor| redactor.protect_oauth_history());
         let call = peer.call_tool(param);
         let result = match limit {
             Some(limit) => {
@@ -513,26 +523,54 @@ impl McpClient for RmcpClient {
             },
             None => call.await,
         }
-        .map_err(|e| McpError::CallFailed {
-            server: self.server.clone(),
-            tool: tool.to_string(),
-            source: Box::new(e),
+        .map_err(|e| {
+            let error = McpError::CallFailed {
+                server: self.server.clone(),
+                tool: tool.to_string(),
+                source: Box::new(e),
+            };
+            #[cfg(feature = "mcp-auth")]
+            let error = if let Some(redactor) = oauth_redactor {
+                oauth::protect_failure(error, redactor)
+            } else {
+                error
+            };
+            error
         })?;
 
-        Ok(McpToolReply {
+        let reply = McpToolReply {
             ok: !result.is_error.unwrap_or(false),
             text_blocks: result.content.into_iter().map(content_text).collect(),
             structured_content: result.structured_content,
-        })
+        };
+        #[cfg(feature = "mcp-auth")]
+        let reply = if let Some(redactor) = oauth_redactor {
+            oauth::protect_reply(reply, redactor)
+        } else {
+            reply
+        };
+        Ok(reply)
     }
 
     #[instrument(skip(self), fields(mcp.server = %self.server))]
     async fn shutdown(&mut self) -> Result<(), McpError> {
-        let (service, process) = match std::mem::replace(&mut self.state, State::Disconnected) {
-            State::Connected {
-                service, process, ..
-            } => (service, process),
-            State::Pending(_) | State::Disconnected => return Ok(()),
+        let State::Connected {
+            service,
+            process,
+            #[cfg(feature = "mcp-auth")]
+            mut renewal,
+            ..
+        } = std::mem::replace(&mut self.state, State::Disconnected)
+        else {
+            return Ok(());
+        };
+        #[cfg(feature = "mcp-auth")]
+        let _history = if let Some(renewal) = &mut renewal {
+            let history = renewal.redactor.protect_oauth_history();
+            renewal.stop().await;
+            Some(history)
+        } else {
+            None
         };
 
         if let Some(svc) = service {
@@ -664,7 +702,7 @@ struct Started {
     process: Option<ServerProcess>,
     #[cfg(feature = "mcp-auth")]
     renewal: Option<RenewalTask>,
-    tools: Vec<rmcp::model::Tool>,
+    tools: Vec<McpTool>,
 }
 
 impl Started {
@@ -677,6 +715,47 @@ impl Started {
             renewal: None,
             tools: Vec::new(),
         }
+    }
+
+    async fn list_tools(&mut self, server_name: &str) -> Result<(), McpError> {
+        #[cfg(feature = "mcp-auth")]
+        let _history = self
+            .renewal
+            .as_ref()
+            .map(|renewal| renewal.redactor.protect_oauth_history());
+        let tools: Vec<McpTool> = self
+            .service
+            .peer()
+            .list_all_tools()
+            .await
+            .map_err(|e| {
+                let error = McpError::HandshakeFailed {
+                    server: server_name.to_string(),
+                    source: Box::new(e),
+                };
+                #[cfg(feature = "mcp-auth")]
+                let error = if let Some(renewal) = &self.renewal {
+                    oauth::protect_failure(error, &renewal.redactor)
+                } else {
+                    error
+                };
+                error
+            })?
+            .into_iter()
+            .map(|tool| McpTool {
+                name: tool.name.to_string(),
+                description: tool.description.as_deref().unwrap_or("").to_string(),
+                schema: Value::Object((*tool.input_schema).clone()),
+            })
+            .collect();
+        #[cfg(feature = "mcp-auth")]
+        let tools = if let Some(renewal) = &self.renewal {
+            oauth::protect_tools(tools, server_name, &renewal.redactor)?
+        } else {
+            tools
+        };
+        self.tools = tools;
+        Ok(())
     }
 }
 
@@ -711,16 +790,7 @@ async fn start_server(server_name: &str, config: &mut Config) -> Result<Started,
             Started::new(service, None)
         },
     };
-    started.tools =
-        started
-            .service
-            .peer()
-            .list_all_tools()
-            .await
-            .map_err(|e| McpError::HandshakeFailed {
-                server: server_name.to_string(),
-                source: Box::new(e),
-            })?;
+    started.list_tools(server_name).await?;
     Ok(started)
 }
 
@@ -946,7 +1016,10 @@ async fn connect_http_client(server_name: &str, cfg: &HttpConfig) -> Result<Star
     #[cfg(feature = "mcp-auth")]
     if let Some(credentials) = &cfg.oauth {
         // A failed handshake drops `renewal` with this frame, which stops the task.
-        let Authorized { client, renewal } = oauth::authorize(
+        let Authorized {
+            client,
+            mut renewal,
+        } = oauth::authorize(
             server_name,
             &cfg.url,
             credentials.clone(),
@@ -954,7 +1027,15 @@ async fn connect_http_client(server_name: &str, cfg: &HttpConfig) -> Result<Star
         )
         .await?;
         let transport = StreamableHttpClientTransport::with_client(client, transport_cfg);
-        let mut started = Started::new(serve_transport(server_name, transport).await?, None);
+        let _history = renewal.redactor.protect_oauth_history();
+        let service = match serve_transport(server_name, transport).await {
+            Ok(service) => service,
+            Err(error) => {
+                renewal.stop().await;
+                return Err(oauth::protect_failure(error, &renewal.redactor));
+            },
+        };
+        let mut started = Started::new(service, None);
         started.renewal = Some(renewal);
         return Ok(started);
     }
