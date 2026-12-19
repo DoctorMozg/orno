@@ -2028,6 +2028,12 @@ export async function run(ctx) { return ctx.env.ORNO_DOTENV_VALUE; }
 
     #[cfg(unix)]
     #[test]
+    fn private_secrets_file_normalizes_physical_pem_crlf() {
+        assert_private_pem(&DUMMY_PEM.replace('\n', "\r\n"));
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn private_secrets_file_decodes_escaped_pem_newlines() {
         assert_private_pem(&DUMMY_PEM.replace('\n', "\\n"));
     }
@@ -2044,10 +2050,12 @@ export async function run(ctx) { return ctx.env.ORNO_DOTENV_VALUE; }
 
     #[test]
     fn dotenv_keeps_backslash_and_dollar_literal_in_multiline_single_quotes() {
-        let literal = "first\\n$ORNO_DOTENV_VALUE\nsecond";
-        let file = dotenv(&format!("ORNO_DOTENV_VALUE='{literal}'\n"));
+        for line_ending in ["\n", "\r\n"] {
+            let literal = format!("first\\n$ORNO_DOTENV_VALUE{line_ending}second");
+            let file = dotenv(&format!("ORNO_DOTENV_VALUE='{literal}'\n"));
 
-        assert_dotenv_output(file.path(), literal);
+            assert_dotenv_output(file.path(), &literal);
+        }
     }
 
     #[test]
