@@ -856,6 +856,8 @@ A call that runs out of time returns `McpError::CallTimedOut`, which the model s
 
 For servers declared in a `PipelineSpec`, start a `McpSessionPool` with the run's event sink, redactor and cancellation future. It starts referenced servers, discovers tools and expands the plan's wildcards. Add the result of `take_tool_handlers()` to the agent's tools and call `pool.shutdown().await` at run end. The pool drains initialized sessions if startup fails or the cancellation future resolves. Enable `mcp-auth` for OAuth servers.
 
+For a run with a privacy policy, set `McpSessionConfig.metadata_only` and disable the `rmcp` target and its descendants in the host's tracing subscriber (for example, `rmcp=off` in an `EnvFilter`). The pool omits stdio stderr contents and suppresses inline startup tracing for both transports. The pinned rmcp release spawns its service and HTTP workers on Tokio, where they use the global subscriber and can trace full protocol messages, including tool replies. Apply the filter before starting the pool and keep it active through shutdown.
+
 **Without the `mcp` feature**, implement `McpClient` and wrap it in the same `McpToolHandler`:
 
 ```rust

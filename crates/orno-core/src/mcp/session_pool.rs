@@ -31,7 +31,8 @@ pub struct McpSessionConfig {
     pub redactor: Arc<Redactor>,
     /// Byte cap for tool call excerpts on events.
     pub body_excerpt_max_bytes: usize,
-    /// Use metadata-only diagnostics when a run has a privacy policy.
+    /// Omit MCP payloads from pool diagnostics and inline transport startup tracing.
+    /// Hosts must also disable the `rmcp` tracing target and its descendants for spawned tasks.
     pub metadata_only: bool,
 }
 
@@ -79,9 +80,10 @@ impl McpSessionPool {
             clients: Vec::new(),
             handlers: Vec::new(),
         };
+        let mut cancelled = std::pin::pin!(cancelled);
         let result = tokio::select! {
             biased;
-            () = cancelled => Err(McpSessionStartError::Cancelled),
+            () = &mut cancelled => Err(McpSessionStartError::Cancelled),
             result = pool.initialize(spec) => result,
         };
         match result {
@@ -89,9 +91,37 @@ impl McpSessionPool {
                 expand_agent_wildcards(&mut spec.agents, &names);
                 Ok(pool)
             },
-            Err(error) => {
+            Err(error @ McpSessionStartError::Cancelled) => {
                 pool.shutdown().await;
                 Err(error)
+            },
+            Err(McpSessionStartError::Server {
+                server,
+                reason,
+                source,
+            }) => {
+                let crash = Event::McpServerCrashed {
+                    run_id: pool.config.run_id.clone(),
+                    server: server.clone(),
+                    reason: reason.clone(),
+                };
+                let sink = Arc::clone(&pool.config.sink);
+                let deadline = Instant::now() + SHUTDOWN_GRACE;
+                let mut drain = std::pin::pin!(async {
+                    let _ = tokio::join!(
+                        biased;
+                        tokio::time::timeout_at(deadline, sink.record(crash)),
+                        pool.shutdown_until(deadline),
+                    );
+                });
+                tokio::select! {
+                    biased;
+                    () = &mut cancelled => {
+                        drain.await;
+                        Err(McpSessionStartError::Cancelled)
+                    },
+                    () = &mut drain => Err(McpSessionStartError::Server { server, reason, source }),
+                }
             },
         }
     }
@@ -114,7 +144,7 @@ impl McpSessionPool {
             }
             let (client, tools) = match self.connect(spec, server, cfg).await {
                 Ok(result) => result,
-                Err(error) => return Err(self.crashed(server, error).await),
+                Err(error) => return Err(self.start_error(server, error)),
             };
             // Own the connected client before publishing anything that can await.
             self.clients.push(Arc::clone(&client));
@@ -181,7 +211,11 @@ impl McpSessionPool {
 
         let limit_secs = spec.budget.timeout_secs;
         let deadline = self.config.started_at + Duration::from_secs(limit_secs);
-        let client = Arc::new(client.with_run_deadline(deadline.into_std()));
+        let client = Arc::new(
+            client
+                .with_run_deadline(deadline.into_std())
+                .with_metadata_only_tracing(self.config.metadata_only),
+        );
         let tools = tokio::time::timeout_at(deadline, client.initialize())
             .await
             .map_err(|_| McpError::HandshakeFailed {
@@ -195,7 +229,7 @@ impl McpSessionPool {
         Ok((client, tools))
     }
 
-    async fn crashed(&self, server: &str, error: McpError) -> McpSessionStartError {
+    fn start_error(&self, server: &str, error: McpError) -> McpSessionStartError {
         let text = match std::error::Error::source(&error)
             .and_then(|s| s.downcast_ref::<McpStartupTimeout>())
         {
@@ -203,14 +237,6 @@ impl McpSessionPool {
             None => error.to_string(),
         };
         let reason = self.config.redactor.redact(&text).into_owned();
-        self.config
-            .sink
-            .record(Event::McpServerCrashed {
-                run_id: self.config.run_id.clone(),
-                server: server.to_owned(),
-                reason: reason.clone(),
-            })
-            .await;
         let source: Box<dyn std::error::Error + Send + Sync> = if self.config.metadata_only {
             Box::new(std::io::Error::other(reason.clone()))
         } else {
@@ -223,11 +249,16 @@ impl McpSessionPool {
         }
     }
 
-    /// Close all sessions under a shared five-second deadline and emit their
-    /// shutdown events. Each session gets a chance to close even if another stalls.
+    /// Close every session concurrently under a shared five-second deadline.
+    /// Lifecycle recording is best effort within that deadline and can stall independently of closing.
+    ///
+    /// `McpServerExited` records that the client's shutdown future returned, including on error.
     #[instrument(skip_all, fields(pipeline.run_id = %self.config.run_id))]
     pub async fn shutdown(self) {
-        let deadline = Instant::now() + SHUTDOWN_GRACE;
+        self.shutdown_until(Instant::now() + SHUTDOWN_GRACE).await;
+    }
+
+    async fn shutdown_until(self, deadline: Instant) {
         let mut drains = JoinSet::new();
         for client in self.clients {
             let sink = Arc::clone(&self.config.sink);
@@ -346,7 +377,7 @@ if mode == "resist":
         .unwrap()
     }
 
-    fn config(sink: Arc<InMemorySink>) -> McpSessionConfig {
+    fn config(sink: Arc<dyn EventSink>) -> McpSessionConfig {
         McpSessionConfig {
             run_id: "run_fixture".into(),
             started_at: Instant::now(),
@@ -453,6 +484,42 @@ if mode == "resist":
             spec.agents["a"].allowed_tools,
             ["mcp.first.*", "mcp.later.*"]
         );
+    }
+
+    struct StalledCrashSink(InMemorySink);
+
+    #[async_trait::async_trait]
+    impl EventSink for StalledCrashSink {
+        async fn record(&self, event: Event) {
+            if matches!(event, Event::McpServerCrashed { .. }) {
+                std::future::pending::<()>().await;
+            }
+            self.0.record(event).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn pool_drains_started_servers_even_when_crash_record_stalls() {
+        if !python_available() {
+            return;
+        }
+        let mut spec = plan(
+            &json!({
+                "first":server("normal"),
+                "later":{"transport":"stdio","effect":"read_only","command":["false"]}
+            }),
+            &["mcp.first.*", "mcp.later.*"],
+            60,
+        );
+        let sink = Arc::new(StalledCrashSink(InMemorySink::new()));
+        let result = tokio::time::timeout(
+            SHUTDOWN_GRACE + Duration::from_secs(2),
+            McpSessionPool::start(&mut spec, config(sink.clone()), std::future::pending()),
+        )
+        .await
+        .expect("crash publication and partial cleanup must complete within the grace period");
+        assert!(matches!(result, Err(McpSessionStartError::Server { .. })));
+        assert_eq!(lifecycle(&sink.0).last(), Some(&("exit", "first".into())));
     }
 
     fn lifecycle(sink: &InMemorySink) -> Vec<(&'static str, String)> {

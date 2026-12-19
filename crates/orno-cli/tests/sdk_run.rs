@@ -474,6 +474,89 @@ fn closing_the_client_during_mcp_startup_stops_the_run() {
 }
 
 #[cfg(unix)]
+#[test]
+fn sigint_during_failed_mcp_startup_drain_wins() {
+    assert_host_signal_during_failed_mcp_startup_drain("-INT", 130);
+}
+
+#[cfg(unix)]
+#[test]
+fn sigterm_during_failed_mcp_startup_drain_wins() {
+    assert_host_signal_during_failed_mcp_startup_drain("-TERM", 143);
+}
+
+#[cfg(unix)]
+fn assert_host_signal_during_failed_mcp_startup_drain(signal: &str, code: i32) {
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("first.py");
+    write_mcp_discovery_fixture(&first);
+    let release = dir.path().join("release");
+    let fixture = std::fs::read_to_string(&first).unwrap();
+    std::fs::write(
+        &first,
+        fixture + "\nimport pathlib, time\nwhile not pathlib.Path(sys.argv[1]).exists():\n    time.sleep(0.01)\n",
+    ).unwrap();
+    let mut child = sdk();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    assert_eq!(read_message(&mut stdout)["type"], "ready");
+    let plan = failed_mcp_startup_plan(&first, &release);
+    send(&mut stdin, &start_frame(&plan, &json!({})));
+    let frames = Frames::read(stdout);
+    let deadline = Instant::now() + FRAME_WAIT;
+    loop {
+        let frame = frames.next_until(deadline).expect("partial cleanup starts");
+        let event = &frame["event"]["event"];
+        if event["type"] == "mcp_server_shutting_down" && event["server"] == "first" {
+            break;
+        }
+    }
+    assert!(
+        Command::new("kill")
+            .args([signal, &child.id().to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    std::fs::write(release, "").unwrap();
+    let status = exit_within(&mut child, Duration::from_secs(7)).expect("bounded shutdown");
+    let rest = frames.rest(Instant::now() + FRAME_WAIT).unwrap();
+    assert_eq!(status.code(), Some(code), "{rest:?}");
+    let events: Vec<_> = rest
+        .iter()
+        .filter(|frame| frame["type"] == "event")
+        .map(|frame| &frame["event"]["event"])
+        .collect();
+    assert!(
+        events
+            .iter()
+            .any(|event| event["type"] == "mcp_server_exited" && event["server"] == "first"),
+        "{events:?}"
+    );
+    let last = events.last().unwrap();
+    assert_eq!(last["type"], "run_finished");
+    assert_eq!(last["ok"], false);
+    assert_eq!(last["failed_nodes"], json!(["<interrupted>"]));
+    assert!(last["error"].is_null());
+}
+
+#[cfg(unix)]
+fn failed_mcp_startup_plan(first: &std::path::Path, release: &std::path::Path) -> Value {
+    json!({
+            "budget":{"max_agent_calls":1,"timeout_secs":20},
+            "agents":{"a":{
+                "provider":"openai","model":"fixture","allowed_tools":["mcp.first.*","mcp.later.*"],
+                "policy":{"max_iterations":1,"max_total_tokens":1000,"max_tool_calls":1,
+                          "max_subagent_depth":0,"allow_mutations":false,"allow_network":false}
+            }},
+            "mcp_servers":{
+                "first":{"transport":"stdio","effect":"read_only","command":["python3",first,release]},
+                "later":{"transport":"stdio","effect":"read_only","command":["false"]}
+            }
+    })
+}
+
+#[cfg(unix)]
 fn write_mcp_discovery_fixture(path: &std::path::Path) {
     std::fs::write(
         path,

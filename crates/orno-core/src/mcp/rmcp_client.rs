@@ -40,6 +40,7 @@ use tokio::io::{AsyncBufReadExt as _, AsyncRead, AsyncWrite, BufReader};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::JoinHandle;
 use tracing::instrument;
+use tracing::instrument::WithSubscriber as _;
 
 #[cfg(feature = "mcp-auth")]
 mod oauth;
@@ -162,6 +163,7 @@ pub struct RmcpClient {
     run_deadline: Option<Instant>,
     /// `None` leaves the startup unbounded.
     startup_timeout: Option<Duration>,
+    metadata_only_tracing: bool,
     config: Config,
     // Tool calls only take the state lock while cloning the connected peer.
     lifecycle: AsyncMutex<()>,
@@ -221,6 +223,7 @@ impl RmcpClient {
             call_timeout: Some(call_timeout(cfg.call_timeout_secs, defaults)),
             run_deadline: None,
             startup_timeout: Some(startup_timeout(cfg.startup_timeout_secs)),
+            metadata_only_tracing: false,
             config: Config::Stdio(StdioConfig {
                 command: cfg.command.clone(),
                 env,
@@ -248,6 +251,7 @@ impl RmcpClient {
             call_timeout: Some(Duration::from_secs(DEFAULT_CALL_TIMEOUT_SECS)),
             run_deadline: None,
             startup_timeout: Some(Duration::from_secs(DEFAULT_STARTUP_TIMEOUT_SECS)),
+            metadata_only_tracing: false,
             config: Config::Pipes(Mutex::new(Some(HostPipes {
                 reader: Box::new(reader),
                 writer: Box::new(writer),
@@ -287,6 +291,11 @@ impl RmcpClient {
                 metadata_only,
             };
         }
+        self
+    }
+
+    pub(crate) fn with_metadata_only_tracing(mut self, enabled: bool) -> Self {
+        self.metadata_only_tracing = enabled;
         self
     }
 
@@ -360,6 +369,7 @@ impl RmcpClient {
             call_timeout: Some(call_timeout(cfg.call_timeout_secs, defaults)),
             run_deadline: None,
             startup_timeout: Some(startup_timeout(cfg.startup_timeout_secs)),
+            metadata_only_tracing: false,
             config: Config::Http(HttpConfig {
                 url: cfg.url.clone(),
                 bearer,
@@ -424,6 +434,14 @@ impl McpClient for RmcpClient {
             #[cfg(feature = "mcp-auth")]
             &mut renewal,
         );
+        let start = async {
+            if self.metadata_only_tracing {
+                // rmcp's spawned tasks still use the host's global subscriber.
+                start.with_subscriber(tracing::Dispatch::none()).await
+            } else {
+                start.await
+            }
+        };
         let started = match self.startup_timeout {
             Some(limit) => tokio::time::timeout(limit, start)
                 .await
