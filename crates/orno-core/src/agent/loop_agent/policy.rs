@@ -17,7 +17,7 @@ use crate::llm::{ImagePart, OrnoChatToolCall};
 use crate::middleware::ResolvedMiddleware;
 use crate::middleware::privacy::{BlockReason, Boundary, Decision, Disposition, Payload};
 use crate::pipeline::{AgentPolicy, DenialRecovery};
-use crate::tool::net_guard::{is_blocked_ip, literal_ip};
+use crate::tool::net_guard::{first_blocked_ip, is_blocked_ip, literal_ip};
 use crate::tool::{
     DomainRules, DomainVerdict, ToolEffects, ToolHandler, ToolInvocation, ToolOutput,
     check_json_cap, check_rendered_json,
@@ -454,7 +454,7 @@ impl LoopAgent {
         if literal.is_some() {
             return None;
         }
-        self.resolved_denial(host, verdict, call).await
+        self.resolved_denial(host, verdict).await
     }
 
     /// Pre-resolve so the denial names the offending address. Open
@@ -465,27 +465,24 @@ impl LoopAgent {
         &self,
         host: &str,
         verdict: DomainVerdict,
-        call: &ToolCall<'_>,
     ) -> Option<(ToolDenialCode, String)> {
         match self.resolver.resolve(host).await {
-            Ok(addrs) => addrs.iter().find(|ip| is_blocked_ip(**ip)).map(|ip| {
+            Ok(addrs) => first_blocked_ip(&addrs, is_blocked_ip).map(|ip| {
                 (
                     ToolDenialCode::BlockedAddress,
                     format!("host `{host}` resolved to blocked IP `{ip}`"),
                 )
             }),
-            Err(e) if verdict == DomainVerdict::Allowlisted => {
+            Err(_) if verdict == DomainVerdict::Allowlisted => {
                 tracing::warn!(
-                    net.host = %self.safe_diagnostic(call.middleware, host),
-                    error = %self.safe_diagnostic(call.middleware, &e.to_string()),
+                    net.outcome = "allowlisted_dns_failed",
                     "DNS resolution failed for allowlisted host; allowing request",
                 );
                 None
             },
             Err(e) => {
                 tracing::warn!(
-                    net.host = %self.safe_diagnostic(call.middleware, host),
-                    error = %self.safe_diagnostic(call.middleware, &e.to_string()),
+                    net.outcome = "dns_failed",
                     "DNS resolution failed; denying request",
                 );
                 Some((
