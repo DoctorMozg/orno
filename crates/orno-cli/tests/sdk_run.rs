@@ -301,6 +301,119 @@ fn sdk_masks_auth_metadata_and_prefix_in_post_resolution_setup_errors() {
     }
 }
 
+#[cfg(all(unix, feature = "test-transport"))]
+const OAUTH_STARTUP_FAILURE_MCP: &str = r#"
+import json
+import sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from threading import Thread
+
+class Handler(BaseHTTPRequestHandler):
+    def reply(self, status, value=None):
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        if value is not None:
+            self.wfile.write(json.dumps(value).encode())
+
+    def do_GET(self):
+        if self.path != "/.well-known/oauth-authorization-server":
+            return self.reply(405)
+        self.reply(200, {
+            "issuer": base, "authorization_endpoint": base + "/authorize",
+            "token_endpoint": base + "/token", "response_types_supported": ["code"],
+            "token_endpoint_auth_methods_supported": ["client_secret_post"],
+        })
+
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers["Content-Length"]))
+        if self.path == "/token":
+            return self.reply(200, {"access_token": token, "token_type": "Bearer", "expires_in": 60})
+        if self.headers.get("Authorization") != "Bearer " + token:
+            return self.reply(401)
+        request = json.loads(body)
+        method = request["method"]
+        if method == "initialize":
+            result = {
+                "protocolVersion": request["params"]["protocolVersion"],
+                "capabilities": {"tools": {}}, "serverInfo": {"name": "fixture", "version": "1"},
+            }
+            return self.reply(200, {"jsonrpc": "2.0", "id": request["id"], "result": result})
+        if method == "tools/list":
+            error = {"code": -32603, "message": f"listing failed for {token} and {client_id}"}
+            return self.reply(200, {"jsonrpc": "2.0", "id": request["id"], "error": error})
+        self.reply(202)
+
+token, client_id = sys.argv[1:]
+with HTTPServer(("127.0.0.1", 0), Handler) as server:
+    base = f"http://127.0.0.1:{server.server_port}"
+    print(base, flush=True)
+    Thread(target=server.serve_forever, daemon=True).start()
+    sys.stdin.read()
+"#;
+
+#[cfg(all(unix, feature = "test-transport"))]
+#[test]
+fn run_modes_redact_late_oauth_tokens_from_startup_errors() {
+    const TOKEN: &str = "fixture-mcp-access-token";
+    const CLIENT_ID: &str = "fixture-mcp-client-id";
+    let mut server = Command::new("python3")
+        .args(["-c", OAUTH_STARTUP_FAILURE_MCP, TOKEN, CLIENT_ID])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("start OAuth fixture");
+    let mut base = String::new();
+    BufReader::new(server.stdout.take().expect("fixture stdout"))
+        .read_line(&mut base)
+        .expect("read fixture address");
+    assert!(!base.is_empty(), "OAuth fixture exited before it was ready");
+
+    let mut plan = small_budget();
+    plan["agents"]["user"] = json!({
+        "model": "m", "provider": "openai", "allowed_tools": ["mcp.fixture.*"],
+        "policy": {"max_iterations": 1, "max_total_tokens": 1000, "max_tool_calls": 1,
+                   "max_subagent_depth": 0, "allow_mutations": true, "allow_network": true,
+                   "max_parse_retries": 0},
+    });
+    plan["mcp_servers"]["fixture"] = json!({
+        "transport": "http", "url": format!("{}/mcp", base.trim()),
+        "auth": {"kind": "oauth_client_secret", "client_id": CLIENT_ID,
+                 "client_secret": "fixture-mcp-client-secret"},
+    });
+    let root = tempfile::tempdir().expect("pipeline directory");
+    let path = root.path().join("pipeline.js");
+    std::fs::write(
+        &path,
+        format!("export function plan() {{ return {plan}; }} export async function run() {{}}"),
+    )
+    .expect("write pipeline");
+    let cli = assert_cmd::Command::cargo_bin("orno")
+        .expect("orno binary")
+        .args(["run"])
+        .arg(path)
+        .env("ORNO_TEST_LLM_TRANSPORT", "dummy")
+        .timeout(Duration::from_secs(15))
+        .output()
+        .expect("run CLI");
+    let sdk = refused_start(&start_frame(&plan, &json!({})));
+    drop(server.stdin.take());
+    assert!(server.wait().expect("reap OAuth fixture").success());
+
+    assert_eq!(cli.status.code(), Some(1));
+    for (mode, stderr) in [
+        ("CLI", String::from_utf8(cli.stderr).expect("CLI stderr")),
+        ("SDK", sdk.stderr),
+    ] {
+        let error = stderr.lines().find(|line| line.starts_with("error: "));
+        assert!(
+            error.is_some_and(|line| line.contains("listing failed for *** and ***")),
+            "{mode} did not mask both startup secrets in its final error: {stderr}"
+        );
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn closing_the_client_during_mcp_startup_stops_the_run() {
