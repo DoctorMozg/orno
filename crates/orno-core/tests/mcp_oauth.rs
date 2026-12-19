@@ -433,7 +433,7 @@ fn auth_failure(err: &McpError) -> &McpAuthFailure {
 async fn client_secret_token_is_sent_on_every_mcp_request() {
     let fake = Fake::start(Verify::Secret(SECRET), 3600).await;
     let url = fake.url();
-    let mut mcp = client(url.clone(), secret_auth(SECRET));
+    let mcp = client(url.clone(), secret_auth(SECRET));
 
     let tools = mcp.initialize().await.expect("handshake succeeds");
     let reply = mcp
@@ -481,7 +481,7 @@ async fn private_key_jwt_assertion_is_accepted(
         3600,
     )
     .await;
-    let mut mcp = client(fake.url(), jwt_auth(algorithm, private_pem));
+    let mcp = client(fake.url(), jwt_auth(algorithm, private_pem));
 
     mcp.initialize().await.expect("handshake succeeds");
     mcp.shutdown().await.expect("shutdown");
@@ -505,7 +505,7 @@ async fn private_key_jwt_assertion_is_accepted(
 async fn short_lived_token_is_renewed_before_it_expires() {
     let lifetime_secs = 3;
     let fake = Fake::start(Verify::Secret(SECRET), lifetime_secs).await;
-    let mut mcp = client(fake.url(), secret_auth(SECRET));
+    let mcp = client(fake.url(), secret_auth(SECRET));
     let deadline = tokio::time::Instant::now() + Duration::from_secs(lifetime_secs);
     mcp.initialize().await.expect("handshake succeeds");
 
@@ -543,7 +543,7 @@ async fn reissued_bearer_refreshes_expiry_without_consuming_history_slots() {
     let (trace, dispatch) = capture_traces(tracing::Level::DEBUG);
     let _capture = tracing::dispatcher::set_default(&dispatch);
     let redactor = Arc::new(Redactor::default());
-    let mut mcp = client(fake.url(), secret_auth(SECRET)).with_redactor(Arc::clone(&redactor));
+    let mcp = client(fake.url(), secret_auth(SECRET)).with_redactor(Arc::clone(&redactor));
     mcp.initialize().await.expect("handshake succeeds");
     let mut history = DeltaRedactor::new(redactor);
     let mut output = history.push("seen tok-");
@@ -579,7 +579,7 @@ async fn startup_reclaims_slots_retired_by_prior_clients() {
     let fake = Fake::start(Verify::Secret(SECRET), 3600).await;
     let redactor = Arc::new(Redactor::default());
     for _ in 0..65 {
-        let mut mcp = client(fake.url(), secret_auth(SECRET)).with_redactor(Arc::clone(&redactor));
+        let mcp = client(fake.url(), secret_auth(SECRET)).with_redactor(Arc::clone(&redactor));
         mcp.initialize()
             .await
             .expect("shared redactor can register the next token");
@@ -611,7 +611,7 @@ async fn resource_auth_challenge_is_redacted_and_bounded(#[case] status: u16) {
     )])));
     let (trace, dispatch) = capture_traces(tracing::Level::DEBUG);
     let _capture = tracing::dispatcher::set_default(&dispatch);
-    let mut mcp = client(fake.url(), secret_auth(SECRET)).with_redactor(redactor);
+    let mcp = client(fake.url(), secret_auth(SECRET)).with_redactor(redactor);
     let error = mcp
         .initialize()
         .await
@@ -656,7 +656,7 @@ async fn resource_auth_denial_without_challenge_is_status_only(
 
     let (trace, dispatch) = capture_traces(tracing::Level::ERROR);
     let _capture = tracing::dispatcher::set_default(&dispatch);
-    let mut mcp = client(fake.url(), secret_auth(SECRET));
+    let mcp = client(fake.url(), secret_auth(SECRET));
     let error = mcp
         .initialize()
         .await
@@ -726,7 +726,7 @@ async fn oauth_protocol_error_preserves_redacted_structured_data(
         .mount(&fake.server)
         .await;
 
-    let mut mcp = client(fake.url(), secret_auth(SECRET));
+    let mcp = client(fake.url(), secret_auth(SECRET));
     mcp.initialize().await.expect("handshake succeeds");
     let error = mcp
         .call_tool("echo", json!({}))
@@ -814,7 +814,7 @@ async fn startup_timeout_joins_in_flight_renewal_before_returning() {
             })
             .finish(),
     );
-    let mut mcp = client(fake.url(), secret_auth(SECRET));
+    let mcp = client(fake.url(), secret_auth(SECRET));
     let startup = mcp.initialize().with_subscriber(dispatch);
     tokio::pin!(startup);
     tokio::select! {
@@ -841,7 +841,7 @@ async fn pending_token_exchange_does_not_delay_mcp_calls() {
     let provider = GatedProvider::start(20).await;
     let fake =
         Fake::with_endpoint(Verify::Secret(SECRET), 20, |r| r, Some(&provider.endpoint)).await;
-    let mut mcp = client(fake.url(), secret_auth(SECRET));
+    let mcp = client(fake.url(), secret_auth(SECRET));
     mcp.initialize().await.expect("handshake succeeds");
     tokio::time::timeout(WAIT + WAIT, provider.waiting)
         .await
@@ -871,7 +871,7 @@ async fn configured_mcp_timeout_applies_during_pending_token_exchange() {
     let provider = GatedProvider::start(20).await;
     let fake =
         Fake::with_endpoint(Verify::Secret(SECRET), 20, |r| r, Some(&provider.endpoint)).await;
-    let mut mcp = client(fake.url(), secret_auth(SECRET))
+    let mcp = client(fake.url(), secret_auth(SECRET))
         .with_call_timeout(Some(Duration::from_secs(1)))
         .expect("configure tool timeout");
     mcp.initialize().await.expect("handshake succeeds");
@@ -906,7 +906,7 @@ async fn transport_cannot_use_a_token_while_its_redaction_registration_is_pendin
     let fake = Fake::start(Verify::Secret(SECRET), 20).await;
     let redactor = Arc::new(Redactor::default());
     let (trace, subscriber) = capture_traces(tracing::Level::DEBUG);
-    let mut mcp = client(fake.url(), secret_auth(SECRET)).with_redactor(Arc::clone(&redactor));
+    let mcp = client(fake.url(), secret_auth(SECRET)).with_redactor(Arc::clone(&redactor));
     mcp.initialize()
         .with_subscriber(subscriber)
         .await
@@ -989,7 +989,7 @@ async fn shutdown_cancels_a_pending_renewal_without_registering_its_late_reply()
     let fake =
         Fake::with_endpoint(Verify::Secret(SECRET), 20, |r| r, Some(&provider.endpoint)).await;
     let redactor = Arc::new(Redactor::default());
-    let mut mcp = client(fake.url(), secret_auth(SECRET)).with_redactor(Arc::clone(&redactor));
+    let mcp = client(fake.url(), secret_auth(SECRET)).with_redactor(Arc::clone(&redactor));
     mcp.initialize().await.expect("handshake succeeds");
     tokio::time::timeout(WAIT + WAIT, provider.waiting)
         .await
@@ -1039,7 +1039,7 @@ async fn renewal_does_not_publish_when_redaction_capacity_is_full() {
     let (trace, subscriber) = capture_traces(tracing::Level::WARN);
     let _capture = tracing::dispatcher::set_default(&subscriber);
     let redactor = Arc::new(Redactor::default());
-    let mut mcp = client(fake.url(), secret_auth(SECRET)).with_redactor(Arc::clone(&redactor));
+    let mcp = client(fake.url(), secret_auth(SECRET)).with_redactor(Arc::clone(&redactor));
     mcp.initialize().await.expect("handshake succeeds");
     let (live, refused) = fill_capacity(&holders, &redactor).await;
 
@@ -1080,7 +1080,7 @@ async fn renewal_does_not_publish_when_redaction_capacity_is_full() {
     warning.expect("renewal reports capacity refusal before the call");
     assert_eq!(redactor.redact("tok-1 and tok-2"), "*** and tok-2");
     mcp.shutdown().await.expect("shutdown");
-    for mut holder in live {
+    for holder in live {
         holder.shutdown().await.expect("holder shuts down");
     }
 }
@@ -1089,8 +1089,7 @@ async fn fill_capacity(holders: &Fake, redactor: &Arc<Redactor>) -> (Vec<RmcpCli
     let mut live = Vec::new();
     let mut refused = false;
     for _ in 0..=256 {
-        let mut holder =
-            client(holders.url(), secret_auth(SECRET)).with_redactor(Arc::clone(redactor));
+        let holder = client(holders.url(), secret_auth(SECRET)).with_redactor(Arc::clone(redactor));
         match holder.initialize().await {
             Ok(_) => live.push(holder),
             Err(error) => {
@@ -1129,7 +1128,7 @@ async fn renewal_warning_does_not_leak_credentials_or_an_unbounded_provider_repl
         "test_client_secret".to_string(),
         SECRET.to_string(),
     )])));
-    let mut mcp = client(fake.url(), secret_auth(SECRET)).with_redactor(redactor);
+    let mcp = client(fake.url(), secret_auth(SECRET)).with_redactor(redactor);
     mcp.initialize().await.expect("handshake succeeds");
     fake.wait_for_renewal().await;
     if timeout {
@@ -1170,7 +1169,7 @@ async fn jwt_renewal_signs_a_fresh_assertion() {
         3,
     )
     .await;
-    let mut mcp = client(fake.url(), jwt_auth(JwtAlgorithm::Es256, ES256_PRIVATE));
+    let mcp = client(fake.url(), jwt_auth(JwtAlgorithm::Es256, ES256_PRIVATE));
     mcp.initialize().await.expect("handshake succeeds");
     tokio::time::timeout(WAIT, async {
         while fake.seen.lock().expect("lock").jtis.len() < 2 {
@@ -1196,7 +1195,7 @@ async fn jwt_renewal_signs_a_fresh_assertion() {
 #[tokio::test]
 async fn renewal_stops_when_the_server_is_shut_down() {
     let fake = Fake::start(Verify::Secret(SECRET), 3).await;
-    let mut mcp = client(fake.url(), secret_auth(SECRET));
+    let mcp = client(fake.url(), secret_auth(SECRET));
     mcp.initialize().await.expect("handshake succeeds");
     mcp.shutdown().await.expect("shutdown");
 
@@ -1208,7 +1207,7 @@ async fn renewal_stops_when_the_server_is_shut_down() {
 #[tokio::test]
 async fn rejected_client_secret_fails_startup_without_leaking_it() {
     let fake = Fake::start(Verify::Secret(SECRET), 3600).await;
-    let mut mcp = client(fake.url(), secret_auth("wrong-secret-value"));
+    let mcp = client(fake.url(), secret_auth("wrong-secret-value"));
 
     let err = mcp.initialize().await.expect_err("bad credentials");
 
@@ -1234,7 +1233,7 @@ async fn unparsable_private_key_fails_startup_without_leaking_it() {
         3600,
     )
     .await;
-    let mut mcp = client(
+    let mcp = client(
         fake.url(),
         jwt_auth(JwtAlgorithm::Es256, "not-a-pem-key-material"),
     );
@@ -1259,7 +1258,7 @@ async fn key_of_the_wrong_type_for_the_algorithm_is_rejected() {
         3600,
     )
     .await;
-    let mut mcp = client(fake.url(), jwt_auth(JwtAlgorithm::Rs256, ES256_PRIVATE));
+    let mcp = client(fake.url(), jwt_auth(JwtAlgorithm::Rs256, ES256_PRIVATE));
 
     let err = mcp
         .initialize()
@@ -1272,7 +1271,7 @@ async fn key_of_the_wrong_type_for_the_algorithm_is_rejected() {
 #[tokio::test]
 async fn server_without_oauth_metadata_fails_in_discovery() {
     let bare = MockServer::start().await;
-    let mut mcp = client(format!("{}/mcp", bare.uri()), secret_auth(SECRET));
+    let mcp = client(format!("{}/mcp", bare.uri()), secret_auth(SECRET));
 
     let err = mcp.initialize().await.expect_err("nothing to discover");
 
@@ -1300,7 +1299,7 @@ async fn auth_method_the_server_does_not_offer_fails_in_discovery() {
     )
     .await;
     // The server offers only private_key_jwt; the pipeline asks for a secret.
-    let mut mcp = client(fake.url(), secret_auth(SECRET));
+    let mcp = client(fake.url(), secret_auth(SECRET));
 
     let err = mcp.initialize().await.expect_err("method mismatch");
 
@@ -1312,7 +1311,7 @@ async fn auth_method_the_server_does_not_offer_fails_in_discovery() {
 async fn every_issued_token_is_registered_with_the_redactor() {
     let fake = Fake::start(Verify::Secret(SECRET), 3).await;
     let redactor = Arc::new(Redactor::default());
-    let mut mcp = client(fake.url(), secret_auth(SECRET)).with_redactor(Arc::clone(&redactor));
+    let mcp = client(fake.url(), secret_auth(SECRET)).with_redactor(Arc::clone(&redactor));
 
     mcp.initialize().await.expect("handshake succeeds");
     assert_eq!(redactor.redact("seen tok-1 here"), "seen *** here");

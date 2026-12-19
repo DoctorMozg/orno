@@ -173,7 +173,7 @@ Serialized as snake_case. A recording stores it, so a replayed recoverable failu
 
 ## `McpError`
 
-The MCP client returns these.
+The MCP client returns these for transport and lifecycle failures. A server's `isError: true` reply is an `McpToolCallResult` with `ok: false`. The handler returns `RecoverableKind::ToolReported` so the agent can continue.
 
 | Variant                | Fields                                                              | Cause                                                                                                                  |
 | ---------------------- | ------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
@@ -181,7 +181,6 @@ The MCP client returns these.
 | `HandshakeFailed`      | `server: String`, `#[source] Box<dyn Error + Send + Sync>`          | The `initialize` + `tools/list` handshake failed (for HTTP: bad URL, headers or auth. For stdio: process exited mid-handshake). |
 | `CallFailed`           | `server: String`, `tool: String`, `#[source] Box<dyn Error + Send + Sync>` | A `tools/call` request failed at the transport level, such as a connection drop. The agent loop treats it as terminal (`ToolError::Invocation`). |
 | `CallTimedOut`         | `server: String`, `tool: String`, `after_secs: u64`                 | No reply within the call's limit: the server's `call_timeout_secs`, else `mcp_defaults.call_timeout_secs`, else 30, cut to what is left of `budget.timeout_secs`. `after_secs` is the limit applied, rounded up to whole seconds. `after_secs: 0` means the run deadline had already passed, so the call was never sent. Otherwise the server is sent a cancel. The agent loop surfaces it to the model as `RecoverableKind::Timeout`, warning that the call may have partly run, or with `after_secs: 0` that the run's time budget ran out. |
-| `ToolError`            | `server: String`, `tool: String`, `message: String`                 | The server reported `isError: true`. The agent loop surfaces it to the model as `RecoverableKind::ToolReported`.       |
 
 ## SDK `worker_timeout`
 

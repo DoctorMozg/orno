@@ -812,11 +812,11 @@ let mut child = Command::new("video-mcp-server")
 let stdout = child.stdout.take().expect("stdout is piped");
 let stdin = child.stdin.take().expect("stdin is piped");
 
-let mut client = RmcpClient::from_pipes("video".to_string(), stdout, stdin)
+let client = RmcpClient::from_pipes("video".to_string(), stdout, stdin)
     .with_call_timeout(None)?                              // renders take as long as they take
     .with_startup_timeout(Some(Duration::from_secs(10)))?;
-let advertised = client.initialize().await?;
 let client: Arc<dyn McpClient> = Arc::new(client);
+let advertised = client.initialize().await?;
 
 let mcp_tools: Vec<Arc<dyn ToolHandler>> = advertised
     .into_iter()
@@ -852,7 +852,9 @@ This needs tokio's `process` feature. Add the handlers to `LoopAgentConfig.tools
 
 A call that runs out of time returns `McpError::CallTimedOut`, which the model sees as a tool error, and the loop continues. If startup runs out of time, `initialize` fails with `McpError::HandshakeFailed`, whose source is an `McpStartupTimeout`. When that limit is under a second, `McpStartupTimeout.limit_secs` reports it rounded up to whole seconds.
 
-**Lifecycle.** The pipes serve one `initialize` attempt. `shutdown` takes `&mut self` and only closes orno's ends of the pipes: call it through `Arc::get_mut` once the agent and the handlers are dropped, then stop the child yourself.
+**Lifecycle.** The pipes serve one initialize attempt. Call `client.shutdown().await?` through the shared `Arc<dyn McpClient>` to close orno's ends of the pipes, then stop the child yourself. The same connection supports overlapping tool calls from separate agents.
+
+For servers declared in a `PipelineSpec`, start a `McpSessionPool` with the run's event sink, redactor and cancellation future. It starts referenced servers, discovers tools and expands the plan's wildcards. Add the result of `take_tool_handlers()` to the agent's tools and call `pool.shutdown().await` at run end. The pool drains initialized sessions if startup fails or the cancellation future resolves. Enable `mcp-auth` for OAuth servers.
 
 **Without the `mcp` feature**, implement `McpClient` and wrap it in the same `McpToolHandler`:
 
@@ -868,7 +870,7 @@ impl McpClient for InProcessRenderer {
     fn server_name(&self) -> &str {
         "video"
     }
-    async fn initialize(&mut self) -> Result<Vec<McpTool>, McpError> {
+    async fn initialize(&self) -> Result<Vec<McpTool>, McpError> {
         Ok(vec![McpTool {
             name: "render".into(),
             description: "Render a storyboard shot.".into(),
@@ -878,7 +880,7 @@ impl McpClient for InProcessRenderer {
     async fn call_tool(&self, tool: &str, args: Value) -> Result<McpToolCallResult, McpError> {
         Ok(McpToolCallResult { ok: true, content: format!("{tool} queued: {args}") })
     }
-    async fn shutdown(&mut self) -> Result<(), McpError> {
+    async fn shutdown(&self) -> Result<(), McpError> {
         Ok(())
     }
 }

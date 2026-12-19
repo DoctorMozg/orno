@@ -246,7 +246,7 @@ async fn active_privacy_keeps_the_mcp_network_effect_gate() {
     let dir = tempfile::tempdir().unwrap();
     let invoked = dir.path().join("mcp-args.json");
     let (client, discovered) = start_mcp_gate_fixture(&invoked).await;
-    let mut client = Arc::new(client);
+    let client = Arc::new(client);
     let privacy: MiddlewareConfig = serde_json::from_value(json!({"pii":{"recognizers":[{
         "id":"mcp_msg_email","kind":"email","action":"redact"
     }]}}))
@@ -287,13 +287,10 @@ async fn active_privacy_keeps_the_mcp_network_effect_gate() {
         assert_eq!(output.content, "noted");
         assert_mcp_effect_feedback(&transport, &sink, &invoked, allow_network, RAW);
     }
-    tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        Arc::get_mut(&mut client).unwrap().shutdown(),
-    )
-    .await
-    .unwrap()
-    .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), client.shutdown())
+        .await
+        .unwrap()
+        .unwrap();
 }
 
 #[cfg(all(feature = "mcp", unix))]
@@ -356,7 +353,7 @@ async fn start_mcp_fixture(
         startup_timeout_secs: None,
         effect: DeclaredEffect::default(),
     };
-    let mut client = RmcpClient::new_stdio("gate".into(), &config, None).unwrap();
+    let client = RmcpClient::new_stdio("gate".into(), &config, None).unwrap();
     let tools = tokio::time::timeout(std::time::Duration::from_secs(5), client.initialize())
         .await
         .unwrap()
@@ -441,18 +438,13 @@ fn mcp_fixture_feedback(transport: &super::helpers::RecordingScriptedTransport) 
 }
 
 #[cfg(all(feature = "mcp", unix))]
-async fn shutdown_mcp_fixture(mut client: Arc<crate::mcp::RmcpClient>) {
+async fn shutdown_mcp_fixture(client: Arc<crate::mcp::RmcpClient>) {
     use crate::mcp::McpClient;
 
-    tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        Arc::get_mut(&mut client)
-            .expect("agent and handlers dropped")
-            .shutdown(),
-    )
-    .await
-    .unwrap()
-    .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), client.shutdown())
+        .await
+        .unwrap()
+        .unwrap();
 }
 
 /// `(tool_name, reason_code)` of every `ToolDenied` event, in order.

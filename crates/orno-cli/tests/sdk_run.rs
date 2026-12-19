@@ -422,6 +422,8 @@ fn closing_the_client_during_mcp_startup_stops_the_run() {
 
     let dir = tempfile::tempdir().expect("MCP fixture directory");
     let started = dir.path().join("started");
+    let first = dir.path().join("first.py");
+    write_mcp_discovery_fixture(&first);
     let mut child = sdk();
     let mut stdin = child.stdin.take().expect("SDK stdin");
     let mut stdout = BufReader::new(child.stdout.take().expect("SDK stdout"));
@@ -433,13 +435,15 @@ fn closing_the_client_during_mcp_startup_stops_the_run() {
             "plan": {
                 "budget": {"max_agent_calls": 1, "timeout_secs": 20},
                 "agents": {"user": {
-                    "model": "m", "provider": "openai", "allowed_tools": ["mcp.slow.*"],
+                    "model": "m", "provider": "openai", "allowed_tools": ["mcp.first.*", "mcp.slow.*"],
                     "policy": {"max_iterations": 1, "max_total_tokens": 1000,
                         "max_tool_calls": 1, "max_subagent_depth": 0,
                         "allow_mutations": true, "allow_network": true,
                         "max_parse_retries": 0}
                 }},
-                "mcp_servers": {"slow": {
+                "mcp_servers": {
+                    "first": {"transport":"stdio","command":["python3",first]},
+                    "slow": {
                     "transport": "stdio",
                     "command": ["sh", "-c", "touch \"$1\"; exec sleep 15", "mcp", started]
                 }}
@@ -459,6 +463,7 @@ fn closing_the_client_during_mcp_startup_stops_the_run() {
         if let Some(status) = child.try_wait().expect("try waiting for Orno") {
             assert!(server_started, "MCP fixture did not start");
             assert!(!status.success());
+            assert_mcp_startup_drain(&mut stdout);
             return;
         }
         sleep(Duration::from_millis(10));
@@ -466,6 +471,53 @@ fn closing_the_client_during_mcp_startup_stops_the_run() {
     child.kill().expect("stop unresponsive Orno");
     child.wait().expect("reap Orno");
     panic!("Orno kept waiting for the MCP server after the SDK disconnected");
+}
+
+#[cfg(unix)]
+fn write_mcp_discovery_fixture(path: &std::path::Path) {
+    std::fs::write(
+        path,
+        r#"
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg["method"] == "initialize":
+        result = {"protocolVersion":"2024-11-05","capabilities":{"tools":{}},
+                  "serverInfo":{"name":"first","version":"1"}}
+    elif msg["method"] == "tools/list":
+        result = {"tools":[]}
+    else:
+        continue
+    print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":result}), flush=True)
+"#,
+    )
+    .unwrap();
+}
+
+#[cfg(unix)]
+fn assert_mcp_startup_drain(stdout: &mut impl Read) {
+    let mut remaining = String::new();
+    stdout
+        .read_to_string(&mut remaining)
+        .expect("read MCP lifecycle");
+    let stages: Vec<String> = remaining
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter_map(|frame| {
+            let event = &frame["event"]["event"];
+            (event["server"] == "first").then(|| event["type"].as_str().unwrap().to_owned())
+        })
+        .collect();
+    assert_eq!(
+        stages,
+        [
+            "mcp_server_starting",
+            "mcp_server_handshaked",
+            "mcp_server_shutting_down",
+            "mcp_server_exited"
+        ],
+        "{remaining}"
+    );
 }
 
 #[test]

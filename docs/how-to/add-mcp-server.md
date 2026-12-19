@@ -205,7 +205,9 @@ At run start, before `run()`:
 
 1. For each server some agent lists in `allowed_tools`, orno spawns the process, or connects, and sends `initialize` then `tools/list`, all within `startup_timeout_secs` and within what is left of the run's `budget.timeout_secs`. A declared server no agent lists is not started; `orno validate` warns about it. Startup time counts against `budget.timeout_secs`.
 2. It resolves each agent's wildcard against that list once. A tool the server adds mid-run is not exposed. The next run picks it up.
-3. At run end it shuts the server down, and reaps a stdio child's process group.
+3. At run end it shuts down the connections within a five-second grace period and reaps stdio children. If startup fails or is cancelled, it also drains the sessions that already started.
+
+Concurrent agents can call tools over the same server connection. Tool results keep the server's text and append `structuredContent` as JSON when the text does not already contain the same value. orno drains stdio stderr throughout the connection. Debug logging records a bounded prefix for oversized lines, or only byte counts when the run has a privacy policy.
 
 Events show it: `mcp_server_starting`, `mcp_server_handshaked`, then per call `mcp_tool_call_sent` and `mcp_tool_call_completed`, and at the end `mcp_server_shutting_down` and `mcp_server_exited`. Shutdown events can follow `run_finished`. See [events](../reference/events.md#mcp-events).
 
