@@ -4,14 +4,12 @@
 //! Sub-modules:
 //! - `js`        — the run itself: planning, wiring, the signal race
 //! - `js_tape`   — `--record` / `--resume` recordings
-//! - `agent`     — builtin tools, sandbox preparation, `LoopAgent` wiring
 //! - `mcp`       — MCP startup failure reporting
 //! - `sdk_hooks` — loop hooks answered by the SDK host
 //! - `sdk_out`   — ordered, bounded SDK stdout queue drained by one writer thread
 //! - `secrets`   — dotenv parsing, inline `-e` handling, `resolve_declared`
 //! - `transport` — `GenAiTransport` and the test transport escape hatch
 
-pub(crate) mod agent;
 pub(crate) mod js;
 mod js_tape;
 mod mcp;

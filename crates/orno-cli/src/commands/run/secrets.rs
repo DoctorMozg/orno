@@ -11,10 +11,13 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde_json::Value;
 
 use orno_core::events::Redactor;
-use orno_core::pipeline::secret::opaque_env_value;
-use orno_core::pipeline::{PipelineSpec, credential_env_key};
+use orno_core::pipeline::PipelineSpec;
 
 use super::RunFlags;
+
+pub(crate) fn host_env(name: &str) -> Option<String> {
+    std::env::var(name).ok()
+}
 
 /// Values for the names a script declares in `export const env` and
 /// `export const secrets`.
@@ -121,56 +124,6 @@ fn parse_inline_env(s: &str) -> Result<(String, String)> {
 /// Declared secrets, the API keys of the providers this pipeline uses, the
 /// credential-looking literals in the spec and `bash_env.pass` values, so
 /// credentials that were never declared as secrets are still redacted.
-pub(crate) fn redaction_values(
-    spec: &PipelineSpec,
-    secrets: &BTreeMap<String, String>,
-) -> BTreeMap<String, String> {
-    redaction_values_with(spec, secrets, |name| std::env::var(name).ok())
-}
-
-/// [`redaction_values`] reading provider keys and passed variables through `lookup`.
-pub(crate) fn redaction_values_with(
-    spec: &PipelineSpec,
-    secrets: &BTreeMap<String, String>,
-    lookup: impl Fn(&str) -> Option<String>,
-) -> BTreeMap<String, String> {
-    let providers = spec.agents.values().map(|a| a.provider.as_str());
-    let mut out = provider_key_values(secrets, providers, &lookup);
-    for (key, value) in spec.literal_credentials() {
-        out.entry(key).or_insert(value);
-    }
-    for (name, value) in bash_pass_values(spec, &lookup) {
-        // A declared secret may share the name yet hold another value; the shell gets this one.
-        if out.get(&name).is_some_and(|existing| *existing != value) {
-            out.insert(format!("bash_env.pass.{name}"), value);
-        } else {
-            out.entry(name).or_insert(value);
-        }
-    }
-    out
-}
-
-/// Values of the agents' `bash_env.pass` names that look like credentials: a
-/// credential-shaped name, or an opaque value under any name.
-pub(crate) fn bash_pass_values(
-    spec: &PipelineSpec,
-    lookup: impl Fn(&str) -> Option<String>,
-) -> BTreeMap<String, String> {
-    let names: BTreeSet<&str> = spec
-        .agents
-        .values()
-        .flat_map(|agent| agent.policy.bash_env.pass.iter().map(String::as_str))
-        .collect();
-    names
-        .into_iter()
-        .filter_map(|name| {
-            let value = lookup(name)?;
-            (credential_env_key(name) || opaque_env_value(&value))
-                .then(|| (name.to_string(), value))
-        })
-        .collect()
-}
-
 pub(crate) fn provider_key_values<'a>(
     secrets: &BTreeMap<String, String>,
     providers: impl Iterator<Item = &'a str>,
@@ -179,7 +132,12 @@ pub(crate) fn provider_key_values<'a>(
     let mut out = secrets.clone();
     for env_name in providers.filter_map(orno_core::llm::provider_api_key_env) {
         if let Some(value) = lookup(env_name) {
-            out.entry(env_name.to_string()).or_insert(value);
+            let name = if out.get(env_name).is_some_and(|existing| existing != &value) {
+                format!("provider_env:{env_name}")
+            } else {
+                env_name.to_owned()
+            };
+            out.entry(name).or_insert(value);
         }
     }
     out
@@ -196,10 +154,10 @@ pub(crate) fn preliminary_redactor(
             .values()
             .filter_map(|agent| agent["provider"].as_str())
     });
-    let known = provider_key_values(known, providers, |name| std::env::var(name).ok());
+    let inferred = provider_key_values(known, providers, host_env);
     serde_json::from_value::<PipelineSpec>(plan.clone()).map_or_else(
         |_| {
-            let mut literals: BTreeSet<_> = known.values().map(String::as_str).collect();
+            let mut literals: BTreeSet<_> = inferred.values().map(String::as_str).collect();
             for section in ["agents", "commands", "mcp_servers"] {
                 for item in plan[section]
                     .as_object()
@@ -225,7 +183,10 @@ pub(crate) fn preliminary_redactor(
                     .collect(),
             )
         },
-        |spec| spec.inspection_redactor(&known, declared),
+        |spec| {
+            Redactor::for_pipeline(&spec, known, host_env)
+                .combined_with(&spec.inspection_redactor(known, declared))
+        },
     )
 }
 
@@ -647,19 +608,15 @@ mod header_redaction_tests {
             ("X-Ref", serde_json::json!({ "$secret": "TENANT" })),
         ]);
 
-        let values = redaction_values(&spec, &BTreeMap::new());
-
-        assert!(values.values().any(|v| v == "literal-hdr-value"));
-        assert!(
-            !values.keys().any(|k| k.contains("X-Ref")),
-            "a reference is covered through the secret it names: {values:?}"
-        );
+        let redactor = Redactor::for_pipeline(&spec, &BTreeMap::new(), |_| None);
+        assert_ne!(redactor.redact("literal-hdr-value"), "literal-hdr-value");
+        assert_eq!(redactor.redact("TENANT"), "TENANT");
     }
 
     #[test]
     fn redactor_scrubs_a_literal_header_value_from_event_text() {
         let spec = spec_with_headers(&[("X-Literal", serde_json::json!("literal-hdr-value"))]);
-        let redactor = Redactor::new(&redaction_values(&spec, &BTreeMap::new()));
+        let redactor = Redactor::for_pipeline(&spec, &BTreeMap::new(), |_| None);
 
         let redacted = redactor.redact("upstream said: bad header literal-hdr-value");
 
@@ -745,7 +702,7 @@ mod bash_pass_redaction_tests {
 
     fn agent(pass: &[&str]) -> Value {
         serde_json::json!({
-            "model": "m", "provider": "ollama",
+            "model": "m", "provider": "openai",
             "policy": {
                 "max_iterations": 1, "max_total_tokens": 1, "max_tool_calls": 0,
                 "max_subagent_depth": 0, "allow_mutations": false,
@@ -780,91 +737,81 @@ mod bash_pass_redaction_tests {
     fn a_passed_credential_named_variable_joins_the_redaction_set() {
         let spec = spec_passing(&["GITHUB_TOKEN"], &[]);
 
-        let values = bash_pass_values(&spec, host_env);
-
-        assert_eq!(
-            values.get("GITHUB_TOKEN").map(String::as_str),
-            Some("ghp_abc123")
-        );
+        let redactor = Redactor::for_pipeline(&spec, &BTreeMap::new(), host_env);
+        assert_ne!(redactor.redact("ghp_abc123"), "ghp_abc123");
     }
 
     #[test]
     fn a_credential_name_is_redacted_whatever_its_value_looks_like() {
         let spec = spec_passing(&["SHORT_TOKEN"], &[]);
-
-        let values = bash_pass_values(&spec, host_env);
-
-        assert_eq!(values.get("SHORT_TOKEN").map(String::as_str), Some("x"));
+        let redactor = Redactor::for_pipeline(&spec, &BTreeMap::new(), host_env);
+        assert_ne!(redactor.redact("x"), "x");
     }
 
     #[test]
     fn an_opaque_value_under_an_ordinary_name_joins_the_redaction_set() {
         let spec = spec_passing(&[], &["MY_VAR"]);
-
-        let values = bash_pass_values(&spec, host_env);
-
-        assert_eq!(
-            values.get("MY_VAR").map(String::as_str),
-            Some("a1b2c3d4e5f6g7h8i9")
-        );
+        let redactor = Redactor::for_pipeline(&spec, &BTreeMap::new(), host_env);
+        assert_ne!(redactor.redact("a1b2c3d4e5f6g7h8i9"), "a1b2c3d4e5f6g7h8i9");
     }
 
     #[test]
     fn ordinary_values_under_ordinary_names_are_not_redacted() {
         let spec = spec_passing(&["DEBUG"], &["WORK_DIR"]);
-
-        let values = bash_pass_values(&spec, host_env);
-
-        assert!(values.is_empty(), "{values:?}");
+        let redactor = Redactor::for_pipeline(&spec, &BTreeMap::new(), host_env);
+        assert!(redactor.is_noop());
     }
 
     #[test]
     fn an_unset_passed_name_adds_nothing() {
         let spec = spec_passing(&["UNSET_TOKEN"], &[]);
-
-        let values = bash_pass_values(&spec, host_env);
-
-        assert!(values.is_empty(), "{values:?}");
+        let redactor = Redactor::for_pipeline(&spec, &BTreeMap::new(), host_env);
+        assert!(redactor.is_noop());
     }
 
     #[test]
-    fn only_names_listed_in_pass_are_read() {
+    fn only_provider_keys_and_names_listed_in_pass_are_read() {
         let spec = spec_passing(&["GITHUB_TOKEN"], &["MY_VAR", "DEBUG"]);
         let queried = std::cell::RefCell::new(BTreeSet::new());
-
-        let values = bash_pass_values(&spec, |name| {
-            queried.borrow_mut().insert(name.to_string());
+        let redactor = Redactor::for_pipeline(&spec, &BTreeMap::new(), |name| {
+            queried.borrow_mut().insert(name.to_owned());
             host_env(name)
         });
-
         assert_eq!(
             queried.into_inner(),
-            BTreeSet::from(["DEBUG", "GITHUB_TOKEN", "MY_VAR"].map(String::from))
+            BTreeSet::from(["DEBUG", "GITHUB_TOKEN", "MY_VAR", "OPENAI_API_KEY"].map(String::from))
         );
-        assert_eq!(
-            values.keys().map(String::as_str).collect::<Vec<_>>(),
-            ["GITHUB_TOKEN", "MY_VAR"]
-        );
+        assert_ne!(redactor.redact("ghp_abc123"), "ghp_abc123");
+        assert_ne!(redactor.redact("a1b2c3d4e5f6g7h8i9"), "a1b2c3d4e5f6g7h8i9");
     }
 
     #[test]
-    fn redaction_values_include_passed_credentials_and_declared_secrets() {
+    fn declared_secrets_and_host_credentials_with_the_same_name_are_all_protected() {
         let spec = spec_passing(&["GITHUB_TOKEN"], &[]);
-        let declared = BTreeMap::from([("OWN".to_string(), "own-secret-value".to_string())]);
-
-        let values = redaction_values_with(&spec, &declared, host_env);
-
-        assert_eq!(
-            values.get("GITHUB_TOKEN").map(String::as_str),
-            Some("ghp_abc123")
-        );
-        assert_eq!(
-            values.get("OWN").map(String::as_str),
-            Some("own-secret-value")
-        );
-        let redacted =
-            Redactor::new(&values).redact("bash printed ghp_abc123 and own-secret-value");
-        assert!(!redacted.contains("ghp_abc123"), "{redacted}");
-        assert!(!redacted.contains("own-secret-value"), "{redacted}");
+        let declared = BTreeMap::from([
+            (
+                "GITHUB_TOKEN".to_owned(),
+                "declared-github-value".to_owned(),
+            ),
+            (
+                "OPENAI_API_KEY".to_owned(),
+                "declared-openai-value".to_owned(),
+            ),
+        ]);
+        let redactor = Redactor::for_pipeline(&spec, &declared, |name| {
+            if name == "OPENAI_API_KEY" {
+                Some("host-openai-value".to_owned())
+            } else {
+                host_env(name)
+            }
+        });
+        for credential in [
+            "declared-github-value",
+            "ghp_abc123",
+            "declared-openai-value",
+            "host-openai-value",
+        ] {
+            assert_ne!(redactor.redact(credential), credential);
+        }
     }
 }

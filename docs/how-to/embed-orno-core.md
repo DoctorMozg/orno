@@ -854,6 +854,34 @@ A call that runs out of time returns `McpError::CallTimedOut`, which the model s
 
 **Lifecycle.** The pipes serve one initialize attempt. Call `client.shutdown().await?` through the shared `Arc<dyn McpClient>` to close orno's ends of the pipes, then stop the child yourself. The same connection supports overlapping tool calls from separate agents.
 
+For a complete script run, use `execution::RunBuilder` with a validated `PipelineSpec`, an event sink and a shared redactor. Register custom provider and tool descriptors through the builder, then call `preflight` before creating the optional tape. Build the redactor with `Redactor::for_pipeline` if the host supplies the environment lookup.
+
+```rust,ignore
+use orno_core::agent::cancel_pair;
+use orno_core::execution::{RunBindings, RunBuilder, ScriptTape, new_run_id};
+
+let preparation = RunBuilder::new(spec, sink, redactor)
+    .with_transport(transport)
+    .preflight(&secrets)?;
+let (cancel, signal) = cancel_pair();
+let run = preparation.start(
+    RunBindings {
+        run_id: new_run_id(),
+        env,
+        clock_ms: 0.0,
+        started_at: tokio::time::Instant::now(),
+        tape: ScriptTape::default(),
+    },
+    signal.cancelled(),
+).await?;
+let completion = run.run(&vm, &signal).await;
+if let Some(error) = completion.recording_error {
+    return Err(error.into());
+}
+```
+
+Call `cancel.cancel()` from the host to stop dispatch and settle outstanding calls. `PreparedRun` drains MCP sessions, finishes worktree cleanup, and awaits durable recording synchronization before emitting a terminal event. The outcome commits at the end of MCP drain. A cancellation during cleanup or tape sync leaves that outcome in force. When recording, pass the same downstream sink to the builder and to `TapeRecorder`. `ScriptRunner::run` also works for callers who manage their own executors and lifecycle.
+
 For servers declared in a `PipelineSpec`, start a `McpSessionPool` with the run's event sink, redactor and cancellation future. It starts referenced servers, discovers tools and expands the plan's wildcards. Add the result of `take_tool_handlers()` to the agent's tools and call `pool.shutdown().await` at run end. The pool drains initialized sessions if startup fails or the cancellation future resolves. Enable `mcp-auth` for OAuth servers.
 
 For a run with a privacy policy, set `McpSessionConfig.metadata_only` and disable the `rmcp` target and its descendants in the host's tracing subscriber (for example, `rmcp=off` in an `EnvFilter`). The pool omits stdio stderr contents and suppresses inline startup tracing for both transports. The pinned rmcp release spawns its service and HTTP workers on Tokio, where they use the global subscriber and can trace full protocol messages, including tool replies. Apply the filter before starting the pool and keep it active through shutdown.

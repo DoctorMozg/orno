@@ -1143,9 +1143,9 @@ fn sdk_stream_structured_output_only_streams_the_model_text() {
 #[test]
 fn sdk_stream_structured_reply_preserves_resolved_pii_policy() {
     let response = json!({"content": "Here it is", "finish_reason": "tool_calls", "tool_calls": [
-        {"call_id": "respond", "fn_name": "Respond", "fn_arguments": {"answer": "fixturetail"}}
+        {"call_id": "respond", "fn_name": "Respond", "fn_arguments": {"answer": "fixturetail", "note": "public-note"}}
     ]});
-    let answer = json!({"answer": "fixturetail"});
+    let answer = json!({"answer": "fixturetail", "note": "public-note"});
     let field = json!({"fields": [{"id": "mask-text", "pointer": "/text", "action": "redact"}]});
     let recognizer = json!({"recognizers": [{"id": "mask-serialized-answer", "kind": "regex",
         "pattern": r#""answer":"fixturetail""#, "action": "redact"}]});
@@ -1155,17 +1155,24 @@ fn sdk_stream_structured_reply_preserves_resolved_pii_policy() {
     for (default, override_, pii_active, expected) in [
         (field.clone(), Some(json!(false)), false, Some(answer)),
         (
-            answer_field,
+            answer_field.clone(),
             None,
             true,
-            Some(json!({"answer": "[REDACTED:FIELD]"})),
+            Some(json!({"answer": "[REDACTED:FIELD]", "note": "public-note"})),
+        ),
+        (
+            field.clone(),
+            Some(answer_field),
+            true,
+            Some(json!({"answer": "[REDACTED:FIELD]", "note": "public-note"})),
         ),
         (field, None, true, None),
         (json!(false), Some(recognizer), true, None),
     ] {
         let mut plan = stream_plan();
         plan["agents"]["helper"]["output_schema"] = json!({"type": "object",
-            "properties": {"answer": {"type": "string"}}, "required": ["answer"]});
+            "properties": {"answer": {"type": "string"}, "note": {"type": "string"}},
+            "required": ["answer", "note"]});
         plan["middleware"] = json!({"pii": default});
         if let Some(pii) = override_ {
             plan["agents"]["helper"]["middleware"] = json!({"pii": pii});
@@ -5482,4 +5489,262 @@ fn assert_sdk_command_timeout(timeline: &[Value], limit_secs: u64) {
             "stderr": "",
         })
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn sdk_drain_keeps_measured_usage_and_worktree_until_the_outcome_commits() {
+    for signal in [
+        None,
+        Some(("-INT", "SIGINT received", 130)),
+        Some(("-TERM", "SIGTERM received", 143)),
+    ] {
+        assert_sdk_drain(signal);
+    }
+}
+
+#[cfg(unix)]
+fn sdk_drain_plan(dir: &std::path::Path) -> Value {
+    for args in [
+        vec!["init", "--quiet"],
+        vec!["commit", "--quiet", "--allow-empty", "-m", "fixture"],
+    ] {
+        let output = Command::new("git")
+            .current_dir(dir)
+            .args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.test",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+    let fixture = dir.join("server.py");
+    let release = dir.join("release");
+    let entered = dir.join("drained-stdin");
+    write_mcp_discovery_fixture(&fixture);
+    {
+        let source = std::fs::read_to_string(&fixture).unwrap();
+        std::fs::write(&fixture, format!(
+            "import signal, time, pathlib\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\n{source}\n{}",
+            r"
+pathlib.Path(sys.argv[1]).touch()
+while not pathlib.Path(sys.argv[2]).exists():
+    time.sleep(0.005)
+"
+        )).unwrap();
+    }
+    let tape = dir.join("responses.json");
+    std::fs::write(
+        &tape,
+        json!([{
+            "content": "paid", "finish_reason": "stop",
+            "usage": {"prompt_tokens": 4, "completion_tokens": 3, "total_tokens": 7},
+        }])
+        .to_string(),
+    )
+    .unwrap();
+    json!({
+        "budget": {"max_agent_calls": 1, "timeout_secs": 30},
+        "git": {"repo": ".", "max_worktrees": 1},
+        "agents": {"worker": {
+            "model": "fixture", "provider": "openai", "allowed_tools": ["mcp.fixture.*"],
+            "policy": {"max_iterations": 1, "max_total_tokens": 1000, "max_tool_calls": 1,
+                       "max_subagent_depth": 0, "allow_mutations": false, "allow_network": false}
+        }},
+        "mcp_servers": {"fixture": {
+            "transport": "stdio", "effect": "read_only",
+            "command": ["python3", fixture, entered, release],
+        }},
+    })
+}
+
+#[cfg(unix)]
+fn sdk_work_until_drain(
+    stdin: &mut ChildStdin,
+    frames: &Frames,
+    plan: &Value,
+    deadline: Instant,
+) -> (std::path::PathBuf, Vec<Value>) {
+    assert_eq!(frames.next_until(deadline).unwrap()["type"], "ready");
+    send(stdin, &start_frame(plan, &json!({})));
+    let mut events = Vec::new();
+    assert_eq!(
+        frames
+            .next_past_events_until(&mut events, deadline)
+            .unwrap()["type"],
+        "started"
+    );
+    send(
+        stdin,
+        &json!({
+            "type": "call", "id": 1, "kind": "worktree", "name": "worktree",
+            "payload": {"name": "candidate"},
+        }),
+    );
+    let reply = frames
+        .next_past_events_until(&mut events, deadline)
+        .unwrap();
+    assert_eq!(reply["ok"], true, "{reply}");
+    let worktree = std::path::PathBuf::from(reply["value"]["path"].as_str().unwrap());
+    send(
+        stdin,
+        &json!({
+            "type": "call", "id": 2, "kind": "agent", "name": "worker",
+            "payload": {"prompt": "charge usage"},
+        }),
+    );
+    assert_eq!(
+        frames
+            .next_past_events_until(&mut events, deadline)
+            .unwrap()["ok"],
+        true
+    );
+    send(stdin, &finish_frame());
+    loop {
+        let frame = frames.next_until(deadline).unwrap();
+        assert_eq!(frame["type"], "event", "{frame}");
+        let event = frame["event"]["event"].clone();
+        assert_ne!(
+            event["type"], "run_finished",
+            "terminal event overtook MCP drain"
+        );
+        let draining = event["type"] == "mcp_server_shutting_down";
+        events.push(event);
+        if draining {
+            break;
+        }
+    }
+    (worktree, events)
+}
+
+#[cfg(unix)]
+fn signal_sdk_drain(
+    child: &Child,
+    diagnostics: &std::sync::mpsc::Receiver<String>,
+    signal: Option<(&str, &str, i32)>,
+    deadline: Instant,
+) -> i32 {
+    if let Some((signal, marker, code)) = signal {
+        assert!(
+            Command::new("kill")
+                .args([signal, &child.id().to_string()])
+                .status()
+                .unwrap()
+                .success()
+        );
+        loop {
+            let line = diagnostics
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap();
+            if line.contains(marker) {
+                break;
+            }
+        }
+        code
+    } else {
+        0
+    }
+}
+
+#[cfg(unix)]
+fn assert_sdk_drain_terminal(
+    events: &[Value],
+    rest: &[Value],
+    worktree: &std::path::Path,
+    interrupted: bool,
+) {
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event["type"] == "run_finished")
+            .count(),
+        1
+    );
+    let tail: Vec<_> = events
+        .iter()
+        .rev()
+        .take(3)
+        .map(|event| event["type"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        tail,
+        [
+            "run_finished",
+            "mcp_server_exited",
+            "mcp_server_shutting_down"
+        ]
+    );
+    let terminal = events.last().unwrap();
+    assert_eq!(terminal["usage"]["total_tokens"], 7);
+    assert_eq!(terminal["ok"], !interrupted);
+    assert_eq!(worktree.exists(), interrupted);
+    if interrupted {
+        assert_eq!(terminal["kept_worktrees"], json!([worktree]));
+        assert_eq!(terminal["failed_nodes"], json!(["<interrupted>"]));
+        assert!(terminal.get("output").is_none() && terminal.get("error").is_none());
+    } else {
+        assert!(terminal.get("kept_worktrees").is_none());
+        assert_eq!(rest.last().unwrap()["type"], "finished");
+    }
+}
+
+#[cfg(unix)]
+fn assert_sdk_drain(signal: Option<(&str, &str, i32)>) {
+    let dir = tempfile::tempdir().unwrap();
+    let plan = sdk_drain_plan(dir.path());
+    let entered = dir.path().join("drained-stdin");
+    let release = dir.path().join("release");
+    let tape = dir.path().join("responses.json");
+    let mut child = sdk_command()
+        .current_dir(dir.path())
+        .env("ORNO_TEST_LLM_TRANSPORT", "scripted")
+        .env("ORNO_TEST_SCRIPTED_TAPE", &tape)
+        .env("RUST_LOG", "info")
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start SDK");
+    let mut stdin = child.stdin.take().unwrap();
+    let frames = Frames::read(BufReader::new(child.stdout.take().unwrap()));
+    let (logged, diagnostics) = std::sync::mpsc::channel();
+    let stderr = child.stderr.take().unwrap();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            if logged.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let deadline = Instant::now() + FRAME_WAIT;
+    let (worktree, mut events) = sdk_work_until_drain(&mut stdin, &frames, &plan, deadline);
+    while !entered.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "MCP fixture never reached its drain gate"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(worktree.is_dir());
+    let code = signal_sdk_drain(&child, &diagnostics, signal, deadline);
+    std::fs::write(release, "").unwrap();
+    let rest = frames
+        .rest(deadline)
+        .unwrap_or_else(|err| stop_worker(&mut child, err));
+    assert_eq!(
+        exit_within(&mut child, FRAME_WAIT).unwrap().code(),
+        Some(code)
+    );
+    events.extend(
+        rest.iter()
+            .filter(|frame| frame["type"] == "event")
+            .map(|frame| frame["event"]["event"].clone()),
+    );
+    assert_sdk_drain_terminal(&events, &rest, &worktree, signal.is_some());
 }

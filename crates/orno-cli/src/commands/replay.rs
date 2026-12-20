@@ -14,7 +14,6 @@ use anyhow::{Context, Result, bail, ensure};
 use orno_core::events::{Redactor, StreamingSink};
 use orno_core::execution::{
     OnMiss, ReplayTape, RunnerConfig, ScriptRunInputs, ScriptRunner, ScriptTape, TapeHeader,
-    TapePhase,
 };
 use orno_core::node::NodeRegistry;
 use orno_core::pipeline::PipelineSpec;
@@ -23,7 +22,7 @@ use serde_json::Value;
 
 use super::run::js::finish_script_run;
 use super::script::{LoadedScript, load_script_recorded};
-use super::{Interrupted, emit_interrupted, progress::with_progress};
+use super::{Interrupted, ShutdownRequest, emit_interrupted, progress::with_progress};
 
 /// Everything a replay needs from the recording and the script it names.
 struct Prepared {
@@ -61,7 +60,11 @@ async fn prepare(tape: ReplayTape, recording: &Path, script: Option<&Path>) -> R
         .spec
         .resolve_secrets(&loaded.secrets)
         .with_context(|| format!("resolving secrets of `{}`", path.display()))?;
-    let redactor = Arc::new(Redactor::new(&loaded.spec.literal_credentials()));
+    let redactor = Arc::new(Redactor::for_pipeline(
+        &loaded.spec,
+        &loaded.secrets,
+        super::run::secrets::host_env,
+    ));
     loaded.vm.admit_console_async(&loaded.spec, &redactor).await;
     Ok(Prepared {
         tape,
@@ -95,11 +98,6 @@ pub async fn run(recording: &Path, script: Option<&Path>, progress: bool) -> Res
         result = prepare(tape, recording, script) => result?,
     };
 
-    for event in tape.run_events(TapePhase::Before) {
-        sink.record(event.clone()).await;
-    }
-    let after: Vec<_> = tape.run_events(TapePhase::After).cloned().collect();
-
     let runner = ScriptRunner::new(
         sink.clone(),
         Arc::new(NodeRegistry::new()),
@@ -118,19 +116,15 @@ pub async fn run(recording: &Path, script: Option<&Path>, progress: bool) -> Res
         },
         started_at: tokio::time::Instant::now(),
     };
-    let outcome = match runner
-        .run_admitted_with_interrupt(&loaded.vm, inputs, signals.recv())
+    let shutdown = ShutdownRequest::new();
+    let replay = Box::pin(runner.run_replay(&loaded.vm, inputs, &shutdown.signal));
+    signals
+        .drive(&shutdown, async {
+            let (outcome, cancelled) = replay.await;
+            if cancelled {
+                return Err(shutdown.interrupted().into());
+            }
+            finish_script_run(&streaming_sink, &outcome)
+        })
         .await
-    {
-        Ok(outcome) => outcome,
-        Err(sig) => {
-            emit_interrupted(&sink, &run_id, true, Vec::new()).await;
-            loaded.vm.cancel();
-            return Err(Interrupted(sig).into());
-        },
-    };
-    for event in after {
-        sink.record(event).await;
-    }
-    finish_script_run(&streaming_sink, &outcome)
 }

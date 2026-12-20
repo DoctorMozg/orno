@@ -11,7 +11,7 @@
 //! created by replacement or omission are checked with the same matcher.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::ops::Range;
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard};
@@ -605,6 +605,54 @@ pub fn valid_output_schema(schema: &Value, output: &Value) -> bool {
 }
 
 impl Redactor {
+    /// Collect known secret values for this plan, using the caller's environment lookup.
+    /// Identical names in different sources can contribute distinct values.
+    #[must_use]
+    pub fn for_pipeline(
+        spec: &crate::pipeline::PipelineSpec,
+        secrets: &BTreeMap<String, String>,
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Self {
+        let values = Self::pipeline_values(spec, secrets, lookup);
+        Self::from_secret_values(values.iter().map(String::as_str))
+    }
+
+    pub(crate) fn pipeline_values(
+        spec: &crate::pipeline::PipelineSpec,
+        secrets: &BTreeMap<String, String>,
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> BTreeSet<String> {
+        use crate::pipeline::credential_env_key;
+        use crate::pipeline::secret::opaque_env_value;
+
+        let mut values: BTreeSet<_> = secrets.values().cloned().collect();
+        values.extend(spec.literal_credentials().into_values());
+        let provider_keys: BTreeSet<_> = spec
+            .agents
+            .values()
+            .filter_map(|agent| crate::llm::provider_api_key_env(&agent.provider))
+            .collect();
+        let names: BTreeSet<_> = provider_keys
+            .iter()
+            .copied()
+            .chain(
+                spec.agents
+                    .values()
+                    .flat_map(|agent| agent.policy.bash_env.pass.iter().map(String::as_str)),
+            )
+            .collect();
+        for name in names {
+            if let Some(value) = lookup(name)
+                && (provider_keys.contains(name)
+                    || credential_env_key(name)
+                    || opaque_env_value(&value))
+            {
+                values.insert(value);
+            }
+        }
+        values
+    }
+
     /// Protect a complete JSON value before any caller formats or caps it.
     /// Return false for a blocked boundary; the value then remains intact.
     pub fn protect_json(

@@ -1,4 +1,8 @@
+use std::cell::Cell;
+use std::future::Future;
 use std::sync::Arc;
+
+use orno_core::agent::{CancelHandle, CancelSignal, cancel_pair};
 
 use orno_core::events::{Event, EventSink, ORNO_VERSION, RunUsage};
 
@@ -68,6 +72,31 @@ impl ShutdownSignals {
         }
     }
 
+    /// Forward graceful cancellation while continuing to poll managed teardown.
+    pub async fn drive<T>(
+        mut self,
+        request: &ShutdownRequest,
+        work: impl Future<Output = anyhow::Result<T>>,
+    ) -> anyhow::Result<T> {
+        let mut work = std::pin::pin!(work);
+        tokio::select! {
+            biased;
+            sig = self.recv() => {
+                request.first.set(Some(sig));
+                request.handle.cancel();
+            },
+            result = &mut work => return result,
+        }
+        tokio::select! {
+            biased;
+            second = self.recv() => {
+                tracing::warn!(signal = second.name(), "second signal; skipping graceful shutdown");
+                Err(request.interrupted().into())
+            },
+            result = work => result,
+        }
+    }
+
     /// Wait for the next shutdown signal and log a WARN naming it, with the
     /// same wording for `run` and `replay` so log pipelines grep one string.
     pub async fn recv(&mut self) -> ShutdownSignal {
@@ -127,6 +156,32 @@ async fn wait_for(stream: Option<&mut tokio::signal::unix::Signal>) {
         return;
     }
     std::future::pending::<()>().await;
+}
+
+/// The host signal paired with core's neutral cancellation request.
+pub struct ShutdownRequest {
+    handle: CancelHandle,
+    pub signal: CancelSignal,
+    first: Cell<Option<ShutdownSignal>>,
+}
+
+impl ShutdownRequest {
+    pub fn new() -> Self {
+        let (handle, signal) = cancel_pair();
+        Self {
+            handle,
+            signal,
+            first: Cell::new(None),
+        }
+    }
+
+    pub fn interrupted(&self) -> Interrupted {
+        Interrupted(
+            self.first
+                .get()
+                .expect("a shutdown signal requested cancellation"),
+        )
+    }
 }
 
 /// Sentinel error returned by `orno run` / `orno replay` when a shutdown

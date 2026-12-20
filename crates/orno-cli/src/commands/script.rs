@@ -15,7 +15,7 @@ use orno_core::script::{ScriptEntry, ScriptLimits, ScriptVm};
 use tokio::sync::oneshot;
 
 use super::run::RunFlags;
-use super::run::secrets::{redaction_values, resolve_declared};
+use super::run::secrets::{host_env, resolve_declared};
 
 /// A script loaded and planned: the VM that still holds `run()`, the spec
 /// its `plan()` returned, and the values of its declared names.
@@ -67,11 +67,12 @@ impl LoadedScript {
 /// `export const env`: the process environment, then `--env-file`, then `-e`.
 pub async fn load_script(path: &Path, flags: &RunFlags) -> Result<LoadedScript> {
     let loaded = load_script_deferred(path, flags).await?;
-    let known = redaction_values(&loaded.spec, &loaded.secrets);
     let redactor = Arc::new(
-        loaded
-            .spec
-            .inspection_redactor(&known, &loaded.vm.declared().secrets),
+        Redactor::for_pipeline(&loaded.spec, &loaded.secrets, host_env).combined_with(
+            &loaded
+                .spec
+                .inspection_redactor(&loaded.secrets, &loaded.vm.declared().secrets),
+        ),
     );
     loaded.vm.admit_console_async(&loaded.spec, &redactor).await;
     Ok(loaded)

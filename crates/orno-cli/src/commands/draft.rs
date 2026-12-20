@@ -9,7 +9,10 @@ use orno_core::llm::{LlmRequest, LlmTransport};
 use orno_core::pipeline::PipelineSpec;
 use serde_json::json;
 
-use super::run::{secrets::provider_key_values, transport::build_transport};
+use super::run::{
+    secrets::{host_env, provider_key_values},
+    transport::build_transport,
+};
 use super::script::load_draft_spec;
 use super::types::ORNO_D_TS;
 use super::{Interrupted, ShutdownSignals};
@@ -67,13 +70,8 @@ pub async fn run(goal: &str, provider: &str, model: &str, output: &Path) -> Resu
         sig = signals.recv() => return Err(Interrupted(sig).into()),
         result = generate(request, transport.as_ref(), staged.path(), &known) => result?,
     };
-    let known = provider_key_values(
-        &known,
-        spec.agents.values().map(|agent| agent.provider.as_str()),
-        |name| std::env::var(name).ok(),
-    );
     let plan = spec
-        .to_plan_display_value_with(&known, &[])
+        .to_plan_display_value_with_env(&known, &[], host_env)
         .context("serializing draft plan")?;
     staged
         .persist_noclobber(output)

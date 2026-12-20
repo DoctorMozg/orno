@@ -10,9 +10,13 @@ use crate::error::TapeError;
 use crate::events::Event;
 use crate::script::HostCall;
 use crate::util::read_tape;
+#[cfg(all(test, unix))]
+use crate::util::tape::REPLAY_LOAD_PROBE;
 
 use super::order::Publication;
-use super::{CallLine, TAPE_FORMAT_VERSION, TapeHeader, TapeLine, TapePhase};
+use super::{
+    CallLine, CallResult, InterruptStage, TAPE_FORMAT_VERSION, TapeHeader, TapeLine, TapePhase,
+};
 
 /// What to do with a call the recording cannot answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,8 +47,8 @@ pub(crate) enum Decision {
 /// completion can differ from the recording. Equal hashes mean equal requests,
 /// so either recorded answer is valid. Strict replay with complete
 /// ordering data matches requests against the recorded start positions.
-/// A matching entry without a reply can only publish in ordered replay. It
-/// is a miss on resume, where a hit must supply an answer.
+/// An unsettled entry publishes its terminal event in strict replay of an
+/// interruption. It is a miss on resume, where a hit must supply an answer.
 /// The driver asks in JS call order. The first call no entry answers is the
 /// miss. With `OnMiss::GoLive` the tape is
 /// then closed: that call and every call started after it run live, even
@@ -59,6 +63,7 @@ pub struct ReplayTape {
     /// Keyed by node id, with each entry's line order for tie-breaking.
     calls: HashMap<String, (usize, CallLine)>,
     run_events: Vec<(TapePhase, Event)>,
+    interruption: Option<(InterruptStage, bool)>,
     publications: VecDeque<Publication>,
     on_miss: OnMiss,
     closed: bool,
@@ -80,8 +85,7 @@ impl ReplayTape {
         })?;
         let mut lines = lines.into_iter();
         let header = read_header(lines.next(), &shown)?;
-        let mut calls = HashMap::new();
-        let mut run_events = Vec::new();
+        let (mut calls, mut run_events, mut interruption) = (HashMap::new(), Vec::new(), None);
         let mut capture_order = on_miss == OnMiss::Fail;
         let mut positions = Vec::new();
         for (order, line) in lines.enumerate() {
@@ -110,6 +114,11 @@ impl ReplayTape {
                     }
                 },
                 TapeLine::RunEvent(line) => run_events.push((line.phase, line.event)),
+                TapeLine::Interrupted { stage, run_started } => {
+                    if interruption.replace((stage, run_started)).is_some() {
+                        return Err(header_error(&shown, "a second interruption marker follows"));
+                    }
+                },
                 TapeLine::Header(_) => return Err(header_error(&shown, "a second header follows")),
             }
         }
@@ -123,6 +132,7 @@ impl ReplayTape {
             header,
             calls,
             run_events,
+            interruption,
             publications,
             on_miss,
             closed: false,
@@ -137,8 +147,17 @@ impl ReplayTape {
         let path = path.to_path_buf();
         let shown = path.display().to_string();
         let dispatch = tracing::dispatcher::get_default(Clone::clone);
+        #[cfg(all(test, unix))]
+        let probe = REPLAY_LOAD_PROBE.try_with(Clone::clone).ok();
         tokio::task::spawn_blocking(move || {
-            tracing::dispatcher::with_default(&dispatch, || Self::load(&path, on_miss))
+            tracing::dispatcher::with_default(&dispatch, || {
+                let load = || Self::load(&path, on_miss);
+                #[cfg(all(test, unix))]
+                if let Some(probe) = probe {
+                    return REPLAY_LOAD_PROBE.sync_scope(probe, load);
+                }
+                load()
+            })
         })
         .await
         .map_err(|source| TapeError::Io {
@@ -159,6 +178,18 @@ impl ReplayTape {
             .iter()
             .filter(move |(p, _)| *p == phase)
             .map(|(_, event)| event)
+    }
+
+    /// The recorded boundary of a graceful interruption, if present.
+    #[must_use]
+    pub fn interrupt_stage(&self) -> Option<InterruptStage> {
+        self.interruption.map(|(stage, _)| stage)
+    }
+
+    /// Whether the interrupted recording captured `RunStarted`.
+    #[must_use]
+    pub fn interrupted_run_started(&self) -> Option<bool> {
+        self.interruption.map(|(_, started)| started)
     }
 
     /// Entries no call has used yet.
@@ -236,9 +267,15 @@ impl ReplayTape {
         let recorded_id = ordered_node.unwrap_or(node_id);
         let own = self.calls.get(recorded_id).map(|(_, line)| &line.entry);
         let own_matches = own.is_some_and(|entry| matches(&entry.request_hash));
+        let can_replay = |result: &CallResult| {
+            result.has_reply()
+                || (self.is_offline()
+                    && self.interrupt_stage() == Some(InterruptStage::DuringScript)
+                    && matches!(result, CallResult::Unsettled))
+        };
         let lacks_reply = ordered_node.is_none()
             && own_matches
-            && own.is_some_and(|entry| !entry.result.has_reply());
+            && own.is_some_and(|entry| !can_replay(&entry.result));
         let reason = if lacks_reply {
             "the recorded call has no reply"
         } else if own.is_some() {
@@ -254,7 +291,7 @@ impl ReplayTape {
             self.calls
                 .iter()
                 .filter(|(_, (_, line))| {
-                    matches(&line.entry.request_hash) && line.entry.result.has_reply()
+                    matches(&line.entry.request_hash) && can_replay(&line.entry.result)
                 })
                 .min_by_key(|(_, (order, _))| *order)
                 .map(|(id, _)| id.clone())

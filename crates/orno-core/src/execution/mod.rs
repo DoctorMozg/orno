@@ -8,7 +8,15 @@ mod config;
 )]
 mod failure;
 #[cfg(feature = "script")]
+mod run_builder;
+#[cfg(feature = "script")]
 mod script_run;
+
+#[cfg(feature = "script")]
+pub use run_builder::{
+    PreparedRun, RunBindings, RunBuilder, RunCompletion, RunPreparation, RunPreparationError,
+    RunRecordingError,
+};
 
 pub use config::{DEFAULT_MAX_PARALLEL_CALLS, RunnerConfig};
 pub(crate) use failure::render_error_chain;
@@ -16,9 +24,9 @@ pub(crate) use failure::render_error_chain;
 pub(crate) use failure::typed_agent_failure;
 #[cfg(feature = "script")]
 pub use script_run::{
-    CallEntry, CallResult, CallUsage, OnMiss, ReplayTape, ScriptRef, ScriptRunInputs,
-    ScriptRunOutcome, ScriptRunner, ScriptTape, TAPE_FORMAT_VERSION, TapeHeader, TapePhase,
-    TapeRecorder, digest_of, masked_secrets,
+    CallEntry, CallResult, CallUsage, InterruptStage, OnMiss, ReplayTape, ScriptRef,
+    ScriptRunInputs, ScriptRunOutcome, ScriptRunner, ScriptTape, TAPE_FORMAT_VERSION, TapeHeader,
+    TapePhase, TapeRecorder, digest_of, masked_secrets,
 };
 
 #[cfg(feature = "script")]

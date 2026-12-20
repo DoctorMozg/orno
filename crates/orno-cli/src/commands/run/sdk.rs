@@ -19,9 +19,10 @@ use orno_core::events::{
 };
 use orno_core::execution::{RunnerConfig, ScriptRunOutcome, new_run_id};
 use orno_core::llm::{OrnoChatMessage, StreamDelta, StreamObserver};
+use orno_core::middleware::ResolvedMiddleware;
 use orno_core::middleware::privacy::{self, Boundary, Disposition, Payload};
-use orno_core::middleware::{MiddlewareConfig, ResolvedMiddleware};
 use orno_core::node::CallControls;
+use orno_core::pipeline::PipelineSpec;
 use orno_core::script::{
     CallRequest, ExternalReply, ExternalSettlement, HostCall, HostKind, ScriptEvent, ScriptRun,
     SettlementDisposition,
@@ -68,7 +69,7 @@ pub(super) struct Session {
     incoming: mpsc::Receiver<Result<Incoming>>,
     callbacks: Arc<CallbackHub>,
     callback_calls: mpsc::UnboundedReceiver<CallbackCall>,
-    structured_replies: serde_json::Result<HashMap<String, Arc<StructuredReply>>>,
+    structured_replies: HashMap<String, Arc<StructuredReply>>,
     #[cfg(all(test, unix))]
     fixture_candidate: Option<mpsc::UnboundedSender<ExternalSettlement>>,
 }
@@ -95,31 +96,6 @@ pub(super) struct StartRequest {
 }
 
 impl StartRequest {
-    fn structured_replies(&self) -> serde_json::Result<HashMap<String, Arc<StructuredReply>>> {
-        let defaults = middleware_config(&self.plan)?;
-        self.plan["agents"]
-            .as_object()
-            .into_iter()
-            .flatten()
-            .filter_map(|(name, agent)| {
-                let schema = agent
-                    .get("output_schema")
-                    .filter(|schema| !schema.is_null())?;
-                Some((name, agent, schema))
-            })
-            .map(|(name, agent, schema)| {
-                let policy = defaults.resolve(Some(&middleware_config(agent)?));
-                Ok((
-                    name.clone(),
-                    Arc::new(StructuredReply {
-                        schema: schema.clone(),
-                        policy,
-                    }),
-                ))
-            })
-            .collect()
-    }
-
     /// The run limits this session asked for, checked like the matching
     /// `orno run` flags; unset ones take the runner defaults.
     /// The run limits this session asked for, checked like the matching
@@ -143,14 +119,6 @@ impl StartRequest {
             ..RunFlags::default()
         })
     }
-}
-
-fn middleware_config(scope: &Value) -> serde_json::Result<MiddlewareConfig> {
-    scope
-        .get("middleware")
-        .map(MiddlewareConfig::deserialize)
-        .transpose()
-        .map(Option::unwrap_or_default)
 }
 
 fn option_count(option: &str, value: Option<&Number>) -> Result<Option<u64>> {
@@ -299,7 +267,7 @@ impl Session {
             incoming: receiver,
             callbacks,
             callback_calls,
-            structured_replies: Ok(HashMap::new()),
+            structured_replies: HashMap::new(),
             #[cfg(all(test, unix))]
             fixture_candidate: None,
         };
@@ -321,13 +289,21 @@ impl Session {
             request = session.incoming.recv() => request,
         };
         match request.transpose()? {
-            Some(Incoming::Start(request)) => {
-                // The canonical plan validator decides how to report invalid middleware.
-                session.structured_replies = request.structured_replies();
-                Ok((session, request))
-            },
+            Some(Incoming::Start(request)) => Ok((session, request)),
             _ => bail!("expected an SDK run plan"),
         }
+    }
+
+    pub(super) fn set_structured_replies(&mut self, spec: &PipelineSpec) {
+        self.structured_replies = spec
+            .agents
+            .iter()
+            .filter_map(|(name, agent)| {
+                let schema = agent.output_schema.clone()?;
+                let policy = spec.resolved_middleware(name).expect("declared agent");
+                Some((name.clone(), Arc::new(StructuredReply { schema, policy })))
+            })
+            .collect();
     }
 
     #[cfg(test)]
@@ -1537,9 +1513,7 @@ impl Call {
         if kind != HostKind::Agent {
             return Ok((call, pending));
         }
-        let structured = session.structured_replies.as_ref();
-        let structured = structured.map_err(|_| anyhow!("invalid SDK reply middleware"))?;
-        pending.structured_reply = structured.get(&call.name).cloned();
+        pending.structured_reply = session.structured_replies.get(&call.name).cloned();
         let (handle, signal) = cancel_pair();
         let deltas = self.stream.then(|| {
             Arc::new(SdkDeltas {
@@ -1699,10 +1673,12 @@ impl EventSink for SdkEventSink {
             if terminal.finished {
                 return;
             }
-            if !*ok && error.is_none() {
-                failed_nodes.splice(..0, terminal.failed_nodes.iter().cloned());
-            } else {
-                failed_nodes.clone_from(&terminal.failed_nodes);
+            let interrupted =
+                !*ok && error.is_none() && failed_nodes.iter().any(|id| id == "<interrupted>");
+            failed_nodes.clone_from(&terminal.failed_nodes);
+            if interrupted {
+                failed_nodes.retain(|id| id != "<interrupted>");
+                failed_nodes.push("<interrupted>".to_owned());
             }
         }
         let result = async {
@@ -2309,7 +2285,7 @@ pub(in crate::commands::run) mod tests {
                 incoming,
                 callbacks,
                 callback_calls,
-                structured_replies: Ok(HashMap::new()),
+                structured_replies: HashMap::new(),
                 fixture_candidate: hold_candidate.then_some(fixture_candidate),
             },
             connection,
@@ -2781,7 +2757,7 @@ pub(in crate::commands::run) mod tests {
             incoming,
             callbacks: Arc::clone(hub),
             callback_calls: calls,
-            structured_replies: Ok(HashMap::new()),
+            structured_replies: HashMap::new(),
             #[cfg(unix)]
             fixture_candidate: None,
         };
@@ -3628,7 +3604,7 @@ pub(in crate::commands::run) mod tests {
             incoming,
             callbacks,
             callback_calls,
-            structured_replies: Ok(HashMap::new()),
+            structured_replies: HashMap::new(),
             #[cfg(unix)]
             fixture_candidate: None,
         };
@@ -5498,9 +5474,103 @@ pub(in crate::commands::run) mod tests {
         assert_eq!(reply["value"], settled);
     }
 
+    #[tokio::test]
+    async fn sdk_late_structured_reply_uses_resolved_agent_policy() {
+        let secret = "fixture-register-late";
+        let settled = json!({
+            "text": "rebuild from structured output",
+            "state": {},
+            "json": {"protected": "[REDACTED:FIELD]", "other": secret},
+        });
+        let schema = json!({"type": "object", "properties": {
+            "protected": {"type": "string"}, "other": {"type": "string"}
+        }, "required": ["protected", "other"]});
+        let defaults = json!({"pii": {"fields": [
+            {"id": "forbid-other", "pointer": "/json/other", "action": "block"}
+        ]}});
+        let override_ = json!({"pii": {"fields": [
+            {"id": "mask-protected", "pointer": "/json/protected", "action": "redact"}
+        ]}});
+        for (agent_policy, succeeds) in [
+            (override_.clone(), true),
+            (json!({}), false),
+            (json!({"pii": false}), true),
+        ] {
+            let reply = policy_reply_after_registration(
+                settled.clone(),
+                Some(schema.clone()),
+                &defaults,
+                &agent_policy,
+                &[secret],
+            )
+            .await;
+            assert_eq!(reply["ok"], succeeds, "{reply}");
+            if succeeds {
+                let text = reply["value"]["text"].as_str().unwrap();
+                let parsed: Value = serde_json::from_str(text).unwrap();
+                assert_eq!(reply["value"]["json"], parsed);
+                assert_eq!(
+                    parsed,
+                    json!({"protected": "[REDACTED:FIELD]", "other": "***"})
+                );
+            } else {
+                assert_eq!(reply["value"]["kind"], "privacy_blocked");
+            }
+        }
+
+        let mut strict_schema = schema;
+        strict_schema["properties"]["other"]["const"] = json!(secret);
+        let reply = policy_reply_after_registration(
+            settled,
+            Some(strict_schema),
+            &defaults,
+            &override_,
+            &[secret],
+        )
+        .await;
+        assert_eq!(reply["ok"], false);
+        assert_eq!(reply["value"]["kind"], "privacy_blocked");
+    }
+
     async fn reply_after_registration(
+        settled: Value,
+        schema: Option<Value>,
+        late_tokens: &[&str],
+    ) -> Value {
+        policy_reply_after_registration(settled, schema, &json!({}), &json!({}), late_tokens).await
+    }
+
+    fn reply_fixture_plan(
+        schema: Option<Value>,
+        defaults: &Value,
+        agent_policy: &Value,
+    ) -> super::PipelineSpec {
+        let mut agent = json!({
+            "provider": "openai", "model": "m",
+            "policy": {"max_iterations": 1, "max_total_tokens": 1000,
+                       "max_tool_calls": 1, "max_subagent_depth": 0,
+                       "allow_mutations": false, "allow_network": false}
+        });
+        if let Some(schema) = schema {
+            agent["output_schema"] = schema;
+        }
+        agent["middleware"] = agent_policy.clone();
+        super::PipelineSpec::from_plan_value(
+            json!({
+                "budget": {"max_agent_calls": 1, "timeout_secs": 30},
+                "middleware": defaults,
+                "agents": {"helper": agent},
+            }),
+            &[],
+        )
+        .expect("valid fixture plan")
+    }
+
+    async fn policy_reply_after_registration(
         mut settled: Value,
         schema: Option<Value>,
+        defaults: &Value,
+        agent_policy: &Value,
         late_tokens: &[&str],
     ) -> Value {
         use orno_core::middleware::{ResolvedMiddleware, privacy::Boundary};
@@ -5508,17 +5578,7 @@ pub(in crate::commands::run) mod tests {
         let captured = CapturedFrames::default();
         let out = SdkOut::new(captured.clone(), 4096).expect("start writer");
         let (mut session, requests) = session_with_output(out.clone());
-        let mut agent = json!({});
-        if let Some(schema) = schema {
-            agent["output_schema"] = schema;
-        }
-        let start: super::StartRequest = serde_json::from_value(json!({
-            "plan": {"agents": {"helper": agent}},
-            "env": {},
-            "secrets": {},
-        }))
-        .expect("SDK start request");
-        session.structured_replies = start.structured_replies();
+        session.set_structured_replies(&reply_fixture_plan(schema, defaults, agent_policy));
         let (events, mut runner_events) = mpsc::unbounded_channel();
         let redactor = Arc::new(Redactor::default());
         let request = serde_json::from_value(json!({

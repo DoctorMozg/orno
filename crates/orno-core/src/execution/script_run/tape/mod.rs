@@ -156,11 +156,11 @@ impl TapeHeader {
     /// including agents reachable as children of other agents.
     #[must_use]
     pub fn policy_digest(spec: &PipelineSpec) -> Option<String> {
-        let defaults = spec.middleware.resolve(None);
+        let defaults = spec.default_middleware();
         let agents: BTreeMap<_, _> = spec
             .agents
-            .iter()
-            .map(|(name, agent)| (name, spec.middleware.resolve(Some(&agent.middleware))))
+            .keys()
+            .filter_map(|name| spec.resolved_middleware(name).map(|policy| (name, policy)))
             .collect();
         if defaults.is_empty() && agents.values().all(ResolvedMiddleware::is_empty) {
             return None;
@@ -189,8 +189,27 @@ impl TapeHeader {
 pub enum TapePhase {
     /// Before `run_started`: MCP servers coming up.
     Before,
-    /// After `run_finished`: MCP servers going down.
+    /// Between `run_started` and `run_finished`, including managed MCP shutdown.
+    Drain,
+    /// After `run_finished`, used by legacy recordings and standalone callers.
     After,
+}
+
+/// Where a run was when it received its first graceful cancellation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+#[expect(
+    clippy::enum_variant_names,
+    reason = "the variants define the recording wire format"
+)]
+pub enum InterruptStage {
+    /// Before dispatch, including MCP startup.
+    BeforeScript,
+    /// After dispatch while the script was still running.
+    DuringScript,
+    /// After the script finished, while the managed run was draining.
+    AfterScript,
 }
 
 /// Whether and how a call settled in the script.
@@ -298,6 +317,10 @@ pub(crate) enum TapeLine {
     Header(TapeHeader),
     RunEvent(RunEventLine),
     Call(CallLine),
+    Interrupted {
+        stage: InterruptStage,
+        run_started: bool,
+    },
 }
 
 /// Replacement for every secret value, for callers that build a script's

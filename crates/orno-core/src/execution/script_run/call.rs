@@ -277,15 +277,12 @@ impl CallEnv {
     }
 
     pub(super) fn policy(&self, call: &HostCall) -> ResolvedMiddleware {
-        let agent = if call.kind == HostKind::Agent {
-            self.spec
-                .agents
-                .get(&call.name)
-                .map(|config| &config.middleware)
-        } else {
-            None
-        };
-        self.spec.middleware.resolve(agent)
+        if call.kind == HostKind::Agent
+            && let Some(policy) = self.spec.resolved_middleware(&call.name)
+        {
+            return policy;
+        }
+        self.spec.default_middleware()
     }
 
     pub(super) fn scrub_metadata(
@@ -664,7 +661,7 @@ impl CallEnv {
     }
 
     pub(super) fn custom_panic_output(&self, failure: NodeFailure) -> CallOutput {
-        let policy = self.spec.middleware.resolve(None);
+        let policy = self.spec.default_middleware();
         self.protect_rejection(CallOutput::rejected(failure), &policy)
     }
 
@@ -673,7 +670,7 @@ impl CallEnv {
         mut output: CallOutput,
         snapshot: &RedactionSnapshot<'_>,
     ) -> CallOutput {
-        let policy = self.spec.middleware.resolve(None);
+        let policy = self.spec.default_middleware();
         match &mut output.js {
             Ok(value) => {
                 if protect_custom_publication(value, Boundary::Content, &policy, snapshot)
@@ -1233,7 +1230,7 @@ impl CallEnv {
         payload: &Value,
         request: &ShellNodeRequest,
     ) -> Result<(), NodeFailure> {
-        let policy = self.spec.middleware.resolve(None);
+        let policy = self.spec.default_middleware();
         if policy.pii.is_none() && self.redactor.is_noop() {
             return Ok(());
         }
