@@ -2372,10 +2372,8 @@ exec git "$@"
         .unwrap();
         fs::set_permissions(&git, fs::Permissions::from_mode(0o755)).unwrap();
         let original_path = std::env::var_os("PATH").unwrap();
-        std::env::join_paths(
-            std::iter::once(shim_dir).chain(std::env::split_paths(&original_path)),
-        )
-        .unwrap()
+        std::env::join_paths(std::iter::once(shim_dir).chain(std::env::split_paths(&original_path)))
+            .unwrap()
     }
 
     #[tokio::test]
