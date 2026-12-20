@@ -4081,7 +4081,12 @@ async fn async_replay_tape_load_keeps_the_scheduler_ticking() {
     let (opened_rx, release, writer) = spawn_held_fifo_writer(fifo.clone(), bytes);
 
     let scheduler_thread = std::thread::current().id();
-    let (probe, mut decode, release_decoder, schedule) = replay_load_probe();
+    let ReplayLoadFixture {
+        probe,
+        mut decode,
+        release_decoder,
+        schedule,
+    } = replay_load_probe();
     let mut load =
         std::pin::pin!(REPLAY_LOAD_PROBE.scope(probe, ReplayTape::load_async(&fifo, OnMiss::Fail)));
     let opened = tokio::time::timeout(Duration::from_secs(5), opened_rx);
@@ -4208,12 +4213,15 @@ fn spawn_held_fifo_writer(
 type ThreadObservation<T> = (std::thread::ThreadId, T);
 
 #[cfg(unix)]
-fn replay_load_probe() -> (
-    ReplayLoadProbe,
-    tokio::sync::mpsc::Receiver<ThreadObservation<u64>>,
-    std::sync::mpsc::SyncSender<()>,
-    std::sync::mpsc::Receiver<ThreadObservation<usize>>,
-) {
+struct ReplayLoadFixture {
+    probe: ReplayLoadProbe,
+    decode: tokio::sync::mpsc::Receiver<ThreadObservation<u64>>,
+    release_decoder: std::sync::mpsc::SyncSender<()>,
+    schedule: std::sync::mpsc::Receiver<ThreadObservation<usize>>,
+}
+
+#[cfg(unix)]
+fn replay_load_probe() -> ReplayLoadFixture {
     let (decoded_tail, decode) = tokio::sync::mpsc::channel(1);
     let (release_decoder, decoder_release) = std::sync::mpsc::sync_channel(1);
     let (scheduled, schedule) = std::sync::mpsc::channel();
@@ -4238,7 +4246,12 @@ fn replay_load_probe() -> (
             },
         }
     });
-    (probe, decode, release_decoder, schedule)
+    ReplayLoadFixture {
+        probe,
+        decode,
+        release_decoder,
+        schedule,
+    }
 }
 
 /// Drives `step` to completion, failing if `load` finishes first.
