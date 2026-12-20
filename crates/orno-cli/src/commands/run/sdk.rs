@@ -2980,6 +2980,8 @@ pub(in crate::commands::run) mod tests {
     #[tokio::test]
     async fn inbound_cancel_progresses_during_repeated_reply_bursts() {
         if std::env::var_os(CANCEL_PROGRESS_CHILD).is_some() {
+            // Libtest leaves its serial progress prefix on the current stdout line.
+            writeln!(io::stdout().lock()).expect("separate the test harness from SDK replies");
             cancel_with_a_reply_backlog().await;
             return;
         }
@@ -3014,12 +3016,15 @@ pub(in crate::commands::run) mod tests {
                         .then(|| frame["id"].as_u64())
                         .flatten()
                 })
-                .filter(|id| (10..74).contains(id))
-                .count()
+                .filter(|&id| id != 1)
+                .collect::<Vec<_>>()
         };
-        let before_count = command_replies(before);
-        let after_count = command_replies(after);
-        assert_eq!(before_count + after_count, 64, "{stdout}");
+        let before_replies = command_replies(before);
+        let after_replies = command_replies(after);
+        let (before_count, after_count) = (before_replies.len(), after_replies.len());
+        let mut reply_ids: Vec<_> = before_replies.into_iter().chain(after_replies).collect();
+        reply_ids.sort_unstable();
+        assert_eq!(reply_ids, (10..74).collect::<Vec<_>>(), "{stdout}");
         assert!(
             before_count > 0 && after_count > 0,
             "a ready backlog of 64 command replies should straddle the cancellation, got {before_count} before and {after_count} after"

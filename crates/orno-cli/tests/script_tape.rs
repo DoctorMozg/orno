@@ -2143,7 +2143,7 @@ while not release.exists():
         }
     }
 
-    fn mcp_drain_fixture() -> Fixture {
+    fn mcp_drain_fixture(max_total_tokens: Option<u64>) -> Fixture {
         let fixture = Fixture::from_source(
             r#"
 import { extra } from "./payload.js";
@@ -2160,7 +2160,7 @@ export async function run(ctx) {
         );
         git_fixture(fixture.dir.path());
         fs::write(fixture.file("payload.js"), "export const extra = false;").unwrap();
-        let declaration = json!({
+        let mut declaration = json!({
             "budget": {"max_agent_calls": 1, "timeout_secs": 30},
             "git": {"repo": ".", "max_worktrees": 1},
             "agents": {"primary": agent("fixture", &["mcp.server.*"])},
@@ -2170,6 +2170,9 @@ export async function run(ctx) {
                            "command": ["python3", "-c", MCP, fixture.file("draining"), fixture.file("release")]},
             },
         });
+        if let Some(limit) = max_total_tokens {
+            declaration["budget"]["max_total_tokens"] = json!(limit);
+        }
         fs::write(
             fixture.file("plan.js"),
             format!("export function plan() {{ return {declaration}; }}"),
@@ -2194,7 +2197,7 @@ export async function run(ctx) {
     )]
     async fn managed_drain_precedes_terminal_and_commits_the_worktree_outcome() {
         for interrupted in [true, false] {
-            let fixture = mcp_drain_fixture();
+            let fixture = mcp_drain_fixture(None);
             let tape = fixture.file("drain.ndjson");
             let mut run = Live::start(
                 worker()
@@ -2281,5 +2284,141 @@ export async function run(ctx) {
                 ]));
             }
         }
+    }
+
+    #[tokio::test]
+    async fn interrupted_drain_after_budget_breach_replays_the_committed_outcome() {
+        let fixture = mcp_drain_fixture(Some(6));
+        let tape = fixture.file("budget-drain.ndjson");
+        let mut run = Live::start(
+            worker()
+                .current_dir(fixture.dir.path())
+                .env("ORNO_TEST_LLM_TRANSPORT", "scripted")
+                .env("ORNO_TEST_SCRIPTED_TAPE", fixture.file("replies.json"))
+                .args(["run", &fixture.script(), "--record", &tape]),
+        );
+        run.through(|event| event["type"] == "mcp_server_shutting_down")
+            .await;
+        fixture_file(&fixture.file("draining")).await;
+        run.signal(Signal::TERM);
+        run.diagnostic("SIGTERM received").await;
+        fs::write(fixture.file("release"), "").unwrap();
+        let live = run.exit(143).await;
+        let end = assert_interrupted(&live);
+        assert_eq!(end["usage"]["total_tokens"], 7);
+        let mut entries = lines(&tape);
+        assert_eq!(marker(&entries)["stage"], "during_script");
+        assert!(
+            entries
+                .iter()
+                .any(|line| line["result"]["budget_exceeded"]["budget_kind"] == "tokens")
+        );
+
+        let unmarked = fixture.file("unmarked-budget.ndjson");
+        let control: Vec<_> = entries
+            .iter()
+            .filter(|line| line["type"] != "interrupted")
+            .cloned()
+            .collect();
+        write_lines(&unmarked, &control);
+        assert_eq!(
+            terminal(&replay(&unmarked, 1).await)["error"]["kind"],
+            "budget_exceeded"
+        );
+
+        let fallback = fixture.file("fallback-budget.ndjson");
+        for entry in &mut entries {
+            entry.as_object_mut().unwrap().remove("order");
+        }
+        write_lines(&fallback, &entries);
+        for recording in [&tape, &fallback] {
+            let offline = replay(recording, 1).await;
+            let replayed = assert_interrupted(&offline);
+            assert_eq!(replayed["usage"], end["usage"]);
+            assert_eq!(replayed["failed_nodes"], end["failed_nodes"]);
+            assert!(event_types(&offline).ends_with(&[
+                "mcp_server_shutting_down",
+                "mcp_server_exited",
+                "run_finished",
+            ]));
+        }
+    }
+
+    fn git_path_with_cleanup_gate(fixture: &Fixture) -> std::ffi::OsString {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let shim_dir = fixture.dir.path().join("shim");
+        fs::create_dir(&shim_dir).unwrap();
+        let git = shim_dir.join("git");
+        fs::write(
+            &git,
+            r#"#!/bin/sh
+case " $* " in
+    *" worktree remove --force "*)
+        fixture_dir=$(dirname "$0")/..
+        touch "$fixture_dir/cleanup"
+        tries=0
+        until test -e "$fixture_dir/cleanup-release"; do
+            test "$tries" -lt 600 || exit 1
+            tries=$((tries + 1))
+            sleep 0.01
+        done
+        ;;
+esac
+export PATH="${PATH#*:}"
+exec git "$@"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&git, fs::Permissions::from_mode(0o755)).unwrap();
+        let original_path = std::env::var_os("PATH").unwrap();
+        std::env::join_paths(std::iter::once(shim_dir).chain(std::env::split_paths(&original_path)))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn late_signal_during_committed_cleanup_preserves_success() {
+        let fixture = mcp_drain_fixture(None);
+        let tape = fixture.file("late-signal.ndjson");
+        let path = git_path_with_cleanup_gate(&fixture);
+        let mut run = Live::start(
+            worker()
+                .current_dir(fixture.dir.path())
+                .env("PATH", path)
+                .env("ORNO_TEST_LLM_TRANSPORT", "scripted")
+                .env("ORNO_TEST_SCRIPTED_TAPE", fixture.file("replies.json"))
+                .args(["run", &fixture.script(), "--record", &tape]),
+        );
+        run.through(|event| event["type"] == "mcp_server_shutting_down")
+            .await;
+        fixture_file(&fixture.file("draining")).await;
+        fs::write(fixture.file("release"), "").unwrap();
+        run.through(|event| event["type"] == "mcp_server_exited")
+            .await;
+        fixture_file(&fixture.file("cleanup")).await;
+        let worktree = run
+            .events
+            .iter()
+            .find(|line| line["event"]["type"] == "worktree_created")
+            .unwrap();
+        let worktree = PathBuf::from(worktree["event"]["path"].as_str().unwrap());
+        assert!(worktree.is_dir());
+        run.signal(Signal::TERM);
+        run.diagnostic("SIGTERM received").await;
+        fs::write(fixture.file("cleanup-release"), "").unwrap();
+
+        let live = run.exit(0).await;
+        let end = terminal(&live);
+        assert_eq!(end["ok"], true);
+        assert!(!worktree.exists());
+        assert!(end["kept_worktrees"].as_array().is_none_or(Vec::is_empty));
+        assert!(
+            lines(&tape)
+                .iter()
+                .all(|line| line["type"] != "interrupted")
+        );
+        let offline = replay(&tape, 0).await;
+        assert_eq!(terminal(&offline)["ok"], true);
+        assert_eq!(terminal(&offline)["usage"], end["usage"]);
     }
 }

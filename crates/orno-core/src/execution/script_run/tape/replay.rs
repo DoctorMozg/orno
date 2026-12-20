@@ -15,7 +15,8 @@ use crate::util::tape::REPLAY_LOAD_PROBE;
 
 use super::order::Publication;
 use super::{
-    CallLine, CallResult, InterruptStage, TAPE_FORMAT_VERSION, TapeHeader, TapeLine, TapePhase,
+    CallEntry, CallLine, CallResult, InterruptStage, TAPE_FORMAT_VERSION, TapeHeader, TapeLine,
+    TapePhase,
 };
 
 /// What to do with a call the recording cannot answer.
@@ -202,6 +203,10 @@ impl ReplayTape {
         matches!(self.on_miss, OnMiss::Fail)
     }
 
+    pub(in crate::execution::script_run) fn is_during_script_interruption(&self) -> bool {
+        self.is_offline() && self.interrupt_stage() == Some(InterruptStage::DuringScript)
+    }
+
     /// Whether live resume still has a prefix to match.
     pub(crate) fn resumes_calls(&self) -> bool {
         !self.is_offline() && !self.closed
@@ -248,31 +253,47 @@ impl ReplayTape {
         let offline = self.is_offline();
         self.decide_matching(node_id, ordered_node, |recorded| {
             if offline {
-                recorded.split_once(':').map_or(recorded, |(raw, _)| raw) == raw_hash
+                Self::custom_raw_hash(recorded) == raw_hash
             } else {
                 admitted_key == Some(recorded)
             }
         })
     }
 
-    fn decide_matching(
-        &mut self,
+    fn custom_raw_hash(recorded: &str) -> &str {
+        recorded.split_once(':').map_or(recorded, |(raw, _)| raw)
+    }
+
+    /// Match the request without consuming its eventual start position.
+    pub(in crate::execution::script_run) fn matching_entry(
+        &self,
+        node_id: &str,
+        hash: &str,
+        ordered_node: Option<&str>,
+        custom: bool,
+    ) -> Result<&CallEntry, &'static str> {
+        let key = self.matching_key(node_id, ordered_node, |recorded| {
+            let recorded = if custom {
+                Self::custom_raw_hash(recorded)
+            } else {
+                recorded
+            };
+            recorded == hash
+        })?;
+        Ok(&self.calls[&key].1.entry)
+    }
+
+    fn matching_key(
+        &self,
         node_id: &str,
         ordered_node: Option<&str>,
         matches: impl Fn(&str) -> bool,
-    ) -> Decision {
-        if self.closed {
-            return Decision::Live;
-        }
+    ) -> Result<String, &'static str> {
         let recorded_id = ordered_node.unwrap_or(node_id);
         let own = self.calls.get(recorded_id).map(|(_, line)| &line.entry);
         let own_matches = own.is_some_and(|entry| matches(&entry.request_hash));
-        let can_replay = |result: &CallResult| {
-            result.has_reply()
-                || (self.is_offline()
-                    && self.interrupt_stage() == Some(InterruptStage::DuringScript)
-                    && matches!(result, CallResult::Unsettled))
-        };
+        let can_replay =
+            |result: &CallResult| result.has_reply() || self.is_during_script_interruption();
         let lacks_reply = ordered_node.is_none()
             && own_matches
             && own.is_some_and(|entry| !can_replay(&entry.result));
@@ -296,21 +317,37 @@ impl ReplayTape {
                 .min_by_key(|(_, (order, _))| *order)
                 .map(|(id, _)| id.clone())
         };
-        if let Some((_, mut line)) = key.and_then(|k| self.calls.remove(&k)) {
-            let entry = &mut line.entry;
-            if entry.node_id != node_id {
-                tracing::debug!(
-                    node.id = %node_id,
-                    recorded.id = %entry.node_id,
-                    "replaying a call recorded under another id"
-                );
-                entry.renumber(node_id);
-            }
-            // Resume publishes the freshly protected result under current conditions.
-            line.terminal_succeeded &= self.is_offline();
-            return Decision::Replay(Box::new(line));
+        key.ok_or(reason)
+    }
+
+    fn decide_matching(
+        &mut self,
+        node_id: &str,
+        ordered_node: Option<&str>,
+        matches: impl Fn(&str) -> bool,
+    ) -> Decision {
+        if self.closed {
+            return Decision::Live;
         }
-        self.calls.remove(recorded_id);
+        let reason = match self.matching_key(node_id, ordered_node, matches) {
+            Err(reason) => reason,
+            Ok(key) => {
+                let (_, mut line) = self.calls.remove(&key).expect("matched recording entry");
+                let entry = &mut line.entry;
+                if entry.node_id != node_id {
+                    tracing::debug!(
+                        node.id = %node_id,
+                        recorded.id = %entry.node_id,
+                        "replaying a call recorded under another id"
+                    );
+                    entry.renumber(node_id);
+                }
+                // Resume publishes the freshly protected result under current conditions.
+                line.terminal_succeeded &= self.is_offline();
+                return Decision::Replay(Box::new(line));
+            },
+        };
+        self.calls.remove(ordered_node.unwrap_or(node_id));
         match self.on_miss {
             OnMiss::Fail => Decision::Miss(reason.to_string()),
             OnMiss::GoLive => {
