@@ -1720,9 +1720,10 @@ export async function run(ctx) {
                           "max_subagent_depth": 0, "allow_mutations": false, "allow_network": false}})
     }
 
-    async fn start_provider(fixture: &Fixture, held: &str) -> Child {
+    async fn start_provider(fixture: &Fixture, held: &str, max_total_tokens: Option<u64>) -> Child {
         fs::write(fixture.file("hold"), held).unwrap();
-        fs::write(fixture.file("tokens"), "6").unwrap();
+        let prompt_tokens = if max_total_tokens.is_some() { "3" } else { "6" };
+        fs::write(fixture.file("tokens"), prompt_tokens).unwrap();
         let provider = Command::new("python3")
             .args(["-c", PROVIDER, &fixture.dir.path().display().to_string()])
             .kill_on_drop(true)
@@ -1741,13 +1742,26 @@ export async function run(ctx) {
         })
         .await
         .expect("fixture provider is listening");
+        let tools: &[&str] = if max_total_tokens.is_some() {
+            &["mcp.server.*"]
+        } else {
+            &[]
+        };
         let mut agents = serde_json::Map::new();
         for model in ["first", "second"] {
-            let mut config = agent(model, &[]);
+            let mut config = agent(model, tools);
             config["base_url"] = json!(format!("http://127.0.0.1:{port}/v1"));
             agents.insert(model.to_owned(), config);
         }
-        let plan = json!({"budget": {"max_agent_calls": 2, "timeout_secs": 30}, "agents": agents});
+        let mut plan =
+            json!({"budget": {"max_agent_calls": 2, "timeout_secs": 30}, "agents": agents});
+        if let Some(limit) = max_total_tokens {
+            plan["budget"]["max_total_tokens"] = json!(limit);
+            plan["mcp_servers"] = json!({
+                "server": {"transport": "stdio", "effect": "read_only",
+                           "command": ["python3", "-c", MCP, fixture.file("draining"), fixture.file("release")]}
+            });
+        }
         fs::write(
             fixture.file("plan.js"),
             format!("export function plan() {{ return {plan}; }}"),
@@ -1769,7 +1783,7 @@ export async function run(ctx) {
     async fn interrupted_parallel_calls_replay_in_order_and_resume_at_the_first_miss() {
         for (held, settled, resumed_tokens) in [("first", "second", 22), ("second", "first", 18)] {
             let fixture = Fixture::from_source(PAIR);
-            let _provider = start_provider(&fixture, held).await;
+            let _provider = start_provider(&fixture, held, None).await;
             let tape = fixture.file("parallel.ndjson");
             let mut run = Live::start(worker().env("OPENAI_API_KEY", "fixture-key").args([
                 "run",
@@ -2341,6 +2355,121 @@ export async function run(ctx) {
                 "mcp_server_exited",
                 "run_finished",
             ]));
+        }
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one fixture verifies parallel completion, strict replay and live resume"
+    )]
+    async fn interrupted_parallel_budget_breach_preserves_recorded_settlement() {
+        let fixture = Fixture::from_source(
+            r#"
+import { prompt } from "./payload.js";
+export { plan } from "./plan.js";
+export async function run(ctx) {
+    const first = ctx.agent.first(prompt);
+    const second = ctx.agent.second("second prompt").then(result => {
+        console.info("second-reply-settled");
+        return result;
+    });
+    return await Promise.all([first, second]);
+}
+"#,
+        );
+        let _provider = start_provider(&fixture, "first", Some(6)).await;
+        let tape = fixture.file("parallel-budget.ndjson");
+        let mut run = Live::start(worker().env("OPENAI_API_KEY", "fixture-key").args([
+            "run",
+            &fixture.script(),
+            "--record",
+            &tape,
+        ]));
+        fixture_file(&fixture.file("first.requests")).await;
+        run.diagnostic("second-reply-settled").await;
+        fs::write(fixture.file("hold"), "").unwrap();
+        run.through(|event| event["type"] == "mcp_server_shutting_down")
+            .await;
+        fixture_file(&fixture.file("draining")).await;
+        run.signal(Signal::TERM);
+        run.diagnostic("SIGTERM received").await;
+        fs::write(fixture.file("release"), "").unwrap();
+        let live = run.exit(143).await;
+        let end = assert_interrupted(&live);
+        assert_eq!(end["usage"]["total_tokens"], 8);
+        let node_order = |kind: &str| {
+            live.iter()
+                .map(|line| &line["event"])
+                .filter(|event| event["type"] == kind)
+                .map(|event| event["node_id"].as_str().unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(node_order("node_started"), ["first#1", "second#1"]);
+        assert_eq!(node_order("node_finished"), ["second#1", "first#1"]);
+
+        let mut entries = lines(&tape);
+        assert_eq!(marker(&entries)["stage"], "during_script");
+        let recorded = |id: &str| entries.iter().find(|line| line["node_id"] == id).unwrap();
+        assert_eq!(
+            recorded("first#1")["result"]["budget_exceeded"]["budget_kind"],
+            "tokens"
+        );
+        assert!(recorded("second#1")["result"].get("resolved").is_some());
+
+        let unmarked = fixture.file("unmarked-parallel-budget.ndjson");
+        write_lines(
+            &unmarked,
+            &entries
+                .iter()
+                .filter(|line| line["type"] != "interrupted")
+                .cloned()
+                .collect::<Vec<_>>(),
+        );
+        let budget_failure = replay(&unmarked, 1).await;
+        assert_eq!(
+            terminal(&budget_failure)["error"]["kind"],
+            "budget_exceeded"
+        );
+        assert_eq!(terminal(&budget_failure)["usage"], end["usage"]);
+
+        let fallback = fixture.file("fallback-parallel-budget.ndjson");
+        for entry in &mut entries {
+            entry.as_object_mut().unwrap().remove("order");
+        }
+        write_lines(&fallback, &entries);
+        for recording in [&tape, &fallback] {
+            let offline = replay(recording, 1).await;
+            assert_eq!(assert_interrupted(&offline)["usage"], end["usage"]);
+            assert_eq!(terminal(&offline)["failed_nodes"], end["failed_nodes"]);
+        }
+
+        fs::write(fixture.file("tokens"), "1").unwrap();
+        let resumed = run_command(
+            worker().env("OPENAI_API_KEY", "fixture-key").args([
+                "run",
+                &fixture.script(),
+                "--resume",
+                &tape,
+            ]),
+            0,
+        )
+        .await;
+        assert_eq!(terminal(&resumed)["ok"], true);
+        assert_eq!(terminal(&resumed)["usage"]["total_tokens"], 4);
+
+        fs::write(
+            fixture.file("payload.js"),
+            "export const prompt = 'altered prompt';",
+        )
+        .unwrap();
+        for recording in [&tape, &fallback] {
+            let miss = run_command(
+                worker().args(["replay", recording, "--script", &fixture.script()]),
+                1,
+            )
+            .await;
+            assert_eq!(terminal(&miss)["error"]["kind"], "replay_miss");
         }
     }
 
