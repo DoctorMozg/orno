@@ -2344,12 +2344,9 @@ export async function run(ctx) {
         }
     }
 
-    #[tokio::test]
-    async fn late_signal_during_committed_cleanup_preserves_success() {
+    fn git_path_with_cleanup_gate(fixture: &Fixture) -> std::ffi::OsString {
         use std::os::unix::fs::PermissionsExt as _;
 
-        let fixture = mcp_drain_fixture(None);
-        let tape = fixture.file("late-signal.ndjson");
         let shim_dir = fixture.dir.path().join("shim");
         fs::create_dir(&shim_dir).unwrap();
         let git = shim_dir.join("git");
@@ -2375,10 +2372,17 @@ exec git "$@"
         .unwrap();
         fs::set_permissions(&git, fs::Permissions::from_mode(0o755)).unwrap();
         let original_path = std::env::var_os("PATH").unwrap();
-        let path = std::env::join_paths(
+        std::env::join_paths(
             std::iter::once(shim_dir).chain(std::env::split_paths(&original_path)),
         )
-        .unwrap();
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn late_signal_during_committed_cleanup_preserves_success() {
+        let fixture = mcp_drain_fixture(None);
+        let tape = fixture.file("late-signal.ndjson");
+        let path = git_path_with_cleanup_gate(&fixture);
         let mut run = Live::start(
             worker()
                 .current_dir(fixture.dir.path())
