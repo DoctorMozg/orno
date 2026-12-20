@@ -11,8 +11,7 @@ use super::script;
 pub async fn run(path: &Path, flags: &RunFlags) -> Result<()> {
     let loaded = script::load_script(path, flags).await?;
     let spec = loaded.spec;
-    let known = super::run::secrets::redaction_values(&spec, &loaded.secrets);
-    let redactor = Redactor::new(&known);
+    let redactor = Redactor::for_pipeline(&spec, &loaded.secrets, super::run::secrets::host_env);
     super::run::js::refuse_callback_tools(&spec)?;
     for w in spec.warnings() {
         eprintln!("warning: {}", redactor.redact(&w));

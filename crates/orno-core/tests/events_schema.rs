@@ -507,6 +507,31 @@ fn every_event_variant_validates_against_the_schema() {
 }
 
 #[test]
+fn interrupted_run_preserves_the_wire_shape_and_measured_usage() {
+    let event = Event::RunFinished {
+        run_id: s("run_1"),
+        ok: false,
+        failed_nodes: vec![s("agent#1"), s("<interrupted>")],
+        output: None,
+        error: None,
+        kept_worktrees: vec![s("/tmp/wt")],
+        usage: RunUsage {
+            input_tokens: 4,
+            output_tokens: 3,
+            total_tokens: 7,
+            ..RunUsage::default()
+        },
+    };
+    let wire = serde_json::to_value(EventEnvelope::new(1, event)).expect("serializes");
+    let validator = jsonschema::validator_for(&schema()).expect("schema compiles");
+    assert!(validator.is_valid(&wire), "{wire}");
+    assert_eq!(wire["event"]["usage"]["total_tokens"], 7);
+    assert_eq!(wire["event"]["failed_nodes"][1], "<interrupted>");
+    assert!(wire["event"].get("error").is_none());
+    assert!(wire["event"].get("output").is_none());
+}
+
+#[test]
 fn schema_rejects_undeclared_types_and_fields_and_missing_fields() {
     let mut schema = schema();
     close_objects(&mut schema);

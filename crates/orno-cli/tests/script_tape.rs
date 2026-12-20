@@ -1013,8 +1013,8 @@ export async function run(ctx) {
             [
                 ("before", "mcp_server_starting"),
                 ("before", "mcp_server_handshaked"),
-                ("after", "mcp_server_shutting_down"),
-                ("after", "mcp_server_exited"),
+                ("drain", "mcp_server_shutting_down"),
+                ("drain", "mcp_server_exited"),
             ]
         );
     }
@@ -1034,9 +1034,9 @@ export async function run(ctx) {
         );
         assert!(
             types.ends_with(&[
-                "run_finished",
                 "mcp_server_shutting_down",
-                "mcp_server_exited"
+                "mcp_server_exited",
+                "run_finished"
             ]),
             "{types:?}"
         );
@@ -1444,6 +1444,842 @@ fn wait_for_resume_fifo_reader(fifo: &str) -> std::fs::File {
                 std::thread::sleep(Duration::from_millis(5));
             },
             Err(error) => panic!("CLI did not open the resume tape: {error}"),
+        }
+    }
+}
+
+#[cfg(unix)]
+mod interruption {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    use rustix::process::{Pid, Signal, kill_process};
+    use serde_json::json;
+    use tokio::io::{AsyncBufReadExt as _, BufReader, Lines};
+    use tokio::process::{Child, ChildStderr, ChildStdout, Command};
+    use tokio::time::{sleep, timeout};
+
+    use super::{Fixture, PROVIDER_KEY_ENVS, Value, stream};
+
+    const STEP: Duration = Duration::from_secs(8);
+
+    fn worker() -> Command {
+        let mut command = Command::new(assert_cmd::cargo::cargo_bin!("orno"));
+        for key in PROVIDER_KEY_ENVS {
+            command.env_remove(key);
+        }
+        command
+            .env_remove("ORNO_TEST_LLM_TRANSPORT")
+            .env("TOKIO_WORKER_THREADS", "2")
+            .env("RUST_LOG", "info")
+            .env("TOKEN", "placeholder-token")
+            .kill_on_drop(true);
+        command
+    }
+
+    struct Live {
+        child: Child,
+        stdout: Lines<BufReader<ChildStdout>>,
+        stderr: Lines<BufReader<ChildStderr>>,
+        events: Vec<Value>,
+    }
+
+    impl Live {
+        fn start(command: &mut Command) -> Self {
+            let mut child = command
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let stdout = BufReader::new(child.stdout.take().unwrap()).lines();
+            let stderr = BufReader::new(child.stderr.take().unwrap()).lines();
+            Self {
+                child,
+                stdout,
+                stderr,
+                events: Vec::new(),
+            }
+        }
+
+        async fn through(&mut self, predicate: impl Fn(&Value) -> bool) {
+            timeout(STEP, async {
+                while let Some(line) = self.stdout.next_line().await.unwrap() {
+                    let envelope: Value = serde_json::from_str(&line).unwrap();
+                    let reached = predicate(&envelope["event"]);
+                    self.events.push(envelope);
+                    if reached {
+                        return;
+                    }
+                }
+                let mut diagnostic = Vec::new();
+                while let Some(line) = self.stderr.next_line().await.unwrap() {
+                    diagnostic.push(line);
+                }
+                panic!(
+                    "worker exited before the expected event: {:?}\n{diagnostic:?}",
+                    self.events
+                );
+            })
+            .await
+            .expect("worker reached event");
+        }
+
+        async fn diagnostic(&mut self, text: &str) {
+            timeout(STEP, async {
+                while let Some(line) = self.stderr.next_line().await.unwrap() {
+                    if line.contains(text) {
+                        return;
+                    }
+                }
+                panic!("worker exited without diagnostic {text}");
+            })
+            .await
+            .expect("worker emitted diagnostic");
+        }
+
+        fn signal(&self, signal: Signal) {
+            let id = i32::try_from(self.child.id().unwrap()).unwrap();
+            kill_process(Pid::from_raw(id).unwrap(), signal).unwrap();
+        }
+
+        async fn exit(mut self, code: i32) -> Vec<Value> {
+            timeout(STEP, async {
+                while let Some(line) = self.stdout.next_line().await.unwrap() {
+                    self.events.push(serde_json::from_str(&line).unwrap());
+                }
+                let status = self.child.wait().await.unwrap();
+                assert_eq!(status.code(), Some(code), "{:?}", self.events);
+            })
+            .await
+            .expect("worker exited within the test bound");
+            self.events
+        }
+    }
+
+    fn event_types(events: &[Value]) -> Vec<&str> {
+        events
+            .iter()
+            .map(|line| line["event"]["type"].as_str().unwrap())
+            .collect()
+    }
+
+    fn terminal(events: &[Value]) -> &Value {
+        let mut ends = events
+            .iter()
+            .map(|line| &line["event"])
+            .filter(|event| event["type"] == "run_finished");
+        let end = ends.next().expect("one run_finished");
+        assert!(ends.next().is_none(), "{events:?}");
+        end
+    }
+
+    fn assert_interrupted(events: &[Value]) -> &Value {
+        let end = terminal(events);
+        assert_eq!(end["ok"], false, "{events:?}");
+        assert!(
+            end.get("output").is_none() && end.get("error").is_none(),
+            "{end:?}"
+        );
+        let failed: Vec<_> = events
+            .iter()
+            .map(|line| &line["event"])
+            .filter(|event| event["type"] == "node_finished" && event["ok"] == false)
+            .map(|event| event["node_id"].as_str().unwrap())
+            .chain(std::iter::once("<interrupted>"))
+            .collect();
+        assert_eq!(end["failed_nodes"], json!(failed), "{events:?}");
+        end
+    }
+
+    fn lines(path: &str) -> Vec<Value> {
+        fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    fn write_lines(path: &str, entries: &[Value]) {
+        use std::io::Write as _;
+
+        let mut file = std::io::BufWriter::new(fs::File::create(path).unwrap());
+        for entry in entries {
+            writeln!(file, "{entry}").unwrap();
+        }
+        file.flush().unwrap();
+    }
+
+    fn marker(entries: &[Value]) -> &Value {
+        let mut markers = entries
+            .iter()
+            .filter(|value| value["type"] == "interrupted");
+        let marker = markers.next().expect("durable interruption marker");
+        assert!(markers.next().is_none());
+        marker
+    }
+
+    async fn run_command(command: &mut Command, code: i32) -> Vec<Value> {
+        let output = timeout(STEP, command.output())
+            .await
+            .expect("bounded command")
+            .unwrap();
+        assert_eq!(output.status.code(), Some(code), "{output:?}");
+        stream(&output.stdout)
+    }
+
+    async fn replay(tape: &str, code: i32) -> Vec<Value> {
+        run_command(worker().args(["replay", tape]), code).await
+    }
+
+    async fn fixture_file(path: &str) {
+        timeout(STEP, async {
+            while !Path::new(path).exists() {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("fixture reached its gate");
+    }
+
+    #[tokio::test]
+    async fn pending_promise_without_outstanding_calls_replays_without_waiting_for_its_deadline() {
+        let fixture = Fixture::new(
+            r#"
+            await ctx.cmd.echo(["settled"]);
+            console.info("recording-fixture-reached-pending-promise");
+            await new Promise(() => {});
+        "#,
+        );
+        let tape = fixture.file("pending.ndjson");
+        let mut run = Live::start(worker().args(["run", &fixture.script(), "--record", &tape]));
+        run.diagnostic("recording-fixture-reached-pending-promise")
+            .await;
+        run.signal(Signal::TERM);
+        let live = run.exit(143).await;
+        let entries = lines(&tape);
+        assert_eq!(marker(&entries)["stage"], "during_script");
+        assert!(entries.iter().all(|line| line["result"] != "unsettled"));
+        let offline = replay(&tape, 1).await;
+        assert_eq!(
+            assert_interrupted(&live)["usage"],
+            assert_interrupted(&offline)["usage"]
+        );
+    }
+
+    const PROVIDER: &str = r#"
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+import json, sys, time
+
+root = Path(sys.argv[1])
+class Provider(BaseHTTPRequestHandler):
+    def do_POST(self):
+        request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        model = request["model"]
+        with (root / (model + ".requests")).open("a") as file:
+            file.write("entered\n")
+        mode = (root / "hold").read_text()
+        tokens = int((root / "tokens").read_text())
+        deadline = time.monotonic() + 30
+        while mode == model and (root / "hold").read_text() == mode and time.monotonic() < deadline:
+            time.sleep(0.01)
+        response = json.dumps({
+            "id":"fixture", "object":"chat.completion", "created":1, "model":model,
+            "choices":[{"index":0, "message":{"role":"assistant", "content": model}, "finish_reason":"stop"}],
+            "usage":{"prompt_tokens":tokens, "completion_tokens":1, "total_tokens":tokens + 1},
+        }).encode()
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(response)))
+            self.end_headers()
+            self.wfile.write(response)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+    def log_message(self, *_):
+        pass
+server = ThreadingHTTPServer(("127.0.0.1", 0), Provider)
+(root / "provider.port").write_text(str(server.server_port))
+server.serve_forever()
+"#;
+
+    const PAIR: &str = r#"
+import { prompt } from "./payload.js";
+import { plan } from "./plan.js";
+export { plan };
+export async function run(ctx) {
+    return await Promise.all([ctx.agent.first(prompt), ctx.agent.second("second prompt")]);
+}
+"#;
+
+    fn agent(model: &str, tools: &[&str]) -> Value {
+        json!({"provider": "openai", "model": model, "allowed_tools": tools,
+               "policy": {"max_iterations": 1, "max_total_tokens": 1000, "max_tool_calls": 1,
+                          "max_subagent_depth": 0, "allow_mutations": false, "allow_network": false}})
+    }
+
+    async fn start_provider(fixture: &Fixture, held: &str) -> Child {
+        fs::write(fixture.file("hold"), held).unwrap();
+        fs::write(fixture.file("tokens"), "6").unwrap();
+        let provider = Command::new("python3")
+            .args(["-c", PROVIDER, &fixture.dir.path().display().to_string()])
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let port_file = fixture.file("provider.port");
+        let port = timeout(STEP, async {
+            loop {
+                if let Ok(port) = fs::read_to_string(&port_file)
+                    && let Ok(port) = port.parse::<u16>()
+                {
+                    return port;
+                }
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("fixture provider is listening");
+        let mut agents = serde_json::Map::new();
+        for model in ["first", "second"] {
+            let mut config = agent(model, &[]);
+            config["base_url"] = json!(format!("http://127.0.0.1:{port}/v1"));
+            agents.insert(model.to_owned(), config);
+        }
+        let plan = json!({"budget": {"max_agent_calls": 2, "timeout_secs": 30}, "agents": agents});
+        fs::write(
+            fixture.file("plan.js"),
+            format!("export function plan() {{ return {plan}; }}"),
+        )
+        .unwrap();
+        fs::write(
+            fixture.file("payload.js"),
+            "export const prompt = 'original prompt';",
+        )
+        .unwrap();
+        provider
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one fixture observes recording, both replay modes and live resume"
+    )]
+    async fn interrupted_parallel_calls_replay_in_order_and_resume_at_the_first_miss() {
+        for (held, settled, resumed_tokens) in [("first", "second", 22), ("second", "first", 18)] {
+            let fixture = Fixture::from_source(PAIR);
+            let _provider = start_provider(&fixture, held).await;
+            let tape = fixture.file("parallel.ndjson");
+            let mut run = Live::start(worker().env("OPENAI_API_KEY", "fixture-key").args([
+                "run",
+                &fixture.script(),
+                "--record",
+                &tape,
+            ]));
+            let settled_id = format!("{settled}#1");
+            run.through(|event| event["type"] == "node_finished" && event["node_id"] == settled_id)
+                .await;
+            fixture_file(&fixture.file(&format!("{held}.requests"))).await;
+            run.signal(Signal::INT);
+            let live = run.exit(130).await;
+            let usage = &assert_interrupted(&live)["usage"];
+            assert_eq!(usage["total_tokens"], 7);
+            let mut entries = lines(&tape);
+            assert_eq!(marker(&entries)["stage"], "during_script");
+            let held_id = format!("{held}#1");
+            let call = |id: &str| entries.iter().find(|line| line["node_id"] == id).unwrap();
+            assert_eq!(call(&held_id)["result"], "unsettled");
+            assert!(call(&settled_id)["result"].get("resolved").is_some());
+
+            let ordered = replay(&tape, 1).await;
+            assert_eq!(assert_interrupted(&ordered)["usage"], *usage);
+            let terminals = |events: &[Value]| {
+                events
+                    .iter()
+                    .filter(|line| line["event"]["type"] == "node_finished")
+                    .count()
+            };
+            assert_eq!(terminals(&ordered), 2);
+            assert_eq!(
+                ordered
+                    .iter()
+                    .filter(|line| line["event"]["type"] == "node_finished")
+                    .map(|line| &line["event"])
+                    .collect::<Vec<_>>(),
+                live.iter()
+                    .filter(|line| line["event"]["type"] == "node_finished")
+                    .map(|line| &line["event"])
+                    .collect::<Vec<_>>()
+            );
+            for entry in &mut entries {
+                entry.as_object_mut().unwrap().remove("order");
+            }
+            let fallback = fixture.file("fallback.ndjson");
+            write_lines(&fallback, &entries);
+            let unordered = replay(&fallback, 1).await;
+            assert_eq!(assert_interrupted(&unordered)["usage"], *usage);
+            assert_eq!(terminals(&unordered), 2);
+
+            fs::write(fixture.file("hold"), "").unwrap();
+            fs::write(fixture.file("tokens"), "10").unwrap();
+            let resumed = run_command(
+                worker().env("OPENAI_API_KEY", "fixture-key").args([
+                    "run",
+                    &fixture.script(),
+                    "--resume",
+                    &tape,
+                ]),
+                0,
+            )
+            .await;
+            assert_eq!(terminal(&resumed)["ok"], true);
+            assert_eq!(terminal(&resumed)["usage"]["total_tokens"], resumed_tokens);
+            for model in ["first", "second"] {
+                let invocations =
+                    fs::read_to_string(fixture.file(&format!("{model}.requests"))).unwrap();
+                let expected = if held == "second" && model == "first" {
+                    1
+                } else {
+                    2
+                };
+                assert_eq!(invocations.lines().count(), expected);
+            }
+
+            fs::write(
+                fixture.file("payload.js"),
+                "export const prompt = 'altered prompt';",
+            )
+            .unwrap();
+            let miss = run_command(
+                worker().args(["replay", &tape, "--script", &fixture.script()]),
+                1,
+            )
+            .await;
+            assert_eq!(terminal(&miss)["error"]["kind"], "replay_miss");
+        }
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "test setup and assertions cover two distinct startup states"
+    )]
+    async fn strict_replay_stops_at_the_recorded_startup_boundary() {
+        for ready_server in [false, true] {
+            let fixture = Fixture::from_source(
+                r#"
+import { plan } from "./plan.js";
+export { plan };
+export async function run(ctx) {
+    await ctx.cmd.unexpected();
+}
+"#,
+            );
+            let mut servers = serde_json::Map::new();
+            let mut tools = vec!["mcp.pending.*"];
+            if ready_server {
+                tools.push("mcp.first.*");
+                let first = json!({
+                    "transport": "stdio", "effect": "read_only",
+                    "command": ["python3", "-c", MCP, fixture.file("draining"), fixture.file("release")],
+                });
+                servers.insert("first".into(), first);
+                fs::write(fixture.file("release"), "").unwrap();
+            }
+            servers.insert(
+                "pending".into(),
+                json!({
+                    "transport": "stdio", "effect": "read_only",
+                    "command": ["sh", "-c", r#"read -r line && touch "$1" && exec sleep 30"#,
+                                "fixture", fixture.file("waiting_for_initialize")],
+                }),
+            );
+            let plan = json!({
+                "budget": {"max_agent_calls": 1, "timeout_secs": 30},
+                "agents": {"probe": agent("probe", &tools)}, "mcp_servers": servers,
+                "commands": {"unexpected": {"argv": ["touch", fixture.file("unexpected")]}},
+            });
+            fs::write(
+                fixture.file("plan.js"),
+                format!("export function plan() {{ return {plan}; }}"),
+            )
+            .unwrap();
+            let tape = fixture.file("startup.ndjson");
+            let run = Live::start(worker().args(["run", &fixture.script(), "--record", &tape]));
+            fixture_file(&fixture.file("waiting_for_initialize")).await;
+            run.signal(Signal::INT);
+            let live = run.exit(130).await;
+            assert_interrupted(&live);
+            let entries = lines(&tape);
+            assert_eq!(
+                marker(&entries),
+                &json!({"type":"interrupted", "stage":"before_script", "run_started":false})
+            );
+            assert!(!entries.iter().any(|line| line["phase"] == "drain"));
+            let offline = replay(&tape, 1).await;
+            let expected = if ready_server {
+                vec![
+                    "mcp_server_starting",
+                    "mcp_server_handshaked",
+                    "mcp_server_starting",
+                    "mcp_server_shutting_down",
+                    "mcp_server_exited",
+                ]
+            } else {
+                vec!["mcp_server_starting"]
+            };
+            assert_eq!(event_types(&offline), expected);
+            assert!(!Path::new(&fixture.file("unexpected")).exists());
+        }
+    }
+
+    #[derive(Default)]
+    struct StartGate {
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl orno_core::events::EventSink for StartGate {
+        async fn record(&self, event: orno_core::events::Event) {
+            if matches!(event, orno_core::events::Event::RunStarted { .. }) {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the test records and replays a run held before VM dispatch"
+    )]
+    async fn interruption_after_run_started_before_dispatch_replays_an_empty_drain() {
+        use std::collections::BTreeMap;
+        use std::future::pending;
+        use std::sync::Arc;
+
+        use orno_core::agent::cancel_pair;
+        use orno_core::events::Redactor;
+        use orno_core::execution::{
+            RunBindings, RunBuilder, ScriptRef, ScriptTape, TAPE_FORMAT_VERSION, TapeHeader,
+            TapeRecorder, new_run_id,
+        };
+        use orno_core::pipeline::PipelineSpec;
+        use orno_core::script::{ScriptLimits, ScriptVm};
+
+        let fixture = Fixture::new("await ctx.cmd.echo(['must not dispatch']);");
+        let vm = ScriptVm::load_async(Path::new(&fixture.script()), &ScriptLimits::default())
+            .await
+            .unwrap();
+        let plan = vm.plan_async(BTreeMap::new()).await.unwrap();
+        let spec = PipelineSpec::from_plan_value(plan, &["TOKEN".to_owned()]).unwrap();
+        let redactor = Arc::new(Redactor::default());
+        let sink = Arc::new(StartGate::default());
+        let values = BTreeMap::from([("TOKEN".to_owned(), "placeholder-token".to_owned())]);
+        let tape = fixture.file("before-dispatch.ndjson");
+        let run_id = new_run_id();
+        let recorder = TapeRecorder::create(
+            Path::new(&tape),
+            TapeHeader {
+                format_version: TAPE_FORMAT_VERSION,
+                script: ScriptRef {
+                    path: "pipeline.js".to_owned(),
+                    blake3: vm.entry_blake3().to_owned(),
+                },
+                run_id: run_id.clone(),
+                clock_ms: 0.0,
+                env: BTreeMap::new(),
+                policy_digest: None,
+            },
+            sink.clone(),
+        )
+        .await
+        .unwrap();
+        let prepared = RunBuilder::new(spec, sink.clone(), redactor)
+            .preflight(&values)
+            .unwrap()
+            .start(
+                RunBindings {
+                    run_id,
+                    env: BTreeMap::new(),
+                    clock_ms: 0.0,
+                    started_at: tokio::time::Instant::now(),
+                    tape: ScriptTape {
+                        recorder: Some(recorder),
+                        replay: None,
+                    },
+                },
+                pending(),
+            )
+            .await
+            .unwrap();
+        let (handle, signal) = cancel_pair();
+        let mut live = std::pin::pin!(prepared.run(&vm, &signal));
+        tokio::select! {
+            early = &mut live => panic!("run did not wait for dispatch: {early:?}"),
+            entered = timeout(STEP, sink.entered.notified()) => entered.unwrap(),
+        }
+        handle.cancel();
+        sink.release.notify_one();
+        assert!(timeout(STEP, live).await.unwrap().started);
+        let entries = lines(&tape);
+        assert!(
+            !entries
+                .iter()
+                .any(|entry| entry["type"] == "call" || entry["phase"] == "drain")
+        );
+        assert_eq!(
+            marker(&entries),
+            &json!({"type":"interrupted", "stage":"before_script", "run_started":true})
+        );
+        let offline = replay(&tape, 1).await;
+        assert_eq!(event_types(&offline), ["run_started", "run_finished"]);
+        assert_eq!(assert_interrupted(&offline)["usage"]["total_tokens"], 0);
+    }
+
+    #[tokio::test]
+    async fn interrupted_single_call_records_one_tombstone_and_resumes_live() {
+        let fixture = Fixture::from_source(
+            r#"
+export function plan() {
+    return {budget: {max_agent_calls: 1, timeout_secs: 30},
+            commands: {held: {argv: ["sh", "-c", "touch entered; if [ ! -f release ]; then exec sleep 30; fi"]}}};
+}
+export async function run(ctx) {
+    return (await ctx.cmd.held()).ok;
+}
+"#,
+        );
+        let tape = fixture.file("held.ndjson");
+        let run = Live::start(worker().current_dir(fixture.dir.path()).args([
+            "run",
+            &fixture.script(),
+            "--record",
+            &tape,
+        ]));
+        fixture_file(&fixture.file("entered")).await;
+        run.signal(Signal::INT);
+        let events = run.exit(130).await;
+        let live = assert_interrupted(&events);
+        let mut entries = lines(&tape);
+        assert_eq!(marker(&entries)["stage"], "during_script");
+        for entry in &mut entries {
+            entry.as_object_mut().unwrap().remove("order");
+        }
+        for strict in [tape.clone(), fixture.file("call-block.ndjson")] {
+            if strict != tape {
+                write_lines(&strict, &entries);
+            }
+            let replayed = replay(&strict, 1).await;
+            assert_eq!(assert_interrupted(&replayed)["usage"], live["usage"]);
+            assert_eq!(
+                event_types(&replayed),
+                [
+                    "run_started",
+                    "node_started",
+                    "node_finished",
+                    "run_finished"
+                ]
+            );
+        }
+        fs::remove_file(fixture.file("entered")).unwrap();
+        fs::write(fixture.file("release"), "").unwrap();
+        let resumed = run_command(
+            worker().current_dir(fixture.dir.path()).args([
+                "run",
+                &fixture.script(),
+                "--resume",
+                &tape,
+            ]),
+            0,
+        )
+        .await;
+        assert_eq!(terminal(&resumed)["output"], true);
+        assert!(Path::new(&fixture.file("entered")).exists());
+    }
+
+    const MCP: &str = r#"
+import json, pathlib, signal, sys, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+for line in sys.stdin:
+    request = json.loads(line)
+    if request["method"] == "initialize":
+        result = {"protocolVersion":"2024-11-05","capabilities":{"tools":{}},
+                  "serverInfo":{"name":"fixture","version":"1"}}
+    elif request["method"] == "tools/list":
+        result = {"tools":[]}
+    else:
+        continue
+    print(json.dumps({"jsonrpc":"2.0","id":request["id"],"result":result}), flush=True)
+pathlib.Path(sys.argv[1]).touch()
+release = pathlib.Path(sys.argv[2])
+while not release.exists():
+    time.sleep(0.005)
+"#;
+
+    fn git_fixture(repo: &Path) {
+        for args in [
+            vec!["init", "--quiet"],
+            vec!["commit", "--quiet", "--allow-empty", "-m", "fixture"],
+        ] {
+            let output = std::process::Command::new("git")
+                .current_dir(repo)
+                .args([
+                    "-c",
+                    "user.name=Fixture",
+                    "-c",
+                    "user.email=fixture@example.test",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+        }
+    }
+
+    fn mcp_drain_fixture() -> Fixture {
+        let fixture = Fixture::from_source(
+            r#"
+import { extra } from "./payload.js";
+import { plan } from "./plan.js";
+export { plan };
+export async function run(ctx) {
+    await ctx.worktree.create({name: "candidate"});
+    await ctx.cmd.failure();
+    const result = await ctx.agent.primary("spend");
+    if (extra) await ctx.cmd.failure();
+    return result.text;
+}
+"#,
+        );
+        git_fixture(fixture.dir.path());
+        fs::write(fixture.file("payload.js"), "export const extra = false;").unwrap();
+        let declaration = json!({
+            "budget": {"max_agent_calls": 1, "timeout_secs": 30},
+            "git": {"repo": ".", "max_worktrees": 1},
+            "agents": {"primary": agent("fixture", &["mcp.server.*"])},
+            "commands": {"failure": {"argv": ["sh", "-c", "exit 2"]}},
+            "mcp_servers": {
+                "server": {"transport": "stdio", "effect": "read_only",
+                           "command": ["python3", "-c", MCP, fixture.file("draining"), fixture.file("release")]},
+            },
+        });
+        fs::write(
+            fixture.file("plan.js"),
+            format!("export function plan() {{ return {declaration}; }}"),
+        )
+        .unwrap();
+        fs::write(
+            fixture.file("replies.json"),
+            json!([{
+                "content": "paid", "finish_reason": "stop",
+                "usage": {"prompt_tokens": 4, "completion_tokens": 3, "total_tokens": 7},
+            }])
+            .to_string(),
+        )
+        .unwrap();
+        fixture
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one fixture verifies live cleanup and strict and legacy replay"
+    )]
+    async fn managed_drain_precedes_terminal_and_commits_the_worktree_outcome() {
+        for interrupted in [true, false] {
+            let fixture = mcp_drain_fixture();
+            let tape = fixture.file("drain.ndjson");
+            let mut run = Live::start(
+                worker()
+                    .current_dir(fixture.dir.path())
+                    .env("ORNO_TEST_LLM_TRANSPORT", "scripted")
+                    .env("ORNO_TEST_SCRIPTED_TAPE", fixture.file("replies.json"))
+                    .args(["run", &fixture.script(), "--record", &tape]),
+            );
+            run.through(|event| event["type"] == "mcp_server_shutting_down")
+                .await;
+            fixture_file(&fixture.file("draining")).await;
+            assert!(!event_types(&run.events).contains(&"run_finished"));
+            let worktree = run
+                .events
+                .iter()
+                .find(|line| line["event"]["type"] == "worktree_created")
+                .unwrap();
+            let worktree = PathBuf::from(worktree["event"]["path"].as_str().unwrap());
+            assert!(worktree.is_dir());
+            if interrupted {
+                run.signal(Signal::TERM);
+                run.diagnostic("SIGTERM received").await;
+            }
+            fs::write(fixture.file("release"), "").unwrap();
+            let live = run.exit(if interrupted { 143 } else { 0 }).await;
+            assert!(event_types(&live).ends_with(&[
+                "mcp_server_shutting_down",
+                "mcp_server_exited",
+                "run_finished"
+            ]));
+            let entries = lines(&tape);
+            let end = terminal(&live);
+            assert_eq!(end["usage"]["total_tokens"], 7);
+            assert_eq!(worktree.exists(), interrupted);
+
+            let offline = replay(&tape, i32::from(interrupted)).await;
+            let replayed = terminal(&offline);
+            assert!(event_types(&offline).ends_with(&[
+                "mcp_server_shutting_down",
+                "mcp_server_exited",
+                "run_finished"
+            ]));
+            assert_eq!(replayed["usage"], end["usage"]);
+            assert!(replayed.get("kept_worktrees").is_none());
+            if interrupted {
+                assert_eq!(
+                    assert_interrupted(&live)["failed_nodes"],
+                    json!(["failure#1", "<interrupted>"])
+                );
+                assert_eq!(
+                    assert_interrupted(&offline)["failed_nodes"],
+                    end["failed_nodes"]
+                );
+                assert_eq!(end["kept_worktrees"], json!([worktree]));
+                assert_eq!(
+                    marker(&entries),
+                    &json!({"type":"interrupted", "stage":"after_script", "run_started":true})
+                );
+                fs::write(fixture.file("payload.js"), "export const extra = true;").unwrap();
+                let miss = run_command(
+                    worker().args(["replay", &tape, "--script", &fixture.script()]),
+                    1,
+                )
+                .await;
+                assert_eq!(terminal(&miss)["error"]["kind"], "replay_miss");
+            } else {
+                assert_eq!(end["ok"], true);
+                assert_eq!(replayed["ok"], true);
+                let legacy_entries: Vec<_> = entries
+                    .into_iter()
+                    .map(|mut entry| {
+                        if entry["phase"] == "drain" {
+                            entry["phase"] = json!("after");
+                        }
+                        entry
+                    })
+                    .collect();
+                let legacy = fixture.file("legacy.ndjson");
+                write_lines(&legacy, &legacy_entries);
+                assert!(event_types(&replay(&legacy, 0).await).ends_with(&[
+                    "run_finished",
+                    "mcp_server_shutting_down",
+                    "mcp_server_exited"
+                ]));
+            }
         }
     }
 }

@@ -1096,7 +1096,14 @@ mod script_interrupts {
         assert_eq!(end["type"], "run_finished", "{events:?}");
         assert_eq!(end["run_id"], lifecycle[0]["run_id"], "{events:?}");
         assert_eq!(end["ok"], false, "{events:?}");
-        assert_eq!(end["failed_nodes"], serde_json::json!(["<interrupted>"]));
+        let failed_in_order: Vec<_> = events
+            .iter()
+            .map(|envelope| &envelope["event"])
+            .filter(|event| event["type"] == "node_finished" && event["ok"] == false)
+            .map(|event| event["node_id"].as_str().expect("failed node id"))
+            .chain(std::iter::once("<interrupted>"))
+            .collect();
+        assert_eq!(end["failed_nodes"], serde_json::json!(failed_in_order));
     }
 
     #[tokio::test(flavor = "current_thread")]

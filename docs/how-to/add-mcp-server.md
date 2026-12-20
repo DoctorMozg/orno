@@ -209,7 +209,7 @@ At run start, before `run()`:
 
 Concurrent agents can call tools over the same server connection. Tool results keep the server's text and append `structuredContent` as JSON when the text does not already contain the same value. orno drains stdio stderr throughout the connection. Debug logging records a bounded prefix for oversized lines, or only byte counts when the run has a privacy policy.
 
-Events show it: `mcp_server_starting`, `mcp_server_handshaked`, then per call `mcp_tool_call_sent` and `mcp_tool_call_completed`, and at the end `mcp_server_shutting_down` and `mcp_server_exited`. Shutdown events can follow `run_finished`. See [events](../reference/events.md#mcp-events).
+Events show it: `mcp_server_starting`, `mcp_server_handshaked`, then per call `mcp_tool_call_sent` and `mcp_tool_call_completed`, and at the end `mcp_server_shutting_down` and `mcp_server_exited`. Managed runs drain servers before `run_finished`. Shutdown events can follow it when replay preserves a legacy recording’s order. See [events](../reference/events.md#mcp-events).
 
 ## Failure modes
 

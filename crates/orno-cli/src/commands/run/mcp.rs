@@ -5,11 +5,13 @@ use std::pin::pin;
 use std::sync::Arc;
 
 use orno_core::events::{Event, EventSink, ORNO_VERSION, RunFailure, RunUsage, StreamingSink};
+use orno_core::execution::{PreparedRun, RunPreparationError};
+#[cfg(all(test, unix))]
 use orno_core::mcp::{McpSessionPool, McpSessionStartError};
 use tokio::runtime::{Builder, Runtime};
 
 use super::sdk_out::STDOUT_DRAIN_GRACE;
-use crate::commands::{Interrupted, ShutdownSignal, emit_interrupted};
+use crate::commands::{Interrupted, emit_interrupted};
 
 pub(super) struct McpStartupOutput {
     sink: Arc<StreamingSink>,
@@ -48,24 +50,25 @@ impl Drop for McpStartupOutput {
 }
 
 pub(super) async fn check_startup_output(
-    pool: McpSessionPool,
+    run: PreparedRun,
     streaming_sink: Option<&StreamingSink>,
-) -> anyhow::Result<McpSessionPool> {
+) -> anyhow::Result<PreparedRun> {
     if streaming_sink.is_some_and(StreamingSink::is_broken) {
-        pool.shutdown().await;
+        if let Err(error) = run.shutdown().await {
+            tracing::error!(%error, "recording finalization failed");
+        }
         anyhow::bail!(super::js::STREAM_WRITE_FAILED);
     }
-    Ok(pool)
+    Ok(run)
 }
 
 pub(super) async fn report_startup_interrupt(
     sink: &Arc<dyn EventSink>,
     run_id: &str,
-    signal: ShutdownSignal,
-    kept_worktrees: Vec<String>,
+    signal: Interrupted,
 ) -> Interrupted {
-    publish_startup_events(emit_interrupted(sink, run_id, false, kept_worktrees)).await;
-    Interrupted(signal)
+    publish_startup_events(emit_interrupted(sink, run_id, false, Vec::new())).await;
+    signal
 }
 
 async fn publish_startup_events(events: impl Future<Output = ()>) {
@@ -80,9 +83,9 @@ async fn publish_startup_events(events: impl Future<Output = ()>) {
 pub(super) async fn report_startup_failure(
     sink: &Arc<dyn EventSink>,
     run_id: &str,
-    error: McpSessionStartError,
+    error: RunPreparationError,
 ) -> anyhow::Error {
-    if let McpSessionStartError::Server { server, reason, .. } = &error {
+    if let RunPreparationError::Mcp { server, reason, .. } = &error {
         publish_startup_events(async {
             sink.record(Event::RunStarted {
                 run_id: run_id.to_owned(),
@@ -172,15 +175,20 @@ for line in sys.stdin:
         let events = Arc::new(InMemorySink::new());
         let (host, writer) = UnixStream::pair().unwrap();
         let stream = StreamingSink::new(Box::new(writer));
-        let pool = McpSessionPool::start(
-            &mut spec,
-            McpSessionConfig {
+        let run = orno_core::execution::RunBuilder::new(
+            spec,
+            events.clone(),
+            Arc::new(Redactor::default()),
+        )
+        .preflight(&Default::default())
+        .unwrap()
+        .start(
+            orno_core::execution::RunBindings {
                 run_id: "run_fixture".into(),
+                env: Default::default(),
+                clock_ms: 0.0,
                 started_at: Instant::now(),
-                sink: events.clone(),
-                redactor: Arc::new(Redactor::default()),
-                body_excerpt_max_bytes: 1024,
-                metadata_only: false,
+                tape: Default::default(),
             },
             std::future::pending(),
         )
@@ -191,7 +199,7 @@ for line in sys.stdin:
         host.shutdown(Shutdown::Read).unwrap();
         stream.record(events.snapshot().pop().unwrap().event).await;
         assert!(stream.is_broken());
-        let result = check_startup_output(pool, Some(&stream)).await;
+        let result = check_startup_output(run, Some(&stream)).await;
         assert_eq!(
             result
                 .err()

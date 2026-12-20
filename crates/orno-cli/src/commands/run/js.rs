@@ -10,24 +10,16 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail, ensure};
 
 use orno_core::agent::loop_agent::LoopHooks;
-use orno_core::events::{EventSink, GitEventSink, Redactor, StreamingSink};
+use orno_core::events::{EventSink, Redactor, StreamingSink};
 use orno_core::execution::{
-    RunnerConfig, ScriptRunInputs, ScriptRunOutcome, ScriptRunner, ScriptTape, TapeHeader,
-    TapeRecorder, new_run_id,
+    RunBindings, RunBuilder, RunCompletion, RunPreparationError, ScriptRunOutcome, ScriptTape,
+    TapeHeader, new_run_id,
 };
-use orno_core::mcp::{McpSessionConfig, McpSessionPool, McpSessionStartError};
-use orno_core::node::{MergeDeps, MergeExecutor, ShellExecutor, WorktreeExecutor};
-use orno_core::pipeline::checks::check_endpoint;
-use orno_core::pipeline::{GitSpec, PipelineSpec, ValidationOptions};
+use orno_core::pipeline::{PipelineSpec, ValidationOptions};
 use orno_core::script::ScriptVm;
 use orno_core::tool::CallbackHub;
 use tokio::task::JoinSet;
-use tracing::instrument::WithSubscriber;
 
-use super::agent::{
-    BuildLoopAgentArgs, GitExecutors, ToolAssembly, assemble_builtin_tools, build_agent_executor,
-    build_registry, prepare_sandboxes,
-};
 use super::js_tape::{HeaderInputs, open_resume, start_recording};
 use super::mcp::{
     McpStartupOutput, check_startup_output, report_startup_failure, report_startup_interrupt,
@@ -35,10 +27,10 @@ use super::mcp::{
 use super::sdk;
 use super::sdk_hooks::SdkHooks;
 use super::sdk_out::{DrainGuard, SdkOut};
-use super::transport::build_transport;
+use super::transport::try_test_transport;
 use super::{RunFlags, runner_config, secrets};
 use crate::commands::{
-    Interrupted, ShutdownSignal, ShutdownSignals, emit_interrupted, progress::with_progress,
+    Interrupted, ShutdownRequest, ShutdownSignals, emit_interrupted, progress::with_progress,
     script::load_script_deferred,
 };
 
@@ -78,63 +70,37 @@ pub async fn run_script(path: &Path, flags: RunFlags) -> Result<()> {
         result = load_script_deferred(path, &flags) => result?,
     };
     refuse_callback_tools(&loaded.spec)?;
-    let declared = &loaded.vm.declared().secrets;
-    let known = secrets::redaction_values(&loaded.spec, &loaded.secrets);
-    let preliminary = loaded.spec.inspection_redactor(&known, declared);
-    let spec = loaded
+    let redactor = Arc::new(Redactor::for_pipeline(
+        &loaded.spec,
+        &loaded.secrets,
+        secrets::host_env,
+    ));
+    let setup_redactor = loaded
         .spec
-        .resolve_secrets(&loaded.secrets)
-        .with_context(|| format!("resolving secrets of `{}`", path.display()))
-        .map_err(|err| secrets::redacted_error(&preliminary, err))?;
-    let known = secrets::redaction_values(&spec, &loaded.secrets);
-    let redactor = Arc::new(Redactor::new(&known));
-    let setup_redactor = preliminary.combined_with(&spec.inspection_redactor(&known, declared));
+        .inspection_redactor(&BTreeMap::new(), &loaded.vm.declared().secrets);
     if flags.record.is_some() || flags.resume.is_some() {
-        loaded
-            .check_tape_env(&redactor)
-            .map_err(|err| secrets::redacted_error(&setup_redactor, err))?;
+        loaded.check_tape_env(&redactor)?;
     }
     let prepared = Prepared {
         plan: loaded.spec,
-        spec,
         env: loaded.env,
         secrets: loaded.secrets,
         redactor: Arc::clone(&redactor),
         callbacks: None,
         hooks: None,
     };
-    let mut recorder = None;
-    let result = Box::pin(run_prepared(
+    Box::pin(run_prepared(
         signals,
         Runtime::File {
             path,
             vm: &loaded.vm,
             entry_blake3: &loaded.entry_blake3,
-            recording: &mut recorder,
         },
         prepared,
         flags,
     ))
-    .await;
-    let combined = setup_redactor.combined_with(&redactor);
-    let finished = finish_recording(recorder.as_deref(), &combined).await;
-    if let (Err(_), Err(error)) = (&result, &finished) {
-        tracing::error!(%error, "recording finalization failed");
-    }
-    result
-        .and(finished)
-        .map_err(|err| secrets::redacted_error(&combined, err))
-}
-
-async fn finish_recording(recorder: Option<&TapeRecorder>, redactor: &Redactor) -> Result<()> {
-    if let Some(recorder) = recorder {
-        recorder
-            .finish()
-            .await
-            .context("finishing the recording")
-            .map_err(|error| secrets::redacted_error(redactor, error))?;
-    }
-    Ok(())
+    .await
+    .map_err(|error| secrets::redacted_error(&setup_redactor.combined_with(&redactor), error))
 }
 
 pub async fn run_sdk() -> Result<()> {
@@ -172,19 +138,13 @@ async fn run_sdk_session(out: SdkOut) -> Result<()> {
     let plan = PipelineSpec::from_plan_value_with(request.plan, &declared, &options)
         .context("validating the SDK pipeline plan")
         .map_err(|err| secrets::redacted_error(&preliminary, err))?;
-    let spec = plan
-        .resolve_secrets(&secrets)
-        .context("resolving secrets of the SDK pipeline")
-        .map_err(|err| secrets::redacted_error(&preliminary, err))?;
-    let known = secrets::redaction_values(&spec, &secrets);
-    let redactor = Arc::new(Redactor::new(&known));
-    let setup_redactor = preliminary.combined_with(&spec.inspection_redactor(&known, &declared));
+    let redactor = Arc::new(Redactor::for_pipeline(&plan, &secrets, secrets::host_env));
+    session.set_structured_replies(&plan);
     session.hooks = (!request.hooks.is_empty())
         .then(|| Arc::new(SdkHooks::new(request.hooks, session.out.clone())));
     let hooks = session.hooks.clone().map(|hub| hub as Arc<dyn LoopHooks>);
     let prepared = Prepared {
         plan,
-        spec,
         env: request.env,
         secrets,
         redactor: Arc::clone(&redactor),
@@ -199,14 +159,13 @@ async fn run_sdk_session(out: SdkOut) -> Result<()> {
     ))
     .await
     .map_err(|err| {
-        let combined = setup_redactor.combined_with(&redactor);
+        let combined = preliminary.combined_with(&redactor);
         secrets::redacted_error(&combined, err)
     })
 }
 
 struct Prepared {
     plan: PipelineSpec,
-    spec: PipelineSpec,
     env: BTreeMap<String, String>,
     secrets: BTreeMap<String, String>,
     redactor: Arc<Redactor>,
@@ -216,7 +175,7 @@ struct Prepared {
 }
 
 enum StartupAbort {
-    Signal(ShutdownSignal),
+    Signal,
     Disconnected,
     BrokenOutput,
 }
@@ -226,44 +185,43 @@ enum Runtime<'a> {
         path: &'a Path,
         vm: &'a ScriptVm,
         entry_blake3: &'a str,
-        recording: &'a mut Option<Arc<TapeRecorder>>,
     },
     Sdk(sdk::Session),
 }
 
+async fn run_prepared(
+    signals: ShutdownSignals,
+    runtime: Runtime<'_>,
+    prepared: Prepared,
+    flags: RunFlags,
+) -> Result<()> {
+    let shutdown = ShutdownRequest::new();
+    signals
+        .drive(
+            &shutdown,
+            Box::pin(run_managed(&shutdown, runtime, prepared, flags)),
+        )
+        .await
+}
+
 #[expect(
     clippy::too_many_lines,
-    reason = "linear setup, run, cleanup sequence; splitting would only thread the same state through helpers"
+    reason = "CLI session, recording and stdout handoffs"
 )]
-async fn run_prepared(
-    mut signals: ShutdownSignals,
+async fn run_managed(
+    shutdown: &ShutdownRequest,
     mut runtime: Runtime<'_>,
     prepared: Prepared,
     flags: RunFlags,
 ) -> Result<()> {
     let Prepared {
         plan,
-        mut spec,
         env,
         secrets,
         redactor,
         callbacks,
         hooks,
     } = prepared;
-    let (path, vm) = match &runtime {
-        Runtime::File {
-            path,
-            vm,
-            entry_blake3,
-            ..
-        } => {
-            debug_assert_eq!(*entry_blake3, vm.entry_blake3());
-            (Some(*path), Some(*vm))
-        },
-        Runtime::Sdk(_) => (None, None),
-    };
-    let runner_config = runner_config(&flags);
-    let body_excerpt_max_bytes = runner_config.max_output_bytes;
     let resume = open_resume(&flags).await?;
     let policy_digest = if flags.record.is_some() || resume.is_some() {
         TapeHeader::policy_digest(&plan)
@@ -276,396 +234,211 @@ async fn run_prepared(
             "recording middleware policy does not match the pipeline"
         );
     }
-    for (name, cfg) in &spec.agents {
-        check_endpoint(name, cfg.base_url.as_deref(), &cfg.headers)?;
-    }
-
-    // Before any recording, server or call: a run that needs a sandbox it
-    // cannot get must not start.
-    let sandbox_backend = prepare_sandboxes(&mut spec)?;
-    let git_setup = spec
-        .git
-        .as_ref()
-        .map(|git| {
-            git.check_repo(Path::new("."))
-                .map(|repo| (repo, git.clone()))
-        })
-        .transpose()
-        .context("the run needs a git repository it cannot find")?;
-
-    let plan_value = plan
-        .to_plan_value()
-        .context("serializing the spec for request hashes")?;
-    // A resumed run keeps the recorded id and clock: they seed `Math.random`,
-    // `Date` and the fence nonce, which the replayed prompts were hashed with.
     let (run_id, clock_ms) = match (&runtime, &resume) {
         (Runtime::Sdk(session), _) => (session.run_id.clone(), clock_now_ms()),
         (_, Some(tape)) => (tape.header().run_id.clone(), tape.header().clock_ms),
         (_, None) => (new_run_id(), clock_now_ms()),
     };
-    let sdk_out = match &runtime {
-        Runtime::Sdk(session) => Some(session.out.clone()),
-        Runtime::File { .. } => None,
+    let (streaming_sink, sdk_out) = match &runtime {
+        Runtime::File { .. } => (Some(Arc::new(StreamingSink::stdout())), None),
+        Runtime::Sdk(session) => (None, Some(session.out.clone())),
     };
-    let streaming_sink = path.map(|_| Arc::new(StreamingSink::stdout()));
     let sdk_sink = sdk_out
         .clone()
         .map(|out| sdk::SdkEventSink::new(out, Some(redactor.clone())));
     let sink: Arc<dyn EventSink> = match &streaming_sink {
-        Some(sink) if !spec.mcp_servers.is_empty() => Arc::new(
+        Some(sink) if !plan.mcp_servers.is_empty() => Arc::new(
             McpStartupOutput::new(Arc::clone(sink)).context("starting the MCP stdout writer")?,
         ),
         Some(sink) => sink.clone(),
         None => sdk_sink.clone().expect("SDK runtime has an event sink"),
     };
-    let event_sink = with_progress(sink, flags.progress);
-    let recorder = if let Runtime::File {
-        path,
-        entry_blake3,
-        recording,
-        ..
-    } = &mut runtime
-    {
-        let recorder = start_recording(
-            &flags,
-            &HeaderInputs {
-                script: path,
-                entry_blake3,
-                run_id: &run_id,
-                clock_ms,
-                env: &env,
-                policy_digest,
-            },
-            event_sink.clone(),
-        )
-        .await?;
-        (**recording).clone_from(&recorder);
-        recorder
-    } else {
-        None
-    };
-    let sink: Arc<dyn EventSink> = match &recorder {
-        Some(recorder) => recorder.clone(),
-        None => event_sink,
-    };
-    let (git, sink) = if let Some((repo, spec)) = git_setup {
-        let defaults = plan.default_middleware();
-        let private = defaults.pii.is_some() || !redactor.is_noop();
-        let sink: Arc<dyn EventSink> = if private {
-            Arc::new(GitEventSink::new(sink, defaults, Arc::clone(&redactor)))
-        } else {
-            sink
-        };
-        let git = GitRun {
-            worktrees: Arc::new(WorktreeExecutor::new(repo, Arc::clone(&sink))),
-            spec,
-            private,
-        };
-        (Some(git), sink)
-    } else {
-        (None, sink)
-    };
-    if let Some(vm) = vm {
-        tokio::select! {
-            biased;
-            sig = signals.recv() => {
-                emit_interrupted(&sink, &run_id, false, Vec::new()).await;
-                vm.cancel();
-                return Err(Interrupted(sig).into());
-            }
-            () = vm.admit_console_async(&plan, &redactor) => {},
-        }
+    let sink = with_progress(sink, flags.progress);
+    let has_pii = plan.has_any_pii();
+    let timeout_secs = plan.budget.timeout_secs;
+    let mut builder = RunBuilder::new(plan, sink.clone(), Arc::clone(&redactor))
+        .with_config(runner_config(&flags))
+        .with_callbacks(callbacks.clone())
+        .with_hooks(hooks);
+    if let Some(transport) = try_test_transport()? {
+        builder = builder.with_transport(transport);
     }
+    let preparation = builder.preflight(&secrets)?;
+    let recorder = match &runtime {
+        Runtime::File {
+            path,
+            entry_blake3,
+            vm,
+        } => {
+            debug_assert_eq!(*entry_blake3, vm.entry_blake3());
+            start_recording(
+                &flags,
+                &HeaderInputs {
+                    script: path,
+                    entry_blake3,
+                    run_id: &run_id,
+                    clock_ms,
+                    env: &env,
+                    policy_digest,
+                },
+                sink.clone(),
+            )
+            .await?
+        },
+        Runtime::Sdk(_) => None,
+    };
 
-    let providers = spec.agents.values().map(|agent| agent.provider.as_str());
-    let transport = build_transport(providers, &secrets)?;
-
-    // MCP connections are shared across agents, and their background diagnostics
-    // do not have a calling policy to attribute them to.
-    let mcp_metadata_only = spec.has_any_pii();
-    if mcp_metadata_only {
+    if has_pii {
         crate::suppress_mcp_dependency_tracing();
     }
-    // The run's wall clock starts before MCP startup, so a slow server
-    // spends the run's `timeout_secs` rather than adding to it.
     let started_at = tokio::time::Instant::now();
-    let run_deadline = started_at + Duration::from_secs(spec.budget.timeout_secs);
     if let Some(out) = &sdk_out {
-        out.set_deadline(run_deadline);
+        out.set_deadline(started_at + Duration::from_secs(timeout_secs));
     }
-    let mut abort = None;
-    let disconnected = async {
-        match &mut runtime {
-            Runtime::Sdk(session) => {
-                let _ = (&mut session.disconnected).await;
-            },
-            Runtime::File { .. } => std::future::pending().await,
-        }
-    };
-    let broken = async {
-        if let Some(out) = &sdk_out {
-            out.broken().await;
-        } else if let Some(sink) = &streaming_sink {
-            while !sink.is_broken() {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        } else {
-            std::future::pending::<()>().await;
-        }
-    };
+    let abort = Cell::new(None);
     let cancelled = async {
-        abort = Some(tokio::select! {
+        let disconnected = async {
+            match &mut runtime {
+                Runtime::Sdk(session) => {
+                    let _ = (&mut session.disconnected).await;
+                },
+                Runtime::File { .. } => std::future::pending().await,
+            }
+        };
+        let broken = async {
+            if let Some(out) = &sdk_out {
+                out.broken().await;
+            } else if let Some(sink) = &streaming_sink {
+                while !sink.is_broken() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+        };
+        abort.set(Some(tokio::select! {
             biased;
-            sig = signals.recv() => StartupAbort::Signal(sig),
+            () = shutdown.signal.cancelled() => StartupAbort::Signal,
             () = disconnected => StartupAbort::Disconnected,
             () = broken => StartupAbort::BrokenOutput,
-        });
+        }));
     };
-    let mut mcp_pool = match McpSessionPool::start(
-        &mut spec,
-        McpSessionConfig {
-            run_id: run_id.clone(),
-            started_at,
-            sink: Arc::clone(&sink),
-            redactor: Arc::clone(&redactor),
-            body_excerpt_max_bytes,
-            metadata_only: mcp_metadata_only,
-        },
-        cancelled,
-    )
-    .await
+    let run = match preparation
+        .start(
+            RunBindings {
+                run_id: run_id.clone(),
+                env,
+                clock_ms,
+                started_at,
+                tape: ScriptTape {
+                    recorder,
+                    replay: resume,
+                },
+            },
+            cancelled,
+        )
+        .await
     {
-        Ok(pool) => check_startup_output(pool, streaming_sink.as_deref()).await?,
-        Err(McpSessionStartError::Cancelled) => match abort.expect("startup cancellation source") {
-            StartupAbort::Signal(sig) => {
-                let kept = kept_worktrees(git.as_ref(), &run_id).await;
-                return Err(report_startup_interrupt(&sink, &run_id, sig, kept)
-                    .await
-                    .into());
-            },
-            StartupAbort::Disconnected => {
-                bail!("SDK client disconnected before the callback started")
-            },
-            StartupAbort::BrokenOutput => bail!(STREAM_WRITE_FAILED),
+        Ok(run) => run,
+        Err(RunPreparationError::Cancelled {
+            recording_error, ..
+        }) => {
+            if let Some(error) = recording_error {
+                tracing::error!(%error, "recording finalization failed");
+            }
+            match abort.into_inner().expect("startup cancellation source") {
+                StartupAbort::Signal => {
+                    if let Runtime::File { vm, .. } = runtime {
+                        vm.cancel();
+                    }
+                    return Err(
+                        report_startup_interrupt(&sink, &run_id, shutdown.interrupted())
+                            .await
+                            .into(),
+                    );
+                },
+                StartupAbort::Disconnected => {
+                    bail!("SDK client disconnected before the callback started")
+                },
+                StartupAbort::BrokenOutput => bail!(STREAM_WRITE_FAILED),
+            }
         },
         Err(error) => return Err(report_startup_failure(&sink, &run_id, error).await),
     };
-
-    // One executor for `ctx.cmd` and the `cmd.<name>` tools, so both share caps, sink and sandbox.
-    let shell = Arc::new(
-        ShellExecutor::with_config(
-            sink.clone(),
-            runner_config.max_node_output_bytes,
-            Arc::clone(&redactor),
-        )
-        .with_private_capture(spec.default_middleware().pii.is_some())
-        .with_sandbox(sandbox_backend.clone()),
-    );
-    let runner = (|| {
-        let builtin_tools = assemble_builtin_tools(ToolAssembly {
-            redactor: &redactor,
-            body_excerpt_max_bytes,
-            mcp_tools: mcp_pool.take_tool_handlers(),
-            sandbox_backend,
-            commands: &spec.commands,
-            shell: &shell,
-            callback_tools: &spec.callback_tools,
-            callbacks: callbacks.as_ref(),
-        })?;
-        assemble_runner(
-            BuildLoopAgentArgs {
-                transport,
-                builtin_tools,
-                spec: &spec,
-                sink: sink.clone(),
-                redactor: Arc::clone(&redactor),
-                body_excerpt_max_bytes,
-                run_deadline: Some(run_deadline.into_std()),
-                hooks,
-            },
-            runner_config,
-            shell,
-            git.clone(),
-        )
-    })();
-    let runner = match runner {
-        Ok(runner) => runner,
-        Err(error) => {
-            mcp_pool.shutdown().await;
-            return Err(error);
-        },
-    };
-
-    let inputs = ScriptRunInputs {
-        run_id: run_id.clone(),
-        spec: Arc::new(spec),
-        env,
-        clock_ms,
-        plan_value,
-        tape: ScriptTape {
-            recorder: recorder.clone(),
-            replay: resume,
-        },
-        started_at,
-    };
-    // SDK callbacks mark the start after its writer receipt.
-    let runner_started = Cell::new(false);
-    let on_signal =
-        async |signals: &mut ShutdownSignals, sig, started, mcp_pool: McpSessionPool| {
-            let kept = kept_worktrees(git.as_ref(), &run_id).await;
-            emit_interrupted(&sink, &run_id, started, kept).await;
-            if let Some(vm) = vm {
-                vm.cancel();
-            }
-            tokio::select! {
-                () = mcp_pool.shutdown() => {},
-                second = signals.recv() => tracing::warn!(
-                    signal = second.name(),
-                    "second signal; skipping graceful shutdown"
-                ),
-            }
-            Err(Interrupted(sig).into())
-        };
-    let outcome = match runtime {
-        Runtime::File { vm, .. } => {
-            match runner
-                .run_admitted_with_interrupt(vm, inputs, signals.recv())
-                .await
-            {
-                Ok(outcome) => outcome,
-                Err(sig) => return on_signal(&mut signals, sig, true, mcp_pool).await,
-            }
-        },
+    let run = check_startup_output(run, streaming_sink.as_deref()).await?;
+    let completion = match runtime {
+        Runtime::File { vm, .. } => run.run(vm, &shutdown.signal).await,
         Runtime::Sdk(session) => {
-            tokio::select! {
-                biased;
-                sig = signals.recv() => return on_signal(&mut signals, sig, false, mcp_pool).await,
-                () = std::future::ready(()) => {},
-            }
             let mut bridge = JoinSet::new();
-            let sdk_sink = sdk_sink.expect("SDK runtime has an event sink");
+            let sdk_sink = sdk_sink.as_ref().expect("SDK runtime has an event sink");
             let sdk_hooks = session.hooks.clone();
+            if shutdown.signal.is_cancelled() {
+                run.shutdown().await?;
+                return Err(
+                    report_startup_interrupt(&sink, &run_id, shutdown.interrupted())
+                        .await
+                        .into(),
+                );
+            }
             let script = match session.start_with_sink(&mut bridge, redactor, sdk_sink.clone()) {
                 Ok(script) => script,
                 Err(error) => {
-                    mcp_pool.shutdown().await;
+                    run.shutdown().await?;
                     return Err(error);
                 },
             };
-            let result = Box::pin(runner.run_with_interrupt(
-                inputs,
-                |_| {
-                    runner_started.set(true);
-                    Ok(script)
-                },
-                signals.recv(),
-                || {
-                    // Queued callbacks must retire even if their writer receipt is blocked.
-                    if let Some(callbacks) = &callbacks {
-                        callbacks.close();
-                    }
-                    // Seal admission before publishing the interrupt's terminal event.
-                    if let Some(hooks) = &sdk_hooks {
-                        hooks.close();
-                    }
-                    bridge.abort_all();
-                },
-            ))
-            .await;
-            let mut outcome = match result {
-                Ok(outcome) => outcome,
-                Err(sig) => {
-                    return on_signal(&mut signals, sig, runner_started.get(), mcp_pool).await;
-                },
-            };
-            tokio::select! {
-                biased;
-                sig = signals.recv() => return on_signal(&mut signals, sig, runner_started.get(), mcp_pool).await,
-                () = bridge.shutdown() => {},
-            }
-            outcome.failed_nodes = sdk_sink.failed_nodes();
-            outcome
+            let completion = run
+                .run_with(
+                    |_| Ok(script),
+                    &shutdown.signal,
+                    || {
+                        if let Some(callbacks) = &callbacks {
+                            callbacks.close();
+                        }
+                        if let Some(hooks) = &sdk_hooks {
+                            hooks.close();
+                        }
+                        bridge.abort_all();
+                    },
+                )
+                .await;
+            bridge.shutdown().await;
+            completion
         },
     };
-
-    // File runs have already published RunFinished. The SDK still owes its final frame.
-    let mut draining = std::pin::pin!(mcp_pool.shutdown());
-    tokio::select! {
-        biased;
-        sig = signals.recv(), if streaming_sink.is_none() => {
-            draining.await;
-            return Err(Interrupted(sig).into());
-        },
-        () = &mut draining => {},
-    }
+    let mut outcome = commit_cli_completion(completion, shutdown, &sink, &run_id).await?;
     if let Some(streaming_sink) = streaming_sink {
         return finish_script_run(&streaming_sink, &outcome);
     }
+    outcome.failed_nodes = sdk_sink
+        .expect("SDK runtime has an event sink")
+        .failed_nodes();
     let result = check_run_outcome(&outcome);
     let finished = sdk::send_finished(&sdk_out.expect("SDK runtime has stdout"), &outcome).await;
     result.and(finished)
 }
 
-/// What an interrupted run left on disk, for its closing `run_finished`.
-async fn kept_worktrees(git: Option<&GitRun>, run_id: &str) -> Vec<String> {
-    let Some(git) = git else {
-        return Vec::new();
-    };
-    let kept = git.worktrees.kept(run_id);
-    if git.private {
-        kept.with_subscriber(tracing::Dispatch::none()).await
-    } else {
-        kept.await
+async fn commit_cli_completion(
+    completion: RunCompletion,
+    shutdown: &ShutdownRequest,
+    sink: &Arc<dyn EventSink>,
+    run_id: &str,
+) -> Result<ScriptRunOutcome> {
+    if completion.interrupt_stage.is_some() {
+        if let Some(error) = completion.recording_error {
+            tracing::error!(%error, "recording finalization failed");
+        }
+        if !completion.started {
+            return Err(
+                report_startup_interrupt(sink, run_id, shutdown.interrupted())
+                    .await
+                    .into(),
+            );
+        }
+        return Err(shutdown.interrupted().into());
     }
-}
-
-/// What a run with a `git` block needs to build its git executors.
-#[derive(Clone)]
-struct GitRun {
-    worktrees: Arc<WorktreeExecutor>,
-    spec: GitSpec,
-    private: bool,
-}
-
-/// The executors a script run dispatches through, over one loop agent and
-/// a shell executor that share the run's sink and redactor.
-fn assemble_runner(
-    loop_args: BuildLoopAgentArgs<'_>,
-    runner_config: RunnerConfig,
-    shell: Arc<ShellExecutor>,
-    git: Option<GitRun>,
-) -> Result<ScriptRunner> {
-    let sink = loop_args.sink.clone();
-    let redactor = Arc::clone(&loop_args.redactor);
-    let workspaces = git.as_ref().map(|git| Arc::clone(&git.worktrees));
-    let git = git
-        .map(
-            |GitRun {
-                 worktrees, spec, ..
-             }| {
-                let merge = MergeExecutor::new(MergeDeps {
-                    worktrees: Arc::clone(&worktrees),
-                    shell: shell.clone(),
-                    sink: sink.clone(),
-                    redactor: Arc::clone(&redactor),
-                    git: spec,
-                    max_output_bytes: runner_config.max_output_bytes,
-                })?;
-                Ok::<_, orno_core::PipelineError>(GitExecutors {
-                    worktree: worktrees,
-                    merge: Arc::new(merge),
-                })
-            },
-        )
-        .transpose()?;
-    let agent = build_agent_executor(loop_args);
-    let mut registry = build_registry(agent, shell, git);
-    if let Some(provider) = workspaces {
-        Arc::get_mut(&mut registry)
-            .expect("a newly built registry has one owner")
-            .register_workspace_provider(provider);
+    if let Some(error) = completion.recording_error {
+        return Err(error.into());
     }
-    Ok(ScriptRunner::new(sink, registry, redactor, runner_config))
+    Ok(completion.outcome)
 }
 
 /// A failed run exits 1 with the reason `run_finished` carries; a broken
@@ -873,7 +646,7 @@ mod workspace_loader_tests {
 
 #[cfg(all(test, unix))]
 mod tests {
-    use std::future::poll_fn;
+    use std::future::{Future, poll_fn};
     use std::io::{self, Write};
     use std::process::Command;
     use std::sync::mpsc;
@@ -1214,13 +987,9 @@ mod tests {
         .expect("SDK fixture start request");
         let flags = request.run_flags().expect("SDK fixture run limits");
         let plan = PipelineSpec::from_plan_value(request.plan, &[]).expect("run plan");
-        let spec = plan
-            .resolve_secrets(&request.secrets)
-            .expect("fixture has no credentials");
         (
             Prepared {
                 plan,
-                spec,
                 env: request.env,
                 secrets: request.secrets,
                 redactor: Arc::new(Redactor::default()),
@@ -1278,8 +1047,14 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn cli_recording_finalization_waits_for_durable_sync_and_redacts_its_failure() {
-        for fail_sync in [false, true] {
-            assert_cli_recording_finalization(fail_sync).await;
+        for (boundary, fail_sync) in [
+            (SyncSignal::None, false),
+            (SyncSignal::Before, false),
+            (SyncSignal::Before, true),
+            (SyncSignal::During, false),
+            (SyncSignal::None, true),
+        ] {
+            Box::pin(assert_cli_recording_finalization(boundary, fail_sync)).await;
         }
     }
 
@@ -1290,10 +1065,10 @@ mod tests {
     async fn recorder_at_sync_gate(
         path: &Path,
         fail_sync: bool,
+        sink: Arc<dyn EventSink>,
         entered: tokio::sync::mpsc::UnboundedSender<()>,
         blocked: mpsc::Receiver<()>,
     ) -> Arc<TapeRecorder> {
-        use orno_core::events::InMemorySink;
         use orno_core::execution::{ScriptRef, TAPE_FORMAT_VERSION, TapeIoHooks};
 
         let blocked = std::sync::Mutex::new(blocked);
@@ -1310,7 +1085,7 @@ mod tests {
                 env: BTreeMap::new(),
                 policy_digest: None,
             },
-            Arc::new(InMemorySink::new()),
+            sink,
             TapeIoHooks {
                 before_sync: Some(Arc::new(move || {
                     entered.send(()).expect("report sync has started");
@@ -1342,30 +1117,142 @@ mod tests {
         recorder
     }
 
-    async fn assert_cli_recording_finalization(fail_sync: bool) {
-        use orno_core::execution::{OnMiss, ReplayTape};
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum SyncSignal {
+        None,
+        Before,
+        During,
+    }
+
+    fn signal_recording(shutdown: &ShutdownRequest) {
+        shutdown
+            .first
+            .set(Some(crate::commands::ShutdownSignal::Terminate));
+        shutdown.handle.cancel();
+    }
+
+    async fn recording_fixture(
+        sink: Arc<dyn EventSink>,
+        recorder: Arc<TapeRecorder>,
+    ) -> orno_core::execution::PreparedRun {
+        use orno_core::events::Usage;
+        use orno_core::llm::{LlmResponse, ScriptedTransport};
+
+        let redactor = Arc::new(Redactor::default());
+        redactor.register(SYNC_FIXTURE_CANARY);
+        let spec = PipelineSpec::from_plan_value(
+            json!({
+                "budget": {"max_agent_calls": 1, "timeout_secs": 30},
+                "agents": {"worker": {
+                    "model": "m", "provider": "openai",
+                    "policy": {"max_iterations": 1, "max_total_tokens": 100,
+                               "max_tool_calls": 0, "max_subagent_depth": 0,
+                               "allow_mutations": false, "allow_network": false}
+                }},
+            }),
+            &[],
+        )
+        .unwrap();
+        let mut reply = LlmResponse::text("complete");
+        reply.usage = Some(Usage {
+            input_tokens: 5,
+            output_tokens: 2,
+            total_tokens: 7,
+            ..Usage::default()
+        });
+        RunBuilder::new(spec, sink, redactor)
+            .with_transport(Arc::new(ScriptedTransport::new(vec![reply])))
+            .preflight(&BTreeMap::new())
+            .unwrap()
+            .start(
+                RunBindings {
+                    run_id: "run_fixture".to_owned(),
+                    env: BTreeMap::new(),
+                    clock_ms: 0.0,
+                    started_at: tokio::time::Instant::now(),
+                    tape: ScriptTape {
+                        recorder: Some(recorder),
+                        replay: None,
+                    },
+                },
+                std::future::pending(),
+            )
+            .await
+            .unwrap()
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "compare public outcomes and tape bytes across the durable write barrier"
+    )]
+    async fn assert_cli_recording_finalization(boundary: SyncSignal, fail_sync: bool) {
+        use orno_core::events::{Event, InMemorySink};
+        use orno_core::execution::{InterruptStage, OnMiss, ReplayTape};
+        use orno_core::script::{CallRequest, HostCall, HostKind, ScriptEvent, ScriptRun};
 
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("terminal.ndjson");
         let (entered, mut sync_started) = tokio::sync::mpsc::unbounded_channel();
         let (release, blocked) = mpsc::channel();
-        let recorder = recorder_at_sync_gate(&path, fail_sync, entered, blocked).await;
-        let redactor = Redactor::default();
-        redactor.register(SYNC_FIXTURE_CANARY);
-        let mut finishing = std::pin::pin!(finish_recording(Some(&recorder), &redactor));
+        let sink = Arc::new(InMemorySink::new());
+        let recorder =
+            recorder_at_sync_gate(&path, fail_sync, sink.clone(), entered, blocked).await;
+        let public_sink: Arc<dyn EventSink> = sink.clone();
+        let prepared = recording_fixture(public_sink.clone(), recorder).await;
+        let (events, script) = tokio::sync::mpsc::unbounded_channel();
+        let (replies, mut answered) = tokio::sync::mpsc::unbounded_channel();
+        let call = HostCall::external(
+            1,
+            CallRequest {
+                kind: HostKind::Agent,
+                name: "worker".to_owned(),
+                seq: 1,
+                payload: json!({"prompt": "charge usage"}),
+                metadata: Default::default(),
+            },
+            replies,
+        )
+        .expect("agent call");
+        events.send(ScriptEvent::Call(call)).unwrap();
+        let shutdown = ShutdownRequest::new();
+        let mut finishing = Box::pin(prepared.run_with(
+            |_| Ok(ScriptRun::external(script)),
+            &shutdown.signal,
+            || {},
+        ));
+        tokio::select! {
+            result = &mut finishing => panic!("finished before the agent reply: {result:?}"),
+            reply = timeout(STEP_BOUND, answered.recv()) => assert!(reply.unwrap().unwrap().ok),
+        }
+        let interrupted = boundary == SyncSignal::Before;
+        if interrupted {
+            signal_recording(&shutdown);
+        } else {
+            events
+                .send(ScriptEvent::Finished(Ok(Some(json!("complete")))))
+                .unwrap();
+        }
         tokio::select! {
             result = &mut finishing => panic!("finished before the durable sync acknowledgment: {result:?}"),
             started = timeout(STEP_BOUND, sync_started.recv()) => {
                 assert_eq!(started.expect("sync entered"), Some(()));
             },
         }
+        if boundary == SyncSignal::During {
+            signal_recording(&shutdown);
+        }
         let readable = std::fs::read_to_string(&path).expect("lines are already in the page cache");
-        let lines: Vec<Value> = readable
-            .lines()
-            .map(|line| serde_json::from_str(line).expect("complete line"))
-            .collect();
-        assert_eq!(lines.len(), 2);
-        assert_eq!(lines[1]["event"]["type"], "mcp_server_handshaked");
+        let persisted =
+            ReplayTape::load(&path, OnMiss::Fail).expect("complete tape in the page cache");
+        assert_eq!(
+            persisted.interrupt_stage(),
+            interrupted.then_some(InterruptStage::DuringScript)
+        );
+        assert!(
+            sink.snapshot()
+                .iter()
+                .all(|item| !matches!(item.event, Event::RunFinished { .. }))
+        );
         assert!(
             poll_fn(|cx| Poll::Ready(finishing.as_mut().poll(cx)))
                 .await
@@ -1376,14 +1263,38 @@ mod tests {
         let result = timeout(STEP_BOUND, finishing)
             .await
             .expect("adapter returns");
-        if fail_sync {
-            let rendered = format!("{:#}", result.expect_err("sync failure must fail the run"));
-            assert!(rendered.contains("finishing the recording"), "{rendered}");
-            assert!(rendered.contains("sync failed for"), "{rendered}");
-            assert!(!rendered.contains(SYNC_FIXTURE_CANARY), "{rendered}");
+        assert_eq!(result.outcome.ok, !(fail_sync || interrupted));
+        assert_eq!(result.outcome.output.is_none(), fail_sync || interrupted);
+        assert_eq!(result.recording_error.is_some(), fail_sync);
+        if let Some(error) = &result.recording_error {
+            assert!(error.to_string().contains("sync failed for"));
+            assert!(!error.to_string().contains(SYNC_FIXTURE_CANARY));
+        }
+        let events = sink.snapshot();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|item| matches!(item.event, Event::RunFinished { .. }))
+                .count(),
+            1
+        );
+        assert!(matches!(&events.last().unwrap().event,
+            Event::RunFinished { usage, error, .. } if usage.total_tokens == 7 && error.is_some() == (fail_sync && !interrupted)));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), readable);
+
+        let cli_result =
+            commit_cli_completion(result, &shutdown, &public_sink, "run_fixture").await;
+        if interrupted {
+            let error = cli_result.unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<Interrupted>().unwrap().0.exit_code(),
+                143
+            );
+        } else if fail_sync {
+            let error = cli_result.unwrap_err();
+            assert!(error.is::<orno_core::execution::RunRecordingError>());
         } else {
-            result.expect("durably finished recording");
-            ReplayTape::load(&path, OnMiss::Fail).expect("finished tape is immediately readable");
+            check_run_outcome(&cli_result.unwrap()).unwrap();
         }
     }
 }

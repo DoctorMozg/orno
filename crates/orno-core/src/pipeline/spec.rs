@@ -437,13 +437,13 @@ impl PipelineSpec {
         }
         checks::validate_mcp_servers(&self.mcp_servers, &mut errors);
         checks::validate_agents(self, options, &mut errors);
-        for (name, agent) in &self.agents {
+        for name in self.agents.keys() {
             let window = self
-                .middleware
-                .resolve(Some(&agent.middleware))
+                .resolved_middleware(name)
+                .expect("declared agent")
                 .context_budget
                 .map(|budget| budget.window_tokens);
-            checks::validate_output_cap(name, &agent.policy, window, &mut errors);
+            checks::validate_output_cap(name, &self.agents[name].policy, window, &mut errors);
         }
         self.middleware.validate(
             "middleware",
@@ -515,6 +515,24 @@ impl PipelineSpec {
     /// handles, and literal declarations are retained for identity checks.
     pub fn to_plan_value(&self) -> Result<Value, serde_json::Error> {
         serde_json::to_value(self)
+    }
+
+    /// Render a masked plan with the same credential sources used at runtime.
+    ///
+    /// # Errors
+    /// Returns a serialization error if a plan setting cannot be encoded.
+    pub fn to_plan_display_value_with_env(
+        &self,
+        secrets: &BTreeMap<String, String>,
+        declared: &[String],
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Result<Value, serde_json::Error> {
+        let known = crate::events::Redactor::pipeline_values(self, secrets, lookup)
+            .into_iter()
+            .enumerate()
+            .map(|(index, value)| (index.to_string(), value))
+            .collect();
+        self.to_plan_display_value_with(&known, declared)
     }
 
     /// Run-level middleware without agent overrides.

@@ -61,7 +61,7 @@ The first event of a run. A failure before the run starts (file unreadable, `pla
 
 ### `run_finished`
 
-Emitted once the run ends, for every outcome after the run started: success, `run()` throwing, a budget breach, an MCP handshake failure, SIGINT or SIGTERM. MCP shutdown events (`mcp_server_shutting_down`, `mcp_server_exited`) can follow it because servers are drained after the run, so read the `run_finished` line, not the last line.
+Emitted once the run ends, for every outcome after the run started: success, `run()` throwing, a budget breach, an MCP handshake failure, SIGINT or SIGTERM. Managed runs drain MCP servers, finish worktree cleanup and synchronize any recording before publishing it. MCP shutdown events follow it only when replay preserves the order of a legacy recording.
 
 ```json
 {
@@ -78,7 +78,7 @@ Emitted once the run ends, for every outcome after the run started: success, `ru
 | -------------- | --------------- | ------------------------------------------------------------------------------------------------------------ |
 | `run_id`       | string          | Same as `run_started`.                                                                                       |
 | `ok`           | boolean         | `true` when `run()` returned a JSON value (or nothing) within budget. Failed calls the script caught do not make it `false`. |
-| `failed_nodes` | array of string | Calls that finished `ok: false`, in the order they finished, including ones the script caught. Can be non-empty with `ok: true`. |
+| `failed_nodes` | array of string | Calls that finished `ok: false`, in the order they finished, including ones the script caught. Can be non-empty with `ok: true`. A graceful interrupt appends `"<interrupted>"`. |
 | `output`       | any, optional   | What `run()` returned, redacted. Absent for `undefined`, `null` and failed runs.                             |
 | `error`        | RunFailure, optional | Why the run failed. Absent on success and on an interrupt.                                                                       |
 | `kept_worktrees` | array of string, optional | Absolute paths of the worktrees the run created and left on disk: all of them when the run failed or was interrupted, and on success those holding uncommitted changes or unmerged commits, or whose removal failed. Absent when empty, and never reproduced by `orno replay`. See [Worktrees](pipeline-js.md#cleanup). |
@@ -95,9 +95,9 @@ Emitted once the run ends, for every outcome after the run started: success, `ru
 | `cache_write_tokens` | integer, optional | Part of `input_tokens` written to a provider cache. Absent like `cache_read_tokens`. |
 | `cost_usd`           | number, optional  | Spend in USD. Absent when nothing priced was spent. |
 
-A call that crossed a budget is counted, since it was paid for. `orno replay` reproduces the recorded totals. On SIGINT, SIGTERM or an MCP startup failure every count is `0`.
+A call that crossed a budget is counted, since it was paid for. `orno replay` reproduces the recorded totals. A graceful SIGINT or SIGTERM reports measured usage, including usage charged by interrupted calls. An MCP startup failure has zero usage.
 
-On SIGINT or SIGTERM `failed_nodes` is the sentinel `["<interrupted>"]` and `error` is absent. See [exit codes](exit-codes.md#orno-run).
+On graceful SIGINT or SIGTERM, `failed_nodes` lists failed nodes in publication order and ends with one `"<interrupted>"` entry. The event omits `output` and `error`. See [exit codes](exit-codes.md#orno-run).
 
 #### RunFailure
 

@@ -15,7 +15,8 @@ use crate::util::TapeFile;
 use crate::util::tape::{TapeIoHooks, copy_io_error};
 
 use super::{
-    CallEntry, CallLine, CallResult, CallUsage, RunEventLine, TapeHeader, TapeLine, TapePhase,
+    CallEntry, CallLine, CallResult, CallUsage, InterruptStage, RunEventLine, TapeHeader, TapeLine,
+    TapePhase,
 };
 
 /// Sink decorator that captures a run's events for its tape.
@@ -30,6 +31,7 @@ pub struct TapeRecorder {
 
 struct State {
     phase: TapePhase,
+    run_started: bool,
     pending: HashMap<String, CapturedCall>,
     next_position: u64,
 }
@@ -125,6 +127,7 @@ impl TapeRecorder {
             publication: tokio::sync::Mutex::new(()),
             state: Mutex::new(State {
                 phase: TapePhase::Before,
+                run_started: false,
                 pending: HashMap::new(),
                 next_position: 0,
             }),
@@ -169,11 +172,29 @@ impl TapeRecorder {
             .map_err(|source| tape_io(&self.path, source))
     }
 
+    pub(crate) fn record_terminal(&self, interruption: Option<InterruptStage>) {
+        let mut state = self.lock();
+        if state.phase != TapePhase::After {
+            state.phase = TapePhase::After;
+            if let Some(stage) = interruption {
+                self.append(TapeLine::Interrupted {
+                    stage,
+                    run_started: state.run_started,
+                });
+            }
+        }
+    }
+
     fn capture(&self, event: &Event) {
         let mut state = self.lock();
         match event {
             Event::RunFinished { .. } => state.phase = TapePhase::After,
-            Event::RunStarted { .. } => {},
+            Event::RunStarted { .. } => {
+                if state.phase == TapePhase::Before {
+                    state.phase = TapePhase::Drain;
+                    state.run_started = true;
+                }
+            },
             Event::NodeStarted { node_id, .. } | Event::NodeFinished { node_id, .. } => {
                 state.capture_call(node_id, None);
             },

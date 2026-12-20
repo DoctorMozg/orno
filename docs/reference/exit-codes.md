@@ -9,21 +9,21 @@
 | `0`       | `run()` returned (or resolved to nothing) within budget: the final `run_finished` has `ok: true`.                                                       |
 | `1`       | Anything else: `run()` threw, returned non-JSON, or broke a run budget (`run_finished.error` says why). The pipeline failed to load, `plan()` threw, or the spec failed validation. Env or secrets resolution failed. A sandbox cannot be set up (`bwrap` missing). The `--record` target exists. An MCP server failed to start or handshake. Stdout closed mid-run. |
 | `2`       | Command-line usage error (missing argument, unknown flag), printed by clap.                                                                            |
-| `130`     | SIGINT. Emits `run_finished` with `ok: false` and `failed_nodes: ["<interrupted>"]`, aborts the script, and drains MCP servers (bounded at 5 s) before exiting. |
+| `130`     | SIGINT. Aborts the script and drains MCP servers (bounded at 5 s) before emitting `run_finished` with `ok: false`, measured usage and a trailing `"<interrupted>"` in `failed_nodes`. |
 | `143`     | SIGTERM, which CI runners and container runtimes send to stop a job. Same path as SIGINT.                                                              |
 
 A run exits `0` when `run()` returns, even if calls it caught with `try`/`catch` failed (`failed_nodes` is then non-empty) or a command it checked itself exited non-zero.
 
 A second SIGINT or SIGTERM during the drain stops the wait for MCP servers, kills their process groups, and exits at once. The exit code still comes from the first signal.
 
-Once the run has started, `run_finished` is emitted for every outcome above, including an MCP handshake failure (then without `error`). Failures before that emit no events: stdout stays empty and the message goes to stderr as `error: ...`. `--record` creates its file with `create_new`, so an existing path is an error and nothing is overwritten.
+Once the run has started, `run_finished` is emitted for every outcome above, including an MCP handshake failure. A signal received after drain completion leaves the committed exit status in force. Failures before that emit no events: stdout stays empty and the message goes to stderr as `error: ...`. `--record` creates its file with `create_new`, so an existing path is an error and nothing is overwritten.
 
 ## orno replay
 
 | Exit code | Condition                                                                                                                       |
 | --------- | ------------------------------------------------------------------------------------------------------------------------------- |
 | `0`       | The recording replayed to `run_finished` with `ok: true`.                                                                       |
-| `1`       | The recording is missing or malformed, the script's hash differs from the recorded one, or a call has no match (`run_finished.error.kind: "replay_miss"`). Replay never falls back to a live call. |
+| `1`       | The recording is missing or malformed, the script's hash differs from the recorded one, a call has no match (`run_finished.error.kind: "replay_miss"`), or the recording ends in a graceful interruption. |
 | `130`, `143` | Interrupted, as for `run`.                                                                                                   |
 
 ## orno validate and orno plan

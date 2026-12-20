@@ -367,14 +367,8 @@ impl ScriptVm {
         let Some(requests) = &self.requests else {
             return false;
         };
-        let middleware = spec.middleware.resolve(None);
-        let metadata_only = middleware.pii.is_none()
-            && spec.agents.values().any(|agent| {
-                spec.middleware
-                    .resolve(Some(&agent.middleware))
-                    .pii
-                    .is_some()
-            });
+        let middleware = spec.default_middleware();
+        let metadata_only = middleware.pii.is_none() && spec.has_any_pii();
         let policy = ConsolePolicy {
             middleware,
             redactor: Arc::clone(redactor),

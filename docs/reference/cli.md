@@ -44,7 +44,7 @@ orno run <PIPELINE> [OPTIONS]
 
 Each dotenv file is limited to 1 MiB. On Unix, use mode `0600` for `--secrets-file` and any `--env-file` that contains a declared secret. A file with mode `0644` can supply declared environment values. The dialect supports `KEY=VAL` lines, `#` comments, an optional `export ` prefix, and multiline single or double quotes. Single-quoted values are literal. In double quotes, `\n` represents a newline. Orno does not expand variables.
 
-Order of work: load and `plan()`, validate, resolve secrets, check agent endpoints, prepare sandboxes (needs `bwrap`), check that `git.repo` lies in a git work tree (only with a [`git` block](pipeline-js.md#git), and it needs `git` on `PATH`), open `--resume` and create `--record`, build the LLM transport, start MCP servers, run. A failure up to the MCP step emits no events: stdout stays empty and the error goes to stderr. After that the run emits `run_started` ... `run_finished`.
+Order of work: load and `plan()`, validate, resolve secrets, check agent endpoints, prepare sandboxes (needs `bwrap`), and check that `git.repo` lies in a git work tree (only with a [`git` block](pipeline-js.md#git), and it needs `git` on `PATH`). Resume inputs are opened before runtime preflight. The LLM transport is prepared before creating `--record` and starting MCP servers. A failure up to the MCP step emits no events: stdout stays empty and the error goes to stderr. The run emits `run_finished` after settling calls, draining MCP servers, finishing worktree cleanup and synchronizing its recording.
 
 ### Streams
 
@@ -81,7 +81,7 @@ orno replay <RECORDING> [--script <PATH>] [--progress]
 | `--script <PATH>` | no       | The pipeline file, when it is not at the path the recording names (resolved from the recording's directory). Its BLAKE3 hash must equal the recorded one. |
 | `--progress`     | no       | Show replayed calls and counts by phase on stderr. |
 
-The recorded `env` values are used, secrets are masked, and the recorded run id and clock are reused. A call the recording cannot answer ends the run with `run_finished.error.kind: "replay_miss"` and exit `1`. Replay never falls back to a live call. See [Recording, replay and resume](pipeline-js.md#recording-replay-and-resume).
+The recorded `env` values are used, secrets are masked, and the recorded run id and clock are reused. A call the recording cannot answer ends the run with `run_finished.error.kind: "replay_miss"` and exit `1`. A recording closed by graceful cancellation replays to its recorded interruption boundary and also exits `1`. See [Recording, replay and resume](pipeline-js.md#recording-replay-and-resume).
 
 ```bash
 orno replay run.ndjson
