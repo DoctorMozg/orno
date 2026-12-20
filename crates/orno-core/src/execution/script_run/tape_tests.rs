@@ -22,6 +22,8 @@ use crate::node::{
     WorktreeExecutor,
 };
 use crate::pipeline::Root;
+#[cfg(unix)]
+use crate::util::tape::{REPLAY_LOAD_PROBE, ReplayLoadCheckpoint, ReplayLoadProbe};
 
 /// Three agent calls, each fed the previous answer.
 const LOOP: &str = "let t = \"draft\";\n\
@@ -4070,8 +4072,6 @@ async fn recording_header_uses_the_loaded_entry_after_disk_replacement() {
 #[cfg(unix)]
 #[tokio::test(flavor = "current_thread")]
 async fn async_replay_tape_load_keeps_the_scheduler_ticking() {
-    use tracing::instrument::WithSubscriber as _;
-
     let fixture = script(
         &spec_json(&budget(1, 10)),
         "return (await ctx.agent.lens('hello')).text;",
@@ -4083,7 +4083,7 @@ async fn async_replay_tape_load_keeps_the_scheduler_ticking() {
     let scheduler_thread = std::thread::current().id();
     let (probe, mut decode, release_decoder, schedule) = replay_load_probe();
     let mut load =
-        std::pin::pin!(ReplayTape::load_async(&fifo, OnMiss::Fail).with_subscriber(probe.clone()));
+        std::pin::pin!(REPLAY_LOAD_PROBE.scope(probe, ReplayTape::load_async(&fifo, OnMiss::Fail)));
     let opened = tokio::time::timeout(Duration::from_secs(5), opened_rx);
     ahead_of_load(&mut load, opened, "a complete tape was available")
         .await
@@ -4092,7 +4092,9 @@ async fn async_replay_tape_load_keeps_the_scheduler_ticking() {
     let mut ticks = tokio::time::interval(Duration::from_millis(10));
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     tick_while_load_pending(&mut load, &mut ticks, "writer").await;
-    release_writer(&probe, &release);
+    release
+        .send(())
+        .expect("scheduler released writer before its deadline");
     let tail_seen = tokio::time::timeout(Duration::from_secs(5), decode.recv());
     let (decoder, line) = ahead_of_load(&mut load, tail_seen, "the decoder checkpoint")
         .await
@@ -4140,21 +4142,21 @@ fn make_fifo(fifo: &Path) -> PathBuf {
     fifo.to_path_buf()
 }
 
-/// Returns the logged publication schedule length after checking it was built off `scheduler`.
+/// Returns the observed schedule length after checking it was built off `scheduler`.
 #[cfg(unix)]
 fn off_scheduler_schedule_length(
-    schedule: &std::sync::mpsc::Receiver<ThreadObservation>,
+    schedule: &std::sync::mpsc::Receiver<ThreadObservation<usize>>,
     scheduler: std::thread::ThreadId,
 ) -> usize {
     let (worker, count) = schedule
         .try_recv()
-        .expect("load logged its publication schedule");
+        .expect("load built its publication schedule");
     assert_ne!(
         worker, scheduler,
         "publication scheduled on the scheduler thread"
     );
     assert!(count > 0, "fixture must build a publication schedule");
-    usize::try_from(count).expect("schedule length")
+    count
 }
 
 /// Records a regular tape and returns its replay, its bytes plus a crash tail, and the tail's line.
@@ -4168,8 +4170,6 @@ async fn crash_tail_fixture(fixture: &Script) -> (ReplayTape, Vec<u8>, usize) {
     let truncated_line = bytes.split_inclusive(|byte| *byte == b'\n').count() + 1;
     bytes.extend_from_slice(br#"{"type":"call""#);
     let reference = ReplayTape::load(&valid, OnMiss::Fail).expect("load regular control");
-    // Register the load's callsites before the probe exists; `release_writer` covers a parallel
-    // thread that was still registering them when the probe was built.
     let torn = fixture.dir.path().join("torn.ndjson");
     std::fs::write(&torn, &bytes).expect("write torn fixture");
     ReplayTape::load(&torn, OnMiss::Fail).expect("complete records survive the crash tail");
@@ -4204,43 +4204,41 @@ fn spawn_held_fifo_writer(
     (opened_rx, release, writer)
 }
 
-/// Rebuilds callsite interest under `probe`, then lets the held FIFO writer send the tape.
 #[cfg(unix)]
-fn release_writer(probe: &tracing::Dispatch, release: &std::sync::mpsc::Sender<()>) {
-    // A concurrent first registration may cache `never` after the probe's own rebuild; when the
-    // probe is the only live dispatcher, the rebuild consults just this thread's default.
-    tracing::dispatcher::with_default(probe, tracing::callsite::rebuild_interest_cache);
-    release
-        .send(())
-        .expect("scheduler released writer before its deadline");
-}
-
-#[cfg(unix)]
-type ThreadObservation = (std::thread::ThreadId, u64);
+type ThreadObservation<T> = (std::thread::ThreadId, T);
 
 #[cfg(unix)]
 fn replay_load_probe() -> (
-    tracing::Dispatch,
-    tokio::sync::mpsc::Receiver<ThreadObservation>,
+    ReplayLoadProbe,
+    tokio::sync::mpsc::Receiver<ThreadObservation<u64>>,
     std::sync::mpsc::SyncSender<()>,
-    std::sync::mpsc::Receiver<ThreadObservation>,
+    std::sync::mpsc::Receiver<ThreadObservation<usize>>,
 ) {
-    use tracing_subscriber::layer::SubscriberExt as _;
-
     let (decoded_tail, decode) = tokio::sync::mpsc::channel(1);
     let (release_decoder, decoder_release) = std::sync::mpsc::sync_channel(1);
     let (scheduled, schedule) = std::sync::mpsc::channel();
-    let subscriber = tracing_subscriber::registry().with(ReplayLoadProbe {
-        decoded_tail,
-        decoder_release: std::sync::Mutex::new(decoder_release),
-        scheduled,
+    let decoder_release = std::sync::Mutex::new(decoder_release);
+    let probe = Arc::new(move |checkpoint| {
+        let thread = std::thread::current().id();
+        match checkpoint {
+            ReplayLoadCheckpoint::CrashTail(line) => {
+                decoded_tail
+                    .try_send((thread, line))
+                    .expect("report the decoder's crash-tail line");
+                decoder_release
+                    .lock()
+                    .expect("decoder gate")
+                    .recv_timeout(Duration::from_secs(3))
+                    .expect("scheduler released the waiting decoder");
+            },
+            ReplayLoadCheckpoint::Scheduled(count) => {
+                scheduled
+                    .send((thread, count))
+                    .expect("report the load's publication schedule");
+            },
+        }
     });
-    (
-        tracing::Dispatch::new(subscriber),
-        decode,
-        release_decoder,
-        schedule,
-    )
+    (probe, decode, release_decoder, schedule)
 }
 
 /// Drives `step` to completion, failing if `load` finishes first.
@@ -4268,58 +4266,6 @@ where
         tokio::select! {
             result = &mut *load => panic!("load completed while {held} was held: {result:?}"),
             _ = ticks.tick() => {},
-        }
-    }
-}
-
-#[cfg(unix)]
-struct ReplayLoadProbe {
-    decoded_tail: tokio::sync::mpsc::Sender<(std::thread::ThreadId, u64)>,
-    decoder_release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
-    scheduled: std::sync::mpsc::Sender<(std::thread::ThreadId, u64)>,
-}
-
-#[cfg(unix)]
-impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for ReplayLoadProbe {
-    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
-        #[derive(Default)]
-        struct LoadFields {
-            line: Option<u64>,
-            ordered_publications: Option<u64>,
-        }
-
-        impl tracing::field::Visit for LoadFields {
-            fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
-                match field.name() {
-                    "line" => self.line = Some(value),
-                    "ordered_publications" => self.ordered_publications = Some(value),
-                    _ => {},
-                }
-            }
-
-            fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {}
-        }
-
-        let mut fields = LoadFields::default();
-        event.record(&mut fields);
-        let thread = std::thread::current().id();
-        if let Some(line) = fields.line
-            && *event.metadata().level() == tracing::Level::WARN
-        {
-            // The reader warns immediately after serde_json rejects the crash tail.
-            self.decoded_tail
-                .try_send((thread, line))
-                .expect("capture the decoder's crash-tail warning");
-            self.decoder_release
-                .lock()
-                .expect("decoder gate")
-                .recv_timeout(Duration::from_secs(3))
-                .expect("scheduler released the waiting decoder");
-        }
-        if let Some(count) = fields.ordered_publications {
-            self.scheduled
-                .send((thread, count))
-                .expect("capture the load's publication schedule");
         }
     }
 }

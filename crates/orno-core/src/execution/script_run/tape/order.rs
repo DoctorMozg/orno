@@ -4,6 +4,8 @@ use std::collections::VecDeque;
 
 use crate::events::{Event, NodeFailure};
 use crate::script::HostCall;
+#[cfg(all(test, unix))]
+use crate::util::tape::{REPLAY_LOAD_PROBE, ReplayLoadCheckpoint};
 
 use super::super::{CallOutput, Driver, End, Running, TerminalOutcome};
 use super::{CallEntry, CallLine, CallResult, Decision};
@@ -67,10 +69,14 @@ impl Publication {
         {
             return VecDeque::new();
         }
-        positions
+        let publications: VecDeque<_> = positions
             .into_iter()
             .map(|(_, publication)| publication)
-            .collect()
+            .collect();
+        #[cfg(all(test, unix))]
+        let _ = REPLAY_LOAD_PROBE
+            .try_with(|probe| probe(ReplayLoadCheckpoint::Scheduled(publications.len())));
+        publications
     }
 }
 

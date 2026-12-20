@@ -10,6 +10,21 @@ use serde::de::DeserializeOwned;
 
 type IoHook = Arc<dyn Fn() -> std::io::Result<()> + Send + Sync>;
 
+/// Checkpoints reached while loading a replay tape in scheduler tests.
+#[cfg(all(test, unix, feature = "script"))]
+pub(crate) enum ReplayLoadCheckpoint {
+    CrashTail(u64),
+    Scheduled(usize),
+}
+
+#[cfg(all(test, unix, feature = "script"))]
+pub(crate) type ReplayLoadProbe = Arc<dyn Fn(ReplayLoadCheckpoint) + Send + Sync>;
+
+#[cfg(all(test, unix, feature = "script"))]
+tokio::task_local! {
+    pub(crate) static REPLAY_LOAD_PROBE: ReplayLoadProbe;
+}
+
 /// Fault and timing injection for tape I/O tests across crate boundaries.
 #[doc(hidden)]
 #[derive(Default)]
@@ -153,6 +168,9 @@ pub fn read_tape<T: DeserializeOwned>(path: impl AsRef<Path>) -> std::io::Result
                     line = line_number,
                     "skipping truncated final tape line",
                 );
+                #[cfg(all(test, unix, feature = "script"))]
+                let _ = REPLAY_LOAD_PROBE
+                    .try_with(|probe| probe(ReplayLoadCheckpoint::CrashTail(line_number)));
                 return Ok(entries);
             },
             Err(error) => {

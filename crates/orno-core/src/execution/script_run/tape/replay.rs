@@ -10,6 +10,8 @@ use crate::error::TapeError;
 use crate::events::Event;
 use crate::script::HostCall;
 use crate::util::read_tape;
+#[cfg(all(test, unix))]
+use crate::util::tape::REPLAY_LOAD_PROBE;
 
 use super::order::Publication;
 use super::{
@@ -145,8 +147,17 @@ impl ReplayTape {
         let path = path.to_path_buf();
         let shown = path.display().to_string();
         let dispatch = tracing::dispatcher::get_default(Clone::clone);
+        #[cfg(all(test, unix))]
+        let probe = REPLAY_LOAD_PROBE.try_with(Clone::clone).ok();
         tokio::task::spawn_blocking(move || {
-            tracing::dispatcher::with_default(&dispatch, || Self::load(&path, on_miss))
+            tracing::dispatcher::with_default(&dispatch, || {
+                let load = || Self::load(&path, on_miss);
+                #[cfg(all(test, unix))]
+                if let Some(probe) = probe {
+                    return REPLAY_LOAD_PROBE.sync_scope(probe, load);
+                }
+                load()
+            })
         })
         .await
         .map_err(|source| TapeError::Io {
