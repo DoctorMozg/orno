@@ -1845,8 +1845,11 @@ impl<'a> Driver<'a> {
         if let Some(end) = cutoff.or_else(|| self.custom_wall_clock(call)) {
             return (Some(end), Some(CallResult::Unsettled));
         }
-        // In-flight siblings may have charged usage they have yet to publish.
-        if let Some(budget_kind) = self.budget.over_limit() {
+        // Call-block replay can charge later completions first. The interruption
+        // marker commits the recorded replies and the run's terminal outcome.
+        if !self.replays_during_script_interruption()
+            && let Some(budget_kind) = self.budget.over_limit()
+        {
             return (
                 Some(End::Breach(budget_kind)),
                 Some(CallResult::BudgetExceeded { budget_kind }),
