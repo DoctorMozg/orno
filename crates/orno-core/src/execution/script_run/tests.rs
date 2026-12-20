@@ -213,7 +213,10 @@ pub(super) struct TapeSetup {
     pub(super) started_at: Option<Instant>,
 }
 
-async fn test_recorder(path: &std::path::Path, inner: Arc<InMemorySink>) -> Arc<TapeRecorder> {
+pub(super) async fn test_recorder(
+    path: &std::path::Path,
+    inner: Arc<InMemorySink>,
+) -> Arc<TapeRecorder> {
     let header = TapeHeader {
         format_version: TAPE_FORMAT_VERSION,
         script: ScriptRef {

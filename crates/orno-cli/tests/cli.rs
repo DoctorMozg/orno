@@ -353,7 +353,9 @@ fn legacy_credential_spec() -> Value {
 
 #[test]
 fn legacy_plan_keeps_configuration_visible_and_masks_credentials() {
-    let spec = legacy_credential_spec();
+    let mut spec = legacy_credential_spec();
+    spec["agents"]["worker"]["system"] =
+        json!("keep ordinary text, mask stdio-canary and bearer-canary and provider-secret");
     let (_dir, path) = write_script(&["BOUND", "DECLARED"], &spec, "");
     let print = |provider_key: &str| {
         orno()
@@ -365,11 +367,13 @@ fn legacy_plan_keeps_configuration_visible_and_masks_credentials() {
             .success()
             .stdout(contains("canary").not())
     };
-    let output = print("unused-provider-value");
+    let output = print("provider-secret");
     let changed_provider = print("/tmp/declared-root");
+    let changed_plan: Value =
+        serde_json::from_slice(&changed_provider.get_output().stdout).unwrap();
     assert_eq!(
-        output.get_output().stdout,
-        changed_provider.get_output().stdout
+        changed_plan["agents"]["worker"]["policy"]["roots"],
+        json!(["***"])
     );
     let plan: Value = serde_json::from_slice(&output.get_output().stdout).unwrap();
     assert!(plan.get("middleware").is_none());
@@ -378,7 +382,10 @@ fn legacy_plan_keeps_configuration_visible_and_masks_credentials() {
     assert_eq!(worker["price"], spec["agents"]["worker"]["price"]);
     assert_eq!(worker["policy"]["max_parse_retries"], 0);
     assert_eq!(worker["headers"]["Authorization"], "***");
-    assert_eq!(worker["system"], "keep ordinary text, mask *** and ***");
+    assert_eq!(
+        worker["system"],
+        "keep ordinary text, mask *** and *** and ***"
+    );
     assert_eq!(worker["model"], "model-***");
     assert_eq!(worker["output_schema"]["x-***"], "***");
     let tools = worker["allowed_tools"].as_array().unwrap();

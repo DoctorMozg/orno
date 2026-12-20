@@ -152,7 +152,11 @@ impl Driver<'_> {
                 .await;
         }
         let end = match call.line.entry.result {
-            CallResult::BudgetExceeded { budget_kind } => Some(End::Breach(budget_kind)),
+            CallResult::BudgetExceeded { budget_kind }
+                if !self.replays_during_script_interruption() =>
+            {
+                Some(End::Breach(budget_kind))
+            },
             _ => None,
         };
         self.replay_unsettled(call).await;

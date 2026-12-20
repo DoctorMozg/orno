@@ -808,6 +808,7 @@ impl PendingCall {
 
 enum IncomingAdmission {
     Accepted(CallAdmission),
+    OverBudget(CallAdmission, BudgetKind),
     Duplicate(CallAdmissionError),
     End(End),
 }
@@ -1083,12 +1084,16 @@ impl<'a> Driver<'a> {
         }
     }
 
+    fn replays_during_script_interruption(&self) -> bool {
+        self.replay
+            .as_ref()
+            .is_some_and(ReplayTape::is_during_script_interruption)
+    }
+
     fn interrupted_replay_exhausted(&self) -> bool {
-        self.replay.as_ref().is_some_and(|tape| {
-            tape.is_offline()
-                && tape.interrupt_stage() == Some(InterruptStage::DuringScript)
-                && tape.unused() == 0
-        }) && self.publications.is_empty()
+        self.replays_during_script_interruption()
+            && self.replay.as_ref().is_some_and(|tape| tape.unused() == 0)
+            && self.publications.is_empty()
             && self.ordered_calls.is_empty()
             && self.pending.is_empty()
             && self.running.is_empty()
@@ -1127,6 +1132,9 @@ impl<'a> Driver<'a> {
         }
         let admission = match incoming {
             IncomingAdmission::Accepted(admission) => admission,
+            IncomingAdmission::OverBudget(admission, kind) => {
+                return Some(self.check_replay_at_call_limit(&call, &admission, kind));
+            },
             IncomingAdmission::Duplicate(error) => {
                 reject_duplicate_call(call, &error);
                 return None;
@@ -1218,9 +1226,58 @@ impl<'a> Driver<'a> {
             }));
         }
         if let Some(kind) = self.charge_call(call.kind) {
-            return IncomingAdmission::End(End::Breach(kind));
+            return IncomingAdmission::OverBudget(admission, kind);
         }
         IncomingAdmission::Accepted(admission)
+    }
+
+    fn check_replay_at_call_limit(
+        &self,
+        call: &HostCall,
+        admission: &CallAdmission,
+        kind: BudgetKind,
+    ) -> End {
+        let Some(tape) = self
+            .replay
+            .as_ref()
+            .filter(|tape| tape.is_offline() && tape.interrupt_stage().is_some())
+        else {
+            return End::Breach(kind);
+        };
+        let ordered_node = self
+            .publications
+            .iter()
+            .filter_map(Publication::start_node_id)
+            .nth(self.pending.by_id.len());
+        let matched = if ordered_node.is_none() && !self.publications.is_empty() {
+            Err("the recording has no such call".to_owned())
+        } else {
+            let hash = if admission.identity_blocked {
+                self.env.identity_refusal_hash(call)
+            } else {
+                let input = self.env.prepare_agent_input(call, &admission.policy);
+                self.env.request_hash(call, input.as_ref())
+            };
+            let custom = call.kind == HostKind::Custom;
+            tape.matching_entry(&admission.node_id, &hash, ordered_node, custom)
+                .map_err(str::to_owned)
+                .and_then(|entry| {
+                    if custom {
+                        self.env
+                            .check_custom_replay_size(call, entry)
+                            .map_err(|failure| failure.message())
+                    } else {
+                        Ok(())
+                    }
+                })
+        };
+        match matched {
+            Ok(()) => End::Breach(kind),
+            Err(reason) => End::ReplayMiss(ReplayMiss {
+                node_id: admission.node_id.clone(),
+                reason,
+            }),
+        }
     }
 
     fn charge_call(&mut self, kind: HostKind) -> Option<BudgetKind> {
@@ -1323,7 +1380,7 @@ impl<'a> Driver<'a> {
         None
     }
 
-    async fn start_call(&mut self, mut pending: PendingCall) -> Option<End> {
+    fn refresh_pending_call(&mut self, mut pending: PendingCall) -> Option<PendingCall> {
         if let Err(error) =
             self.admissions
                 .refresh_identity(&pending.call, &mut pending.admission, |id, policy| {
@@ -1334,6 +1391,11 @@ impl<'a> Driver<'a> {
             pending.reject(&error);
             return None;
         }
+        Some(pending)
+    }
+
+    async fn start_call(&mut self, pending: PendingCall) -> Option<End> {
+        let pending = self.refresh_pending_call(pending)?;
         let PendingCall {
             call,
             admission,
@@ -1416,7 +1478,10 @@ impl<'a> Driver<'a> {
         line: &CallLine,
     ) -> Option<End> {
         let entry = &line.entry;
-        if matches!(entry.result, CallResult::Unsettled) {
+        if matches!(entry.result, CallResult::Unsettled)
+            || (self.replays_during_script_interruption()
+                && matches!(entry.result, CallResult::BudgetExceeded { .. }))
+        {
             self.env.replay(entry).await;
             self.finish_unsettled(
                 &start.running,
@@ -1424,7 +1489,7 @@ impl<'a> Driver<'a> {
                     failure: entry.failure.as_ref(),
                     succeeded_before_refusal: line.terminal_succeeded,
                 },
-                CallResult::Unsettled,
+                entry.result.clone(),
                 entry.usage,
             )
             .await;
@@ -1974,10 +2039,16 @@ impl<'a> Driver<'a> {
 
     async fn finish_queued_at_cutoff(&mut self, reason: &str) {
         while let Some((_, pending)) = self.pending.by_id.pop_first() {
+            let Some(pending) = self.refresh_pending_call(pending) else {
+                continue;
+            };
             let Ok(start) = self.prepare_admitted_call(&pending.call, pending.admission, None)
             else {
                 continue;
             };
+            if start.identity_blocked {
+                self.retain_refused_worktree(&pending.call, Some(&NodeFailure::PrivacyBlocked));
+            }
             self.start_node(&start.running).await;
             let failure = if start.identity_blocked {
                 NodeFailure::PrivacyBlocked

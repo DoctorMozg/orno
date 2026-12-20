@@ -3584,6 +3584,126 @@ fn admission_runner(
     )
 }
 
+#[rstest::rstest]
+#[case::new_secret_at_cutoff(true, false, "privacy-refusal:71", "privacy_blocked")]
+#[case::new_secret_at_start(true, true, "privacy-refusal:71", "privacy_blocked")]
+#[case::unchanged_at_cutoff(false, false, "privateFirst#1", "cancelled")]
+#[tokio::test]
+async fn queued_identity_uses_the_current_matcher(
+    #[case] refresh: bool,
+    #[case] start_normally: bool,
+    #[case] expected_id: &str,
+    #[case] expected_failure: &str,
+) {
+    let dir = tmp();
+    let tape = dir.path().join("queued.ndjson");
+    let memory = Arc::new(InMemorySink::new());
+    let recorder = tests::test_recorder(&tape, memory.clone()).await;
+    let redactor = Arc::new(Redactor::default());
+    let executor = Arc::new(AdmissionExecutor::default());
+    let (runner, inputs) = admission_runner(
+        recorder.clone(),
+        ScriptTape {
+            recorder: Some(recorder.clone()),
+            replay: None,
+        },
+        &executor,
+        redactor.clone(),
+    );
+    let mut driver = Driver::new(&runner, &inputs);
+    let (reply_to, mut replies) = tokio::sync::mpsc::unbounded_channel();
+    let request = AdmissionRequest::agent(71, PRIVATE_FIRST, 1, "unused").request();
+    let call = HostCall::external(71, request, reply_to).expect("external agent");
+    let expected_hash = driver.env.identity_refusal_hash(&call);
+    assert!(driver.admit(call).is_none());
+    if refresh {
+        redactor.register(PRIVATE_FIRST);
+    }
+    if start_normally {
+        assert!(driver.start_ready().await.is_none());
+        let joined = driver
+            .tasks
+            .join_next_with_id()
+            .await
+            .expect("refused task");
+        assert!(driver.complete(joined).await.is_none());
+        assert!(replies.try_recv().is_ok());
+    } else {
+        let end = End::Interrupted(InterruptStage::DuringScript);
+        driver.cancel_in_flight(&end).await;
+        assert_eq!(driver.failed, [expected_id]);
+        assert!(replies.try_recv().is_err());
+    }
+    recorder.finish().await.expect("recording");
+    let events = admission_events(&memory);
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["node_id"], expected_id);
+    assert_eq!(events[1]["node_id"], expected_id);
+    assert_eq!(events[1]["failure"]["kind"], expected_failure);
+    let calls = entries(&tape);
+    assert_eq!(calls[1]["node_id"], expected_id);
+    if refresh {
+        assert_eq!(calls[1]["request_hash"], expected_hash);
+        assert!(!calls[1].to_string().contains(PRIVATE_FIRST));
+    }
+    if !start_normally {
+        assert_eq!(calls[1]["result"], "unsettled");
+    }
+}
+
+#[rstest::rstest]
+#[case::ordered(false)]
+#[case::call_blocks(true)]
+#[tokio::test]
+async fn marked_strict_replay_checks_request_before_call_limit(#[case] call_blocks: bool) {
+    let dir = tmp();
+    let tape = dir.path().join("admission.ndjson");
+    let original = script(
+        &spec_json(&budget(2, 30)),
+        "await ctx.agent.lens('first'); return await ctx.agent.lens('second');",
+    );
+    let live = record(
+        &original,
+        FakeTransport::new(|_| Ok(text_reply("ok"))),
+        &tape,
+    )
+    .await;
+    assert!(live.outcome.ok);
+    let mut recorded = entries(&tape);
+    if call_blocks {
+        for entry in &mut recorded {
+            entry.as_object_mut().unwrap().remove("order");
+        }
+    }
+    recorded.push(json!({"type":"interrupted", "stage":"after_script", "run_started":true}));
+    let contents = recorded
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(&tape, format!("{contents}\n")).unwrap();
+
+    for (prompt, matches) in [("second", true), ("divergent", false)] {
+        let limited = script(
+            &spec_json(&budget(1, 30)),
+            &format!("await ctx.agent.lens('first'); return await ctx.agent.lens('{prompt}');"),
+        );
+        let transport = FakeTransport::new(|_| panic!("strict replay must stay offline"));
+        let replayed = replay(&limited, transport, &tape, OnMiss::Fail).await;
+        assert!(
+            match replayed.outcome.error {
+                Some(RunFailure::BudgetExceeded {
+                    budget_kind: BudgetKind::AgentCalls,
+                }) => matches,
+                Some(RunFailure::ReplayMiss { .. }) => !matches,
+                _ => false,
+            },
+            "{:?}",
+            replayed.outcome,
+        );
+    }
+}
+
 #[tokio::test]
 async fn duplicate_external_settlements_send_one_reply_without_notifying_the_gate() {
     use tokio::sync::mpsc::{self, error::TryRecvError};
