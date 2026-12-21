@@ -5400,6 +5400,240 @@ async fn ordered_replay_early_mismatch_skips_outstanding_unsettled_cutoff_suffix
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CutoffReplay {
+    ProbeMismatch,
+    QueueMismatch,
+    QueueOmitted,
+    QueueExact,
+    InterleavedPrefix,
+}
+
+#[rstest::rstest]
+#[case::during_script(CutoffReplay::ProbeMismatch, Some("during_script"), false)]
+#[case::after_script_without_fifo(CutoffReplay::ProbeMismatch, Some("after_script"), false)]
+#[case::unmarked(CutoffReplay::ProbeMismatch, None, false)]
+#[case::strict_probe(CutoffReplay::ProbeMismatch, Some("after_script"), true)]
+#[case::strict_queue(CutoffReplay::QueueMismatch, Some("after_script"), true)]
+#[case::strict_omission(CutoffReplay::QueueOmitted, Some("after_script"), true)]
+#[case::strict_exact(CutoffReplay::QueueExact, Some("after_script"), true)]
+#[case::strict_interleaved(CutoffReplay::InterleavedPrefix, Some("after_script"), true)]
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "keeps the schedule and its event assertions together"
+)]
+async fn replay_accounts_for_cutoff_at_the_proved_boundary(
+    #[case] scenario: CutoffReplay,
+    #[case] stage: Option<&str>,
+    #[case] fifo: bool,
+) {
+    let dir = tmp();
+    let path = dir.path().join("cutoff-boundary.ndjson");
+    let executor = Arc::new(AdmissionExecutor::default());
+    let sink = Arc::new(InMemorySink::new());
+    let (runner, mut inputs) = admission_runner(
+        sink.clone(),
+        ScriptTape::default(),
+        &executor,
+        Arc::default(),
+    );
+    let (reply_tx, mut replies) = tokio::sync::mpsc::unbounded_channel();
+    let cutoff = external_agent_call(1, PRIVATE_FIRST, 1, "cutoff", reply_tx.clone());
+    let probe = external_cmd_call(2, 1, "probe", reply_tx.clone());
+    let queued = external_cmd_call(3, 2, "queue", reply_tx.clone());
+    let (cutoff_hash, _) = hashes_for_call(&runner, &inputs, &cutoff);
+    let (probe_hash, _) = hashes_for_call(&runner, &inputs, &probe);
+    let (queued_hash, _) = hashes_for_call(&runner, &inputs, &queued);
+    let cutoff_id = cutoff.node_id();
+    let interleaved = scenario == CutoffReplay::InterleavedPrefix;
+    let cutoff_pos = if interleaved { 2 } else { 3 };
+    let probe_pos = if interleaved { 3 } else { 2 };
+    let mut tape = vec![
+        synthetic_header(),
+        synthetic_simple_call(
+            "echo#1",
+            &probe_hash,
+            json!({"resolved": {"stdout": "probe", "stderr": "", "exit_code": 0, "signal": null, "timed_out": false, "ok": true}}),
+            None,
+            Some(vec![1, probe_pos]),
+        ),
+        synthetic_call_line(SyntheticCallSpec {
+            node_id: &cutoff_id,
+            request_hash: &cutoff_hash,
+            result: json!("unsettled"),
+            failure: Some(json!({"kind": "cancelled", "reason": "recorded cutoff"})),
+            usage: CallUsage {
+                total_tokens: 5,
+                input_tokens: 3,
+                output_tokens: 2,
+                ..CallUsage::default()
+            },
+            events: vec![Event::LlmRequestStarted {
+                run_id: ADMISSION_RUN.into(),
+                node_id: cutoff_id.clone(),
+                provider: "fixture".into(),
+                model: "fixture".into(),
+                prompt_excerpt: "cutoff".into(),
+                system_excerpt: None,
+                effort: None,
+            }],
+            order: Some(vec![0, cutoff_pos, 4]),
+        }),
+    ];
+    if let Some(stage) = stage {
+        let queue = fifo.then(|| QueuedCall::new("echo#2", queued_hash));
+        tape.push(json!({
+            "type": "interrupted", "stage": stage, "run_started": true,
+            "queued": queue.into_iter().collect::<Vec<_>>(),
+        }));
+    }
+    write_tape_entries(&tape, &path);
+    inputs.tape.replay = Some(ReplayTape::load(&path, OnMiss::Fail).unwrap());
+
+    let (events, incoming) = tokio::sync::mpsc::unbounded_channel();
+    events.send(ScriptEvent::Call(cutoff)).unwrap();
+    let probe_miss = scenario == CutoffReplay::ProbeMismatch;
+    let probe = if probe_miss {
+        external_cmd_call(2, 1, "changed probe", reply_tx.clone())
+    } else {
+        probe
+    };
+    events.send(ScriptEvent::Call(probe)).unwrap();
+    match scenario {
+        CutoffReplay::QueueMismatch => events
+            .send(ScriptEvent::Call(external_cmd_call(
+                3,
+                2,
+                "changed queue",
+                reply_tx,
+            )))
+            .unwrap(),
+        CutoffReplay::QueueExact | CutoffReplay::InterleavedPrefix => {
+            events.send(ScriptEvent::Call(queued)).unwrap();
+        },
+        CutoffReplay::ProbeMismatch | CutoffReplay::QueueOmitted => {},
+    }
+    events.send(ScriptEvent::Finished(Ok(None))).unwrap();
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(2),
+        runner.run_with(inputs, |_| Ok(ScriptRun::external(incoming))),
+    )
+    .await
+    .expect("replay must settle or report its miss without waiting for a deadline");
+
+    let (interrupted, miss) = match scenario {
+        CutoffReplay::ProbeMismatch => (false, Some(("echo#1", ReplayTape::REQUEST_DIFFERS))),
+        CutoffReplay::QueueMismatch => (false, Some(("echo#2", ReplayTape::REQUEST_DIFFERS))),
+        CutoffReplay::QueueOmitted => (
+            false,
+            Some((
+                "<run>",
+                "run() finished before consuming the recorded calls",
+            )),
+        ),
+        CutoffReplay::QueueExact | CutoffReplay::InterleavedPrefix => (true, None),
+    };
+    match (&outcome.error, miss) {
+        (
+            Some(RunFailure::ReplayMiss { node_id, reason }),
+            Some((expected_id, expected_reason)),
+        ) => {
+            assert_eq!(
+                (node_id.as_str(), reason.as_str()),
+                (expected_id, expected_reason)
+            );
+        },
+        (None, None) => {},
+        _ => panic!("unexpected replay disposition: {outcome:?}"),
+    }
+    if !probe_miss {
+        let reply = replies.try_recv().expect("the settled probe must reply");
+        assert_eq!(reply.id, 2);
+        assert!(reply.ok);
+        assert_eq!(reply.value["stdout"], "probe");
+    }
+    assert!(
+        replies.try_recv().is_err(),
+        "cutoff, queue and mismatch must not reply"
+    );
+    assert_eq!(executor.shell_calls.load(Ordering::SeqCst), 0);
+
+    let recorded_cutoff = (probe_miss && !fifo) || interrupted;
+    let expected_charge = if recorded_cutoff {
+        (3, 2, 5)
+    } else {
+        (0, 0, 0)
+    };
+    let observed = sink.snapshot();
+    let order: Vec<_> = observed
+        .iter()
+        .map(|entry| match &entry.event {
+            Event::RunStarted { .. } => "run started",
+            Event::NodeStarted { node_id, .. } if node_id == &cutoff_id => "cutoff started",
+            Event::NodeStarted { node_id, .. } if node_id == "echo#1" => "probe started",
+            Event::NodeFinished {
+                node_id,
+                ok: true,
+                failure: None,
+                ..
+            } if node_id == "echo#1" => "probe finished",
+            Event::LlmRequestStarted {
+                node_id,
+                prompt_excerpt,
+                ..
+            } if node_id == &cutoff_id && prompt_excerpt == "cutoff" => "cutoff event",
+            Event::NodeFinished {
+                node_id,
+                ok: false,
+                failure: Some(NodeFailure::Cancelled { reason }),
+                ..
+            } if node_id == &cutoff_id => {
+                let expected = if recorded_cutoff {
+                    "recorded cutoff"
+                } else {
+                    "the recording could not answer a call"
+                };
+                assert_eq!(reason, expected, "cutoff finish provenance");
+                "cutoff finished"
+            },
+            Event::RunFinished {
+                usage,
+                failed_nodes,
+                error,
+                ..
+            } => {
+                assert_eq!(
+                    (usage.input_tokens, usage.output_tokens, usage.total_tokens),
+                    expected_charge,
+                    "terminal usage"
+                );
+                let mut failed = vec![cutoff_id.clone()];
+                if interrupted {
+                    failed.push("<interrupted>".into());
+                }
+                assert_eq!(failed_nodes, &failed);
+                assert_eq!(error.is_some(), miss.is_some());
+                "run finished"
+            },
+            event => panic!("unexpected replay publication {event:?}"),
+        })
+        .collect();
+    let mut expected = vec!["run started", "cutoff started"];
+    if !probe_miss {
+        expected.push("probe started");
+        if interleaved {
+            expected.push("cutoff event");
+        }
+        expected.push("probe finished");
+    }
+    if recorded_cutoff && !interleaved {
+        expected.push("cutoff event");
+    }
+    expected.extend(["cutoff finished", "run finished"]);
+    assert_eq!(order, expected, "exact replay publication order");
+}
+
 #[tokio::test]
 #[expect(
     clippy::too_many_lines,

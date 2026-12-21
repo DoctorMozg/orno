@@ -96,9 +96,23 @@ pub(crate) struct OrderedCall {
 }
 
 impl Driver<'_> {
+    pub(in crate::execution::script_run) fn ordered_cutoff_pending(&self) -> bool {
+        !self.publications.is_empty()
+            && self.replay.as_ref().is_some_and(|tape| {
+                tape.has_after_script_queue() && tape.reached_after_script_queue()
+            })
+            && self
+                .ordered_calls
+                .values()
+                .all(|call| !call.line.entry.result.has_reply())
+    }
+
     pub(in crate::execution::script_run) async fn replay_ready(&mut self) -> Option<End> {
         while let Some(next) = self.publications.front() {
-            if matches!(next.action, Action::Start) && self.pending.is_empty() {
+            // Leave the terminal cutoff pending until both the FIFO and VM finish are proved.
+            if self.ordered_cutoff_pending()
+                || (matches!(next.action, Action::Start) && self.pending.is_empty())
+            {
                 return None;
             }
             let next = next.clone();

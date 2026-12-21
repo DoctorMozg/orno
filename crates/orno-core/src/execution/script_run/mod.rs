@@ -1149,7 +1149,9 @@ impl<'a> Driver<'a> {
                         ScriptEvent::Finished(result) => {
                             if let Some(tape) = self.replay.as_ref()
                                 && tape.is_offline() && tape.interrupt_stage().is_some()
-                                && (tape.unused() > 0 || !self.publications.is_empty() || tape.next_queued_call().is_some())
+                                && (tape.unused() > 0
+                                    || tape.next_queued_call().is_some()
+                                    || (!self.publications.is_empty() && !self.ordered_cutoff_pending()))
                             {
                                 return End::ReplayMiss(ReplayMiss {
                                     node_id: "<run>".to_owned(),
@@ -1391,10 +1393,7 @@ impl<'a> Driver<'a> {
             return IncomingAdmission::Duplicate(error);
         }
         let tape = self.replay.as_ref().expect("after_script queue tape");
-        if tape.reached_after_script_queue()
-            && self.publications.is_empty()
-            && tape.next_queued_call().is_none()
-        {
+        if self.at_replay_queue(tape) && tape.next_queued_call().is_none() {
             return IncomingAdmission::End(End::ReplayMiss(
                 self.missing_queued_call(call, admission.identity_blocked),
             ));
@@ -1780,6 +1779,11 @@ impl<'a> Driver<'a> {
             .collect()
     }
 
+    fn at_replay_queue(&self, tape: &ReplayTape) -> bool {
+        tape.reached_after_script_queue()
+            && (self.publications.is_empty() || self.ordered_cutoff_pending())
+    }
+
     fn match_replay_queue(
         &self,
         call: &HostCall,
@@ -1788,7 +1792,7 @@ impl<'a> Driver<'a> {
         let Some(tape) = self.replay.as_ref() else {
             return Ok(None);
         };
-        if tape.reached_after_script_queue() && self.publications.is_empty() {
+        if self.at_replay_queue(tape) {
             let matched_refusal =
                 self.check_queued_call(call, admission, tape.next_queued_call())?;
             return Ok(Some(matched_refusal));
@@ -1804,8 +1808,7 @@ impl<'a> Driver<'a> {
         if !self
             .replay
             .as_ref()
-            .is_some_and(ReplayTape::reached_after_script_queue)
-            || !self.publications.is_empty()
+            .is_some_and(|tape| self.at_replay_queue(tape))
         {
             return Ok(false);
         }
@@ -2668,7 +2671,12 @@ impl<'a> Driver<'a> {
             self.wall_clock_at.get_or_insert_with(Instant::now);
         }
         let reason = end.reason();
-        let replay_unsettled = !matches!(end, End::ReplayMiss(_));
+        let replay_unsettled = self.replay.as_ref().is_none_or(|tape| {
+            !tape.has_after_script_queue()
+                || (matches!(end, End::Script(..))
+                    && tape.reached_after_script_queue()
+                    && tape.next_queued_call().is_none())
+        });
         self.settlements.gate.close();
         self.drain_settlements().await;
         self.cancel_ordered(&reason, replay_unsettled).await;
