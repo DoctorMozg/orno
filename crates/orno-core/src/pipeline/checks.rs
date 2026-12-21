@@ -736,6 +736,26 @@ struct Declared<'a> {
     managed_root: OnceCell<Option<PathBuf>>,
 }
 
+impl Declared<'_> {
+    fn managed_workspace_root(&self, cwd: Option<&Path>) -> Option<&Path> {
+        self.managed_root
+            .get_or_init(|| {
+                if let Some(paths) = &self.options.workspace_paths {
+                    paths
+                        .managed_repo
+                        .as_deref()
+                        .and_then(managed_worktree_root)
+                } else {
+                    cwd.zip(self.options.managed_git(self.spec))
+                        .and_then(|(cwd, git)| cwd.join(&git.repo).canonicalize().ok())
+                        .as_deref()
+                        .and_then(managed_worktree_root)
+                }
+            })
+            .as_deref()
+    }
+}
+
 fn validate_tool(
     agent: &str,
     config: &AgentConfig,
@@ -1035,13 +1055,7 @@ fn validate_command_roots(
     let protects_workspaces = retained_roots.iter().any(|(_, resolved)| {
         resolved == Path::new(std::path::MAIN_SEPARATOR_STR)
             || declared
-                .managed_root
-                .get_or_init(|| {
-                    cwd.as_deref()
-                        .zip(declared.options.managed_git(declared.spec))
-                        .and_then(|(cwd, git)| managed_worktree_root(&cwd.join(&git.repo)))
-                })
-                .as_ref()
+                .managed_workspace_root(cwd.as_deref())
                 .is_some_and(|workspace| workspace.starts_with(resolved))
     });
     let can_relocate_to_workspace = declared.options.can_relocate_to_workspace(declared.spec);
@@ -1051,8 +1065,12 @@ fn validate_command_roots(
                 .rw
                 .iter()
                 .filter_map(|mount| {
-                    let resolved = locate(mount);
-                    // A writable workspace bind cannot escape a root covering every workspace.
+                    let resolved = declared
+                        .options
+                        .workspace_paths
+                        .as_ref()
+                        .map_or_else(|| locate(mount), |paths| locate(&paths.base.join(mount)));
+                    // Runtime rebases only mounts under the process directory.
                     let may_escape_overlap = can_relocate_to_workspace
                         && !protects_workspaces
                         && cwd.as_ref().is_some_and(|cwd| resolved.starts_with(cwd));
@@ -1067,14 +1085,13 @@ fn validate_command_roots(
     }
 }
 
-/// Infers placement only for a standard checkout confirmed by local Git discovery.
+/// Infers placement only for a canonical standard checkout confirmed by Git discovery.
 fn managed_worktree_root(repo: &Path) -> Option<PathBuf> {
-    let repo = repo.canonicalize().ok()?;
     for dir in repo.ancestors() {
         let git_dir = dir.join(".git");
         match git_dir.symlink_metadata() {
             Ok(metadata) if metadata.is_dir() => {
-                if git_common_dir(&repo)? != git_dir {
+                if git_common_dir(repo)? != git_dir {
                     return None;
                 }
                 let worktrees = git_dir.join("orno-worktrees");

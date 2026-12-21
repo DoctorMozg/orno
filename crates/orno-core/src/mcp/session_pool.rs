@@ -18,6 +18,7 @@ use crate::tool::{McpToolHandler, McpToolHandlerConfig, ToolEffect, ToolHandler}
 type DiscoveredServer = (Arc<dyn McpClient>, Vec<McpTool>);
 
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+const EXIT_PUBLICATION_GRACE: Duration = Duration::from_millis(500);
 
 /// Run context shared by all configured MCP servers.
 pub struct McpSessionConfig {
@@ -252,7 +253,7 @@ impl McpSessionPool {
     /// Close every session concurrently under a shared five-second deadline.
     /// Lifecycle recording is best effort within that deadline and can stall independently of closing.
     ///
-    /// `McpServerExited` records that the client's shutdown future returned, including on error.
+    /// `McpServerExited` records local teardown completion or cutoff.
     #[instrument(skip_all, fields(pipeline.run_id = %self.config.run_id))]
     pub async fn shutdown(self) {
         self.shutdown_until(Instant::now() + SHUTDOWN_GRACE).await;
@@ -260,6 +261,7 @@ impl McpSessionPool {
 
     async fn shutdown_until(self, deadline: Instant) {
         let mut drains = JoinSet::new();
+        let close_deadline = deadline - EXIT_PUBLICATION_GRACE;
         for client in self.clients {
             let sink = Arc::clone(&self.config.sink);
             let redactor = Arc::clone(&self.config.redactor);
@@ -272,8 +274,8 @@ impl McpSessionPool {
                     server: server.to_owned(),
                 });
                 let (_, result) = tokio::join!(
-                    tokio::time::timeout_at(deadline, starting),
-                    tokio::time::timeout_at(deadline, client.shutdown()),
+                    tokio::time::timeout_at(close_deadline, starting),
+                    tokio::time::timeout_at(close_deadline, client.shutdown()),
                 );
                 match result {
                     Ok(Ok(())) => {},
@@ -284,7 +286,6 @@ impl McpSessionPool {
                     Ok(Err(_)) => tracing::warn!(mcp.server = %server, "MCP server shutdown failed"),
                     Err(_) => {
                         tracing::warn!(mcp.server = %server, "MCP shutdown exceeded grace window");
-                        return;
                     },
                 }
                 let _ = tokio::time::timeout_at(deadline, sink.record(Event::McpServerExited {

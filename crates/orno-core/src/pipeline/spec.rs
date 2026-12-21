@@ -5,6 +5,9 @@
 //! spec shows handles and never values.
 
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(feature = "script")]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::OnceLock;
 
 use schemars::JsonSchema;
@@ -220,6 +223,14 @@ pub struct ValidationOptions {
     tools: Vec<ToolDescriptor>,
     git_only_workspaces: bool,
     masked_schema_errors: bool,
+    pub(super) workspace_paths: Option<WorkspacePaths>,
+}
+
+/// Repository and sandbox paths selected before runtime validation.
+#[derive(Debug, Clone)]
+pub(super) struct WorkspacePaths {
+    pub(super) base: PathBuf,
+    pub(super) managed_repo: Option<PathBuf>,
 }
 
 impl ValidationOptions {
@@ -250,6 +261,15 @@ impl ValidationOptions {
     #[must_use]
     pub fn with_masked_schema_errors(mut self) -> Self {
         self.masked_schema_errors = true;
+        self
+    }
+
+    #[cfg(feature = "script")]
+    pub(crate) fn with_workspace_paths(mut self, base: &Path, managed_repo: Option<&Path>) -> Self {
+        self.workspace_paths = Some(WorkspacePaths {
+            base: base.to_path_buf(),
+            managed_repo: managed_repo.map(Path::to_path_buf),
+        });
         self
     }
 

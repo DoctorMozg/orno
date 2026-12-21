@@ -1,8 +1,10 @@
-//! Translate MCP startup failures into CLI run lifecycle events.
+//! Isolate file-mode stdout and translate MCP startup failures into lifecycle events.
 
 use std::future::{Future, poll_fn};
 use std::pin::pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use orno_core::events::{Event, EventSink, ORNO_VERSION, RunFailure, RunUsage, StreamingSink};
 use orno_core::execution::{PreparedRun, RunPreparationError};
@@ -13,34 +15,57 @@ use tokio::runtime::{Builder, Runtime};
 use super::sdk_out::STDOUT_DRAIN_GRACE;
 use crate::commands::{Interrupted, emit_interrupted};
 
-pub(super) struct McpStartupOutput {
-    sink: Arc<StreamingSink>,
+const FILE_TERMINAL_GRACE: Duration = Duration::from_secs(2);
+
+pub(super) struct FileOutput {
+    sink: StreamingSink,
     runtime: Option<Runtime>,
+    terminal_timed_out: AtomicBool,
 }
 
-impl McpStartupOutput {
-    pub(super) fn new(sink: Arc<StreamingSink>) -> std::io::Result<Self> {
+impl FileOutput {
+    pub(super) fn stdout() -> std::io::Result<Self> {
         Ok(Self {
-            sink,
+            sink: StreamingSink::stdout(),
             runtime: Some(Builder::new_current_thread().build()?),
+            terminal_timed_out: AtomicBool::new(false),
         })
+    }
+
+    pub(super) fn streaming_sink(&self) -> &StreamingSink {
+        &self.sink
+    }
+
+    pub(super) fn terminal_timed_out(&self) -> bool {
+        self.terminal_timed_out.load(Ordering::Relaxed)
     }
 }
 
 #[async_trait::async_trait]
-impl EventSink for McpStartupOutput {
+impl EventSink for FileOutput {
     async fn record(&self, event: Event) {
+        let terminal = matches!(event, Event::RunFinished { .. });
         let mut record = pin!(self.sink.record(event));
-        poll_fn(|cx| {
+        let write = poll_fn(|cx| {
             // StreamingSink starts its blocking writer on the runtime that polls it.
             let _entered = self.runtime.as_ref().expect("stdout runtime").enter();
             record.as_mut().poll(cx)
-        })
-        .await;
+        });
+        if terminal {
+            if tokio::time::timeout(FILE_TERMINAL_GRACE, write)
+                .await
+                .is_err()
+            {
+                self.terminal_timed_out.store(true, Ordering::Relaxed);
+                tracing::warn!("timed out publishing the file run terminal event");
+            }
+        } else {
+            write.await;
+        }
     }
 }
 
-impl Drop for McpStartupOutput {
+impl Drop for FileOutput {
     fn drop(&mut self) {
         if let Some(runtime) = self.runtime.take() {
             // An open stdout pipe may still have a writer blocked in the OS.
