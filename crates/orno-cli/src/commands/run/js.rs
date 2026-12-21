@@ -22,7 +22,7 @@ use tokio::task::JoinSet;
 
 use super::js_tape::{HeaderInputs, open_resume, start_recording};
 use super::mcp::{
-    McpStartupOutput, check_startup_output, report_startup_failure, report_startup_interrupt,
+    FileOutput, check_startup_output, report_startup_failure, report_startup_interrupt,
 };
 use super::sdk;
 use super::sdk_hooks::SdkHooks;
@@ -239,18 +239,20 @@ async fn run_managed(
         (_, Some(tape)) => (tape.header().run_id.clone(), tape.header().clock_ms),
         (_, None) => (new_run_id(), clock_now_ms()),
     };
-    let (streaming_sink, sdk_out) = match &runtime {
-        Runtime::File { .. } => (Some(Arc::new(StreamingSink::stdout())), None),
+    let (file_out, sdk_out) = match &runtime {
+        Runtime::File { .. } => (
+            Some(Arc::new(
+                FileOutput::stdout().context("starting the file stdout writer")?,
+            )),
+            None,
+        ),
         Runtime::Sdk(session) => (None, Some(session.out.clone())),
     };
     let sdk_sink = sdk_out
         .clone()
         .map(|out| sdk::SdkEventSink::new(out, Some(redactor.clone())));
-    let sink: Arc<dyn EventSink> = match &streaming_sink {
-        Some(sink) if !plan.mcp_servers.is_empty() => Arc::new(
-            McpStartupOutput::new(Arc::clone(sink)).context("starting the MCP stdout writer")?,
-        ),
-        Some(sink) => sink.clone(),
+    let sink: Arc<dyn EventSink> = match &file_out {
+        Some(out) => out.clone(),
         None => sdk_sink.clone().expect("SDK runtime has an event sink"),
     };
     let sink = with_progress(sink, flags.progress);
@@ -308,8 +310,8 @@ async fn run_managed(
         let broken = async {
             if let Some(out) = &sdk_out {
                 out.broken().await;
-            } else if let Some(sink) = &streaming_sink {
-                while !sink.is_broken() {
+            } else if let Some(out) = &file_out {
+                while !out.streaming_sink().is_broken() {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
             }
@@ -363,7 +365,8 @@ async fn run_managed(
         },
         Err(error) => return Err(report_startup_failure(&sink, &run_id, error).await),
     };
-    let run = check_startup_output(run, streaming_sink.as_deref()).await?;
+    let run =
+        check_startup_output(run, file_out.as_deref().map(FileOutput::streaming_sink)).await?;
     let completion = match runtime {
         Runtime::File { vm, .. } => run.run(vm, &shutdown.signal).await,
         Runtime::Sdk(session) => {
@@ -405,8 +408,11 @@ async fn run_managed(
         },
     };
     let mut outcome = commit_cli_completion(completion, shutdown, &sink, &run_id).await?;
-    if let Some(streaming_sink) = streaming_sink {
-        return finish_script_run(&streaming_sink, &outcome);
+    if let Some(out) = file_out {
+        if out.terminal_timed_out() {
+            bail!(STREAM_WRITE_FAILED);
+        }
+        return finish_script_run(out.streaming_sink(), &outcome);
     }
     outcome.failed_nodes = sdk_sink
         .expect("SDK runtime has an event sink")

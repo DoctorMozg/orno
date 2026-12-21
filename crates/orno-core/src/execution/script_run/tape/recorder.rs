@@ -15,8 +15,8 @@ use crate::util::TapeFile;
 use crate::util::tape::{TapeIoHooks, copy_io_error};
 
 use super::{
-    CallEntry, CallLine, CallResult, CallUsage, InterruptStage, RunEventLine, TapeHeader, TapeLine,
-    TapePhase,
+    CallEntry, CallLine, CallResult, CallUsage, InterruptStage, QueuedCall, RunEventLine,
+    TapeHeader, TapeLine, TapePhase,
 };
 
 /// Sink decorator that captures a run's events for its tape.
@@ -172,7 +172,11 @@ impl TapeRecorder {
             .map_err(|source| tape_io(&self.path, source))
     }
 
-    pub(crate) fn record_terminal(&self, interruption: Option<InterruptStage>) {
+    pub(in crate::execution) fn record_terminal(
+        &self,
+        interruption: Option<InterruptStage>,
+        queued: Vec<QueuedCall>,
+    ) {
         let mut state = self.lock();
         if state.phase != TapePhase::After {
             state.phase = TapePhase::After;
@@ -180,6 +184,11 @@ impl TapeRecorder {
                 self.append(TapeLine::Interrupted {
                     stage,
                     run_started: state.run_started,
+                    queued: if stage == InterruptStage::AfterScript {
+                        queued
+                    } else {
+                        Vec::new()
+                    },
                 });
             }
         }

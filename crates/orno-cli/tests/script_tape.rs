@@ -1451,15 +1451,21 @@ fn wait_for_resume_fifo_reader(fifo: &str) -> std::fs::File {
 #[cfg(unix)]
 mod interruption {
     use std::fs;
+    use std::future::{Future, poll_fn};
+    use std::io::{self, BufReader as StdBufReader};
+    use std::os::unix::net::UnixStream;
+    use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
     use std::path::{Path, PathBuf};
     use std::process::Stdio;
-    use std::time::Duration;
+    use std::task::Poll;
+    use std::time::{Duration, Instant};
 
-    use rustix::process::{Pid, Signal, kill_process};
+    use rustix::io::Errno;
+    use rustix::process::{Pid, Signal, kill_process, test_kill_process};
     use serde_json::json;
     use tokio::io::{AsyncBufReadExt as _, BufReader, Lines};
     use tokio::process::{Child, ChildStderr, ChildStdout, Command};
-    use tokio::time::{sleep, timeout};
+    use tokio::time::{Instant as TokioInstant, sleep, timeout, timeout_at};
 
     use super::{Fixture, PROVIDER_KEY_ENVS, Value, stream};
 
@@ -1545,6 +1551,11 @@ mod interruption {
         }
 
         async fn exit(mut self, code: i32) -> Vec<Value> {
+            self.wait(code).await;
+            self.events
+        }
+
+        async fn wait(&mut self, code: i32) {
             timeout(STEP, async {
                 while let Some(line) = self.stdout.next_line().await.unwrap() {
                     self.events.push(serde_json::from_str(&line).unwrap());
@@ -1554,7 +1565,6 @@ mod interruption {
             })
             .await
             .expect("worker exited within the test bound");
-            self.events
         }
     }
 
@@ -1604,7 +1614,7 @@ mod interruption {
     fn write_lines(path: &str, entries: &[Value]) {
         use std::io::Write as _;
 
-        let mut file = std::io::BufWriter::new(fs::File::create(path).unwrap());
+        let mut file = io::BufWriter::new(fs::File::create(path).unwrap());
         for entry in entries {
             writeln!(file, "{entry}").unwrap();
         }
@@ -2115,7 +2125,12 @@ export async function run(ctx) {
     }
 
     const MCP: &str = r#"
-import json, pathlib, signal, sys, time
+import atexit, json, os, pathlib, signal, sys, time
+root = pathlib.Path(sys.argv[2]).parent
+atexit.register((root / "mcp-exited").touch)
+pid_marker = root / "mcp-pid.tmp"
+pid_marker.write_text(str(os.getpid()))
+pid_marker.replace(root / "mcp-pid")
 signal.signal(signal.SIGTERM, signal.SIG_IGN)
 for line in sys.stdin:
     request = json.loads(line)
@@ -2129,16 +2144,35 @@ for line in sys.stdin:
     print(json.dumps({"jsonrpc":"2.0","id":request["id"],"result":result}), flush=True)
 pathlib.Path(sys.argv[1]).touch()
 release = pathlib.Path(sys.argv[2])
-while not release.exists():
+deadline = time.monotonic() + 20
+while not release.exists() and time.monotonic() < deadline:
     time.sleep(0.005)
 "#;
+
+    fn isolate_git_command(command: &mut std::process::Command, repo: &Path) {
+        for (key, _) in std::env::vars_os() {
+            if key
+                .to_string_lossy()
+                .to_ascii_uppercase()
+                .starts_with("GIT_")
+            {
+                command.env_remove(key);
+            }
+        }
+        command
+            .env("HOME", repo)
+            .env("XDG_CONFIG_HOME", repo)
+            .env("GIT_CONFIG_NOSYSTEM", "1");
+    }
 
     fn git_fixture(repo: &Path) {
         for args in [
             vec!["init", "--quiet"],
             vec!["commit", "--quiet", "--allow-empty", "-m", "fixture"],
         ] {
-            let output = std::process::Command::new("git")
+            let mut command = std::process::Command::new("git");
+            isolate_git_command(&mut command, repo);
+            let output = command
                 .current_dir(repo)
                 .args([
                     "-c",
@@ -2174,7 +2208,16 @@ export async function run(ctx) {
         );
         git_fixture(fixture.dir.path());
         fs::write(fixture.file("payload.js"), "export const extra = false;").unwrap();
-        let mut declaration = json!({
+        let mut declaration = mcp_drain_plan(&fixture);
+        if let Some(limit) = max_total_tokens {
+            declaration["budget"]["max_total_tokens"] = json!(limit);
+        }
+        write_mcp_drain_plan(&fixture, &declaration);
+        fixture
+    }
+
+    fn mcp_drain_plan(fixture: &Fixture) -> Value {
+        json!({
             "budget": {"max_agent_calls": 1, "timeout_secs": 30},
             "git": {"repo": ".", "max_worktrees": 1},
             "agents": {"primary": agent("fixture", &["mcp.server.*"])},
@@ -2183,10 +2226,10 @@ export async function run(ctx) {
                 "server": {"transport": "stdio", "effect": "read_only",
                            "command": ["python3", "-c", MCP, fixture.file("draining"), fixture.file("release")]},
             },
-        });
-        if let Some(limit) = max_total_tokens {
-            declaration["budget"]["max_total_tokens"] = json!(limit);
-        }
+        })
+    }
+
+    fn write_mcp_drain_plan(fixture: &Fixture, declaration: &Value) {
         fs::write(
             fixture.file("plan.js"),
             format!("export function plan() {{ return {declaration}; }}"),
@@ -2201,7 +2244,6 @@ export async function run(ctx) {
             .to_string(),
         )
         .unwrap();
-        fixture
     }
 
     #[tokio::test]
@@ -2296,6 +2338,533 @@ export async function run(ctx) {
                     "mcp_server_shutting_down",
                     "mcp_server_exited"
                 ]));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn stalled_file_stdout_exits_after_committed_drain_on_sigint() {
+        assert_stalled_file_stdout_exit(Signal::INT, "SIGINT received", 130).await;
+    }
+
+    #[tokio::test]
+    async fn stalled_file_stdout_exits_after_committed_drain_on_sigterm() {
+        assert_stalled_file_stdout_exit(Signal::TERM, "SIGTERM received", 143).await;
+    }
+
+    fn start_stalled_mcp_run(fixture: &Fixture, tape: &str, writer: &UnixStream) -> Child {
+        use std::os::fd::OwnedFd;
+
+        let stdout = Stdio::from(OwnedFd::from(writer.try_clone().unwrap()));
+        let mut command = worker();
+        isolate_git_command(command.as_std_mut(), fixture.dir.path());
+        command
+            .current_dir(fixture.dir.path())
+            .env("ORNO_TEST_LLM_TRANSPORT", "scripted")
+            .env("ORNO_TEST_SCRIPTED_TAPE", fixture.file("replies.json"))
+            .args(["run", &fixture.script(), "--record", tape])
+            .stdout(stdout)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+
+    async fn assert_stalled_file_stdout_exit(signal: Signal, diagnostic: &str, code: i32) {
+        let fixture = mcp_drain_fixture(None);
+        let tape = fixture.file("stalled.ndjson");
+        let (reader, mut writer) = UnixStream::pair().unwrap();
+        let mut child = start_stalled_mcp_run(&fixture, &tape, &writer);
+        let mut reader = StdBufReader::new(reader);
+        let mut signal_sent = false;
+        let attempt = catch_fixture_panic(async {
+            let mut stderr = BufReader::new(child.stderr.take().unwrap()).lines();
+            let worktree = read_worktree_before_mcp_shutdown(&mut reader);
+            assert!(worktree.is_dir());
+            fixture_file(&fixture.file("draining")).await;
+
+            fill_stdout(&mut writer);
+            // Five seconds for drain, two for terminal publication and three for scheduling.
+            let deadline = TokioInstant::now() + Duration::from_secs(10);
+            signal_child(&child, signal).unwrap();
+            signal_sent = true;
+            await_stalled_signal(&mut stderr, diagnostic, deadline).await;
+            fs::write(fixture.file("release"), "").unwrap();
+
+            let status = timeout_at(deadline, child.wait())
+                .await
+                .expect("committed signal exit hung with stdout full and open")
+                .unwrap();
+            assert!(
+                TokioInstant::now() <= deadline,
+                "committed signal exit exceeded the stalled stdout deadline"
+            );
+            assert_eq!(status.code(), Some(code));
+            assert_fixture_peer_exited(&fixture, "mcp").await;
+            worktree
+        })
+        .await;
+        drop(reader);
+        drop(writer);
+        let worktree = match attempt {
+            Ok(worktree) => worktree,
+            Err(panic) => {
+                reap_failed_mcp_run(&mut child, &fixture, signal_sent).await;
+                resume_unwind(panic);
+            },
+        };
+
+        assert!(
+            worktree.is_dir(),
+            "committed interruption retains the worktree"
+        );
+        let entries = lines(&tape);
+        assert_eq!(marker(&entries)["stage"], "after_script");
+        assert_eq!(marker(&entries)["run_started"], true);
+        let offline = replay(&tape, 1).await;
+        let end = assert_interrupted(&offline);
+        assert_eq!(end["usage"]["total_tokens"], 7);
+        assert_eq!(end["failed_nodes"], json!(["failure#1", "<interrupted>"]));
+    }
+
+    async fn await_stalled_signal(
+        stderr: &mut Lines<BufReader<ChildStderr>>,
+        diagnostic: &str,
+        deadline: TokioInstant,
+    ) {
+        timeout_at(deadline, async {
+            while let Some(line) = stderr.next_line().await.unwrap() {
+                if line.contains(diagnostic) {
+                    assert!(
+                        TokioInstant::now() <= deadline,
+                        "first signal was acknowledged after the stalled stdout deadline"
+                    );
+                    return;
+                }
+            }
+            panic!("worker exited without acknowledging {diagnostic}");
+        })
+        .await
+        .expect("first signal was not acknowledged before the stalled stdout deadline");
+    }
+
+    async fn catch_fixture_panic<F: Future>(future: F) -> std::thread::Result<F::Output> {
+        let mut future = std::pin::pin!(future);
+        poll_fn(
+            |cx| match catch_unwind(AssertUnwindSafe(|| future.as_mut().poll(cx))) {
+                Ok(poll) => poll.map(Ok),
+                Err(panic) => Poll::Ready(Err(panic)),
+            },
+        )
+        .await
+    }
+
+    fn signal_child(child: &Child, signal: Signal) -> rustix::io::Result<()> {
+        let Some(id) = child.id() else {
+            return Ok(());
+        };
+        let pid = i32::try_from(id)
+            .ok()
+            .and_then(Pid::from_raw)
+            .ok_or(Errno::INVAL)?;
+        kill_process(pid, signal)
+    }
+
+    async fn reap_failed_mcp_run(child: &mut Child, fixture: &Fixture, signal_sent: bool) {
+        release_fixture_peer(fixture, "release");
+        let reaped = (signal_sent || signal_child(child, Signal::TERM).is_ok())
+            && matches!(
+                timeout(Duration::from_secs(2), child.wait()).await,
+                Ok(Ok(_))
+            );
+        if !reaped {
+            match timeout(STEP, child.kill()).await {
+                Ok(Ok(())) => {},
+                Ok(Err(error)) => report_cleanup_error(&format!("reaping the CLI: {error}")),
+                Err(error) => report_cleanup_error(&format!("reaping the CLI: {error}")),
+            }
+        }
+        if let Err(error) = wait_for_fixture_peer(fixture, "mcp").await {
+            report_cleanup_error(&error);
+        }
+    }
+
+    fn release_fixture_peer(fixture: &Fixture, gate: &str) {
+        if let Err(error) = fs::write(fixture.file(gate), "") {
+            report_cleanup_error(&format!("opening the {gate} fixture gate: {error}"));
+        }
+    }
+
+    async fn assert_fixture_peer_exited(fixture: &Fixture, peer: &str) {
+        assert!(
+            wait_for_fixture_peer(fixture, peer).await.unwrap(),
+            "{peer} fixture peer recorded its PID"
+        );
+    }
+
+    async fn wait_for_fixture_peer(fixture: &Fixture, peer: &str) -> Result<bool, String> {
+        let pid = match fs::read_to_string(fixture.file(&format!("{peer}-pid"))) {
+            Ok(pid) => pid,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(format!("reading the {peer} fixture PID: {error}")),
+        };
+        let pid = pid
+            .parse::<i32>()
+            .ok()
+            .filter(|&pid| pid > 0)
+            .and_then(Pid::from_raw)
+            .ok_or_else(|| format!("invalid {peer} fixture PID: {pid:?}"))?;
+        let exited = fixture.file(&format!("{peer}-exited"));
+        timeout(STEP, async {
+            while !Path::new(&exited).exists() && test_kill_process(pid) != Err(Errno::SRCH) {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .map(|()| true)
+        .map_err(|error| format!("waiting for {peer} fixture PID {pid:?} to exit: {error}"))
+    }
+
+    fn report_cleanup_error(detail: &str) {
+        use std::io::Write as _;
+
+        let _report = writeln!(io::stderr().lock(), "CLI fixture cleanup: {detail}");
+    }
+
+    fn read_worktree_before_mcp_shutdown(reader: &mut StdBufReader<UnixStream>) -> PathBuf {
+        let mut worktree = None;
+        let deadline = Instant::now() + STEP;
+        loop {
+            let line = read_stdout_frame(reader, deadline);
+            let envelope: Value = serde_json::from_slice(&line).unwrap();
+            assert!(
+                Instant::now() < deadline,
+                "bounded wait for MCP shutdown event"
+            );
+            let event = &envelope["event"];
+            match event["type"].as_str().unwrap() {
+                "worktree_created" => {
+                    worktree = Some(PathBuf::from(event["path"].as_str().unwrap()));
+                },
+                "mcp_server_shutting_down" => break,
+                _ => {},
+            }
+        }
+        worktree.expect("managed worktree created before the drain")
+    }
+
+    fn read_stdout_frame(reader: &mut StdBufReader<UnixStream>, deadline: Instant) -> Vec<u8> {
+        use std::io::BufRead as _;
+
+        let mut frame = Vec::new();
+        loop {
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|remaining| !remaining.is_zero())
+                .expect("bounded wait for MCP shutdown event");
+            reader.get_ref().set_read_timeout(Some(remaining)).unwrap();
+            let buf = reader
+                .fill_buf()
+                .expect("bounded wait for MCP shutdown event");
+            assert!(!buf.is_empty(), "early stdout EOF");
+            let newline = buf.iter().position(|&byte| byte == b'\n');
+            let used = newline.map_or(buf.len(), |index| index + 1);
+            frame.extend_from_slice(&buf[..used]);
+            reader.consume(used);
+            if newline.is_some() {
+                return frame;
+            }
+        }
+    }
+
+    fn fill_stdout(writer: &mut UnixStream) {
+        use std::io::Write as _;
+
+        writer.set_nonblocking(true).unwrap();
+        loop {
+            match writer.write(&[b' '; 8192]) {
+                Ok(bytes) => assert!(bytes > 0),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) => panic!("could not fill stdout: {error}"),
+            }
+        }
+        writer.set_nonblocking(false).unwrap();
+    }
+
+    const QUEUED_PAYLOAD_CANARY: &str = "orno-fixture-queued-request-canary-460f";
+    const HELD_EXECUTOR: &str = r#"
+import atexit, os, pathlib, time
+root = pathlib.Path.cwd()
+atexit.register((root / "held-exited").touch)
+pid_marker = root / "held-pid.tmp"
+pid_marker.write_text(str(os.getpid()))
+pid_marker.replace(root / "held-pid")
+(root / "held-entered").touch()
+deadline = time.monotonic() + 30
+while not (root / "held-stop").exists() and time.monotonic() < deadline:
+    time.sleep(0.01)
+"#;
+
+    fn queued_drain_fixture() -> Fixture {
+        let fixture = Fixture::from_source(
+            r#"
+import { file } from "orno";
+import { payload, extra } from "./payload.js";
+export { plan } from "./plan.js";
+export async function run(ctx) {
+    await ctx.cmd.failure();
+    await ctx.agent.primary("spend");
+    void ctx.cmd.held();
+    // The child writes this on entry. The VM watchdog bounds the wait.
+    for (;;) {
+        try { file("held-entered"); break; } catch {}
+    }
+    void ctx.cmd.queued([payload]);
+    if (extra) void ctx.cmd.queued(["extra"]);
+    return "discarded on interruption";
+}
+"#,
+        );
+        let mut declaration = mcp_drain_plan(&fixture);
+        declaration.as_object_mut().unwrap().remove("git");
+        declaration["budget"]["max_cmd_calls"] = json!(8);
+        declaration["commands"]["held"] = json!({
+            "argv": ["python3", "-c", HELD_EXECUTOR]
+        });
+        declaration["commands"]["queued"] = json!({
+            "argv": ["touch", fixture.file("queued-dispatched")]
+        });
+        write_mcp_drain_plan(&fixture, &declaration);
+        write_queued_payload(&fixture, QUEUED_PAYLOAD_CANARY, false);
+        fixture
+    }
+
+    fn write_queued_payload(fixture: &Fixture, payload: &str, extra: bool) {
+        fs::write(
+            fixture.file("payload.js"),
+            format!(
+                "export const payload = {}; export const extra = {extra};",
+                json!(payload)
+            ),
+        )
+        .unwrap();
+    }
+
+    fn nodes_for(events: &[Value], kind: &str) -> Vec<String> {
+        events
+            .iter()
+            .map(|line| &line["event"])
+            .filter(|event| event["type"] == kind)
+            .map(|event| event["node_id"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    fn assert_held_call_cancelled(events: &[Value]) {
+        let finished = events
+            .iter()
+            .map(|line| &line["event"])
+            .find(|event| event["type"] == "node_finished" && event["node_id"] == "held#1")
+            .expect("held call finished during cutoff");
+        assert_eq!(finished["failure"]["kind"], "cancelled", "{finished:?}");
+    }
+
+    fn assert_queued_drain_pair<'a>(events: impl Iterator<Item = &'a Value>) {
+        let lifecycle: Vec<_> = events
+            .filter(|event| {
+                matches!(
+                    event["type"].as_str(),
+                    Some("mcp_server_shutting_down" | "mcp_server_exited")
+                )
+            })
+            .map(|event| {
+                (
+                    event["type"].as_str().unwrap(),
+                    event["server"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            lifecycle,
+            [
+                ("mcp_server_shutting_down", "server"),
+                ("mcp_server_exited", "server")
+            ]
+        );
+    }
+
+    fn assert_queued_lifecycle(events: &[Value]) {
+        assert_queued_drain_pair(events.iter().map(|line| &line["event"]));
+        assert!(event_types(events).ends_with(&[
+            "mcp_server_shutting_down",
+            "mcp_server_exited",
+            "run_finished",
+        ]));
+    }
+
+    #[tokio::test]
+    async fn drain_interruption_replays_the_original_undispatched_queue() {
+        let fixture = queued_drain_fixture();
+        let tape = fixture.file("queued.ndjson");
+        let live = interrupt_queued_drain(&fixture, &tape).await;
+        let end = assert_interrupted(&live);
+        assert_eq!(end["usage"]["total_tokens"], 7);
+        assert_eq!(
+            end["failed_nodes"],
+            json!(["failure#1", "held#1", "<interrupted>"])
+        );
+        assert!(end.get("kept_worktrees").is_none());
+        assert_queued_lifecycle(&live);
+
+        assert_eq!(
+            nodes_for(&live, "node_started"),
+            ["failure#1", "primary#1", "held#1"]
+        );
+        assert_eq!(
+            nodes_for(&live, "node_finished"),
+            ["failure#1", "primary#1", "held#1"]
+        );
+        assert_held_call_cancelled(&live);
+        assert!(!Path::new(&fixture.file("queued-dispatched")).exists());
+        assert_queued_drain_replay(&fixture, &tape, &live, end).await;
+        assert!(!Path::new(&fixture.file("queued-dispatched")).exists());
+    }
+
+    async fn interrupt_queued_drain(fixture: &Fixture, tape: &str) -> Vec<Value> {
+        let mut run = Live::start(
+            worker()
+                .current_dir(fixture.dir.path())
+                .env("ORNO_TEST_LLM_TRANSPORT", "scripted")
+                .env("ORNO_TEST_SCRIPTED_TAPE", fixture.file("replies.json"))
+                .args([
+                    "run",
+                    &fixture.script(),
+                    "--record",
+                    tape,
+                    "--max-parallel",
+                    "1",
+                ]),
+        );
+        let mut signal_sent = false;
+        let attempt = catch_fixture_panic(async {
+            run.through(|event| event["type"] == "mcp_server_shutting_down")
+                .await;
+            let (_, before_shutdown) = run.events.split_last().expect("shutdown event");
+            assert_held_call_cancelled(before_shutdown);
+            fixture_file(&fixture.file("held-entered")).await;
+            fixture_file(&fixture.file("draining")).await;
+            run.signal(Signal::TERM);
+            signal_sent = true;
+            run.diagnostic("SIGTERM received").await;
+            fs::write(fixture.file("release"), "").unwrap();
+            run.wait(143).await;
+            assert_fixture_peer_exited(fixture, "mcp").await;
+            assert_fixture_peer_exited(fixture, "held").await;
+        })
+        .await;
+        if let Err(panic) = attempt {
+            release_fixture_peer(fixture, "held-stop");
+            reap_failed_mcp_run(&mut run.child, fixture, signal_sent).await;
+            if let Err(error) = wait_for_fixture_peer(fixture, "held").await {
+                report_cleanup_error(&error);
+            }
+            resume_unwind(panic);
+        }
+        run.events
+    }
+
+    fn assert_queued_tape_protection(tape: &str, entries: &[Value]) {
+        assert!(
+            !fs::read_to_string(tape)
+                .unwrap()
+                .contains(QUEUED_PAYLOAD_CANARY),
+            "finalized tape exposes the queued request payload"
+        );
+        assert!(
+            !entries.iter().any(|entry| {
+                entry["type"] == "call"
+                    && entry["node_id"] == "queued#1"
+                    && (entry["result"].get("resolved").is_some()
+                        || entry["result"].get("rejected").is_some())
+            }),
+            "finalized tape contains a settled reply for the undispatched queue"
+        );
+    }
+
+    fn queued_call_block_tape(fixture: &Fixture, tape: &str) -> String {
+        let mut entries = lines(tape);
+        assert_eq!(marker(&entries)["stage"], "after_script");
+        assert_eq!(marker(&entries)["run_started"], true);
+        assert_queued_tape_protection(tape, &entries);
+        let held = entries
+            .iter()
+            .find(|entry| entry["type"] == "call" && entry["node_id"] == "held#1")
+            .expect("held call is recorded");
+        assert_eq!(held["result"], "unsettled", "{held:?}");
+        assert_queued_drain_pair(
+            entries
+                .iter()
+                .filter(|entry| entry["type"] == "run_event" && entry["phase"] == "drain")
+                .map(|entry| &entry["event"]),
+        );
+        for entry in &mut entries {
+            if entry["type"] == "call" {
+                assert!(
+                    entry["order"]
+                        .as_array()
+                        .is_some_and(|order| !order.is_empty()),
+                    "original call is missing ordered replay positions: {entry:?}"
+                );
+            }
+            entry.as_object_mut().unwrap().remove("order");
+        }
+        let fallback = fixture.file("queued-call-block.ndjson");
+        write_lines(&fallback, &entries);
+        assert!(
+            lines(&fallback)
+                .iter()
+                .all(|entry| entry.get("order").is_none())
+        );
+        fallback
+    }
+
+    async fn assert_queued_drain_replay(
+        fixture: &Fixture,
+        tape: &str,
+        live: &[Value],
+        end: &Value,
+    ) {
+        let fallback = queued_call_block_tape(fixture, tape);
+        for recording in [tape, &fallback] {
+            let offline = replay(recording, 1).await;
+            let replayed = assert_interrupted(&offline);
+            assert_held_call_cancelled(&offline);
+            assert_eq!(replayed["usage"], end["usage"]);
+            assert_eq!(replayed["failed_nodes"], end["failed_nodes"]);
+            assert!(replayed.get("kept_worktrees").is_none());
+            assert_eq!(
+                nodes_for(&offline, "node_started"),
+                nodes_for(live, "node_started")
+            );
+            assert_eq!(
+                nodes_for(&offline, "node_finished"),
+                nodes_for(live, "node_finished")
+            );
+            assert_queued_lifecycle(&offline);
+        }
+
+        for (payload, extra, node) in [
+            ("changed", false, "queued#1"),
+            (QUEUED_PAYLOAD_CANARY, true, "queued#2"),
+        ] {
+            write_queued_payload(fixture, payload, extra);
+            for recording in [tape, &fallback] {
+                let miss = run_command(
+                    worker().args(["replay", recording, "--script", &fixture.script()]),
+                    1,
+                )
+                .await;
+                let error = &terminal(&miss)["error"];
+                assert_eq!(error["kind"], "replay_miss", "{miss:?}");
+                assert_eq!(error["node_id"], node, "{miss:?}");
             }
         }
     }

@@ -48,6 +48,7 @@ use call::{
     AdmittedInput, AgentCancellation, AgentDispatch, CallAdmission, CallEnv, CallOutput,
     catch_custom_unwind, custom_panic_failure, protect_text,
 };
+pub(super) use tape::QueuedCall;
 pub use tape::{
     CallEntry, CallResult, CallUsage, InterruptStage, OnMiss, ReplayTape, ScriptRef, ScriptTape,
     TAPE_FORMAT_VERSION, TapeHeader, TapePhase, TapeRecorder, digest_of, masked_secrets,
@@ -107,6 +108,7 @@ pub(super) struct DeferredRun {
     pub stage: Option<InterruptStage>,
     boundary: InterruptStage,
     pub started: bool,
+    pub(super) queued: Vec<QueuedCall>,
     refused_worktrees: HashSet<String>,
 }
 
@@ -126,6 +128,7 @@ impl DeferredRun {
             stage: Some(InterruptStage::BeforeScript),
             boundary: InterruptStage::BeforeScript,
             started,
+            queued: Vec::new(),
             refused_worktrees: HashSet::new(),
         }
     }
@@ -241,7 +244,8 @@ impl ScriptRunner {
             }
             DeferredRun::before_script(started)
         } else {
-            self.run_deferred(&inputs, start, cancel, || {}).await
+            self.run_deferred(&inputs, start, cancel, None::<fn()>)
+                .await
         };
         if !run.started {
             return (run.outcome, cancel.is_some_and(CancelSignal::is_cancelled));
@@ -283,7 +287,9 @@ impl ScriptRunner {
         {
             return Box::pin(self.replay_with(inputs, start, cancel)).await.0;
         }
-        let mut run = self.run_deferred(&inputs, start, cancel, || {}).await;
+        let mut run = self
+            .run_deferred(&inputs, start, cancel, None::<fn()>)
+            .await;
         self.clean_worktrees(&inputs, &mut run).await;
         self.sink.record(run.terminal_event(&inputs.run_id)).await;
         run.outcome
@@ -303,15 +309,23 @@ impl ScriptRunner {
         inputs: &ScriptRunInputs,
         start: impl FnOnce(RunParams) -> Result<ScriptRun, ScriptError>,
         cancel: Option<&CancelSignal>,
-        stop: impl FnOnce(),
+        stop: Option<impl FnOnce()>,
     ) -> DeferredRun {
+        let capture_queue = stop.is_some() && inputs.tape.recorder.is_some();
         self.record_run_started(&inputs.run_id).await;
         let mut driver = Driver::new(self, inputs);
         let end = driver.drive(start, inputs, cancel).await;
-        if cancel.is_some_and(CancelSignal::is_cancelled) {
+        if cancel.is_some_and(CancelSignal::is_cancelled)
+            && let Some(stop) = stop
+        {
             stop();
         }
         driver.cancel_in_flight(&end).await;
+        let queued = if capture_queue && matches!(&end, End::Script(..)) {
+            driver.queued_evidence()
+        } else {
+            Vec::new()
+        };
         if let Some(unused) = driver.replay.as_ref().map(ReplayTape::unused)
             && unused > 0
         {
@@ -339,6 +353,7 @@ impl ScriptRunner {
             stage,
             boundary,
             started: true,
+            queued,
             refused_worktrees: driver.refused_worktrees,
         }
     }
@@ -1069,7 +1084,7 @@ impl<'a> Driver<'a> {
                         ScriptEvent::Finished(result) => {
                             if let Some(tape) = self.replay.as_ref()
                                 && tape.is_offline() && tape.interrupt_stage().is_some()
-                                && (tape.unused() > 0 || !self.publications.is_empty())
+                                && (tape.unused() > 0 || !self.publications.is_empty() || tape.next_queued_call().is_some())
                             {
                                 return End::ReplayMiss(ReplayMiss {
                                     node_id: "<run>".to_owned(),
@@ -1216,9 +1231,7 @@ impl<'a> Driver<'a> {
             return IncomingAdmission::Duplicate(error);
         }
         if self.replay.as_ref().is_some_and(|tape| {
-            tape.is_offline()
-                && tape.interrupt_stage() == Some(InterruptStage::AfterScript)
-                && tape.unused() == 0
+            tape.reached_after_script_queue() && tape.next_queued_call().is_none()
         }) {
             return IncomingAdmission::End(End::ReplayMiss(ReplayMiss {
                 node_id: admission.node_id,
@@ -1244,6 +1257,11 @@ impl<'a> Driver<'a> {
         else {
             return End::Breach(kind);
         };
+        if tape.reached_after_script_queue() {
+            return self
+                .check_queued_call(call, admission, tape.next_queued_call())
+                .map_or_else(End::ReplayMiss, |()| End::Breach(kind));
+        }
         let ordered_node = self
             .publications
             .iter()
@@ -1370,6 +1388,22 @@ impl<'a> Driver<'a> {
         while self.tasks.len() + self.settlements.pending.len() < self.max_parallel
             && let Some((_, call)) = self.pending.by_id.pop_first()
         {
+            if let Some(tape) = self
+                .replay
+                .as_ref()
+                .filter(|tape| tape.reached_after_script_queue())
+            {
+                if let Err(miss) =
+                    self.check_queued_call(&call.call, &call.admission, tape.next_queued_call())
+                {
+                    return Some(End::ReplayMiss(miss));
+                }
+                self.replay
+                    .as_mut()
+                    .expect("strict replay")
+                    .consume_queued_call();
+                continue;
+            }
             if let Some(end) = self.custom_wall_clock(&call.call) {
                 return Some(end);
             }
@@ -1378,6 +1412,65 @@ impl<'a> Driver<'a> {
             }
         }
         None
+    }
+
+    fn queued_evidence(&self) -> Vec<QueuedCall> {
+        self.pending
+            .by_id
+            .values()
+            .map(|pending| {
+                let (_, evidence) =
+                    self.protect_queued_call(&pending.call, &pending.admission, None);
+                evidence
+            })
+            .collect()
+    }
+
+    fn protect_queued_call(
+        &self,
+        call: &HostCall,
+        admission: &CallAdmission,
+        recorded: Option<&QueuedCall>,
+    ) -> (String, QueuedCall) {
+        let refusal_id = call.identity_refusal_id();
+        // A queued identity can become sensitive while its predecessors are still running.
+        let (node_id, hash) = if admission.identity_blocked
+            || recorded.is_some_and(|key| key.matches_node(&refusal_id))
+            || self
+                .env
+                .identity_blocked(call, &admission.node_id, &admission.policy)
+        {
+            (refusal_id, self.env.identity_refusal_hash(call))
+        } else {
+            let input = self.env.prepare_agent_input(call, &admission.policy);
+            (
+                admission.node_id.clone(),
+                self.env.request_hash(call, input.as_ref()),
+            )
+        };
+        let evidence = QueuedCall::new(&node_id, hash);
+        (node_id, evidence)
+    }
+
+    fn check_queued_call(
+        &self,
+        call: &HostCall,
+        admission: &CallAdmission,
+        recorded: Option<&QueuedCall>,
+    ) -> Result<(), ReplayMiss> {
+        let (node_id, evidence) = self.protect_queued_call(call, admission, recorded);
+        if recorded == Some(&evidence) {
+            return Ok(());
+        }
+        let reason = if recorded.is_some_and(|key| key.matches_node(&node_id)) {
+            ReplayTape::REQUEST_DIFFERS
+        } else {
+            "the recording has no such call"
+        };
+        Err(ReplayMiss {
+            node_id,
+            reason: reason.to_owned(),
+        })
     }
 
     fn refresh_pending_call(&mut self, mut pending: PendingCall) -> Option<PendingCall> {
