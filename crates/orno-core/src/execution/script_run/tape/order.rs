@@ -96,12 +96,26 @@ pub(crate) struct OrderedCall {
 }
 
 impl Driver<'_> {
+    pub(in crate::execution::script_run) fn ordered_cutoff_pending(&self) -> bool {
+        !self.publications.is_empty()
+            && self.replay.as_ref().is_some_and(|tape| {
+                tape.has_after_script_queue() && tape.reached_after_script_queue()
+            })
+            && self
+                .ordered_calls
+                .values()
+                .all(|call| !call.line.entry.result.has_reply())
+    }
+
     pub(in crate::execution::script_run) async fn replay_ready(&mut self) -> Option<End> {
         while let Some(next) = self.publications.front() {
-            if matches!(next.action, Action::Start) && self.pending.is_empty() {
+            // Leave the terminal cutoff pending until both the FIFO and VM finish are proved.
+            if self.ordered_cutoff_pending()
+                || (matches!(next.action, Action::Start) && self.pending.is_empty())
+            {
                 return None;
             }
-            let next = self.publications.pop_front()?;
+            let next = next.clone();
             match next.action {
                 Action::Start => {
                     let pending = self.pending.pop_front()?;
@@ -110,6 +124,7 @@ impl Driver<'_> {
                         Ok(start) => start,
                         Err(miss) => return Some(End::ReplayMiss(miss)),
                     };
+                    self.publications.pop_front();
                     let Decision::Replay(mut line) = start.decision else {
                         return Some(End::Internal("ordered replay has no recorded call".into()));
                     };
@@ -125,6 +140,7 @@ impl Driver<'_> {
                     );
                 },
                 Action::Event => {
+                    self.publications.pop_front();
                     let Some(event) = self
                         .ordered_calls
                         .get_mut(&next.node_id)
@@ -137,6 +153,7 @@ impl Driver<'_> {
                     self.runner.sink.record(event).await;
                 },
                 Action::Finish => {
+                    self.publications.pop_front();
                     let Some(call) = self.ordered_calls.remove(&next.node_id) else {
                         return Some(
                             self.ordered_schedule_fault("ordered replay has no pending call"),

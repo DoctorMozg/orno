@@ -1035,7 +1035,7 @@ impl CallEnv {
     ) -> Option<Result<AdmittedInput, NodeFailure>> {
         let input = call.agent_input.as_ref()?;
         policy.pii.as_ref()?;
-        Some((|| {
+        let prepared = (|| {
             check_history_shape(call)?;
             if !input.inspectable {
                 return Err(NodeFailure::PrivacyBlocked);
@@ -1060,7 +1060,21 @@ impl CallEnv {
                 prompt: rendered["prompt"].as_str().unwrap_or_default().to_string(),
                 history: payload["history"].take(),
             })
-        })())
+        })();
+        #[cfg(test)]
+        super::tape_tests::observe_strict_preparation();
+        Some(prepared)
+    }
+
+    pub(super) fn prepare_strict_input(
+        &self,
+        call: &HostCall,
+        policy: &ResolvedMiddleware,
+    ) -> Option<Result<AdmittedInput, NodeFailure>> {
+        // Speculative history checks can trace the raw call identity.
+        tracing::dispatcher::with_default(&tracing::Dispatch::none(), || {
+            self.prepare_agent_input(call, policy)
+        })
     }
 
     fn admit_input(
