@@ -58,6 +58,14 @@ pub(crate) enum Decision {
 /// recorded answer cannot be trusted. Calls already replayed stay replayed.
 /// Under `Promise.all` the order is the order the calls were made in, so a
 /// killed run's finished siblings that follow an unfinished call re-run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AfterScriptQueueMode {
+    None,
+    Ordered,
+    LegacySingleReply,
+    InsufficientTimeline,
+}
+
 #[derive(Debug, Clone)]
 pub struct ReplayTape {
     header: TapeHeader,
@@ -66,7 +74,7 @@ pub struct ReplayTape {
     run_events: Vec<(TapePhase, Event)>,
     interruption: Option<(InterruptStage, bool)>,
     queued: VecDeque<QueuedCall>,
-    reorders_after_script_queue: bool,
+    after_script_queue_mode: AfterScriptQueueMode,
     publications: VecDeque<Publication>,
     on_miss: OnMiss,
     closed: bool,
@@ -74,6 +82,14 @@ pub struct ReplayTape {
 
 impl ReplayTape {
     pub(crate) const REQUEST_DIFFERS: &'static str = "its request differs from the recorded one";
+    pub(in crate::execution::script_run) const MISSING_CALL: &'static str =
+        "the recording has no such call";
+    pub(in crate::execution::script_run) const INSUFFICIENT_TIMELINE: &'static str =
+        "the recording cannot establish the call order for queued replay";
+    pub(in crate::execution::script_run) const UNRESOLVED_FRONTIER: &'static str =
+        "the recording has unresolved replay evidence";
+    pub(in crate::execution::script_run) const AMBIGUOUS_IDENTITY: &'static str =
+        "the recording cannot identify the call unambiguously";
 
     /// Load a recording. A torn last line, left by a killed run, is dropped.
     ///
@@ -88,39 +104,8 @@ impl ReplayTape {
         })?;
         let mut lines = lines.into_iter();
         let header = read_header(lines.next(), &shown)?;
-        let (mut calls, mut run_events, mut interruption) = (HashMap::new(), Vec::new(), None);
-        let mut queued = VecDeque::new();
-        let mut positions = (on_miss == OnMiss::Fail).then(Vec::new);
-        for (order, line) in lines.enumerate() {
-            match line {
-                TapeLine::Call(mut line) => {
-                    let node_id = line.entry.node_id.clone();
-                    collect_call_order(&mut positions, &mut line);
-                    if calls.insert(node_id.clone(), (order, line)).is_some() {
-                        return Err(TapeError::DuplicateCall {
-                            path: shown,
-                            node_id,
-                        });
-                    }
-                },
-                TapeLine::RunEvent(line) => run_events.push((line.phase, line.event)),
-                TapeLine::Interrupted {
-                    stage,
-                    run_started,
-                    queued: pending,
-                } => {
-                    if interruption.replace((stage, run_started)).is_some() {
-                        return Err(header_error(&shown, "a second interruption marker follows"));
-                    }
-                    if stage == InterruptStage::AfterScript && on_miss == OnMiss::Fail {
-                        queued = pending.into();
-                    }
-                },
-                TapeLine::Header(_) => return Err(header_error(&shown, "a second header follows")),
-            }
-        }
-        let publications = Publication::schedule(positions.unwrap_or_default());
-        let reorders_after_script_queue = publications.is_empty() && !queued.is_empty();
+        let (calls, run_events, interruption, queued, publications, after_script_queue_mode) =
+            load_entries(lines, &shown, on_miss)?;
         tracing::debug!(
             calls = calls.len(),
             ordered_publications = publications.len(),
@@ -132,7 +117,7 @@ impl ReplayTape {
             run_events,
             interruption,
             queued,
-            reorders_after_script_queue,
+            after_script_queue_mode,
             publications,
             on_miss,
             closed: false,
@@ -218,34 +203,50 @@ impl ReplayTape {
         self.queued.front()
     }
 
-    pub(in crate::execution::script_run) fn reorders_after_script_queue(&self) -> bool {
-        self.reorders_after_script_queue
+    pub(in crate::execution::script_run) fn queued_at(&self, index: usize) -> Option<&QueuedCall> {
+        self.queued.get(index)
     }
 
-    pub(in crate::execution::script_run) fn queued_call_for_node(
+    pub(in crate::execution::script_run) fn pop_queued_call(&mut self) {
+        drop(self.queued.pop_front());
+    }
+
+    pub(in crate::execution::script_run) fn has_after_script_queue(&self) -> bool {
+        self.after_script_queue_mode != AfterScriptQueueMode::None
+    }
+
+    pub(in crate::execution::script_run) fn has_insufficient_after_script_timeline(&self) -> bool {
+        self.after_script_queue_mode == AfterScriptQueueMode::InsufficientTimeline
+    }
+
+    pub(in crate::execution::script_run) fn is_legacy_single_reply_queue(&self) -> bool {
+        self.after_script_queue_mode == AfterScriptQueueMode::LegacySingleReply
+    }
+
+    pub(in crate::execution::script_run) fn has_ordinary_call(&self, node_id: &str) -> bool {
+        self.calls.contains_key(node_id) && self.identity_refusal_hash(node_id).is_none()
+    }
+
+    pub(in crate::execution::script_run) fn exact_ordinary_matches(
         &self,
         node_id: &str,
-    ) -> Option<&QueuedCall> {
-        let hash = QueuedCall::node_hash(node_id);
-        self.queued.iter().find(|entry| entry.node_hash == hash)
+        hash: &str,
+        custom: bool,
+    ) -> bool {
+        if !self.has_ordinary_call(node_id) {
+            return false;
+        }
+        let recorded = self.calls[node_id].1.entry.request_hash.as_str();
+        let recorded = if custom {
+            Self::custom_raw_hash(recorded)
+        } else {
+            recorded
+        };
+        recorded == hash
     }
 
-    pub(in crate::execution::script_run) fn matching_queued_call(
-        &self,
-        evidence: &QueuedCall,
-    ) -> Option<usize> {
-        self.queued
-            .iter()
-            .position(|entry| entry == evidence)
-            .or_else(|| {
-                self.queued
-                    .iter()
-                    .position(|entry| entry.request_hash == evidence.request_hash)
-            })
-    }
-
-    pub(in crate::execution::script_run) fn consume_queued_call(&mut self, index: usize) {
-        drop(self.queued.remove(index));
+    pub(in crate::execution::script_run) fn line_order(&self, node_id: &str) -> Option<usize> {
+        self.calls.get(node_id).map(|(order, _)| *order)
     }
 
     /// Whether live resume still has a prefix to match.
@@ -331,12 +332,15 @@ impl ReplayTape {
         matches: impl Fn(&str) -> bool,
     ) -> Result<String, &'static str> {
         let recorded_id = ordered_node.unwrap_or(node_id);
+        if self.has_after_script_queue() && recorded_id != node_id {
+            return Err(Self::MISSING_CALL);
+        }
         let own = self.calls.get(recorded_id).map(|(_, line)| &line.entry);
         let own_matches = own.is_some_and(|entry| matches(&entry.request_hash));
         let can_replay = |result: &CallResult| {
             result.has_reply()
                 || self.is_during_script_interruption()
-                || (self.reorders_after_script_queue && matches!(result, CallResult::Unsettled))
+                || (self.is_legacy_single_reply_queue() && matches!(result, CallResult::Unsettled))
         };
         let lacks_reply = ordered_node.is_none()
             && own_matches
@@ -350,11 +354,11 @@ impl ReplayTape {
         } else if own.is_some() {
             Self::REQUEST_DIFFERS
         } else {
-            "the recording has no such call"
+            Self::MISSING_CALL
         };
         let key = if own_matches && !lacks_reply {
             Some(recorded_id.to_string())
-        } else if ordered_node.is_some() || lacks_reply {
+        } else if ordered_node.is_some() || lacks_reply || self.has_after_script_queue() {
             None
         } else {
             self.calls
@@ -403,6 +407,167 @@ impl ReplayTape {
                 self.closed = true;
                 Decision::Live
             },
+        }
+    }
+}
+
+type LoadedEntries = (
+    HashMap<String, (usize, CallLine)>,
+    Vec<(TapePhase, Event)>,
+    Option<(InterruptStage, bool)>,
+    VecDeque<QueuedCall>,
+    VecDeque<Publication>,
+    AfterScriptQueueMode,
+);
+
+fn load_entries(
+    lines: impl Iterator<Item = TapeLine>,
+    shown: &str,
+    on_miss: OnMiss,
+) -> Result<LoadedEntries, TapeError> {
+    let (mut calls, mut run_events, mut interruption) = (HashMap::new(), Vec::new(), None);
+    let mut queued = VecDeque::new();
+    let mut positions = (on_miss == OnMiss::Fail).then(Vec::new);
+    let mut timeline = TimelineScan::default();
+    for (order, line) in lines.enumerate() {
+        match line {
+            TapeLine::Call(mut line) => {
+                let node_id = line.entry.node_id.clone();
+                timeline.observe_call(&line);
+                collect_call_order(&mut positions, &mut line);
+                if calls.insert(node_id.clone(), (order, line)).is_some() {
+                    return Err(TapeError::DuplicateCall {
+                        path: shown.to_owned(),
+                        node_id,
+                    });
+                }
+            },
+            TapeLine::RunEvent(line) => run_events.push((line.phase, line.event)),
+            TapeLine::Interrupted {
+                stage,
+                run_started,
+                queued: pending,
+            } => {
+                if interruption.replace((stage, run_started)).is_some() {
+                    return Err(header_error(shown, "a second interruption marker follows"));
+                }
+                timeline.saw_interrupted = true;
+                if stage == InterruptStage::AfterScript && on_miss == OnMiss::Fail {
+                    queued = pending.into();
+                }
+            },
+            TapeLine::Header(_) => return Err(header_error(shown, "a second header follows")),
+        }
+    }
+    let mut publications = Publication::schedule(positions.unwrap_or_default());
+    let has_queue = on_miss == OnMiss::Fail
+        && interruption.is_some_and(|(stage, _)| stage == InterruptStage::AfterScript)
+        && !queued.is_empty();
+    let mode = timeline.classify(has_queue, &calls, &mut publications);
+    Ok((calls, run_events, interruption, queued, publications, mode))
+}
+
+#[derive(Default)]
+struct TimelineScan {
+    saw_interrupted: bool,
+    call_after_interrupted: bool,
+    saw_any_order: bool,
+    saw_missing_order: bool,
+    order_malformed: bool,
+    finish_order_conflict: bool,
+    last_finish_pos: Option<u64>,
+    reply_calls: usize,
+    unsettled_calls: usize,
+    other_no_reply_calls: usize,
+    reply_after_unsettled: bool,
+}
+
+impl TimelineScan {
+    fn observe_call(&mut self, line: &CallLine) {
+        if self.saw_interrupted {
+            self.call_after_interrupted = true;
+        }
+        match &line.entry.result {
+            result if result.has_reply() => {
+                if self.unsettled_calls > 0 {
+                    self.reply_after_unsettled = true;
+                }
+                self.reply_calls += 1;
+            },
+            CallResult::Unsettled => {
+                self.unsettled_calls += 1;
+            },
+            _ => {
+                self.other_no_reply_calls += 1;
+            },
+        }
+        match line.order.as_deref() {
+            Some(order) => {
+                self.saw_any_order = true;
+                let valid = order.len() == line.entry.events.len() + 2
+                    && order.windows(2).all(|pair| pair[0] < pair[1]);
+                if valid {
+                    let finish = *order.last().expect("length >= 2");
+                    if self.last_finish_pos.is_some_and(|prev| finish <= prev) {
+                        self.finish_order_conflict = true;
+                    }
+                    self.last_finish_pos = Some(finish);
+                } else {
+                    self.order_malformed = true;
+                }
+            },
+            None => {
+                self.saw_missing_order = true;
+            },
+        }
+    }
+
+    fn classify(
+        &self,
+        has_after_script_queue: bool,
+        calls: &HashMap<String, (usize, CallLine)>,
+        publications: &mut VecDeque<Publication>,
+    ) -> AfterScriptQueueMode {
+        if !has_after_script_queue {
+            return AfterScriptQueueMode::None;
+        }
+        if self.call_after_interrupted
+            || self.unsettled_calls == 0
+            || self.other_no_reply_calls > 0
+            || self.reply_after_unsettled
+        {
+            publications.clear();
+            return AfterScriptQueueMode::InsufficientTimeline;
+        }
+        if self.saw_any_order {
+            let mut saw_unsettled_finish = false;
+            let start_after_unsettled_finish = publications.iter().any(|publication| {
+                if let Some(id) = publication.finish_node_id()
+                    && calls
+                        .get(id)
+                        .is_some_and(|(_, line)| matches!(line.entry.result, CallResult::Unsettled))
+                {
+                    saw_unsettled_finish = true;
+                    false
+                } else {
+                    saw_unsettled_finish && publication.is_start()
+                }
+            });
+            if !self.saw_missing_order
+                && !self.order_malformed
+                && !self.finish_order_conflict
+                && !start_after_unsettled_finish
+                && !publications.is_empty()
+            {
+                return AfterScriptQueueMode::Ordered;
+            }
+            publications.clear();
+            return AfterScriptQueueMode::InsufficientTimeline;
+        }
+        if self.reply_calls <= 1 {
+            AfterScriptQueueMode::LegacySingleReply
+        } else {
+            AfterScriptQueueMode::InsufficientTimeline
         }
     }
 }

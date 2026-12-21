@@ -772,6 +772,7 @@ struct CallStart {
     policy: ResolvedMiddleware,
     prepared_input: Option<Result<AdmittedInput, NodeFailure>>,
     identity_blocked: bool,
+    legacy_line_order: Option<usize>,
 }
 
 struct PendingSettlement {
@@ -934,6 +935,8 @@ struct Driver<'a> {
     replay: Option<ReplayTape>,
     publications: VecDeque<Publication>,
     ordered_calls: HashMap<String, OrderedCall>,
+    legacy_cutoffs: Vec<(usize, Running, Box<CallLine>)>,
+    refused_call_names: HashSet<String>,
 }
 
 impl<'a> Driver<'a> {
@@ -991,6 +994,8 @@ impl<'a> Driver<'a> {
             replay,
             publications,
             ordered_calls: HashMap::new(),
+            legacy_cutoffs: Vec::new(),
+            refused_call_names: HashSet::new(),
         }
     }
 
@@ -1006,6 +1011,16 @@ impl<'a> Driver<'a> {
     ) -> End {
         if cancel.is_some_and(CancelSignal::is_cancelled) {
             return End::Interrupted(InterruptStage::BeforeScript);
+        }
+        if self
+            .replay
+            .as_ref()
+            .is_some_and(ReplayTape::has_insufficient_after_script_timeline)
+        {
+            return End::ReplayMiss(ReplayMiss {
+                node_id: "<run>".to_owned(),
+                reason: ReplayTape::INSUFFICIENT_TIMELINE.to_owned(),
+            });
         }
         let cancellation = async {
             if let Some(cancel) = cancel {
@@ -1043,6 +1058,12 @@ impl<'a> Driver<'a> {
                 () = &mut deadline => {
                     self.wall_clock_at = Some(Instant::now());
                     script.abort();
+                    if self.waiting_on_unresolved_replay_evidence() {
+                        return End::ReplayMiss(ReplayMiss {
+                            node_id: "<run>".to_owned(),
+                            reason: ReplayTape::UNRESOLVED_FRONTIER.to_owned(),
+                        });
+                    }
                     return End::Breach(BudgetKind::WallClock);
                 },
                 Some(notice) = self.settlements.notices.recv() => {
@@ -1072,6 +1093,12 @@ impl<'a> Driver<'a> {
                 },
                 event = script.next_with_throw() => {
                     let Some(event) = event else {
+                        if self.waiting_on_unresolved_replay_evidence() {
+                            return End::ReplayMiss(ReplayMiss {
+                                node_id: "<run>".to_owned(),
+                                reason: ReplayTape::UNRESOLVED_FRONTIER.to_owned(),
+                            });
+                        }
                         return End::Internal("the script runtime stopped unexpectedly".to_string());
                     };
                     match event.event {
@@ -1103,6 +1130,18 @@ impl<'a> Driver<'a> {
         self.replay
             .as_ref()
             .is_some_and(ReplayTape::is_during_script_interruption)
+    }
+
+    fn waiting_on_unresolved_replay_evidence(&self) -> bool {
+        self.replay.as_ref().is_some_and(|tape| {
+            tape.has_after_script_queue()
+                && (tape.unused() > 0
+                    || !self.publications.is_empty()
+                    || tape.next_queued_call().is_some())
+        }) && self.tasks.is_empty()
+            && self.pending_publications.is_empty()
+            && self.settlements.pending.is_empty()
+            && self.pending.is_empty()
     }
 
     fn interrupted_replay_exhausted(&self) -> bool {
@@ -1189,6 +1228,13 @@ impl<'a> Driver<'a> {
     ) -> IncomingAdmission {
         let requested = call.node_id();
         let claimed = self.admissions.claimed.get(&requested).copied();
+        if self
+            .replay
+            .as_ref()
+            .is_some_and(ReplayTape::has_after_script_queue)
+        {
+            return self.admit_after_script_queue_incoming(call, &requested, claimed, secrets);
+        }
         let ordered_refusal_matches = self
             .publications
             .front()
@@ -1235,13 +1281,128 @@ impl<'a> Driver<'a> {
         }) {
             return IncomingAdmission::End(End::ReplayMiss(ReplayMiss {
                 node_id: admission.node_id,
-                reason: "the recording has no such call".to_owned(),
+                reason: ReplayTape::MISSING_CALL.to_owned(),
             }));
         }
         if let Some(kind) = self.charge_call(call.kind) {
             return IncomingAdmission::OverBudget(admission, kind);
         }
         IncomingAdmission::Accepted(admission)
+    }
+
+    fn admit_after_script_queue_incoming(
+        &mut self,
+        call: &HostCall,
+        requested: &str,
+        claimed: Option<bool>,
+        secrets: Option<&RedactionSnapshot<'_>>,
+    ) -> IncomingAdmission {
+        let (recorded_refusal, early_miss) =
+            self.classify_after_script_admission(call, requested, claimed, secrets);
+        let admission = self
+            .env
+            .admission(call, requested, recorded_refusal, secrets);
+        if call.kind == HostKind::Custom {
+            let kind = call.node_kind(false);
+            if self.env.spec.agents.contains_key(&kind)
+                || self.env.spec.commands.contains_key(&kind)
+            {
+                return IncomingAdmission::Duplicate(CallAdmissionError::DuplicateNodeId {
+                    node_id: admission.node_id,
+                });
+            }
+        }
+        if let Some(miss) = early_miss
+            && !self.admissions.collides(requested, &admission.node_id)
+        {
+            return IncomingAdmission::End(End::ReplayMiss(miss));
+        }
+        if let Err(error) = self.admissions.claim(requested, &admission.node_id) {
+            return IncomingAdmission::Duplicate(error);
+        }
+        let tape = self.replay.as_ref().expect("after_script queue tape");
+        if tape.reached_after_script_queue()
+            && self.publications.is_empty()
+            && tape.next_queued_call().is_none()
+        {
+            let node_id =
+                if admission.identity_blocked || self.refused_call_names.contains(&call.name) {
+                    "<run>".to_owned()
+                } else {
+                    admission.node_id
+                };
+            return IncomingAdmission::End(End::ReplayMiss(ReplayMiss {
+                node_id,
+                reason: ReplayTape::MISSING_CALL.to_owned(),
+            }));
+        }
+        if let Some(kind) = self.charge_call(call.kind) {
+            return IncomingAdmission::OverBudget(admission, kind);
+        }
+        IncomingAdmission::Accepted(admission)
+    }
+
+    fn classify_after_script_admission(
+        &self,
+        call: &HostCall,
+        requested: &str,
+        claimed: Option<bool>,
+        secrets: Option<&RedactionSnapshot<'_>>,
+    ) -> (bool, Option<ReplayMiss>) {
+        let tape = self.replay.as_ref().expect("after_script queue tape");
+        let refusal_id = call.identity_refusal_id();
+        let policy = self.env.policy(call);
+        let currently_blocked = claimed == Some(true)
+            || CallEnv::identity_blocked_in_view(call, requested, &policy, secrets);
+        if !tape.is_legacy_single_reply_queue() {
+            let ordered_node = self
+                .publications
+                .iter()
+                .filter_map(Publication::start_node_id)
+                .nth(self.pending.by_id.len());
+            if let Some(recorded_id) = ordered_node
+                && let Some(recorded_hash) = tape.identity_refusal_hash(recorded_id)
+            {
+                if refusal_id == recorded_id
+                    && self.env.identity_refusal_hash(call) == recorded_hash
+                {
+                    return (true, None);
+                }
+                let (node_id, reason) = if refusal_id == recorded_id {
+                    (refusal_id, ReplayTape::REQUEST_DIFFERS)
+                } else {
+                    ("<run>".to_owned(), ReplayTape::MISSING_CALL)
+                };
+                return (
+                    false,
+                    Some(ReplayMiss {
+                        node_id,
+                        reason: reason.to_owned(),
+                    }),
+                );
+            }
+            return (false, None);
+        }
+        if tape.unused() == 0 || currently_blocked {
+            return (false, None);
+        }
+        let refusal_matches = tape
+            .identity_refusal_hash(&refusal_id)
+            .is_some_and(|hash| hash == self.env.identity_refusal_hash(call));
+        let input = self.env.prepare_agent_input(call, &policy);
+        let ordinary_hash = self.env.request_hash(call, input.as_ref());
+        let ordinary_matches =
+            tape.exact_ordinary_matches(requested, &ordinary_hash, call.kind == HostKind::Custom);
+        if refusal_matches && ordinary_matches {
+            return (
+                false,
+                Some(ReplayMiss {
+                    node_id: "<run>".to_owned(),
+                    reason: ReplayTape::AMBIGUOUS_IDENTITY.to_owned(),
+                }),
+            );
+        }
+        (refusal_matches, None)
     }
 
     fn check_replay_at_call_limit(
@@ -1257,6 +1418,9 @@ impl<'a> Driver<'a> {
         else {
             return End::Breach(kind);
         };
+        if tape.has_after_script_queue() {
+            return self.check_after_script_queue_at_call_limit(tape, call, admission, kind);
+        }
         match self.match_replay_queue(call, admission) {
             Ok(Some(_)) => return End::Breach(kind),
             Err(miss) => return End::ReplayMiss(miss),
@@ -1268,7 +1432,7 @@ impl<'a> Driver<'a> {
             .filter_map(Publication::start_node_id)
             .nth(self.pending.by_id.len());
         let matched = if ordered_node.is_none() && !self.publications.is_empty() {
-            Err("the recording has no such call".to_owned())
+            Err(ReplayTape::MISSING_CALL.to_owned())
         } else {
             let hash = if admission.identity_blocked {
                 self.env.identity_refusal_hash(call)
@@ -1295,6 +1459,93 @@ impl<'a> Driver<'a> {
                 node_id: admission.node_id.clone(),
                 reason,
             }),
+        }
+    }
+
+    fn check_after_script_queue_at_call_limit(
+        &self,
+        tape: &ReplayTape,
+        call: &HostCall,
+        admission: &CallAdmission,
+        kind: BudgetKind,
+    ) -> End {
+        let pending_len = self.pending.by_id.len();
+        if !tape.is_legacy_single_reply_queue() {
+            let remaining_starts = self
+                .publications
+                .iter()
+                .filter_map(Publication::start_node_id)
+                .count();
+            if pending_len >= remaining_starts {
+                let q_offset = pending_len - remaining_starts;
+                return match self.check_queued_call(call, admission, tape.queued_at(q_offset)) {
+                    Ok(_) => End::Breach(kind),
+                    Err(miss) => End::ReplayMiss(miss),
+                };
+            }
+            let ordered_node = self
+                .publications
+                .iter()
+                .filter_map(Publication::start_node_id)
+                .nth(pending_len);
+            return self.check_started_slot_at_call_limit(call, admission, ordered_node, kind);
+        }
+        let remaining_started = tape.unused();
+        if pending_len >= remaining_started {
+            let q_offset = pending_len - remaining_started;
+            return match self.check_queued_call(call, admission, tape.queued_at(q_offset)) {
+                Ok(_) => End::Breach(kind),
+                Err(miss) => End::ReplayMiss(miss),
+            };
+        }
+        self.check_started_slot_at_call_limit(call, admission, None, kind)
+    }
+
+    fn check_started_slot_at_call_limit(
+        &self,
+        call: &HostCall,
+        admission: &CallAdmission,
+        ordered_node: Option<&str>,
+        kind: BudgetKind,
+    ) -> End {
+        let tape = self.replay.as_ref().expect("after_script queue tape");
+        let requested = call.node_id();
+        let refusal_id = call.identity_refusal_id();
+        let currently_blocked = admission.identity_blocked
+            || self
+                .env
+                .identity_blocked(call, &requested, &admission.policy);
+        let custom = call.kind == HostKind::Custom;
+        let (node_id, hash) = if currently_blocked {
+            (refusal_id.as_str(), self.env.identity_refusal_hash(call))
+        } else {
+            let input = self.env.prepare_agent_input(call, &admission.policy);
+            (
+                requested.as_str(),
+                self.env.request_hash(call, input.as_ref()),
+            )
+        };
+        let matched = tape
+            .matching_entry(node_id, &hash, ordered_node, custom)
+            .map_err(str::to_owned)
+            .and_then(|entry| {
+                if custom {
+                    self.env
+                        .check_custom_replay_size(call, entry)
+                        .map_err(|failure| failure.message())
+                } else {
+                    Ok(())
+                }
+            });
+        match matched {
+            Ok(()) => End::Breach(kind),
+            Err(reason) => End::ReplayMiss(mask_after_script_started_miss(
+                tape,
+                call,
+                currently_blocked,
+                ordered_node,
+                reason,
+            )),
         }
     }
 
@@ -1388,12 +1639,18 @@ impl<'a> Driver<'a> {
         while self.tasks.len() + self.settlements.pending.len() < self.max_parallel
             && let Some((_, call)) = self.pending.by_id.pop_first()
         {
+            let Some(call) = self.refresh_pending_call(call) else {
+                continue;
+            };
             match self.match_replay_queue(&call.call, &call.admission) {
-                Ok(Some(index)) => {
+                Ok(Some(matched_refusal)) => {
+                    if matched_refusal {
+                        self.refused_call_names.insert(call.call.name.clone());
+                    }
                     self.replay
                         .as_mut()
                         .expect("strict replay")
-                        .consume_queued_call(index);
+                        .pop_queued_call();
                     continue;
                 },
                 Err(miss) => return Some(End::ReplayMiss(miss)),
@@ -1414,9 +1671,25 @@ impl<'a> Driver<'a> {
             .by_id
             .values()
             .map(|pending| {
-                let (_, evidence) =
-                    self.protect_queued_call(&pending.call, &pending.admission, None);
-                evidence
+                let requested = pending.call.node_id();
+                let refusal_id = pending.call.identity_refusal_id();
+                let (node_id, hash) = if pending.admission.identity_blocked
+                    || self.env.identity_blocked(
+                        &pending.call,
+                        &requested,
+                        &pending.admission.policy,
+                    ) {
+                    (refusal_id, self.env.identity_refusal_hash(&pending.call))
+                } else {
+                    let input = self
+                        .env
+                        .prepare_agent_input(&pending.call, &pending.admission.policy);
+                    (
+                        pending.admission.node_id.clone(),
+                        self.env.request_hash(&pending.call, input.as_ref()),
+                    )
+                };
+                QueuedCall::new(&node_id, hash)
             })
             .collect()
     }
@@ -1425,64 +1698,16 @@ impl<'a> Driver<'a> {
         &self,
         call: &HostCall,
         admission: &CallAdmission,
-    ) -> Result<Option<usize>, ReplayMiss> {
+    ) -> Result<Option<bool>, ReplayMiss> {
         let Some(tape) = self.replay.as_ref() else {
             return Ok(None);
         };
-        if tape.reorders_after_script_queue() && tape.next_queued_call().is_some() {
-            let (node_id, evidence) = self.protect_queued_call(call, admission, None);
-            // Keep the started line when identical requests occur in both sets.
-            if tape
-                .matching_entry(
-                    &node_id,
-                    evidence.request_hash(),
-                    None,
-                    call.kind == HostKind::Custom,
-                )
-                .is_ok()
-            {
-                return Ok(None);
-            }
-            let evidence = tape
-                .queued_call_for_node(&call.identity_refusal_id())
-                .map_or(evidence, |recorded| {
-                    self.protect_queued_call(call, admission, Some(recorded)).1
-                });
-            if let Some(index) = tape.matching_queued_call(&evidence) {
-                return Ok(Some(index));
-            }
-        }
-        if tape.reached_after_script_queue() {
-            self.check_queued_call(call, admission, tape.next_queued_call())?;
-            return Ok(Some(0));
+        if tape.reached_after_script_queue() && self.publications.is_empty() {
+            let matched_refusal =
+                self.check_queued_call(call, admission, tape.next_queued_call())?;
+            return Ok(Some(matched_refusal));
         }
         Ok(None)
-    }
-
-    fn protect_queued_call(
-        &self,
-        call: &HostCall,
-        admission: &CallAdmission,
-        recorded: Option<&QueuedCall>,
-    ) -> (String, QueuedCall) {
-        let refusal_id = call.identity_refusal_id();
-        // A queued identity can become sensitive while its predecessors are still running.
-        let (node_id, hash) = if admission.identity_blocked
-            || recorded.is_some_and(|key| key.matches_node(&refusal_id))
-            || self
-                .env
-                .identity_blocked(call, &admission.node_id, &admission.policy)
-        {
-            (refusal_id, self.env.identity_refusal_hash(call))
-        } else {
-            let input = self.env.prepare_agent_input(call, &admission.policy);
-            (
-                admission.node_id.clone(),
-                self.env.request_hash(call, input.as_ref()),
-            )
-        };
-        let evidence = QueuedCall::new(&node_id, hash);
-        (node_id, evidence)
     }
 
     fn check_queued_call(
@@ -1490,20 +1715,66 @@ impl<'a> Driver<'a> {
         call: &HostCall,
         admission: &CallAdmission,
         recorded: Option<&QueuedCall>,
-    ) -> Result<(), ReplayMiss> {
-        let (node_id, evidence) = self.protect_queued_call(call, admission, recorded);
-        if recorded == Some(&evidence) {
-            return Ok(());
-        }
-        let reason = if recorded.is_some_and(|key| key.matches_node(&node_id)) {
-            ReplayTape::REQUEST_DIFFERS
-        } else {
-            "the recording has no such call"
+    ) -> Result<bool, ReplayMiss> {
+        let requested = call.node_id();
+        let refusal_id = call.identity_refusal_id();
+        let currently_blocked = admission.identity_blocked
+            || self
+                .env
+                .identity_blocked(call, &requested, &admission.policy);
+        let refusal_hash = self.env.identity_refusal_hash(call);
+        let Some(recorded) = recorded else {
+            let node_id = if currently_blocked || self.refused_call_names.contains(&call.name) {
+                "<run>".to_owned()
+            } else {
+                requested
+            };
+            return Err(ReplayMiss {
+                node_id,
+                reason: ReplayTape::MISSING_CALL.to_owned(),
+            });
         };
-        Err(ReplayMiss {
-            node_id,
-            reason: reason.to_owned(),
-        })
+        let refusal_exact =
+            recorded.matches_node(&refusal_id) && recorded.request_hash() == refusal_hash;
+        if currently_blocked {
+            if refusal_exact {
+                return Ok(true);
+            }
+            let (node_id, reason) = if recorded.matches_node(&refusal_id) {
+                (refusal_id, ReplayTape::REQUEST_DIFFERS)
+            } else {
+                ("<run>".to_owned(), ReplayTape::MISSING_CALL)
+            };
+            return Err(ReplayMiss {
+                node_id,
+                reason: reason.to_owned(),
+            });
+        }
+        let input = self.env.prepare_agent_input(call, &admission.policy);
+        let ordinary_hash = self.env.request_hash(call, input.as_ref());
+        let ordinary_exact =
+            recorded.matches_node(&requested) && recorded.request_hash() == ordinary_hash;
+        match (refusal_exact, ordinary_exact) {
+            (true, false) => Ok(true),
+            (false, true) => Ok(false),
+            (true, true) => Err(ReplayMiss {
+                node_id: "<run>".to_owned(),
+                reason: ReplayTape::AMBIGUOUS_IDENTITY.to_owned(),
+            }),
+            (false, false) => {
+                let (node_id, reason) = if recorded.matches_node(&requested) {
+                    (requested, ReplayTape::REQUEST_DIFFERS)
+                } else if recorded.matches_node(&refusal_id) {
+                    (refusal_id, ReplayTape::REQUEST_DIFFERS)
+                } else {
+                    ("<run>".to_owned(), ReplayTape::MISSING_CALL)
+                };
+                Err(ReplayMiss {
+                    node_id,
+                    reason: reason.to_owned(),
+                })
+            },
+        }
     }
 
     fn refresh_pending_call(&mut self, mut pending: PendingCall) -> Option<PendingCall> {
@@ -1604,6 +1875,19 @@ impl<'a> Driver<'a> {
         line: &CallLine,
     ) -> Option<End> {
         let entry = &line.entry;
+        if matches!(entry.result, CallResult::Unsettled)
+            && self
+                .replay
+                .as_ref()
+                .is_some_and(ReplayTape::is_legacy_single_reply_queue)
+        {
+            self.legacy_cutoffs.push((
+                start.legacy_line_order.unwrap_or(usize::MAX),
+                start.running.clone(),
+                Box::new(line.clone()),
+            ));
+            return None;
+        }
         if matches!(entry.result, CallResult::Unsettled)
             || (self.replays_during_script_interruption()
                 && matches!(entry.result, CallResult::BudgetExceeded { .. }))
@@ -1729,30 +2013,59 @@ impl<'a> Driver<'a> {
         admission: CallAdmission,
         ordered_node: Option<&str>,
     ) -> Result<CallStart, ReplayMiss> {
+        let prepared_input = (!admission.identity_blocked)
+            .then(|| self.env.prepare_agent_input(call, &admission.policy))
+            .flatten();
+        let request_hash = if admission.identity_blocked {
+            self.env.identity_refusal_hash(call)
+        } else {
+            self.env.request_hash(call, prepared_input.as_ref())
+        };
+        let defer_custom_resume = call.kind == HostKind::Custom
+            && !admission.identity_blocked
+            && self.replay.as_ref().is_some_and(ReplayTape::resumes_calls);
+        let legacy_line_order = self
+            .replay
+            .as_ref()
+            .filter(|tape| tape.is_legacy_single_reply_queue())
+            .and_then(|tape| tape.line_order(&admission.node_id));
+        let (offline, decision) = if defer_custom_resume {
+            (false, Decision::Live)
+        } else {
+            self.decide_replay(call, &admission, &request_hash, ordered_node)?
+        };
         let CallAdmission {
             policy,
             node_id,
             identity_blocked,
         } = admission;
-        let prepared_input = if identity_blocked {
-            None
-        } else {
-            self.env.prepare_agent_input(call, &policy)
-        };
-        let request_hash = if identity_blocked {
-            self.env.identity_refusal_hash(call)
-        } else {
-            self.env.request_hash(call, prepared_input.as_ref())
-        };
-        let custom = call.kind == HostKind::Custom;
-        let defer_custom_resume = custom
-            && !identity_blocked
-            && self.replay.as_ref().is_some_and(ReplayTape::resumes_calls);
-        let (offline, decision) = if defer_custom_resume {
-            (false, Decision::Live)
-        } else {
-            self.decide_replay(call, &node_id, &request_hash, ordered_node)?
-        };
+        if identity_blocked && offline && matches!(decision, Decision::Replay(_)) {
+            self.refused_call_names.insert(call.name.clone());
+        }
+        let running = self.build_running(
+            call,
+            &policy,
+            (node_id, request_hash),
+            (&decision, identity_blocked, offline, defer_custom_resume),
+        );
+        Ok(CallStart {
+            running,
+            decision,
+            policy,
+            prepared_input,
+            identity_blocked,
+            legacy_line_order,
+        })
+    }
+
+    fn build_running(
+        &self,
+        call: &HostCall,
+        policy: &ResolvedMiddleware,
+        (node_id, request_hash): (String, String),
+        flags: (&Decision, bool, bool, bool),
+    ) -> Running {
+        let (decision, identity_blocked, offline, defer_custom_resume) = flags;
         let node_kind = call.node_kind(identity_blocked);
         tracing::debug!(
             node.id = %node_id,
@@ -1761,54 +2074,66 @@ impl<'a> Driver<'a> {
             replayed = (!defer_custom_resume).then_some(matches!(decision, Decision::Replay(_))),
             "host call starting"
         );
-        // Resume uses the current labels so editing them keeps cached results usable.
-        let metadata = match &decision {
+        let metadata = match decision {
             _ if identity_blocked => CallMetadata::default(),
             Decision::Replay(line) if offline => line.entry.metadata.clone(),
-            _ => self.env.scrub_metadata(&call.metadata, &policy),
+            _ => self.env.scrub_metadata(&call.metadata, policy),
         };
-        let running = Running {
+        let request_hash = match decision {
+            Decision::Replay(line) if call.kind == HostKind::Custom => {
+                line.entry.request_hash.clone()
+            },
+            _ => request_hash,
+        };
+        let call_budget = (!identity_blocked
+            && call.kind == HostKind::Agent
+            && matches!(decision, Decision::Live))
+        .then(|| BudgetScope::new(0, None, 0, Some(Arc::clone(&self.budget))));
+        Running {
             node_id,
             node_kind,
             metadata,
-            request_hash: match &decision {
-                Decision::Replay(line) if custom => line.entry.request_hash.clone(),
-                _ => request_hash,
-            },
-            call_budget: (!identity_blocked
-                && call.kind == HostKind::Agent
-                && matches!(decision, Decision::Live))
-            .then(|| BudgetScope::new(0, None, 0, Some(Arc::clone(&self.budget)))),
+            request_hash,
+            call_budget,
             pii: policy.pii.is_some(),
             custom_timing: None,
             abort_on_cutoff: None,
-        };
-        Ok(CallStart {
-            running,
-            decision,
-            policy,
-            prepared_input,
-            identity_blocked,
-        })
+        }
     }
 
     fn decide_replay(
         &mut self,
         call: &HostCall,
-        node_id: &str,
+        admission: &CallAdmission,
         request_hash: &str,
         ordered_node: Option<&str>,
     ) -> Result<(bool, Decision), ReplayMiss> {
         let Some(tape) = self.replay.as_mut() else {
             return Ok((false, Decision::Live));
         };
+        let node_id = admission.node_id.as_str();
         let offline = tape.is_offline();
+        let masked_preview = tape.has_after_script_queue().then(|| {
+            mask_after_script_started_miss(
+                tape,
+                call,
+                admission.identity_blocked,
+                ordered_node,
+                String::new(),
+            )
+        });
         let decision = if offline && call.kind == HostKind::Custom {
             tape.decide_custom(node_id, request_hash, None, ordered_node)
         } else {
             tape.decide(node_id, request_hash, ordered_node)
         };
         if let Decision::Miss(reason) = decision {
+            if let Some(mut miss) = masked_preview {
+                if miss.reason.is_empty() {
+                    miss.reason = reason;
+                }
+                return Err(miss);
+            }
             return Err(ReplayMiss {
                 node_id: node_id.to_owned(),
                 reason,
@@ -2141,9 +2466,11 @@ impl<'a> Driver<'a> {
             self.wall_clock_at.get_or_insert_with(Instant::now);
         }
         let reason = end.reason();
+        let replay_unsettled = !matches!(end, End::ReplayMiss(_));
         self.settlements.gate.close();
         self.drain_settlements().await;
-        self.cancel_ordered(&reason).await;
+        self.cancel_ordered(&reason, replay_unsettled).await;
+        self.cancel_legacy_cutoffs(&reason, replay_unsettled).await;
         self.agent_cutoff.send_replace(Some(reason.clone()));
         for task in self
             .running
@@ -2163,6 +2490,35 @@ impl<'a> Driver<'a> {
             && self.replay.as_ref().is_none_or(|tape| !tape.is_offline())
         {
             self.finish_queued_at_cutoff(&reason).await;
+        }
+    }
+
+    async fn cancel_legacy_cutoffs(&mut self, reason: &str, replay_unsettled: bool) {
+        if self.legacy_cutoffs.is_empty() {
+            return;
+        }
+        let failure = NodeFailure::Cancelled {
+            reason: reason.to_string(),
+        };
+        let mut cutoffs = std::mem::take(&mut self.legacy_cutoffs);
+        cutoffs.sort_by_key(|(order, _, _)| *order);
+        for (_, running, line) in cutoffs {
+            if replay_unsettled {
+                let entry = &line.entry;
+                self.env.replay(entry).await;
+                self.finish_unsettled(
+                    &running,
+                    TerminalOutcome {
+                        failure: entry.failure.as_ref(),
+                        succeeded_before_refusal: line.terminal_succeeded,
+                    },
+                    entry.result.clone(),
+                    entry.usage,
+                )
+                .await;
+            } else {
+                self.finish_node(&running, Some(&failure), false).await;
+            }
         }
     }
 
@@ -2317,6 +2673,50 @@ impl<'a> Driver<'a> {
             self.env
                 .record_timeout(&running.node_id, timing.limit, elapsed)
                 .await;
+        }
+    }
+}
+
+fn mask_after_script_started_miss(
+    tape: &ReplayTape,
+    call: &HostCall,
+    currently_blocked: bool,
+    ordered_node: Option<&str>,
+    reason: String,
+) -> ReplayMiss {
+    let requested = call.node_id();
+    let refusal_id = call.identity_refusal_id();
+    let is_known_refusal = ordered_node.is_none_or(|id| id == refusal_id)
+        && tape.identity_refusal_hash(&refusal_id).is_some();
+    if currently_blocked {
+        return if is_known_refusal {
+            ReplayMiss {
+                node_id: refusal_id,
+                reason,
+            }
+        } else {
+            ReplayMiss {
+                node_id: "<run>".to_owned(),
+                reason: ReplayTape::MISSING_CALL.to_owned(),
+            }
+        };
+    }
+    let is_known_ordinary =
+        ordered_node.is_none_or(|id| id == requested) && tape.has_ordinary_call(&requested);
+    if is_known_ordinary {
+        ReplayMiss {
+            node_id: requested,
+            reason,
+        }
+    } else if is_known_refusal {
+        ReplayMiss {
+            node_id: refusal_id,
+            reason: ReplayTape::REQUEST_DIFFERS.to_owned(),
+        }
+    } else {
+        ReplayMiss {
+            node_id: "<run>".to_owned(),
+            reason: ReplayTape::MISSING_CALL.to_owned(),
         }
     }
 }
