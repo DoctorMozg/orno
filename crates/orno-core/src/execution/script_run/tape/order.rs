@@ -101,7 +101,7 @@ impl Driver<'_> {
             if matches!(next.action, Action::Start) && self.pending.is_empty() {
                 return None;
             }
-            let next = self.publications.pop_front()?;
+            let next = next.clone();
             match next.action {
                 Action::Start => {
                     let pending = self.pending.pop_front()?;
@@ -110,6 +110,7 @@ impl Driver<'_> {
                         Ok(start) => start,
                         Err(miss) => return Some(End::ReplayMiss(miss)),
                     };
+                    self.publications.pop_front();
                     let Decision::Replay(mut line) = start.decision else {
                         return Some(End::Internal("ordered replay has no recorded call".into()));
                     };
@@ -125,6 +126,7 @@ impl Driver<'_> {
                     );
                 },
                 Action::Event => {
+                    self.publications.pop_front();
                     let Some(event) = self
                         .ordered_calls
                         .get_mut(&next.node_id)
@@ -137,6 +139,7 @@ impl Driver<'_> {
                     self.runner.sink.record(event).await;
                 },
                 Action::Finish => {
+                    self.publications.pop_front();
                     let Some(call) = self.ordered_calls.remove(&next.node_id) else {
                         return Some(
                             self.ordered_schedule_fault("ordered replay has no pending call"),

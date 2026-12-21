@@ -399,7 +399,9 @@ impl ReplayTape {
                 return Decision::Replay(Box::new(line));
             },
         };
-        self.calls.remove(ordered_node.unwrap_or(node_id));
+        if !self.has_after_script_queue() {
+            self.calls.remove(ordered_node.unwrap_or(node_id));
+        }
         match self.on_miss {
             OnMiss::Fail => Decision::Miss(reason.to_string()),
             OnMiss::GoLive => {

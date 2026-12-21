@@ -4013,11 +4013,12 @@ export async function run(ctx) {
         }
 
         // Part B: Unambiguous single-reply orderless refusal without token + ordinary counterpart + changed/drifted.
+        let unseen_cmd = format!("extra_{SECRET_CANARY}");
         for protected_live in [true, false] {
             let fixture = Fixture::from_source(
                 &r#"
 import { file } from "orno";
-import { arg } from "./payload.js";
+import * as payload from "./payload.js";
 export const secrets = ["CANARY_SECRET"];
 export { plan } from "./plan.js";
 export async function run(ctx) {
@@ -4026,7 +4027,8 @@ export async function run(ctx) {
     for (;;) {
         try { file("held-entered"); break; } catch {}
     }
-    void ctx.cmd["__CANARY_CMD__"]([arg]);
+    void ctx.cmd["__CANARY_CMD__"]([payload.arg]);
+    if (payload.extra) void ctx.cmd[payload.extra]();
     return "discarded";
 }
 "#
@@ -4038,6 +4040,8 @@ export async function run(ctx) {
             declaration["commands"]["held"] = json!({"argv": ["python3", "-c", HELD_EXECUTOR]});
             declaration["commands"][&canary_cmd] =
                 json!({"argv": ["touch", fixture.file("canary-dispatched")]});
+            declaration["commands"][&unseen_cmd] =
+                json!({"argv": ["touch", fixture.file("extra-dispatched")]});
             write_mcp_drain_plan(&fixture, &declaration);
             fs::write(fixture.file("payload.js"), "export const arg = 'orig';").unwrap();
 
@@ -4115,6 +4119,13 @@ export async function run(ctx) {
             }
 
             if protected_live {
+                assert_unseen_call_after_fifo(
+                    &fixture,
+                    [&tape, &orderless],
+                    &unseen_cmd,
+                    SECRET_CANARY,
+                )
+                .await;
                 // Changed protected request (same ID) -> synthetic privacy-refusal:* ID, zero canary.
                 fs::write(fixture.file("payload.js"), "export const arg = 'changed';").unwrap();
                 for recording in [&tape, &orderless] {
@@ -4168,6 +4179,60 @@ export async function run(ctx) {
                 }
             }
             assert!(!Path::new(&fixture.file("canary-dispatched")).exists());
+        }
+    }
+
+    async fn assert_unseen_call_after_fifo(
+        fixture: &Fixture,
+        recordings: [&str; 2],
+        unseen_cmd: &str,
+        canary: &str,
+    ) {
+        fs::write(
+            fixture.file("payload.js"),
+            format!("export const arg = 'orig', extra = {};", json!(unseen_cmd)),
+        )
+        .unwrap();
+        for recording in recordings {
+            let tape_before = fs::read_to_string(recording).unwrap();
+            assert!(!tape_before.contains(canary));
+            let (events, stdout, stderr) = run_command_streams(
+                worker()
+                    .env_remove("CANARY_SECRET")
+                    .env("RUST_LOG", "debug")
+                    .args(["replay", recording, "--script", &fixture.script()]),
+                1,
+            )
+            .await;
+            let end = terminal(&events);
+            let error = &end["error"];
+            assert_eq!(error["kind"], "replay_miss");
+            assert_eq!(error["reason"], "the recording has no such call");
+            assert!(
+                error["node_id"] == "<run>",
+                "an unknown name after the exact FIFO must be masked"
+            );
+            assert!(!stdout.contains(canary), "stdout exposed an unproved name");
+            assert!(!stderr.contains(canary), "stderr exposed an unproved name");
+            assert_eq!(end["usage"]["total_tokens"], 7);
+            assert_eq!(
+                events
+                    .iter()
+                    .map(|line| &line["event"])
+                    .filter(|event| event["type"] == "run_finished")
+                    .count(),
+                1,
+            );
+            let starts: Vec<_> = events
+                .iter()
+                .map(|line| &line["event"])
+                .filter(|event| event["type"] == "node_started")
+                .map(|event| &event["node_id"])
+                .collect();
+            assert_eq!(starts, [&json!("primary#1"), &json!("held#1")]);
+            assert!(end["output"].is_null());
+            assert!(!Path::new(&fixture.file("extra-dispatched")).exists());
+            assert_eq!(fs::read_to_string(recording).unwrap(), tape_before);
         }
     }
 }
