@@ -791,16 +791,23 @@ impl Redactor {
             .unwrap_or_else(PoisonError::into_inner);
         let expanded = Self::expand_encodings(&[secret]);
         if expanded.iter().all(|value| {
-            guard
-                .values
-                .binary_search_by(|p| p.value.cmp(value))
-                .is_ok_and(|index| guard.values[index].is_permanent())
+            let existing = guard.values.binary_search_by(|p| p.value.cmp(value));
+            #[cfg(feature = "mcp-auth")]
+            return existing.is_ok_and(|index| guard.values[index].permanent);
+            #[cfg(not(feature = "mcp-auth"))]
+            existing.is_ok()
         }) {
             return;
         }
         let generation = guard.generation + 1;
         let mut values = guard.values.clone();
-        add_patterns(&mut values, expanded, generation, true);
+        add_patterns(
+            &mut values,
+            expanded,
+            generation,
+            #[cfg(feature = "mcp-auth")]
+            true,
+        );
         *guard = Arc::new(Patterns::compile(values, generation));
     }
 
@@ -1057,34 +1064,19 @@ fn percent_encode(s: &str, lowercase_hex: bool) -> String {
     out
 }
 
-impl Pattern {
-    fn is_permanent(&self) -> bool {
-        #[cfg(feature = "mcp-auth")]
-        return self.permanent;
-        #[cfg(not(feature = "mcp-auth"))]
-        true
-    }
-
-    fn promote(&mut self, permanent: bool) {
-        #[cfg(feature = "mcp-auth")]
-        {
-            self.permanent |= permanent;
-        }
-        #[cfg(not(feature = "mcp-auth"))]
-        let _ = permanent;
-    }
-}
-
 fn add_patterns(
     values: &mut Vec<Pattern>,
     expanded: Vec<String>,
     generation: usize,
-    permanent: bool,
+    #[cfg(feature = "mcp-auth")] permanent: bool,
 ) {
     let mut added = Vec::new();
     for value in expanded {
         match values.binary_search_by(|pattern| pattern.value.cmp(&value)) {
-            Ok(index) => values[index].promote(permanent),
+            #[cfg(feature = "mcp-auth")]
+            Ok(index) => values[index].permanent |= permanent,
+            #[cfg(not(feature = "mcp-auth"))]
+            Ok(_) => {},
             Err(_) => added.push(Pattern {
                 value,
                 generation,

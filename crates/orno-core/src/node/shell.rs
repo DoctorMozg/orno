@@ -12,7 +12,7 @@
 //! buffer (the overflow is drained to `/dev/null`). This is the only
 //! built-in defense against a node that prints unbounded output.
 
-#[cfg(all(test, unix, not(feature = "sandbox")))]
+#[cfg(all(test, unix))]
 use std::path::Path;
 use std::sync::Arc;
 
@@ -1010,7 +1010,7 @@ done
 
     #[cfg(unix)]
     pub(crate) async fn run_past_shell_deadline<T>(
-        fixture: &std::path::Path,
+        fixture: &Path,
         limit: std::time::Duration,
         run: impl Future<Output = T>,
     ) -> T {
