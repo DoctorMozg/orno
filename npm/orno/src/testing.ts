@@ -26,7 +26,27 @@ export interface FakeReply {
   readonly usage?: FakeUsage;
 }
 
+export interface FakeErrorReply {
+  readonly status: number;
+  readonly type: string;
+  readonly message: string;
+}
+
+interface MessageReply {
+  readonly content: readonly JsonObject[];
+  readonly stop_reason: "tool_use" | "end_turn";
+  readonly usage: JsonObject;
+}
+
+interface ErrorReply {
+  readonly status: number;
+  readonly body: JsonObject;
+}
+
 const MESSAGES_PATH = "/v1/messages";
+const MAX_HEADER_BYTES = 16 * 1024;
+const MAX_BODY_BYTES = 1024 * 1024;
+const UTF8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 // genai reads usage counts as i32 and turns larger values into 0.
 const INT32_MAX = 2 ** 31 - 1;
 const REQUIRED_COUNTS = ["input_tokens", "output_tokens"] as const;
@@ -52,13 +72,38 @@ function checkCount(name: string, count: unknown): void {
   }
 }
 
+function messageStream(message: JsonObject & MessageReply): string {
+  const frames: string[] = [];
+  const frame = (type: string, fields: JsonObject = {}): void => {
+    frames.push(`event: ${type}\ndata: ${JSON.stringify({ type, ...fields })}\n\n`);
+  };
+  frame("message_start", {
+    message: { ...message, content: [], stop_reason: null, usage: { ...message.usage, output_tokens: 0 } },
+  });
+  // shortcut: one delta per block, split it if a fixture needs incremental timing.
+  for (const [index, block] of message.content.entries()) {
+    const [contentBlock, delta] = block.type === "text"
+      ? [{ ...block, text: "" }, { type: "text_delta", text: block.text }]
+      : [{ ...block, input: {} }, { type: "input_json_delta", partial_json: JSON.stringify(block.input) }];
+    frame("content_block_start", { index, content_block: contentBlock });
+    frame("content_block_delta", { index, delta });
+    frame("content_block_stop", { index });
+  }
+  frame("message_delta", {
+    delta: { stop_reason: message.stop_reason, stop_sequence: null },
+    usage: { output_tokens: message.usage.output_tokens },
+  });
+  frame("message_stop");
+  return frames.join("");
+}
+
 /**
  * A loopback Anthropic Messages server that answers with queued replies. Point an
- * `anthropic` agent's `base_url` at `baseUrl`. Streaming requests are not supported.
+ * `anthropic` agent's `base_url` at `baseUrl`.
  */
 export class FakeLlm {
   readonly #server: Server;
-  readonly #replies: JsonObject[] = [];
+  readonly #replies: (MessageReply | ErrorReply)[] = [];
   readonly #requests: JsonObject[] = [];
   #toolIds = 0;
   #closed: Promise<void> | undefined;
@@ -74,7 +119,9 @@ export class FakeLlm {
   /** Start a server on a free loopback port. */
   static async start(): Promise<FakeLlm> {
     let fake: FakeLlm | undefined;
-    const server = createServer((request, response) => {
+    const server = createServer({ maxHeaderSize: MAX_HEADER_BYTES }, (request, response) => {
+      request.on("error", () => response.destroy());
+      response.on("error", () => request.destroy());
       if (fake === undefined) {
         response.writeHead(503).end();
         return;
@@ -97,6 +144,11 @@ export class FakeLlm {
     return [...this.#requests];
   }
 
+  /** The number of queued replies that have yet to be served. */
+  get pendingReplies(): number {
+    return this.#replies.length;
+  }
+
   /** Queue one response; replies are served in the order they were queued. */
   reply({ text, toolCalls, usage }: FakeReply): void {
     if (text === undefined && (toolCalls === undefined || toolCalls.length === 0)) {
@@ -105,7 +157,7 @@ export class FakeLlm {
     if (text !== undefined && typeof text !== "string") {
       throw new TypeError(`FakeLlm.reply() text must be a string, got ${typeof text}`);
     }
-    const content: JsonValue[] = [];
+    const content: JsonObject[] = [];
     if (text !== undefined) content.push({ type: "text", text });
     for (const call of toolCalls ?? []) content.push(this.#toolUse(call));
     this.#replies.push({
@@ -115,12 +167,23 @@ export class FakeLlm {
     });
   }
 
+  /** Queue an Anthropic HTTP error in the same order as successful replies. */
+  replyError({ status, type, message }: FakeErrorReply): void {
+    if (!Number.isInteger(status) || status < 400 || status > 599) {
+      throw new RangeError(`FakeLlm error status must be an integer in 400..599, got ${status}`);
+    }
+    if (typeof type !== "string" || !type || typeof message !== "string") {
+      throw new TypeError("FakeLlm error needs a non-empty type and a string message");
+    }
+    this.#replies.push({ status, body: apiError(type, message) });
+  }
+
   /** Stop listening and drop open connections; calling it again is harmless. */
   close(): Promise<void> {
     this.#closed ??= new Promise<void>((resolve, reject) => {
       this.#server.close((error) => (error ? reject(error) : resolve()));
-      // Node keeps keep-alive sockets open after close(); 18.2+ can drop them.
-      this.#server.closeAllConnections?.();
+      // Stop accepting before dropping idle and active sockets.
+      this.#server.closeAllConnections();
     });
     return this.#closed;
   }
@@ -158,27 +221,50 @@ export class FakeLlm {
   }
 
   #handle(request: IncomingMessage, response: ServerResponse): void {
-    const chunks: Buffer[] = [];
-    request.on("data", (chunk: Buffer) => chunks.push(chunk));
-    request.on("end", () => {
-      const [status, body] = this.#answer(request, Buffer.concat(chunks).toString("utf8"));
-      const payload = JSON.stringify(body);
+    const send = (status: number, body: JsonObject | string): void => {
+      const stream = typeof body === "string";
+      const payload = stream ? body : JSON.stringify(body);
       response.writeHead(status, {
-        "content-type": "application/json",
+        "content-type": stream ? "text/event-stream" : "application/json",
         "content-length": Buffer.byteLength(payload),
       });
       response.end(payload);
+    };
+    const rejectOversizedBody = (): void => {
+      response.setHeader("connection", "close");
+      send(413, apiError("invalid_request_error", `FakeLlm: request body exceeds ${MAX_BODY_BYTES} bytes`));
+    };
+    if (Number(request.headers["content-length"]) > MAX_BODY_BYTES) {
+      rejectOversizedBody();
+      return;
+    }
+    const chunks: Buffer[] = [];
+    let length = 0;
+    request.on("data", (chunk: Buffer) => {
+      if (response.writableEnded) return;
+      length += chunk.length;
+      if (length > MAX_BODY_BYTES) {
+        chunks.length = 0;
+        rejectOversizedBody();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    request.once("end", () => {
+      if (!request.complete || response.writableEnded || response.destroyed) return;
+      const [status, body] = this.#answer(request, Buffer.concat(chunks, length));
+      send(status, body);
     });
   }
 
-  #answer(request: IncomingMessage, raw: string): [number, JsonObject] {
+  #answer(request: IncomingMessage, raw: Buffer): [number, JsonObject | string] {
     const route = `${request.method ?? ""} ${(request.url ?? "").split("?")[0] ?? ""}`;
     if (route !== `POST ${MESSAGES_PATH}`) {
       return [404, apiError("not_found_error", `FakeLlm: no route for ${route}; agents call POST ${MESSAGES_PATH}`)];
     }
     let body: unknown;
     try {
-      body = JSON.parse(raw);
+      body = JSON.parse(UTF8.decode(raw));
     } catch (error) {
       return [400, apiError("invalid_request_error", `FakeLlm: invalid JSON body: ${String(error)}`)];
     }
@@ -191,13 +277,15 @@ export class FakeLlm {
     if (reply === undefined) {
       return [500, apiError("api_error", `FakeLlm: no reply queued for request ${number}; call reply() before the agent call`)];
     }
-    return [200, {
+    if ("status" in reply) return [reply.status, reply.body];
+    const message = {
       id: `msg_fake_${number}`,
       type: "message",
       role: "assistant",
       model: body.model ?? null,
       ...reply,
       stop_sequence: null,
-    }];
+    };
+    return [200, body.stream === true ? messageStream(message) : message];
   }
 }
