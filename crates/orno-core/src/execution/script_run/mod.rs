@@ -151,6 +151,17 @@ impl DeferredRun {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReplaySource {
+    ManagedVm,
+    Callback,
+}
+
+struct ScriptEntry<F> {
+    start: F,
+    source: ReplaySource,
+}
+
 /// Runs the `run()` of a loaded script against a set of executors.
 pub struct ScriptRunner {
     sink: Arc<dyn EventSink>,
@@ -221,8 +232,13 @@ impl ScriptRunner {
         inputs: ScriptRunInputs,
         cancel: &CancelSignal,
     ) -> (ScriptRunOutcome, bool) {
-        self.replay_with(inputs, |params| vm.run(params), Some(cancel))
-            .await
+        self.replay_with(
+            inputs,
+            |params| vm.run(params),
+            Some(cancel),
+            ReplaySource::ManagedVm,
+        )
+        .await
     }
 
     async fn replay_with(
@@ -230,6 +246,7 @@ impl ScriptRunner {
         inputs: ScriptRunInputs,
         start: impl FnOnce(RunParams) -> Result<ScriptRun, ScriptError>,
         cancel: Option<&CancelSignal>,
+        source: ReplaySource,
     ) -> (ScriptRunOutcome, bool) {
         let tape = inputs.tape.replay.as_ref().filter(|tape| tape.is_offline());
         if let Some(tape) = tape {
@@ -244,8 +261,13 @@ impl ScriptRunner {
             }
             DeferredRun::before_script(started)
         } else {
-            self.run_deferred(&inputs, start, cancel, None::<fn()>)
-                .await
+            self.run_deferred_with_source(
+                &inputs,
+                ScriptEntry { start, source },
+                cancel,
+                None::<fn()>,
+            )
+            .await
         };
         if !run.started {
             return (run.outcome, cancel.is_some_and(CancelSignal::is_cancelled));
@@ -285,7 +307,9 @@ impl ScriptRunner {
             .as_ref()
             .is_some_and(|tape| tape.is_offline() && tape.interrupt_stage().is_some())
         {
-            return Box::pin(self.replay_with(inputs, start, cancel)).await.0;
+            return Box::pin(self.replay_with(inputs, start, cancel, ReplaySource::Callback))
+                .await
+                .0;
         }
         let mut run = self
             .run_deferred(&inputs, start, cancel, None::<fn()>)
@@ -311,10 +335,31 @@ impl ScriptRunner {
         cancel: Option<&CancelSignal>,
         stop: Option<impl FnOnce()>,
     ) -> DeferredRun {
+        self.run_deferred_with_source(
+            inputs,
+            ScriptEntry {
+                start,
+                source: ReplaySource::Callback,
+            },
+            cancel,
+            stop,
+        )
+        .await
+    }
+
+    async fn run_deferred_with_source(
+        &self,
+        inputs: &ScriptRunInputs,
+        entry: ScriptEntry<impl FnOnce(RunParams) -> Result<ScriptRun, ScriptError>>,
+        cancel: Option<&CancelSignal>,
+        stop: Option<impl FnOnce()>,
+    ) -> DeferredRun {
         let capture_queue = stop.is_some() && inputs.tape.recorder.is_some();
         self.record_run_started(&inputs.run_id).await;
         let mut driver = Driver::new(self, inputs);
-        let end = driver.drive(start, inputs, cancel).await;
+        driver.managed_vm_replay = entry.source == ReplaySource::ManagedVm
+            && driver.replay.as_ref().is_some_and(ReplayTape::is_offline);
+        let end = driver.drive(entry.start, inputs, cancel).await;
         if cancel.is_some_and(CancelSignal::is_cancelled)
             && let Some(stop) = stop
         {
@@ -969,6 +1014,7 @@ struct Driver<'a> {
     failed: Vec<String>,
     refused_worktrees: HashSet<String>,
     replay: Option<ReplayTape>,
+    managed_vm_replay: bool,
     publications: VecDeque<Publication>,
     ordered_calls: HashMap<String, OrderedCall>,
     legacy_cutoffs: Vec<(usize, Running, Box<CallLine>)>,
@@ -1029,6 +1075,7 @@ impl<'a> Driver<'a> {
             failed: Vec::new(),
             refused_worktrees: HashSet::new(),
             replay,
+            managed_vm_replay: false,
             publications,
             ordered_calls: HashMap::new(),
             legacy_cutoffs: Vec::new(),
@@ -1073,6 +1120,10 @@ impl<'a> Driver<'a> {
             Err(e) => return End::DispatchFailed(e.to_string()),
         };
         let mut deadline = pin!(tokio::time::sleep_until(self.deadline_at));
+        #[cfg(test)]
+        let poll_deadline = tape_tests::replay_driver_timer_enabled();
+        #[cfg(not(test))]
+        let poll_deadline = true;
 
         loop {
             if cancel.is_some_and(CancelSignal::is_cancelled) {
@@ -1093,16 +1144,14 @@ impl<'a> Driver<'a> {
                     script.abort();
                     return End::Interrupted(InterruptStage::DuringScript);
                 },
-                () = &mut deadline => {
-                    self.wall_clock_at = Some(Instant::now());
+                () = &mut deadline, if poll_deadline => {
+                    #[cfg(test)]
+                    tape_tests::observe_deadline_candidate(tape_tests::DeadlineWinner::Driver);
+                    let end = self.deadline_end(cancel);
+                    #[cfg(test)]
+                    tape_tests::observe_deadline_resolution(tape_tests::DeadlineWinner::Driver, &end);
                     script.abort();
-                    if self.waiting_on_unresolved_replay_evidence() {
-                        return End::ReplayMiss(ReplayMiss {
-                            node_id: "<run>".to_owned(),
-                            reason: ReplayTape::UNRESOLVED_FRONTIER.to_owned(),
-                        });
-                    }
-                    return End::Breach(BudgetKind::WallClock);
+                    return end;
                 },
                 Some(notice) = self.settlements.notices.recv() => {
                     self.account_settlement(notice).await;
@@ -1129,7 +1178,14 @@ impl<'a> Driver<'a> {
                         return end;
                     }
                 },
-                event = script.next_with_throw() => {
+                event = async {
+                    let event = script.next_with_throw().await;
+                    #[cfg(test)]
+                    if let Some(event) = &event {
+                        tape_tests::before_accept_replay_event(&event.event).await;
+                    }
+                    event
+                } => {
                     let Some(event) = event else {
                         if self.waiting_on_unresolved_replay_evidence() {
                             return End::ReplayMiss(ReplayMiss {
@@ -1147,6 +1203,16 @@ impl<'a> Driver<'a> {
                             }
                         }
                         ScriptEvent::Finished(result) => {
+                            if self.managed_vm_replay
+                                && matches!(result, Err(ScriptError::Timeout { phase: "run()", .. }))
+                            {
+                                #[cfg(test)]
+                                tape_tests::observe_deadline_candidate(tape_tests::DeadlineWinner::Watchdog);
+                                let end = self.deadline_end(cancel);
+                                #[cfg(test)]
+                                tape_tests::observe_deadline_resolution(tape_tests::DeadlineWinner::Watchdog, &end);
+                                return end;
+                            }
                             if let Some(tape) = self.replay.as_ref()
                                 && tape.is_offline() && tape.interrupt_stage().is_some()
                                 && (tape.unused() > 0
@@ -1164,6 +1230,21 @@ impl<'a> Driver<'a> {
                 },
             }
         }
+    }
+
+    fn deadline_end(&mut self, cancel: Option<&CancelSignal>) -> End {
+        if self.managed_vm_replay && cancel.is_some_and(CancelSignal::is_cancelled) {
+            return End::Interrupted(InterruptStage::DuringScript);
+        }
+        self.wall_clock_at = Some(Instant::now());
+        // An outstanding reply cannot establish that the VM is waiting for that reply.
+        if !self.managed_vm_replay && self.waiting_on_unresolved_replay_evidence() {
+            return End::ReplayMiss(ReplayMiss {
+                node_id: "<run>".to_owned(),
+                reason: ReplayTape::UNRESOLVED_FRONTIER.to_owned(),
+            });
+        }
+        End::Breach(BudgetKind::WallClock)
     }
 
     fn replays_during_script_interruption(&self) -> bool {
@@ -1244,6 +1325,11 @@ impl<'a> Driver<'a> {
             },
             IncomingAdmission::End(end) => return Some(end),
         };
+        self.enqueue_admitted_call(call, admission);
+        None
+    }
+
+    fn enqueue_admitted_call(&mut self, call: HostCall, admission: CallAdmission) {
         let id = self.next_call_id;
         self.next_call_id += 1;
         // SDK calls can settle without a slot. Keep recorded starts in the tape's order.
@@ -1267,7 +1353,6 @@ impl<'a> Driver<'a> {
                 cancel_watch,
             },
         );
-        None
     }
 
     fn admit_strict(&mut self, call: &HostCall) -> Option<StrictAdmission> {
@@ -1467,10 +1552,14 @@ impl<'a> Driver<'a> {
     }
 
     fn missing_queued_call(&self, call: &HostCall, blocked: bool) -> ReplayMiss {
+        let strict = self
+            .replay
+            .as_ref()
+            .is_some_and(ReplayTape::has_after_script_queue);
         let proved = self.ordinary_call_names.get(&call.name) == Some(&call.kind)
             && !self.refused_call_names.contains(&call.name);
         ReplayMiss {
-            node_id: if proved && !blocked {
+            node_id: if !blocked && (!strict || proved) {
                 call.node_id()
             } else {
                 "<run>".to_owned()
@@ -1859,23 +1948,7 @@ impl<'a> Driver<'a> {
         let refusal_id = call.identity_refusal_id();
         let currently_blocked = request.identity_blocked(secrets);
         let Some(recorded) = recorded else {
-            let miss = if self
-                .replay
-                .as_ref()
-                .is_some_and(ReplayTape::has_after_script_queue)
-            {
-                self.missing_queued_call(call, currently_blocked)
-            } else {
-                ReplayMiss {
-                    node_id: if currently_blocked {
-                        "<run>".to_owned()
-                    } else {
-                        requested
-                    },
-                    reason: ReplayTape::MISSING_CALL.to_owned(),
-                }
-            };
-            return Err(miss);
+            return Err(self.missing_queued_call(call, currently_blocked));
         };
         let refusal_exact =
             recorded.matches_node(&refusal_id) && recorded.request_hash() == request.refusal_hash;
@@ -2463,7 +2536,12 @@ impl<'a> Driver<'a> {
                     self.failed.push(running.node_id.clone());
                 }
                 match output.js {
-                    Ok(value) => call.resolve(&value),
+                    Ok(value) => {
+                        #[cfg(test)]
+                        tape_tests::deliver_replay_test_reply(call, value);
+                        #[cfg(not(test))]
+                        call.resolve(&value);
+                    },
                     Err(mut detail) => {
                         let node_id = &running.node_id;
                         if snapshot.is_none_or(|snapshot| {
