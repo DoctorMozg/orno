@@ -4564,3 +4564,1055 @@ async fn recorder_reports_the_first_io_failure(#[case] stage: &'static str) {
         "{error:?}"
     );
 }
+
+fn synthetic_header() -> Value {
+    json!({
+        "type": "header",
+        "format_version": TAPE_FORMAT_VERSION,
+        "script": { "path": "external.js", "blake3": "0".repeat(64) },
+        "run_id": ADMISSION_RUN,
+        "clock_ms": 0.0,
+        "env": {}
+    })
+}
+
+struct SyntheticCallSpec<'a> {
+    node_id: &'a str,
+    request_hash: &'a str,
+    result: Value,
+    failure: Option<Value>,
+    usage: CallUsage,
+    events: Vec<Event>,
+    order: Option<Vec<u64>>,
+}
+
+fn synthetic_call_line(spec: SyntheticCallSpec<'_>) -> Value {
+    let mut line = json!({
+        "type": "call",
+        "node_id": spec.node_id,
+        "request_hash": spec.request_hash,
+        "failure": spec.failure,
+        "result": spec.result,
+        "usage": spec.usage,
+        "events": spec.events,
+    });
+    if let Some(order) = spec.order {
+        line["order"] = json!(order);
+    }
+    line
+}
+
+fn synthetic_simple_call(
+    node_id: &str,
+    request_hash: &str,
+    result: Value,
+    failure: Option<Value>,
+    order: Option<Vec<u64>>,
+) -> Value {
+    synthetic_call_line(SyntheticCallSpec {
+        node_id,
+        request_hash,
+        result,
+        failure,
+        usage: CallUsage::default(),
+        events: Vec::new(),
+        order,
+    })
+}
+
+fn external_cmd_call(
+    id: u32,
+    seq: u32,
+    arg: &str,
+    reply_to: tokio::sync::mpsc::UnboundedSender<ExternalReply>,
+) -> HostCall {
+    let request = crate::script::CallRequest {
+        kind: HostKind::Cmd,
+        name: "echo".into(),
+        seq,
+        payload: json!({ "args": [arg] }),
+        metadata: CallMetadata::default(),
+    };
+    HostCall::external(id, request, reply_to).expect("external cmd call")
+}
+
+fn external_agent_call(
+    id: u32,
+    name: &str,
+    seq: u32,
+    prompt: &str,
+    reply_to: tokio::sync::mpsc::UnboundedSender<ExternalReply>,
+) -> HostCall {
+    let request = crate::script::CallRequest {
+        kind: HostKind::Agent,
+        name: name.into(),
+        seq,
+        payload: json!({ "prompt": prompt }),
+        metadata: CallMetadata::default(),
+    };
+    HostCall::external(id, request, reply_to).expect("external agent call")
+}
+
+fn hashes_for_call(
+    runner: &ScriptRunner,
+    inputs: &ScriptRunInputs,
+    call: &HostCall,
+) -> (String, String) {
+    let driver = Driver::new(runner, inputs);
+    let policy = driver.env.policy(call);
+    let input = driver.env.prepare_agent_input(call, &policy);
+    let ordinary = driver.env.request_hash(call, input.as_ref());
+    let refusal = driver.env.identity_refusal_hash(call);
+    (ordinary, refusal)
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "covers all timeline classifications, narrow legacy order preservation, and unresolved frontiers"
+)]
+async fn after_script_queue_timeline_classification_and_unresolved_frontiers() {
+    use tokio::sync::mpsc;
+
+    let dir = tmp();
+    let executor = Arc::new(AdmissionExecutor::default());
+    let (probe_runner, probe_inputs) = admission_runner(
+        Arc::new(InMemorySink::new()),
+        ScriptTape::default(),
+        &executor,
+        Arc::default(),
+    );
+    let (dummy_tx, _) = mpsc::unbounded_channel();
+    let c1 = external_cmd_call(1, 1, "first", dummy_tx.clone());
+    let c2 = external_cmd_call(2, 2, "second", dummy_tx.clone());
+    let c3 = external_cmd_call(3, 3, "third", dummy_tx.clone());
+    let q1 = external_cmd_call(4, 4, "queued", dummy_tx.clone());
+    let (h1, _) = hashes_for_call(&probe_runner, &probe_inputs, &c1);
+    let (h2, _) = hashes_for_call(&probe_runner, &probe_inputs, &c2);
+    let (h3, _) = hashes_for_call(&probe_runner, &probe_inputs, &c3);
+    let (hq1, _) = hashes_for_call(&probe_runner, &probe_inputs, &q1);
+    let resolved = json!({"resolved": {"stdout": "ok\n", "stderr": "", "exit_code": 0, "signal": null, "timed_out": false, "ok": true}});
+    let cancelled =
+        Some(json!({"kind": "cancelled", "reason": "run() returned while the call was in flight"}));
+    let marker_q1 = json!({
+        "type": "interrupted",
+        "stage": "after_script",
+        "run_started": true,
+        "queued": [QueuedCall::new("echo#4", hq1.clone())],
+    });
+    let marker_q2 = json!({
+        "type": "interrupted",
+        "stage": "after_script",
+        "run_started": true,
+        "queued": [QueuedCall::new("echo#2", h2.clone())],
+    });
+
+    // 1. Invalid/incomplete/contradictory timelines must reject immediately at classification (< 3s vs 20s deadline).
+    let invalid_cases: Vec<(&str, Vec<Value>)> = vec![
+        (
+            "mixed_present_and_missing_order",
+            vec![
+                synthetic_header(),
+                synthetic_simple_call("echo#1", &h1, resolved.clone(), None, Some(vec![0, 1])),
+                synthetic_simple_call("echo#2", &h2, json!("unsettled"), cancelled.clone(), None),
+                marker_q1.clone(),
+            ],
+        ),
+        (
+            "gap_in_positions",
+            vec![
+                synthetic_header(),
+                synthetic_simple_call("echo#1", &h1, resolved.clone(), None, Some(vec![0, 1])),
+                synthetic_simple_call(
+                    "echo#2",
+                    &h2,
+                    json!("unsettled"),
+                    cancelled.clone(),
+                    Some(vec![3, 4]),
+                ),
+                marker_q1.clone(),
+            ],
+        ),
+        (
+            "duplicate_intra_vector_position",
+            vec![
+                synthetic_header(),
+                synthetic_simple_call(
+                    "echo#1",
+                    &h1,
+                    json!("unsettled"),
+                    cancelled.clone(),
+                    Some(vec![0, 0]),
+                ),
+                marker_q2.clone(),
+            ],
+        ),
+        (
+            "overlapping_cross_call_position",
+            vec![
+                synthetic_header(),
+                synthetic_simple_call("echo#1", &h1, resolved.clone(), None, Some(vec![0, 2])),
+                synthetic_simple_call(
+                    "echo#2",
+                    &h2,
+                    json!("unsettled"),
+                    cancelled.clone(),
+                    Some(vec![1, 2]),
+                ),
+                marker_q1.clone(),
+            ],
+        ),
+        (
+            "conflicting_line_and_finish_order",
+            vec![
+                synthetic_header(),
+                synthetic_simple_call(
+                    "echo#1",
+                    &h1,
+                    json!("unsettled"),
+                    cancelled.clone(),
+                    Some(vec![0, 3]),
+                ),
+                synthetic_simple_call("echo#2", &h2, resolved.clone(), None, Some(vec![1, 2])),
+                marker_q1.clone(),
+            ],
+        ),
+        (
+            "misplaced_marker_before_call",
+            vec![
+                synthetic_header(),
+                marker_q2.clone(),
+                synthetic_simple_call(
+                    "echo#1",
+                    &h1,
+                    json!("unsettled"),
+                    cancelled.clone(),
+                    Some(vec![0, 1]),
+                ),
+            ],
+        ),
+        (
+            "nonempty_fifo_without_cutoff_witness",
+            vec![
+                synthetic_header(),
+                synthetic_simple_call("echo#1", &h1, resolved.clone(), None, Some(vec![0, 1])),
+                marker_q2.clone(),
+            ],
+        ),
+        (
+            "orderless_incompatible_budget_exceeded_result",
+            vec![
+                synthetic_header(),
+                synthetic_simple_call(
+                    "echo#1",
+                    &h1,
+                    json!({"budget_exceeded": {"budget_kind": "tokens"}}),
+                    None,
+                    None,
+                ),
+                synthetic_simple_call("echo#2", &h2, json!("unsettled"), cancelled.clone(), None),
+                marker_q1.clone(),
+            ],
+        ),
+        (
+            "orderless_reply_after_unsettled",
+            vec![
+                synthetic_header(),
+                synthetic_simple_call("echo#1", &h1, json!("unsettled"), cancelled.clone(), None),
+                synthetic_simple_call("echo#2", &h2, resolved.clone(), None, None),
+                marker_q1.clone(),
+            ],
+        ),
+        (
+            "logically_impossible_start_after_unsettled_finish",
+            vec![
+                synthetic_header(),
+                synthetic_simple_call(
+                    "echo#1",
+                    &h1,
+                    json!("unsettled"),
+                    cancelled.clone(),
+                    Some(vec![0, 1]),
+                ),
+                synthetic_simple_call(
+                    "echo#2",
+                    &h2,
+                    json!("unsettled"),
+                    cancelled.clone(),
+                    Some(vec![2, 3]),
+                ),
+                marker_q1.clone(),
+            ],
+        ),
+    ];
+
+    for (name, tape_lines) in invalid_cases {
+        let path = dir.path().join(format!("{name}.ndjson"));
+        write_tape_entries(&tape_lines, &path);
+        let loaded = ReplayTape::load(&path, OnMiss::Fail).expect("tape decodes");
+        let sink = Arc::new(InMemorySink::new());
+        let (runner, mut inputs) = admission_runner(
+            sink.clone(),
+            ScriptTape {
+                recorder: None,
+                replay: Some(loaded),
+            },
+            &executor,
+            Arc::default(),
+        );
+        inputs.spec = Arc::new(
+            PipelineSpec::from_plan_value(
+                {
+                    let mut p = inputs.plan_value.clone();
+                    p["budget"]["timeout_secs"] = json!(30);
+                    p["budget"]["max_cmd_calls"] = json!(10);
+                    p
+                },
+                &[],
+            )
+            .unwrap(),
+        );
+        let (_events_tx, incoming) = mpsc::unbounded_channel();
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(3),
+            runner.run_with(inputs, |_| Ok(ScriptRun::external(incoming))),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            panic!("{name} must fail at classification without waiting for deadline")
+        });
+        assert!(
+            matches!(
+                &outcome.error,
+                Some(RunFailure::ReplayMiss { node_id, reason })
+                    if node_id == "<run>" && !reason.is_empty()
+            ),
+            "{name}: {outcome:?}"
+        );
+        assert_eq!(executor.shell_calls.load(Ordering::SeqCst), 0);
+        assert!(
+            !sink
+                .snapshot()
+                .iter()
+                .any(|e| matches!(e.event, Event::NodeStarted { .. })),
+            "{name}: must not start or reply to calls"
+        );
+    }
+
+    // 2. Narrow legacy single-reply lane: 1 reply + 2 Unsettled cutoffs preserves recorded terminal order [echo#3, echo#2].
+    {
+        let path = dir.path().join("legacy-two-cutoffs.ndjson");
+        write_tape_entries(
+            &[
+                synthetic_header(),
+                synthetic_simple_call("echo#1", &h1, resolved.clone(), None, None),
+                synthetic_simple_call("echo#3", &h3, json!("unsettled"), cancelled.clone(), None),
+                synthetic_simple_call("echo#2", &h2, json!("unsettled"), cancelled.clone(), None),
+                marker_q1.clone(),
+            ],
+            &path,
+        );
+        let loaded = ReplayTape::load(&path, OnMiss::Fail).expect("legacy single-reply loads");
+        let sink = Arc::new(InMemorySink::new());
+        let (runner, mut inputs) = admission_runner(
+            sink.clone(),
+            ScriptTape {
+                recorder: None,
+                replay: Some(loaded),
+            },
+            &executor,
+            Arc::default(),
+        );
+        let mut plan = inputs.plan_value.clone();
+        plan["budget"]["max_cmd_calls"] = json!(10);
+        inputs.spec = Arc::new(PipelineSpec::from_plan_value(plan.clone(), &[]).unwrap());
+        inputs.plan_value = plan;
+        let (events_tx, incoming) = mpsc::unbounded_channel();
+        let (reply_tx, mut replies) = mpsc::unbounded_channel();
+        events_tx
+            .send(ScriptEvent::Call(external_cmd_call(
+                1,
+                1,
+                "first",
+                reply_tx.clone(),
+            )))
+            .unwrap();
+        events_tx
+            .send(ScriptEvent::Call(external_cmd_call(
+                2,
+                2,
+                "second",
+                reply_tx.clone(),
+            )))
+            .unwrap();
+        events_tx
+            .send(ScriptEvent::Call(external_cmd_call(
+                3,
+                3,
+                "third",
+                reply_tx.clone(),
+            )))
+            .unwrap();
+        events_tx
+            .send(ScriptEvent::Call(external_cmd_call(
+                4,
+                4,
+                "queued",
+                reply_tx.clone(),
+            )))
+            .unwrap();
+        events_tx
+            .send(ScriptEvent::Finished(Ok(Some(json!("done")))))
+            .unwrap();
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(3),
+            runner.run_with(inputs, |_| Ok(ScriptRun::external(incoming))),
+        )
+        .await
+        .unwrap();
+        let reply = replies
+            .try_recv()
+            .expect("single reply-bearing call settles");
+        assert!(reply.ok);
+        assert!(!outcome.ok && outcome.error.is_none(), "{outcome:?}");
+        assert_eq!(outcome.failed_nodes, ["echo#3", "echo#2", "<interrupted>"]);
+        assert!(
+            replies.try_recv().is_err(),
+            "cutoffs and queued call must not reply"
+        );
+    }
+
+    // 3. Unresolved frontier on structurally plausible ordered tape:
+    //    (a) VM closure -> ReplayMiss (not Internal)
+    //    (b) Absolute deadline -> ReplayMiss (not BudgetExceeded::WallClock)
+    //    (c) Real cancellation -> Interrupted (takes precedence)
+    let frontier_path = dir.path().join("unresolved-frontier.ndjson");
+    write_tape_entries(
+        &[
+            synthetic_header(),
+            synthetic_simple_call(
+                "echo#1",
+                &h1,
+                json!("unsettled"),
+                cancelled.clone(),
+                Some(vec![0, 2]),
+            ),
+            synthetic_simple_call(
+                "echo#2",
+                &h2,
+                json!("unsettled"),
+                cancelled.clone(),
+                Some(vec![1, 3]),
+            ),
+            marker_q1.clone(),
+        ],
+        &frontier_path,
+    );
+    for mode in ["vm_closure", "deadline", "cancellation"] {
+        let loaded = ReplayTape::load(&frontier_path, OnMiss::Fail).expect("frontier tape loads");
+        let sink = Arc::new(InMemorySink::new());
+        let (runner, mut inputs) = admission_runner(
+            sink.clone(),
+            ScriptTape {
+                recorder: None,
+                replay: Some(loaded),
+            },
+            &executor,
+            Arc::default(),
+        );
+        let mut plan = inputs.plan_value.clone();
+        plan["budget"]["max_cmd_calls"] = json!(10);
+        plan["budget"]["timeout_secs"] = json!(if mode == "deadline" { 1 } else { 30 });
+        inputs.spec = Arc::new(PipelineSpec::from_plan_value(plan.clone(), &[]).unwrap());
+        inputs.plan_value = plan;
+        if mode == "deadline" {
+            inputs.started_at = Instant::now() - Duration::from_secs(2);
+        }
+        let (events_tx, incoming) = mpsc::unbounded_channel();
+        let (reply_tx, _replies) = mpsc::unbounded_channel();
+        events_tx
+            .send(ScriptEvent::Call(external_cmd_call(
+                1, 1, "first", reply_tx,
+            )))
+            .unwrap();
+        if mode == "vm_closure" {
+            drop(events_tx);
+        }
+        let (cancel_handle, cancel_signal) = crate::agent::cancel_pair();
+        if mode == "cancellation" {
+            cancel_handle.cancel();
+        }
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(3),
+            runner.run_standalone(
+                inputs,
+                |_| Ok(ScriptRun::external(incoming)),
+                Some(&cancel_signal),
+            ),
+        )
+        .await
+        .unwrap();
+        match mode {
+            "vm_closure" | "deadline" => assert!(
+                matches!(&outcome.error, Some(RunFailure::ReplayMiss { node_id, .. }) if node_id == "<run>"),
+                "{mode}: {outcome:?}"
+            ),
+            "cancellation" => {
+                assert!(outcome.error.is_none(), "{outcome:?}");
+                assert!(outcome.failed_nodes.contains(&"<interrupted>".to_owned()));
+            },
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies complete-order counterpart and early-mismatch suffix suppression"
+)]
+async fn ordered_replay_early_mismatch_skips_outstanding_unsettled_cutoff_suffix() {
+    use tokio::sync::mpsc;
+
+    let dir = tmp();
+    let executor = Arc::new(AdmissionExecutor::default());
+    let (probe_runner, probe_inputs) = admission_runner(
+        Arc::new(InMemorySink::new()),
+        ScriptTape::default(),
+        &executor,
+        Arc::default(),
+    );
+    let (dummy_tx, _) = mpsc::unbounded_channel();
+    let cutoff_call = external_agent_call(1, PRIVATE_FIRST, 1, "cutoff-agent", dummy_tx.clone());
+    let probe_call = external_cmd_call(2, 1, "expected-probe", dummy_tx.clone());
+    let q_call = external_cmd_call(3, 2, "queued-tail", dummy_tx.clone());
+    let (h_cutoff, _) = hashes_for_call(&probe_runner, &probe_inputs, &cutoff_call);
+    let (h_probe, _) = hashes_for_call(&probe_runner, &probe_inputs, &probe_call);
+    let (h_queued, _) = hashes_for_call(&probe_runner, &probe_inputs, &q_call);
+
+    let cutoff_usage = CallUsage {
+        total_tokens: 5,
+        input_tokens: 3,
+        output_tokens: 2,
+        ..CallUsage::default()
+    };
+    let cutoff_event = Event::LlmRequestStarted {
+        run_id: ADMISSION_RUN.into(),
+        node_id: format!("{PRIVATE_FIRST}#1"),
+        provider: "fixture".into(),
+        model: "fixture".into(),
+        prompt_excerpt: "cutoff-agent".into(),
+        system_excerpt: None,
+        effort: None,
+    };
+    let resolved = json!({"resolved": {"stdout": "ok\n", "stderr": "", "exit_code": 0, "signal": null, "timed_out": false, "ok": true}});
+    let cancelled =
+        Some(json!({"kind": "cancelled", "reason": "run() returned while the call was in flight"}));
+    // Schedule: 0=Start(cutoff), 1=Start(probe), 2=Finish(probe, Resolved), 3=Event(cutoff), 4=Finish(cutoff, Unsettled)
+    let path = dir.path().join("ordered-cleanup.ndjson");
+    write_tape_entries(
+        &[
+            synthetic_header(),
+            synthetic_simple_call("echo#1", &h_probe, resolved, None, Some(vec![1, 2])),
+            synthetic_call_line(SyntheticCallSpec {
+                node_id: &format!("{PRIVATE_FIRST}#1"),
+                request_hash: &h_cutoff,
+                result: json!("unsettled"),
+                failure: cancelled,
+                usage: cutoff_usage,
+                events: vec![cutoff_event],
+                order: Some(vec![0, 3, 4]),
+            }),
+            json!({
+                "type": "interrupted",
+                "stage": "after_script",
+                "run_started": true,
+                "queued": [QueuedCall::new("echo#2", h_queued)],
+            }),
+        ],
+        &path,
+    );
+
+    // 1. Unchanged complete-order counterpart publishes cutoff event and charges 5 tokens.
+    {
+        let sink = Arc::new(InMemorySink::new());
+        let (runner, mut inputs) = admission_runner(
+            sink.clone(),
+            ScriptTape {
+                recorder: None,
+                replay: Some(ReplayTape::load(&path, OnMiss::Fail).unwrap()),
+            },
+            &executor,
+            Arc::default(),
+        );
+        let mut plan = inputs.plan_value.clone();
+        plan["budget"]["max_cmd_calls"] = json!(10);
+        inputs.spec = Arc::new(PipelineSpec::from_plan_value(plan.clone(), &[]).unwrap());
+        inputs.plan_value = plan;
+        let (events_tx, incoming) = mpsc::unbounded_channel();
+        let (reply_tx, mut replies) = mpsc::unbounded_channel();
+        events_tx
+            .send(ScriptEvent::Call(external_agent_call(
+                1,
+                PRIVATE_FIRST,
+                1,
+                "cutoff-agent",
+                reply_tx.clone(),
+            )))
+            .unwrap();
+        events_tx
+            .send(ScriptEvent::Call(external_cmd_call(
+                2,
+                1,
+                "expected-probe",
+                reply_tx.clone(),
+            )))
+            .unwrap();
+        events_tx
+            .send(ScriptEvent::Call(external_cmd_call(
+                3,
+                2,
+                "queued-tail",
+                reply_tx.clone(),
+            )))
+            .unwrap();
+        events_tx
+            .send(ScriptEvent::Finished(Ok(Some(json!("ok")))))
+            .unwrap();
+        let outcome = runner
+            .run_with(inputs, |_| Ok(ScriptRun::external(incoming)))
+            .await;
+        assert!(outcome.error.is_none(), "{outcome:?}");
+        assert_eq!(
+            outcome.failed_nodes,
+            [format!("{PRIVATE_FIRST}#1"), "<interrupted>".into()]
+        );
+        assert!(replies.try_recv().is_ok());
+        assert!(
+            sink.snapshot()
+                .iter()
+                .any(|e| matches!(e.event, Event::LlmRequestStarted { .. }))
+        );
+        let terminal = sink.snapshot().pop().unwrap().event;
+        let Event::RunFinished { usage, .. } = terminal else {
+            panic!("expected RunFinished");
+        };
+        assert_eq!(usage.total_tokens, 5);
+    }
+
+    // 2. Early mismatch on probe#1 while cutoff's Event+Finish(Unsettled, 5 tokens) remain in suffix.
+    {
+        let sink = Arc::new(InMemorySink::new());
+        let (runner, mut inputs) = admission_runner(
+            sink.clone(),
+            ScriptTape {
+                recorder: None,
+                replay: Some(ReplayTape::load(&path, OnMiss::Fail).unwrap()),
+            },
+            &executor,
+            Arc::default(),
+        );
+        let mut plan = inputs.plan_value.clone();
+        plan["budget"]["max_cmd_calls"] = json!(10);
+        inputs.spec = Arc::new(PipelineSpec::from_plan_value(plan.clone(), &[]).unwrap());
+        inputs.plan_value = plan;
+        let (events_tx, incoming) = mpsc::unbounded_channel();
+        let (reply_tx, mut replies) = mpsc::unbounded_channel();
+        events_tx
+            .send(ScriptEvent::Call(external_agent_call(
+                1,
+                PRIVATE_FIRST,
+                1,
+                "cutoff-agent",
+                reply_tx.clone(),
+            )))
+            .unwrap();
+        events_tx
+            .send(ScriptEvent::Call(external_cmd_call(
+                2,
+                1,
+                "divergent-probe",
+                reply_tx.clone(),
+            )))
+            .unwrap();
+        let outcome = runner
+            .run_with(inputs, |_| Ok(ScriptRun::external(incoming)))
+            .await;
+        assert!(
+            matches!(
+                &outcome.error,
+                Some(RunFailure::ReplayMiss { node_id, reason })
+                    if node_id == "echo#1" && reason == ReplayTape::REQUEST_DIFFERS
+            ),
+            "{outcome:?}"
+        );
+        assert!(!outcome.failed_nodes.contains(&"<interrupted>".to_owned()));
+        assert!(
+            replies.try_recv().is_err(),
+            "no speculative reply on mismatch"
+        );
+        assert_eq!(executor.shell_calls.load(Ordering::SeqCst), 0);
+        let events = sink.snapshot();
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e.event, Event::LlmRequestStarted { .. })),
+            "must not publish outstanding cutoff suffix events on ReplayMiss: {events:?}"
+        );
+        let Event::RunFinished { usage, .. } = &events.last().unwrap().event else {
+            panic!("expected RunFinished");
+        };
+        assert_eq!(
+            usage.total_tokens, 0,
+            "must not charge outstanding cutoff suffix usage on ReplayMiss"
+        );
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies colliding transient refusal ID, active block, cross-domain ambiguity, late refresh, and call-limit parity"
+)]
+async fn after_script_queue_privacy_refusal_and_call_limit_invariants() {
+    use tokio::sync::mpsc;
+
+    let dir = tmp();
+    let executor = Arc::new(AdmissionExecutor::default());
+    let (probe_runner, probe_inputs) = admission_runner(
+        Arc::new(InMemorySink::new()),
+        ScriptTape::default(),
+        &executor,
+        Arc::default(),
+    );
+    let (dummy_tx, _) = mpsc::unbounded_channel();
+    let echo1 = external_cmd_call(7, 1, "ordinary", dummy_tx.clone());
+    let priv_other = external_agent_call(7, PRIVATE_FIRST, 1, "secret-prompt", dummy_tx.clone());
+    let priv_same = external_cmd_call(7, 1, "ordinary", dummy_tx.clone());
+    let q_ord = external_cmd_call(9, 2, "queued-ord", dummy_tx.clone());
+    let q_priv = external_agent_call(73, PRIVATE_FIRST, 2, "queued-priv", dummy_tx.clone());
+    let (h_echo1, r_echo1) = hashes_for_call(&probe_runner, &probe_inputs, &echo1);
+    let (_, r_priv_other) = hashes_for_call(&probe_runner, &probe_inputs, &priv_other);
+    let (_, r_priv_same) = hashes_for_call(&probe_runner, &probe_inputs, &priv_same);
+    let (h_q_ord, _) = hashes_for_call(&probe_runner, &probe_inputs, &q_ord);
+    let (_, r_q_priv) = hashes_for_call(&probe_runner, &probe_inputs, &q_priv);
+    let resolved = json!({"resolved": {"stdout": "ok\n", "stderr": "", "exit_code": 0, "signal": null, "timed_out": false, "ok": true}});
+    let cancelled =
+        Some(json!({"kind": "cancelled", "reason": "run() returned while the call was in flight"}));
+
+    // 1. Colliding transient reply ID (privacy-refusal:7 for a DIFFERENT request) must not disqualify echo#1.
+    {
+        let path = dir.path().join("colliding-refusal-id.ndjson");
+        write_tape_entries(
+            &[
+                synthetic_header(),
+                synthetic_simple_call("echo#1", &h_echo1, resolved.clone(), None, None),
+                synthetic_simple_call(
+                    "privacy-refusal:7",
+                    &r_priv_other,
+                    json!("unsettled"),
+                    cancelled.clone(),
+                    None,
+                ),
+                json!({
+                    "type": "interrupted",
+                    "stage": "after_script",
+                    "run_started": true,
+                    "queued": [QueuedCall::new("echo#2", h_q_ord.clone())],
+                }),
+            ],
+            &path,
+        );
+        let sink = Arc::new(InMemorySink::new());
+        let (runner, mut inputs) = admission_runner(
+            sink,
+            ScriptTape {
+                recorder: None,
+                replay: Some(ReplayTape::load(&path, OnMiss::Fail).unwrap()),
+            },
+            &executor,
+            Arc::default(),
+        );
+        let mut plan = inputs.plan_value.clone();
+        plan["budget"]["max_cmd_calls"] = json!(10);
+        inputs.spec = Arc::new(PipelineSpec::from_plan_value(plan.clone(), &[]).unwrap());
+        inputs.plan_value = plan;
+        let (events_tx, incoming) = mpsc::unbounded_channel();
+        let (reply_tx, mut replies) = mpsc::unbounded_channel();
+        events_tx
+            .send(ScriptEvent::Call(external_cmd_call(
+                7,
+                1,
+                "ordinary",
+                reply_tx.clone(),
+            )))
+            .unwrap();
+        events_tx
+            .send(ScriptEvent::Call(external_agent_call(
+                7,
+                PRIVATE_FIRST,
+                1,
+                "secret-prompt",
+                reply_tx.clone(),
+            )))
+            .unwrap();
+        events_tx
+            .send(ScriptEvent::Call(external_cmd_call(
+                9,
+                2,
+                "queued-ord",
+                reply_tx.clone(),
+            )))
+            .unwrap();
+        events_tx
+            .send(ScriptEvent::Finished(Ok(Some(json!("ok")))))
+            .unwrap();
+        let outcome = runner
+            .run_with(inputs, |_| Ok(ScriptRun::external(incoming)))
+            .await;
+        assert!(outcome.error.is_none(), "{outcome:?}");
+        assert!(replies.try_recv().is_ok(), "ordinary echo#1 must settle");
+    }
+
+    // 2. Same-raw-request ordinary/refused ambiguity fails closed with <run>.
+    {
+        assert_ne!(h_echo1, r_echo1);
+        let path = dir.path().join("cross-domain-ambiguity.ndjson");
+        write_tape_entries(
+            &[
+                synthetic_header(),
+                synthetic_simple_call("echo#1", &h_echo1, resolved.clone(), None, None),
+                synthetic_simple_call(
+                    "privacy-refusal:7",
+                    &r_priv_same,
+                    json!("unsettled"),
+                    cancelled.clone(),
+                    None,
+                ),
+                json!({
+                    "type": "interrupted",
+                    "stage": "after_script",
+                    "run_started": true,
+                    "queued": [QueuedCall::new("echo#2", h_q_ord.clone())],
+                }),
+            ],
+            &path,
+        );
+        let (runner, mut inputs) = admission_runner(
+            Arc::new(InMemorySink::new()),
+            ScriptTape {
+                recorder: None,
+                replay: Some(ReplayTape::load(&path, OnMiss::Fail).unwrap()),
+            },
+            &executor,
+            Arc::default(),
+        );
+        let mut plan = inputs.plan_value.clone();
+        plan["budget"]["max_cmd_calls"] = json!(10);
+        inputs.spec = Arc::new(PipelineSpec::from_plan_value(plan.clone(), &[]).unwrap());
+        inputs.plan_value = plan;
+        let (events_tx, incoming) = mpsc::unbounded_channel();
+        let (reply_tx, _replies) = mpsc::unbounded_channel();
+        events_tx
+            .send(ScriptEvent::Call(external_cmd_call(
+                7, 1, "ordinary", reply_tx,
+            )))
+            .unwrap();
+        let outcome = runner
+            .run_with(inputs, |_| Ok(ScriptRun::external(incoming)))
+            .await;
+        assert!(
+            matches!(&outcome.error, Some(RunFailure::ReplayMiss { node_id, .. }) if node_id == "<run>"),
+            "cross-domain ambiguity must fail closed: {outcome:?}"
+        );
+    }
+
+    // 3. Active block cannot consume ordinary evidence (FIFO) and late identity refresh is checked at consumption.
+    for late_refresh in [false, true] {
+        let path = dir
+            .path()
+            .join(format!("active-block-{late_refresh}.ndjson"));
+        let (h_priv_ord, _) = hashes_for_call(&probe_runner, &probe_inputs, &q_priv);
+        write_tape_entries(
+            &[
+                synthetic_header(),
+                synthetic_simple_call(
+                    "echo#1",
+                    &h_echo1,
+                    json!("unsettled"),
+                    cancelled.clone(),
+                    None,
+                ),
+                json!({
+                    "type": "interrupted",
+                    "stage": "after_script",
+                    "run_started": true,
+                    "queued": [QueuedCall::new(&format!("{PRIVATE_FIRST}#2"), h_priv_ord)],
+                }),
+            ],
+            &path,
+        );
+        let redactor = Arc::new(Redactor::default());
+        if !late_refresh {
+            redactor.register(PRIVATE_FIRST);
+        }
+        let (runner, mut inputs) = admission_runner(
+            Arc::new(InMemorySink::new()),
+            ScriptTape {
+                recorder: None,
+                replay: Some(ReplayTape::load(&path, OnMiss::Fail).unwrap()),
+            },
+            &executor,
+            redactor.clone(),
+        );
+        let mut plan = inputs.plan_value.clone();
+        plan["budget"]["max_cmd_calls"] = json!(10);
+        plan["budget"]["max_agent_calls"] = json!(10);
+        inputs.spec = Arc::new(PipelineSpec::from_plan_value(plan.clone(), &[]).unwrap());
+        inputs.plan_value = plan;
+        let mut driver = Driver::new(&runner, &inputs);
+        let (reply_tx, _replies) = mpsc::unbounded_channel();
+        assert!(
+            driver
+                .admit(external_cmd_call(7, 1, "ordinary", reply_tx.clone()))
+                .is_none()
+        );
+        assert!(driver.start_ready().await.is_none());
+        assert!(
+            driver
+                .admit(external_agent_call(
+                    73,
+                    PRIVATE_FIRST,
+                    2,
+                    "queued-priv",
+                    reply_tx
+                ))
+                .is_none()
+        );
+        if late_refresh {
+            redactor.register(PRIVATE_FIRST);
+        }
+        let end = driver
+            .start_ready()
+            .await
+            .expect("active block must reject ordinary FIFO entry");
+        let End::ReplayMiss(miss) = end else {
+            panic!("expected ReplayMiss");
+        };
+        assert!(!miss.node_id.contains(PRIVATE_FIRST), "{:?}", miss.node_id);
+        assert!(!miss.reason.contains(PRIVATE_FIRST), "{:?}", miss.reason);
+        assert!(
+            driver.replay.as_ref().unwrap().next_queued_call().is_some(),
+            "failed match must not consume FIFO"
+        );
+    }
+
+    // 4. Equivalent non-consuming call-limit behavior at FIFO frontier (ordinary, refusal, changed, drifted, active block).
+    {
+        let path = dir.path().join("call-limit-refusal-fifo.ndjson");
+        write_tape_entries(
+            &[
+                synthetic_header(),
+                synthetic_simple_call(
+                    "echo#1",
+                    &h_echo1,
+                    json!("unsettled"),
+                    cancelled.clone(),
+                    None,
+                ),
+                json!({
+                    "type": "interrupted",
+                    "stage": "after_script",
+                    "run_started": true,
+                    "queued": [QueuedCall::new("privacy-refusal:73", r_q_priv.clone())],
+                }),
+            ],
+            &path,
+        );
+        for (case, call_id, prompt, register_secret, want_breach, want_node) in [
+            (
+                "matching_refusal_no_token",
+                73,
+                "queued-priv",
+                false,
+                true,
+                "",
+            ),
+            (
+                "changed_refusal_same_id",
+                73,
+                "changed-priv",
+                false,
+                false,
+                "privacy-refusal:73",
+            ),
+            (
+                "changed_refusal_drifted_id",
+                99,
+                "changed-priv",
+                false,
+                false,
+                "<run>",
+            ),
+            (
+                "matching_refusal_with_token",
+                73,
+                "queued-priv",
+                true,
+                true,
+                "",
+            ),
+        ] {
+            let redactor = Arc::new(Redactor::default());
+            if register_secret {
+                redactor.register(PRIVATE_FIRST);
+            }
+            let (runner, mut inputs) = admission_runner(
+                Arc::new(InMemorySink::new()),
+                ScriptTape {
+                    recorder: None,
+                    replay: Some(ReplayTape::load(&path, OnMiss::Fail).unwrap()),
+                },
+                &executor,
+                redactor,
+            );
+            let mut plan = inputs.plan_value.clone();
+            plan["budget"]["max_agent_calls"] = json!(1);
+            plan["budget"]["max_cmd_calls"] = json!(10);
+            inputs.spec = Arc::new(PipelineSpec::from_plan_value(plan.clone(), &[]).unwrap());
+            inputs.plan_value = plan;
+            let mut driver = Driver::new(&runner, &inputs);
+            driver.agent_calls = 1;
+            let (reply_tx, _replies) = mpsc::unbounded_channel();
+            assert!(
+                driver
+                    .admit(external_cmd_call(7, 1, "ordinary", reply_tx.clone()))
+                    .is_none()
+            );
+            assert!(driver.start_ready().await.is_none());
+            let end = driver
+                .admit(external_agent_call(
+                    call_id,
+                    PRIVATE_FIRST,
+                    2,
+                    prompt,
+                    reply_tx,
+                ))
+                .expect("call limit check returns terminal End");
+            assert!(
+                driver.replay.as_ref().unwrap().next_queued_call().is_some(),
+                "{case}: call-limit check must be non-consuming"
+            );
+            if want_breach {
+                assert!(matches!(end, End::Breach(BudgetKind::AgentCalls)), "{case}");
+            } else {
+                let End::ReplayMiss(miss) = end else {
+                    panic!("{case}: expected ReplayMiss");
+                };
+                assert_eq!(miss.node_id, want_node, "{case}");
+                assert!(!miss.node_id.contains(PRIVATE_FIRST), "{case}");
+                assert!(!miss.reason.contains(PRIVATE_FIRST), "{case}");
+            }
+        }
+    }
+}

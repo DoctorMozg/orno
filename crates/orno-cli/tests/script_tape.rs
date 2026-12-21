@@ -2826,6 +2826,37 @@ export async function run(ctx) {
         fallback
     }
 
+    fn assert_chronology_miss(events: &[Value]) {
+        assert!(event_types(events).contains(&"run_started"), "{events:?}");
+        let end = terminal(events);
+        assert_eq!(end["ok"], false, "{events:?}");
+        let error = &end["error"];
+        assert_eq!(error["kind"], "replay_miss", "{events:?}");
+        assert_eq!(error["node_id"], "<run>", "{events:?}");
+        assert_eq!(
+            error["reason"], "the recording cannot establish the call order for queued replay",
+            "{events:?}"
+        );
+        assert_eq!(end["usage"]["total_tokens"], 0, "{events:?}");
+        assert!(
+            end["failed_nodes"]
+                .as_array()
+                .is_none_or(|nodes| !nodes.iter().any(|n| n == "<interrupted>")),
+            "{events:?}"
+        );
+    }
+
+    async fn run_command_streams(command: &mut Command, code: i32) -> (Vec<Value>, String, String) {
+        let output = timeout(STEP, command.output())
+            .await
+            .expect("bounded command")
+            .unwrap();
+        assert_eq!(output.status.code(), Some(code), "{output:?}");
+        let stdout_text = String::from_utf8_lossy(&output.stdout).into_owned();
+        let stderr_text = String::from_utf8_lossy(&output.stderr).into_owned();
+        (stream(&output.stdout), stdout_text, stderr_text)
+    }
+
     async fn assert_queued_drain_replay(
         fixture: &Fixture,
         tape: &str,
@@ -2833,39 +2864,44 @@ export async function run(ctx) {
         end: &Value,
     ) {
         let fallback = queued_call_block_tape(fixture, tape);
-        for recording in [tape, &fallback] {
-            let offline = replay(recording, 1).await;
-            let replayed = assert_interrupted(&offline);
-            assert_held_call_cancelled(&offline);
-            assert_eq!(replayed["usage"], end["usage"]);
-            assert_eq!(replayed["failed_nodes"], end["failed_nodes"]);
-            assert!(replayed.get("kept_worktrees").is_none());
-            assert_eq!(
-                nodes_for(&offline, "node_started"),
-                nodes_for(live, "node_started")
-            );
-            assert_eq!(
-                nodes_for(&offline, "node_finished"),
-                nodes_for(live, "node_finished")
-            );
-            assert_queued_lifecycle(&offline);
-        }
+        let offline = replay(tape, 1).await;
+        let replayed = assert_interrupted(&offline);
+        assert_held_call_cancelled(&offline);
+        assert_eq!(replayed["usage"], end["usage"]);
+        assert_eq!(replayed["failed_nodes"], end["failed_nodes"]);
+        assert!(replayed.get("kept_worktrees").is_none());
+        assert_eq!(
+            nodes_for(&offline, "node_started"),
+            nodes_for(live, "node_started")
+        );
+        assert_eq!(
+            nodes_for(&offline, "node_finished"),
+            nodes_for(live, "node_finished")
+        );
+        assert_queued_lifecycle(&offline);
+        // The stripped copy has two reply-bearing calls (failure#1 and primary#1), so chronology is ambiguous.
+        assert_chronology_miss(&replay(&fallback, 1).await);
 
         for (payload, extra, node) in [
             ("changed", false, "queued#1"),
             (QUEUED_PAYLOAD_CANARY, true, "queued#2"),
         ] {
             write_queued_payload(fixture, payload, extra);
-            for recording in [tape, &fallback] {
-                let miss = run_command(
-                    worker().args(["replay", recording, "--script", &fixture.script()]),
-                    1,
-                )
-                .await;
-                let error = &terminal(&miss)["error"];
-                assert_eq!(error["kind"], "replay_miss", "{miss:?}");
-                assert_eq!(error["node_id"], node, "{miss:?}");
-            }
+            let miss = run_command(
+                worker().args(["replay", tape, "--script", &fixture.script()]),
+                1,
+            )
+            .await;
+            let error = &terminal(&miss)["error"];
+            assert_eq!(error["kind"], "replay_miss", "{miss:?}");
+            assert_eq!(error["node_id"], node, "{miss:?}");
+
+            let stripped_miss = run_command(
+                worker().args(["replay", &fallback, "--script", &fixture.script()]),
+                1,
+            )
+            .await;
+            assert_chronology_miss(&stripped_miss);
         }
     }
 
@@ -3057,27 +3093,16 @@ print(peer)
             assert_eq!(witness.lines().filter(|peer| *peer == "fast").count(), 1);
             assert!(!witness.lines().any(|peer| peer == "slow"));
             let blocks = reversed_queue_call_blocks(&fixture, &tape);
-            for (recording, gates, work) in [
-                (&tape, ["fast#1", "slow#1"], "work#1"),
-                (
-                    &blocks,
-                    ["slow#1", "fast#1"],
-                    if payload == "fast" {
-                        "work#1"
-                    } else {
-                        "work#2"
-                    },
-                ),
-            ] {
-                let offline = replay(recording, 1).await;
-                assert!(event_types(&offline).contains(&"run_started"));
-                assert_eq!(gate_terminals(&offline), gates);
-                let replayed = assert_interrupted(&offline);
-                assert_eq!(replayed["usage"], end["usage"]);
-                assert!(replayed.get("kept_worktrees").is_none());
-                assert_reversed_cutoff(&offline, work);
-                assert_queued_lifecycle(&offline);
-            }
+            let offline = replay(&tape, 1).await;
+            assert!(event_types(&offline).contains(&"run_started"));
+            assert_eq!(gate_terminals(&offline), ["fast#1", "slow#1"]);
+            let replayed = assert_interrupted(&offline);
+            assert_eq!(replayed["usage"], end["usage"]);
+            assert!(replayed.get("kept_worktrees").is_none());
+            assert_reversed_cutoff(&offline, "work#1");
+            assert_queued_lifecycle(&offline);
+
+            assert_chronology_miss(&replay(&blocks, 1).await);
             if payload == "slow" {
                 assert_reversed_queue_misses(&fixture, &tape, &blocks).await;
             }
@@ -3089,29 +3114,34 @@ print(peer)
     }
 
     async fn assert_reversed_queue_misses(fixture: &Fixture, tape: &str, blocks: &str) {
-        for (payload, extra, ordered_node, block_node) in [
-            (Some("changed"), false, "work#2", "work#1"),
-            (None, false, "<run>", "<run>"),
-            (Some("slow"), true, "work#3", "work#3"),
+        for (payload, extra, ordered_node) in [
+            (Some("changed"), false, "work#2"),
+            (None, false, "<run>"),
+            (Some("slow"), true, "work#3"),
         ] {
             write_reversed_payload(fixture, payload, extra);
-            for (recording, node) in [(tape, ordered_node), (blocks, block_node)] {
-                let events = run_command(
-                    worker().args(["replay", recording, "--script", &fixture.script()]),
-                    1,
-                )
-                .await;
-                assert!(event_types(&events).contains(&"run_started"), "{events:?}");
-                let error = &terminal(&events)["error"];
-                assert_eq!(error["kind"], "replay_miss", "{events:?}");
-                assert_eq!(error["node_id"], node, "{events:?}");
-                if node == "<run>" {
-                    assert_eq!(
-                        error["reason"],
-                        "run() finished before consuming the recorded calls"
-                    );
-                }
+            let events = run_command(
+                worker().args(["replay", tape, "--script", &fixture.script()]),
+                1,
+            )
+            .await;
+            assert!(event_types(&events).contains(&"run_started"), "{events:?}");
+            let error = &terminal(&events)["error"];
+            assert_eq!(error["kind"], "replay_miss", "{events:?}");
+            assert_eq!(error["node_id"], ordered_node, "{events:?}");
+            if ordered_node == "<run>" {
+                assert_eq!(
+                    error["reason"],
+                    "run() finished before consuming the recorded calls"
+                );
             }
+
+            let stripped = run_command(
+                worker().args(["replay", blocks, "--script", &fixture.script()]),
+                1,
+            )
+            .await;
+            assert_chronology_miss(&stripped);
         }
     }
 
@@ -3364,5 +3394,780 @@ exec git "$@"
         let offline = replay(&tape, 0).await;
         assert_eq!(terminal(&offline)["ok"], true);
         assert_eq!(terminal(&offline)["usage"], end["usage"]);
+    }
+
+    fn strip_order_lines(fixture: &Fixture, tape: &str, name: &str) -> String {
+        let mut entries = lines(tape);
+        for entry in &mut entries {
+            entry.as_object_mut().unwrap().remove("order");
+        }
+        let path = fixture.file(name);
+        write_lines(&path, &entries);
+        path
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers equal, distinct, and multi-queue reversed settled-promise ownership"
+    )]
+    async fn drain_interruption_preserves_settled_promise_ownership_and_rejects_stripped_order() {
+        let gated_executor = r#"
+import atexit, os, pathlib, sys, time
+peer = sys.argv[1]
+pathlib.Path(peer + "-pid.tmp").write_text(str(os.getpid()))
+pathlib.Path(peer + "-pid.tmp").replace(peer + "-pid")
+atexit.register(pathlib.Path(peer + "-exited").touch)
+with open("entries", "a") as entries:
+    entries.write(peer + "\n")
+pathlib.Path(peer + "-entered").touch()
+deadline = time.monotonic() + 30
+while not pathlib.Path(peer + "-stop").exists():
+    if time.monotonic() >= deadline:
+        sys.exit(1)
+    time.sleep(0.005)
+print(peer)
+"#;
+        let instant_executor = r#"
+import sys
+arg = sys.argv[1]
+with open("entries", "a") as entries:
+    entries.write(arg + "\n")
+print(arg)
+"#;
+        for (case_name, fast_arg, slow_args) in [
+            ("equal", "same", vec!["same"]),
+            ("distinct", "fast-work", vec!["slow-work"]),
+            ("multi-queue", "same", vec!["same", "queued-second"]),
+        ] {
+            let fixture = Fixture::from_source(
+                &r#"
+import { file } from "orno";
+import { slowArgs, extra } from "./payload.js";
+export { plan } from "./plan.js";
+export async function run(ctx) {
+    await ctx.agent.primary("spend");
+    const slow = ctx.cmd.slow().then(() => {
+        void ctx.cmd.held_a();
+        void ctx.cmd.held_b();
+        for (;;) {
+            try { file("held-a-entered"); file("held-b-entered"); break; } catch {}
+        }
+        for (const arg of slowArgs) {
+            void ctx.cmd.work([arg]);
+        }
+        if (extra) void ctx.cmd.work(["extra-work"]);
+    });
+    const fast = ctx.cmd.fast().then(async () => {
+        const res = await ctx.cmd.work([__FAST_ARG__]);
+        if (!res.ok) throw new Error("work failed");
+        await ctx.cmd.followup();
+    });
+    await Promise.all([slow, fast]);
+    return "discarded";
+}
+"#
+                .replace("__FAST_ARG__", &json!(fast_arg).to_string()),
+            );
+            let mut declaration = mcp_drain_plan(&fixture);
+            declaration.as_object_mut().unwrap().remove("git");
+            declaration["budget"]["max_cmd_calls"] = json!(12);
+            declaration["budget"]["timeout_secs"] = json!(30);
+            for (cmd, peer) in [
+                ("slow", "slow-gate"),
+                ("fast", "fast-gate"),
+                ("held_a", "held-a"),
+                ("held_b", "held-b"),
+            ] {
+                declaration["commands"][cmd] =
+                    json!({"argv": ["python3", "-c", gated_executor, peer]});
+            }
+            declaration["commands"]["work"] = json!({"argv": ["python3", "-c", instant_executor]});
+            declaration["commands"]["followup"] =
+                json!({"argv": ["python3", "-c", instant_executor, "followup"]});
+            write_mcp_drain_plan(&fixture, &declaration);
+            fs::write(
+                fixture.file("payload.js"),
+                format!(
+                    "export const slowArgs = {}; export const extra = false;",
+                    json!(slow_args)
+                ),
+            )
+            .unwrap();
+
+            let tape = fixture.file(&format!("{case_name}.ndjson"));
+            let mut run = Live::start(
+                worker()
+                    .current_dir(fixture.dir.path())
+                    .env("ORNO_TEST_LLM_TRANSPORT", "scripted")
+                    .env("ORNO_TEST_SCRIPTED_TAPE", fixture.file("replies.json"))
+                    .args([
+                        "run",
+                        &fixture.script(),
+                        "--record",
+                        &tape,
+                        "--max-parallel",
+                        "2",
+                    ]),
+            );
+            let mut signal_sent = false;
+            let attempt = catch_fixture_panic(async {
+                fixture_file(&fixture.file("slow-gate-entered")).await;
+                fixture_file(&fixture.file("fast-gate-entered")).await;
+                fs::write(fixture.file("fast-gate-stop"), "").unwrap();
+                run.through(|e| e["type"] == "node_finished" && e["node_id"] == "followup#1")
+                    .await;
+                fs::write(fixture.file("slow-gate-stop"), "").unwrap();
+                run.through(|e| e["type"] == "mcp_server_shutting_down")
+                    .await;
+                fixture_file(&fixture.file("draining")).await;
+                run.signal(Signal::TERM);
+                signal_sent = true;
+                run.diagnostic("SIGTERM received").await;
+                fs::write(fixture.file("release"), "").unwrap();
+                run.wait(143).await;
+                for peer in ["slow-gate", "fast-gate", "mcp"] {
+                    assert_fixture_peer_exited(&fixture, peer).await;
+                }
+                for peer in ["held-a", "held-b"] {
+                    wait_for_fixture_peer(&fixture, peer).await.unwrap();
+                }
+            })
+            .await;
+            if let Err(panic) = attempt {
+                for peer in ["slow-gate", "fast-gate", "held-a", "held-b"] {
+                    release_fixture_peer(&fixture, &format!("{peer}-stop"));
+                }
+                reap_failed_mcp_run(&mut run.child, &fixture, signal_sent).await;
+                for peer in ["slow-gate", "fast-gate", "held-a", "held-b"] {
+                    if let Err(error) = wait_for_fixture_peer(&fixture, peer).await {
+                        report_cleanup_error(&error);
+                    }
+                }
+                resume_unwind(panic);
+            }
+            let live = run.events;
+            let end = assert_interrupted(&live);
+            assert_eq!(end["usage"]["total_tokens"], 7);
+            assert_eq!(gate_terminals(&live), ["fast#1", "slow#1"]);
+            assert_queued_lifecycle(&live);
+
+            let tape_entries = lines(&tape);
+            assert_eq!(marker(&tape_entries)["stage"], "after_script");
+            assert_eq!(marker(&tape_entries)["run_started"], true);
+            assert_eq!(
+                marker(&tape_entries)["queued"].as_array().unwrap().len(),
+                slow_args.len()
+            );
+            let witness = fs::read_to_string(fixture.file("entries")).unwrap();
+            assert_eq!(witness.lines().filter(|l| *l == fast_arg).count(), 1);
+            assert_eq!(witness.lines().filter(|l| *l == "followup").count(), 1);
+            if slow_args[0] != fast_arg {
+                assert!(!witness.lines().any(|l| l == slow_args[0]));
+            }
+
+            // Full-order replay reaches followup#1 and never replies to or starts the queued work.
+            let offline = replay(&tape, 1).await;
+            let replayed = assert_interrupted(&offline);
+            assert_eq!(replayed["usage"], end["usage"]);
+            assert_eq!(replayed["failed_nodes"], end["failed_nodes"]);
+            assert!(replayed.get("kept_worktrees").is_none());
+            assert_eq!(gate_terminals(&offline), ["fast#1", "slow#1"]);
+            assert!(nodes_for(&offline, "node_finished").contains(&"followup#1".to_owned()));
+            assert!(!nodes_for(&offline, "node_started").contains(&"work#2".to_owned()));
+            assert_queued_lifecycle(&offline);
+
+            // Stripped copy must miss immediately on chronology well before the 30s deadline.
+            let stripped =
+                strip_order_lines(&fixture, &tape, &format!("{case_name}-stripped.ndjson"));
+            let start = Instant::now();
+            let stripped_events = replay(&stripped, 1).await;
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "stripped multi-reply tape must fail at classification, not deadline"
+            );
+            assert_chronology_miss(&stripped_events);
+            assert!(
+                !nodes_for(&stripped_events, "node_started").contains(&"followup#1".to_owned())
+            );
+
+            // Focused negative controls on full chronology for equal case.
+            if case_name == "equal" {
+                for (args, extra, want_node, want_reason) in [
+                    (
+                        vec!["changed-slow"],
+                        false,
+                        "work#2",
+                        "its request differs from the recorded one",
+                    ),
+                    (
+                        vec![],
+                        false,
+                        "<run>",
+                        "run() finished before consuming the recorded calls",
+                    ),
+                    (
+                        vec!["same"],
+                        true,
+                        "work#3",
+                        "the recording has no such call",
+                    ),
+                ] {
+                    fs::write(
+                        fixture.file("payload.js"),
+                        format!(
+                            "export const slowArgs = {}; export const extra = {extra};",
+                            json!(args)
+                        ),
+                    )
+                    .unwrap();
+                    let miss = run_command(
+                        worker().args(["replay", &tape, "--script", &fixture.script()]),
+                        1,
+                    )
+                    .await;
+                    let error = &terminal(&miss)["error"];
+                    assert_eq!(error["kind"], "replay_miss", "{miss:?}");
+                    assert_eq!(error["node_id"], want_node, "{miss:?}");
+                    assert_eq!(error["reason"], want_reason, "{miss:?}");
+                }
+            }
+            assert_eq!(
+                fs::read_to_string(fixture.file("entries")).unwrap(),
+                witness
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies ordered and single-reply orderless FIFO swap, missing, extra, duplicates, and call limits"
+    )]
+    async fn drain_interruption_enforces_exact_fifo_for_swapped_queued_requests() {
+        for (case_name, left_orig, right_orig) in
+            [("distinct", "left", "right"), ("equal", "dup", "dup")]
+        {
+            let fixture = Fixture::from_source(
+                r#"
+import { file } from "orno";
+import { argsList } from "./payload.js";
+export { plan } from "./plan.js";
+export async function run(ctx) {
+    await ctx.agent.primary("spend");
+    void ctx.cmd.held();
+    for (;;) {
+        try { file("held-entered"); break; } catch {}
+    }
+    for (const item of argsList) {
+        void ctx.cmd.work([item]);
+    }
+    return "discarded";
+}
+"#,
+            );
+            let mut declaration = mcp_drain_plan(&fixture);
+            declaration.as_object_mut().unwrap().remove("git");
+            declaration["budget"]["max_cmd_calls"] = json!(10);
+            declaration["commands"]["held"] = json!({"argv": ["python3", "-c", HELD_EXECUTOR]});
+            declaration["commands"]["work"] =
+                json!({"argv": ["touch", fixture.file("work-dispatched")]});
+            write_mcp_drain_plan(&fixture, &declaration);
+            fs::write(
+                fixture.file("payload.js"),
+                format!(
+                    "export const argsList = {};",
+                    json!([left_orig, right_orig])
+                ),
+            )
+            .unwrap();
+
+            let tape = fixture.file(&format!("fifo-{case_name}.ndjson"));
+            let live = interrupt_queued_drain(&fixture, &tape).await;
+            let end = assert_interrupted(&live);
+            assert_eq!(end["usage"]["total_tokens"], 7);
+            assert_eq!(end["failed_nodes"], json!(["held#1", "<interrupted>"]));
+            assert!(!Path::new(&fixture.file("work-dispatched")).exists());
+
+            let tape_entries = lines(&tape);
+            assert_eq!(marker(&tape_entries)["stage"], "after_script");
+            assert_eq!(marker(&tape_entries)["run_started"], true);
+            assert_eq!(marker(&tape_entries)["queued"].as_array().unwrap().len(), 2);
+
+            // Only one reply-bearing call (primary#1) precedes held#1 (unsettled): orderless is unambiguous.
+            let orderless = strip_order_lines(
+                &fixture,
+                &tape,
+                &format!("fifo-{case_name}-orderless.ndjson"),
+            );
+            for recording in [&tape, &orderless] {
+                let offline = replay(recording, 1).await;
+                let replayed = assert_interrupted(&offline);
+                assert_eq!(replayed["usage"], end["usage"]);
+                assert_eq!(replayed["failed_nodes"], end["failed_nodes"]);
+                assert!(replayed.get("kept_worktrees").is_none());
+                assert_eq!(nodes_for(&offline, "node_started"), ["primary#1", "held#1"]);
+                assert_eq!(
+                    nodes_for(&offline, "node_finished"),
+                    ["primary#1", "held#1"]
+                );
+                assert_queued_lifecycle(&offline);
+            }
+
+            if case_name == "distinct" {
+                // Swap [left, right] -> [right, left]: both ordered and orderless MUST reject at work#1!
+                for (items, want_node, want_reason) in [
+                    (
+                        vec!["right", "left"],
+                        "work#1",
+                        "its request differs from the recorded one",
+                    ),
+                    (
+                        vec!["left", "changed"],
+                        "work#2",
+                        "its request differs from the recorded one",
+                    ),
+                    (
+                        vec!["left"],
+                        "<run>",
+                        "run() finished before consuming the recorded calls",
+                    ),
+                    (
+                        vec!["left", "right", "left"],
+                        "work#3",
+                        "the recording has no such call",
+                    ),
+                ] {
+                    fs::write(
+                        fixture.file("payload.js"),
+                        format!("export const argsList = {};", json!(items)),
+                    )
+                    .unwrap();
+                    for recording in [&tape, &orderless] {
+                        let miss = run_command(
+                            worker().args(["replay", recording, "--script", &fixture.script()]),
+                            1,
+                        )
+                        .await;
+                        let error = &terminal(&miss)["error"];
+                        assert_eq!(error["kind"], "replay_miss", "{recording}: {miss:?}");
+                        assert_eq!(error["node_id"], want_node, "{recording}: {miss:?}");
+                        assert_eq!(error["reason"], want_reason, "{recording}: {miss:?}");
+                    }
+                }
+
+                // Queue-limit match vs mismatch: max_cmd_calls = 2 blocks work#2 (held#1=1, work#1=2, work#2=3).
+                declaration["budget"]["max_cmd_calls"] = json!(2);
+                write_mcp_drain_plan(&fixture, &declaration);
+                fs::write(
+                    fixture.file("payload.js"),
+                    format!("export const argsList = {};", json!(["left", "right"])),
+                )
+                .unwrap();
+                for recording in [&tape, &orderless] {
+                    let cap = run_command(
+                        worker().args(["replay", recording, "--script", &fixture.script()]),
+                        1,
+                    )
+                    .await;
+                    let error = &terminal(&cap)["error"];
+                    assert_eq!(error["kind"], "budget_exceeded", "{recording}: {cap:?}");
+                    assert_eq!(error["budget_kind"], "cmd_calls", "{recording}: {cap:?}");
+                }
+                fs::write(
+                    fixture.file("payload.js"),
+                    format!("export const argsList = {};", json!(["left", "changed"])),
+                )
+                .unwrap();
+                for recording in [&tape, &orderless] {
+                    let miss = run_command(
+                        worker().args(["replay", recording, "--script", &fixture.script()]),
+                        1,
+                    )
+                    .await;
+                    let error = &terminal(&miss)["error"];
+                    assert_eq!(error["kind"], "replay_miss", "{recording}: {miss:?}");
+                    assert_eq!(error["node_id"], "work#2", "{recording}: {miss:?}");
+                    assert_eq!(
+                        error["reason"], "its request differs from the recorded one",
+                        "{recording}: {miss:?}"
+                    );
+                }
+            } else {
+                // Equal entries ["dup", "dup"]: each consumed once -> missing 2nd or extra 3rd misses.
+                for (items, want_node, want_reason) in [
+                    (
+                        vec!["dup"],
+                        "<run>",
+                        "run() finished before consuming the recorded calls",
+                    ),
+                    (
+                        vec!["dup", "dup", "dup"],
+                        "work#3",
+                        "the recording has no such call",
+                    ),
+                ] {
+                    fs::write(
+                        fixture.file("payload.js"),
+                        format!("export const argsList = {};", json!(items)),
+                    )
+                    .unwrap();
+                    for recording in [&tape, &orderless] {
+                        let miss = run_command(
+                            worker().args(["replay", recording, "--script", &fixture.script()]),
+                            1,
+                        )
+                        .await;
+                        let error = &terminal(&miss)["error"];
+                        assert_eq!(error["kind"], "replay_miss", "{recording}: {miss:?}");
+                        assert_eq!(error["node_id"], want_node, "{recording}: {miss:?}");
+                        assert_eq!(error["reason"], want_reason, "{recording}: {miss:?}");
+                    }
+                }
+            }
+            assert!(!Path::new(&fixture.file("work-dispatched")).exists());
+        }
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers two-gate and single-reply masked queued refusals, drifted IDs, ordinary control, and verbose tracing"
+    )]
+    async fn drain_interruption_preserves_masked_queued_refusal_without_secret() {
+        const SECRET_CANARY: &str = "orno_canary_tok_9b4e2f";
+        let canary_cmd = format!("cmd_{SECRET_CANARY}");
+        let gated_executor = r#"
+import atexit, os, pathlib, sys, time
+peer = sys.argv[1]
+pathlib.Path(peer + "-pid.tmp").write_text(str(os.getpid()))
+pathlib.Path(peer + "-pid.tmp").replace(peer + "-pid")
+atexit.register(pathlib.Path(peer + "-exited").touch)
+pathlib.Path(peer + "-entered").touch()
+deadline = time.monotonic() + 30
+while not pathlib.Path(peer + "-stop").exists():
+    if time.monotonic() >= deadline:
+        sys.exit(1)
+    time.sleep(0.005)
+print(peer)
+"#;
+
+        // Part A: Two-gate reversed completion with queued canary refusal.
+        {
+            let fixture = Fixture::from_source(
+                &r#"
+import { file } from "orno";
+import { arg } from "./payload.js";
+export const secrets = ["CANARY_SECRET"];
+export { plan } from "./plan.js";
+export async function run(ctx) {
+    const slow = ctx.cmd.slow().then(() => {
+        void ctx.cmd.held_a();
+        void ctx.cmd.held_b();
+        for (;;) {
+            try { file("held-a-entered"); file("held-b-entered"); break; } catch {}
+        }
+        void ctx.cmd["__CANARY_CMD__"]([arg]);
+    });
+    const fast = ctx.cmd.fast().then(async () => {
+        await ctx.agent.primary("spend");
+    });
+    await Promise.all([slow, fast]);
+    return "discarded";
+}
+"#
+                .replace("__CANARY_CMD__", &canary_cmd),
+            );
+            let mut declaration = mcp_drain_plan(&fixture);
+            declaration.as_object_mut().unwrap().remove("git");
+            declaration["budget"]["max_cmd_calls"] = json!(10);
+            for (cmd, peer) in [
+                ("slow", "slow-gate"),
+                ("fast", "fast-gate"),
+                ("held_a", "held-a"),
+                ("held_b", "held-b"),
+            ] {
+                declaration["commands"][cmd] =
+                    json!({"argv": ["python3", "-c", gated_executor, peer]});
+            }
+            declaration["commands"][&canary_cmd] =
+                json!({"argv": ["touch", fixture.file("canary-dispatched")]});
+            write_mcp_drain_plan(&fixture, &declaration);
+            fs::write(fixture.file("payload.js"), "export const arg = 'orig';").unwrap();
+
+            let tape = fixture.file("canary-two-gate.ndjson");
+            let mut run = Live::start(
+                worker()
+                    .current_dir(fixture.dir.path())
+                    .env("CANARY_SECRET", SECRET_CANARY)
+                    .env("ORNO_TEST_LLM_TRANSPORT", "scripted")
+                    .env("ORNO_TEST_SCRIPTED_TAPE", fixture.file("replies.json"))
+                    .args([
+                        "run",
+                        &fixture.script(),
+                        "--record",
+                        &tape,
+                        "--max-parallel",
+                        "2",
+                    ]),
+            );
+            let mut signal_sent = false;
+            let attempt = catch_fixture_panic(async {
+                fixture_file(&fixture.file("slow-gate-entered")).await;
+                fixture_file(&fixture.file("fast-gate-entered")).await;
+                fs::write(fixture.file("fast-gate-stop"), "").unwrap();
+                run.through(|e| e["type"] == "node_finished" && e["node_id"] == "primary#1")
+                    .await;
+                fs::write(fixture.file("slow-gate-stop"), "").unwrap();
+                run.through(|e| e["type"] == "mcp_server_shutting_down")
+                    .await;
+                fixture_file(&fixture.file("draining")).await;
+                run.signal(Signal::TERM);
+                signal_sent = true;
+                run.diagnostic("SIGTERM received").await;
+                fs::write(fixture.file("release"), "").unwrap();
+                run.wait(143).await;
+                for peer in ["slow-gate", "fast-gate", "mcp"] {
+                    assert_fixture_peer_exited(&fixture, peer).await;
+                }
+                for peer in ["held-a", "held-b"] {
+                    wait_for_fixture_peer(&fixture, peer).await.unwrap();
+                }
+            })
+            .await;
+            if let Err(panic) = attempt {
+                for peer in ["slow-gate", "fast-gate", "held-a", "held-b"] {
+                    release_fixture_peer(&fixture, &format!("{peer}-stop"));
+                }
+                reap_failed_mcp_run(&mut run.child, &fixture, signal_sent).await;
+                for peer in ["slow-gate", "fast-gate", "held-a", "held-b"] {
+                    if let Err(error) = wait_for_fixture_peer(&fixture, peer).await {
+                        report_cleanup_error(&error);
+                    }
+                }
+                resume_unwind(panic);
+            }
+            let live = run.events;
+            let end = assert_interrupted(&live);
+            assert_eq!(end["usage"]["total_tokens"], 7);
+            assert!(!Path::new(&fixture.file("canary-dispatched")).exists());
+
+            let tape_text = fs::read_to_string(&tape).unwrap();
+            assert!(!tape_text.contains(SECRET_CANARY), "tape exposed canary");
+            let tape_entries = lines(&tape);
+            assert_eq!(marker(&tape_entries)["queued"].as_array().unwrap().len(), 1);
+            assert!(!tape_entries.iter().any(|e| {
+                e["type"] == "call"
+                    && e["node_id"]
+                        .as_str()
+                        .is_some_and(|id| id.contains(SECRET_CANARY))
+            }));
+
+            // Ordered replay WITHOUT CANARY_SECRET and WITH verbose tracing must succeed cleanly.
+            let (offline, stdout, stderr) = run_command_streams(
+                worker()
+                    .env_remove("CANARY_SECRET")
+                    .env("RUST_LOG", "debug")
+                    .args(["replay", &tape, "--script", &fixture.script()]),
+                1,
+            )
+            .await;
+            let replayed = assert_interrupted(&offline);
+            assert_eq!(replayed["usage"], end["usage"]);
+            assert!(
+                !stdout.contains(SECRET_CANARY),
+                "stdout exposed canary: {stdout}"
+            );
+            assert!(
+                !stderr.contains(SECRET_CANARY),
+                "stderr exposed canary: {stderr}"
+            );
+
+            // Stripped copy (unchanged AND changed import) must fail closed with <run> and zero canary.
+            let stripped = strip_order_lines(&fixture, &tape, "canary-two-gate-stripped.ndjson");
+            for arg_val in ["orig", "changed"] {
+                fs::write(
+                    fixture.file("payload.js"),
+                    format!("export const arg = {};", json!(arg_val)),
+                )
+                .unwrap();
+                let (events, stdout, stderr) = run_command_streams(
+                    worker()
+                        .env_remove("CANARY_SECRET")
+                        .env("RUST_LOG", "debug")
+                        .args(["replay", &stripped, "--script", &fixture.script()]),
+                    1,
+                )
+                .await;
+                assert_chronology_miss(&events);
+                assert!(
+                    !stdout.contains(SECRET_CANARY),
+                    "stdout exposed canary: {stdout}"
+                );
+                assert!(
+                    !stderr.contains(SECRET_CANARY),
+                    "stderr exposed canary: {stderr}"
+                );
+            }
+            assert!(!Path::new(&fixture.file("canary-dispatched")).exists());
+        }
+
+        // Part B: Unambiguous single-reply orderless refusal without token + ordinary counterpart + changed/drifted.
+        for protected_live in [true, false] {
+            let fixture = Fixture::from_source(
+                &r#"
+import { file } from "orno";
+import { arg } from "./payload.js";
+export const secrets = ["CANARY_SECRET"];
+export { plan } from "./plan.js";
+export async function run(ctx) {
+    await ctx.agent.primary("spend");
+    void ctx.cmd.held();
+    for (;;) {
+        try { file("held-entered"); break; } catch {}
+    }
+    void ctx.cmd["__CANARY_CMD__"]([arg]);
+    return "discarded";
+}
+"#
+                .replace("__CANARY_CMD__", &canary_cmd),
+            );
+            let mut declaration = mcp_drain_plan(&fixture);
+            declaration.as_object_mut().unwrap().remove("git");
+            declaration["budget"]["max_cmd_calls"] = json!(10);
+            declaration["commands"]["held"] = json!({"argv": ["python3", "-c", HELD_EXECUTOR]});
+            declaration["commands"][&canary_cmd] =
+                json!({"argv": ["touch", fixture.file("canary-dispatched")]});
+            write_mcp_drain_plan(&fixture, &declaration);
+            fs::write(fixture.file("payload.js"), "export const arg = 'orig';").unwrap();
+
+            let tape = fixture.file("single-reply-canary.ndjson");
+            let mut cmd = worker();
+            cmd.current_dir(fixture.dir.path())
+                .env(
+                    "CANARY_SECRET",
+                    if protected_live {
+                        SECRET_CANARY
+                    } else {
+                        "unrelated-secret-value"
+                    },
+                )
+                .env("ORNO_TEST_LLM_TRANSPORT", "scripted")
+                .env("ORNO_TEST_SCRIPTED_TAPE", fixture.file("replies.json"))
+                .args([
+                    "run",
+                    &fixture.script(),
+                    "--record",
+                    &tape,
+                    "--max-parallel",
+                    "1",
+                ]);
+            let mut run = Live::start(&mut cmd);
+            let mut signal_sent = false;
+            let attempt = catch_fixture_panic(async {
+                run.through(|e| e["type"] == "mcp_server_shutting_down")
+                    .await;
+                fixture_file(&fixture.file("held-entered")).await;
+                fixture_file(&fixture.file("draining")).await;
+                run.signal(Signal::TERM);
+                signal_sent = true;
+                run.diagnostic("SIGTERM received").await;
+                fs::write(fixture.file("release"), "").unwrap();
+                run.wait(143).await;
+                assert_fixture_peer_exited(&fixture, "mcp").await;
+                assert_fixture_peer_exited(&fixture, "held").await;
+            })
+            .await;
+            if let Err(panic) = attempt {
+                release_fixture_peer(&fixture, "held-stop");
+                reap_failed_mcp_run(&mut run.child, &fixture, signal_sent).await;
+                if let Err(error) = wait_for_fixture_peer(&fixture, "held").await {
+                    report_cleanup_error(&error);
+                }
+                resume_unwind(panic);
+            }
+            let live = run.events;
+            let end = assert_interrupted(&live);
+            assert_eq!(end["usage"]["total_tokens"], 7);
+            if protected_live {
+                assert!(
+                    !fs::read_to_string(&tape).unwrap().contains(SECRET_CANARY),
+                    "single-reply refusal tape exposed canary"
+                );
+            }
+
+            let orderless = strip_order_lines(&fixture, &tape, "single-reply-orderless.ndjson");
+            for recording in [&tape, &orderless] {
+                let (offline, stdout, stderr) = run_command_streams(
+                    worker()
+                        .env_remove("CANARY_SECRET")
+                        .env("RUST_LOG", "debug")
+                        .args(["replay", recording, "--script", &fixture.script()]),
+                    1,
+                )
+                .await;
+                let replayed = assert_interrupted(&offline);
+                assert_eq!(replayed["usage"], end["usage"]);
+                if protected_live {
+                    assert!(!stdout.contains(SECRET_CANARY), "stdout exposed canary");
+                    assert!(!stderr.contains(SECRET_CANARY), "stderr exposed canary");
+                }
+            }
+
+            if protected_live {
+                // Changed protected request (same ID) -> synthetic privacy-refusal:* ID, zero canary.
+                fs::write(fixture.file("payload.js"), "export const arg = 'changed';").unwrap();
+                for recording in [&tape, &orderless] {
+                    let (events, stdout, stderr) = run_command_streams(
+                        worker()
+                            .env_remove("CANARY_SECRET")
+                            .env("RUST_LOG", "debug")
+                            .args(["replay", recording, "--script", &fixture.script()]),
+                        1,
+                    )
+                    .await;
+                    let error = &terminal(&events)["error"];
+                    assert_eq!(error["kind"], "replay_miss", "{events:?}");
+                    assert!(
+                        error["node_id"]
+                            .as_str()
+                            .is_some_and(|id| id.starts_with("privacy-refusal:")),
+                        "{events:?}"
+                    );
+                    assert_eq!(error["reason"], "its request differs from the recorded one");
+                    assert!(!stdout.contains(SECRET_CANARY), "stdout exposed canary");
+                    assert!(!stderr.contains(SECRET_CANARY), "stderr exposed canary");
+                }
+
+                // Changed protected request with drifted refusal node_hash -> masked <run>, zero canary.
+                for (base, out_name) in [
+                    (&tape, "drifted-ordered.ndjson"),
+                    (&orderless, "drifted-orderless.ndjson"),
+                ] {
+                    let mut drifted_entries = lines(base);
+                    let m = drifted_entries
+                        .iter_mut()
+                        .find(|e| e["type"] == "interrupted")
+                        .unwrap();
+                    m["queued"][0]["node_hash"] = json!("0".repeat(64));
+                    let drifted = fixture.file(out_name);
+                    write_lines(&drifted, &drifted_entries);
+                    let (events, stdout, stderr) = run_command_streams(
+                        worker()
+                            .env_remove("CANARY_SECRET")
+                            .env("RUST_LOG", "debug")
+                            .args(["replay", &drifted, "--script", &fixture.script()]),
+                        1,
+                    )
+                    .await;
+                    let error = &terminal(&events)["error"];
+                    assert_eq!(error["kind"], "replay_miss", "{events:?}");
+                    assert_eq!(error["node_id"], "<run>", "{events:?}");
+                    assert!(!stdout.contains(SECRET_CANARY), "stdout exposed canary");
+                    assert!(!stderr.contains(SECRET_CANARY), "stderr exposed canary");
+                }
+            }
+            assert!(!Path::new(&fixture.file("canary-dispatched")).exists());
+        }
     }
 }
