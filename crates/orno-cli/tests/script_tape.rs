@@ -2869,6 +2869,252 @@ export async function run(ctx) {
         }
     }
 
+    fn reversed_queue_fixture(payload: &str) -> Fixture {
+        let fixture = Fixture::from_source(
+            r#"
+import { payload, extra } from "./payload.js";
+export { plan } from "./plan.js";
+export async function run(ctx) {
+    await ctx.cmd.failure();
+    await ctx.agent.primary("spend");
+    const slow = ctx.cmd.slow().then(() => {
+        void ctx.cmd.held();
+        if (payload !== null) void ctx.cmd.work([payload]);
+    });
+    const fast = ctx.cmd.fast().then(() => { void ctx.cmd.work(["fast"]); });
+    await Promise.all([slow, fast]);
+    if (extra) void ctx.cmd.work([payload]);
+}
+"#,
+        );
+        let mut declaration = mcp_drain_plan(&fixture);
+        declaration.as_object_mut().unwrap().remove("git");
+        declaration["budget"]["max_cmd_calls"] = json!(10);
+        let executor = r#"
+import atexit, os, pathlib, sys, time
+peer = sys.argv[1]
+pathlib.Path(peer + "-pid.tmp").write_text(str(os.getpid()))
+pathlib.Path(peer + "-pid.tmp").replace(peer + "-pid")
+atexit.register(pathlib.Path(peer + "-exited").touch)
+with open("entries", "a") as entries:
+    entries.write(peer + "\n")
+pathlib.Path(peer + "-entered").touch()
+deadline = time.monotonic() + 30
+while not pathlib.Path(peer + "-stop").exists():
+    if time.monotonic() >= deadline:
+        sys.exit(1)
+    time.sleep(0.005)
+print(peer)
+"#;
+        for (command, peer) in [
+            ("slow", "slow-gate"),
+            ("fast", "fast-gate"),
+            ("held", "held"),
+            ("work", "work"),
+        ] {
+            let mut argv = vec!["python3", "-c", executor];
+            if command != "work" {
+                argv.push(peer);
+            }
+            declaration["commands"][command] = json!({"argv": argv});
+        }
+        write_mcp_drain_plan(&fixture, &declaration);
+        write_reversed_payload(&fixture, Some(payload), false);
+        fixture
+    }
+
+    fn write_reversed_payload(fixture: &Fixture, payload: Option<&str>, extra: bool) {
+        fs::write(
+            fixture.file("payload.js"),
+            format!(
+                "export const payload = {}; export const extra = {extra};",
+                json!(payload)
+            ),
+        )
+        .unwrap();
+    }
+
+    async fn record_reversed_queue(fixture: &Fixture, tape: &str) -> Vec<Value> {
+        let mut run = Live::start(
+            worker()
+                .current_dir(fixture.dir.path())
+                .env("ORNO_TEST_LLM_TRANSPORT", "scripted")
+                .env("ORNO_TEST_SCRIPTED_TAPE", fixture.file("replies.json"))
+                .args([
+                    "run",
+                    &fixture.script(),
+                    "--record",
+                    tape,
+                    "--max-parallel",
+                    "2",
+                ]),
+        );
+        let mut signal_sent = false;
+        let attempt = catch_fixture_panic(async {
+            fixture_file(&fixture.file("slow-gate-entered")).await;
+            fixture_file(&fixture.file("fast-gate-entered")).await;
+            fs::write(fixture.file("fast-gate-stop"), "").unwrap();
+            run.through(|event| event["type"] == "node_finished" && event["node_id"] == "fast#1")
+                .await;
+            assert_eq!(run.events.last().unwrap()["event"]["ok"], true);
+            fixture_file(&fixture.file("fast-entered")).await;
+            fs::write(fixture.file("slow-gate-stop"), "").unwrap();
+            run.through(|event| event["type"] == "mcp_server_shutting_down")
+                .await;
+            assert_reversed_cutoff(&run.events, "work#1");
+            fixture_file(&fixture.file("draining")).await;
+            run.signal(Signal::TERM);
+            signal_sent = true;
+            run.diagnostic("SIGTERM received").await;
+            fs::write(fixture.file("release"), "").unwrap();
+            run.wait(143).await;
+            for peer in ["slow-gate", "fast-gate", "fast", "mcp"] {
+                assert_fixture_peer_exited(fixture, peer).await;
+            }
+            wait_for_fixture_peer(fixture, "held").await.unwrap();
+        })
+        .await;
+        if let Err(panic) = attempt {
+            for peer in ["slow-gate", "fast-gate", "fast", "held", "slow"] {
+                release_fixture_peer(fixture, &format!("{peer}-stop"));
+            }
+            reap_failed_mcp_run(&mut run.child, fixture, signal_sent).await;
+            for peer in ["slow-gate", "fast-gate", "fast", "held", "slow"] {
+                if let Err(error) = wait_for_fixture_peer(fixture, peer).await {
+                    report_cleanup_error(&error);
+                }
+            }
+            resume_unwind(panic);
+        }
+        run.events
+    }
+
+    fn assert_reversed_cutoff(events: &[Value], work: &str) {
+        for kind in ["node_started", "node_finished"] {
+            let mut actual = nodes_for(events, kind);
+            actual.sort_unstable();
+            assert_eq!(
+                actual,
+                ["failure#1", "fast#1", "held#1", "primary#1", "slow#1", work]
+            );
+        }
+        assert_held_call_cancelled(events);
+        let cutoff = events
+            .iter()
+            .map(|envelope| &envelope["event"])
+            .find(|event| event["type"] == "node_finished" && event["node_id"] == work)
+            .unwrap();
+        assert_eq!(cutoff["failure"]["kind"], "cancelled");
+    }
+
+    fn gate_terminals(events: &[Value]) -> Vec<String> {
+        nodes_for(events, "node_finished")
+            .into_iter()
+            .filter(|node| matches!(node.as_str(), "slow#1" | "fast#1"))
+            .collect()
+    }
+
+    fn reversed_queue_call_blocks(fixture: &Fixture, tape: &str) -> String {
+        let entries = lines(tape);
+        assert_eq!(marker(&entries)["queued"].as_array().unwrap().len(), 1);
+        let calls: Vec<_> = entries
+            .iter()
+            .filter(|line| line["type"] == "call")
+            .collect();
+        assert_eq!(calls.len(), 6);
+        for (id, peer) in [("fast#1", "fast-gate"), ("slow#1", "slow-gate")] {
+            let entry = calls.iter().find(|line| line["node_id"] == id).unwrap();
+            assert_eq!(entry["result"]["resolved"]["stdout"], format!("{peer}\n"));
+        }
+        let work = calls
+            .iter()
+            .find(|line| line["node_id"] == "work#1")
+            .unwrap();
+        assert_eq!(work["result"], "unsettled");
+        assert!(calls.iter().all(|line| line["node_id"] != "work#2"));
+        let mut positions: Vec<_> = calls
+            .iter()
+            .flat_map(|line| line["order"].as_array().unwrap())
+            .map(|position| position.as_u64().unwrap())
+            .collect();
+        positions.sort_unstable();
+        assert_eq!(positions.first(), Some(&0));
+        assert!(positions.iter().copied().eq(0..positions.len() as u64));
+        queued_call_block_tape(fixture, tape)
+    }
+
+    #[tokio::test]
+    async fn drain_interruption_replays_renumbered_queued_and_unsettled_calls() {
+        for payload in ["slow", "fast"] {
+            let fixture = reversed_queue_fixture(payload);
+            let tape = fixture.file("reversed.ndjson");
+            let live = record_reversed_queue(&fixture, &tape).await;
+            let end = assert_interrupted(&live);
+            assert_eq!(end["usage"]["total_tokens"], 7);
+            assert_eq!(gate_terminals(&live), ["fast#1", "slow#1"]);
+            assert_queued_lifecycle(&live);
+            let witness = fs::read_to_string(fixture.file("entries")).unwrap();
+            assert_eq!(witness.lines().filter(|peer| *peer == "fast").count(), 1);
+            assert!(!witness.lines().any(|peer| peer == "slow"));
+            let blocks = reversed_queue_call_blocks(&fixture, &tape);
+            for (recording, gates, work) in [
+                (&tape, ["fast#1", "slow#1"], "work#1"),
+                (
+                    &blocks,
+                    ["slow#1", "fast#1"],
+                    if payload == "fast" {
+                        "work#1"
+                    } else {
+                        "work#2"
+                    },
+                ),
+            ] {
+                let offline = replay(recording, 1).await;
+                assert!(event_types(&offline).contains(&"run_started"));
+                assert_eq!(gate_terminals(&offline), gates);
+                let replayed = assert_interrupted(&offline);
+                assert_eq!(replayed["usage"], end["usage"]);
+                assert!(replayed.get("kept_worktrees").is_none());
+                assert_reversed_cutoff(&offline, work);
+                assert_queued_lifecycle(&offline);
+            }
+            if payload == "slow" {
+                assert_reversed_queue_misses(&fixture, &tape, &blocks).await;
+            }
+            assert_eq!(
+                fs::read_to_string(fixture.file("entries")).unwrap(),
+                witness
+            );
+        }
+    }
+
+    async fn assert_reversed_queue_misses(fixture: &Fixture, tape: &str, blocks: &str) {
+        for (payload, extra, ordered_node, block_node) in [
+            (Some("changed"), false, "work#2", "work#1"),
+            (None, false, "<run>", "<run>"),
+            (Some("slow"), true, "work#3", "work#3"),
+        ] {
+            write_reversed_payload(fixture, payload, extra);
+            for (recording, node) in [(tape, ordered_node), (blocks, block_node)] {
+                let events = run_command(
+                    worker().args(["replay", recording, "--script", &fixture.script()]),
+                    1,
+                )
+                .await;
+                assert!(event_types(&events).contains(&"run_started"), "{events:?}");
+                let error = &terminal(&events)["error"];
+                assert_eq!(error["kind"], "replay_miss", "{events:?}");
+                assert_eq!(error["node_id"], node, "{events:?}");
+                if node == "<run>" {
+                    assert_eq!(
+                        error["reason"],
+                        "run() finished before consuming the recorded calls"
+                    );
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn interrupted_drain_after_budget_breach_replays_the_committed_outcome() {
         let fixture = mcp_drain_fixture(Some(6));

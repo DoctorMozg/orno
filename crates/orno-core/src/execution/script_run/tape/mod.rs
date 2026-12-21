@@ -329,6 +329,10 @@ impl QueuedCall {
         self.node_hash == Self::node_hash(node_id)
     }
 
+    pub(super) fn request_hash(&self) -> &str {
+        &self.request_hash
+    }
+
     fn node_hash(node_id: &str) -> String {
         blake3::Hasher::new_derive_key("orno queued node identity v1")
             .update(node_id.as_bytes())

@@ -66,6 +66,7 @@ pub struct ReplayTape {
     run_events: Vec<(TapePhase, Event)>,
     interruption: Option<(InterruptStage, bool)>,
     queued: VecDeque<QueuedCall>,
+    reorders_after_script_queue: bool,
     publications: VecDeque<Publication>,
     on_miss: OnMiss,
     closed: bool,
@@ -119,6 +120,7 @@ impl ReplayTape {
             }
         }
         let publications = Publication::schedule(positions.unwrap_or_default());
+        let reorders_after_script_queue = publications.is_empty() && !queued.is_empty();
         tracing::debug!(
             calls = calls.len(),
             ordered_publications = publications.len(),
@@ -130,6 +132,7 @@ impl ReplayTape {
             run_events,
             interruption,
             queued,
+            reorders_after_script_queue,
             publications,
             on_miss,
             closed: false,
@@ -215,8 +218,34 @@ impl ReplayTape {
         self.queued.front()
     }
 
-    pub(in crate::execution::script_run) fn consume_queued_call(&mut self) {
-        drop(self.queued.pop_front());
+    pub(in crate::execution::script_run) fn reorders_after_script_queue(&self) -> bool {
+        self.reorders_after_script_queue
+    }
+
+    pub(in crate::execution::script_run) fn queued_call_for_node(
+        &self,
+        node_id: &str,
+    ) -> Option<&QueuedCall> {
+        let hash = QueuedCall::node_hash(node_id);
+        self.queued.iter().find(|entry| entry.node_hash == hash)
+    }
+
+    pub(in crate::execution::script_run) fn matching_queued_call(
+        &self,
+        evidence: &QueuedCall,
+    ) -> Option<usize> {
+        self.queued
+            .iter()
+            .position(|entry| entry == evidence)
+            .or_else(|| {
+                self.queued
+                    .iter()
+                    .position(|entry| entry.request_hash == evidence.request_hash)
+            })
+    }
+
+    pub(in crate::execution::script_run) fn consume_queued_call(&mut self, index: usize) {
+        drop(self.queued.remove(index));
     }
 
     /// Whether live resume still has a prefix to match.
@@ -304,8 +333,11 @@ impl ReplayTape {
         let recorded_id = ordered_node.unwrap_or(node_id);
         let own = self.calls.get(recorded_id).map(|(_, line)| &line.entry);
         let own_matches = own.is_some_and(|entry| matches(&entry.request_hash));
-        let can_replay =
-            |result: &CallResult| result.has_reply() || self.is_during_script_interruption();
+        let can_replay = |result: &CallResult| {
+            result.has_reply()
+                || self.is_during_script_interruption()
+                || (self.reorders_after_script_queue && matches!(result, CallResult::Unsettled))
+        };
         let lacks_reply = ordered_node.is_none()
             && own_matches
             && own.is_some_and(|entry| {
