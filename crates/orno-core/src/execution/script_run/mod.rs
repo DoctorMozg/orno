@@ -1257,10 +1257,10 @@ impl<'a> Driver<'a> {
         else {
             return End::Breach(kind);
         };
-        if tape.reached_after_script_queue() {
-            return self
-                .check_queued_call(call, admission, tape.next_queued_call())
-                .map_or_else(End::ReplayMiss, |()| End::Breach(kind));
+        match self.match_replay_queue(call, admission) {
+            Ok(Some(_)) => return End::Breach(kind),
+            Err(miss) => return End::ReplayMiss(miss),
+            Ok(None) => {},
         }
         let ordered_node = self
             .publications
@@ -1388,21 +1388,16 @@ impl<'a> Driver<'a> {
         while self.tasks.len() + self.settlements.pending.len() < self.max_parallel
             && let Some((_, call)) = self.pending.by_id.pop_first()
         {
-            if let Some(tape) = self
-                .replay
-                .as_ref()
-                .filter(|tape| tape.reached_after_script_queue())
-            {
-                if let Err(miss) =
-                    self.check_queued_call(&call.call, &call.admission, tape.next_queued_call())
-                {
-                    return Some(End::ReplayMiss(miss));
-                }
-                self.replay
-                    .as_mut()
-                    .expect("strict replay")
-                    .consume_queued_call();
-                continue;
+            match self.match_replay_queue(&call.call, &call.admission) {
+                Ok(Some(index)) => {
+                    self.replay
+                        .as_mut()
+                        .expect("strict replay")
+                        .consume_queued_call(index);
+                    continue;
+                },
+                Err(miss) => return Some(End::ReplayMiss(miss)),
+                Ok(None) => {},
             }
             if let Some(end) = self.custom_wall_clock(&call.call) {
                 return Some(end);
@@ -1424,6 +1419,44 @@ impl<'a> Driver<'a> {
                 evidence
             })
             .collect()
+    }
+
+    fn match_replay_queue(
+        &self,
+        call: &HostCall,
+        admission: &CallAdmission,
+    ) -> Result<Option<usize>, ReplayMiss> {
+        let Some(tape) = self.replay.as_ref() else {
+            return Ok(None);
+        };
+        if tape.reorders_after_script_queue() && tape.next_queued_call().is_some() {
+            let (node_id, evidence) = self.protect_queued_call(call, admission, None);
+            // Keep the started line when identical requests occur in both sets.
+            if tape
+                .matching_entry(
+                    &node_id,
+                    evidence.request_hash(),
+                    None,
+                    call.kind == HostKind::Custom,
+                )
+                .is_ok()
+            {
+                return Ok(None);
+            }
+            let evidence = tape
+                .queued_call_for_node(&call.identity_refusal_id())
+                .map_or(evidence, |recorded| {
+                    self.protect_queued_call(call, admission, Some(recorded)).1
+                });
+            if let Some(index) = tape.matching_queued_call(&evidence) {
+                return Ok(Some(index));
+            }
+        }
+        if tape.reached_after_script_queue() {
+            self.check_queued_call(call, admission, tape.next_queued_call())?;
+            return Ok(Some(0));
+        }
+        Ok(None)
     }
 
     fn protect_queued_call(
