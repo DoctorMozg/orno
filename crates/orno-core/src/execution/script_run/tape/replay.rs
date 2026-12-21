@@ -460,10 +460,10 @@ fn load_entries(
         }
     }
     let mut publications = Publication::schedule(positions.unwrap_or_default());
-    let has_queue = on_miss == OnMiss::Fail
-        && interruption.is_some_and(|(stage, _)| stage == InterruptStage::AfterScript)
-        && !queued.is_empty();
-    let mode = timeline.classify(has_queue, &calls, &mut publications);
+    let queued_run_started = interruption.and_then(|(stage, started)| {
+        (stage == InterruptStage::AfterScript && !queued.is_empty()).then_some(started)
+    });
+    let mode = timeline.classify(queued_run_started, &calls, &mut publications);
     Ok((calls, run_events, interruption, queued, publications, mode))
 }
 
@@ -524,14 +524,15 @@ impl TimelineScan {
 
     fn classify(
         &self,
-        has_after_script_queue: bool,
+        queued_run_started: Option<bool>,
         calls: &HashMap<String, (usize, CallLine)>,
         publications: &mut VecDeque<Publication>,
     ) -> AfterScriptQueueMode {
-        if !has_after_script_queue {
+        let Some(run_started) = queued_run_started else {
             return AfterScriptQueueMode::None;
-        }
-        if self.call_after_interrupted
+        };
+        if !run_started
+            || self.call_after_interrupted
             || self.unsettled_calls == 0
             || self.other_no_reply_calls > 0
             || self.reply_after_unsettled

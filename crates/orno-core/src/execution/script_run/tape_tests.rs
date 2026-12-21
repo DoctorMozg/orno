@@ -4666,6 +4666,137 @@ fn hashes_for_call(
     (ordinary, refusal)
 }
 
+#[rstest::rstest]
+#[case::ordered_not_started(true, false)]
+#[case::orderless_not_started(false, false)]
+#[case::ordered_started(true, true)]
+#[case::orderless_started(false, true)]
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "keeps the paired timeline, dispatch, and terminal witnesses together"
+)]
+async fn after_script_fifo_requires_run_started(#[case] ordered: bool, #[case] run_started: bool) {
+    use tokio::sync::mpsc;
+
+    let dir = tmp();
+    let executor = Arc::new(AdmissionExecutor::default());
+    let sink = Arc::new(InMemorySink::new());
+    let (runner, mut inputs) = admission_runner(
+        sink.clone(),
+        ScriptTape::default(),
+        &executor,
+        Arc::default(),
+    );
+    let (incoming_tx, incoming) = mpsc::unbounded_channel();
+    let (reply_tx, mut replies) = mpsc::unbounded_channel();
+    let probe = external_cmd_call(1, 1, "probe", reply_tx.clone());
+    let cutoff = external_agent_call(2, PRIVATE_FIRST, 1, "cutoff", reply_tx.clone());
+    let queued = external_cmd_call(3, 2, "queued", reply_tx);
+    let (probe_hash, _) = hashes_for_call(&runner, &inputs, &probe);
+    let (cutoff_hash, _) = hashes_for_call(&runner, &inputs, &cutoff);
+    let (queued_hash, _) = hashes_for_call(&runner, &inputs, &queued);
+    let cutoff_id = format!("{PRIVATE_FIRST}#1");
+    let path = dir.path().join("after-script.ndjson");
+    write_tape_entries(
+        &[
+            synthetic_header(),
+            synthetic_simple_call(
+                "echo#1",
+                &probe_hash,
+                json!({"resolved": {"stdout": "ok", "stderr": "", "exit_code": 0,
+                    "signal": null, "timed_out": false, "ok": true}}),
+                None,
+                ordered.then(|| vec![0, 2]),
+            ),
+            synthetic_call_line(SyntheticCallSpec {
+                node_id: &cutoff_id,
+                request_hash: &cutoff_hash,
+                result: json!("unsettled"),
+                failure: Some(json!({"kind": "cancelled", "reason": "recorded cutoff"})),
+                usage: CallUsage {
+                    total_tokens: 5,
+                    input_tokens: 3,
+                    ..CallUsage::default()
+                },
+                events: vec![],
+                order: ordered.then(|| vec![1, 3]),
+            }),
+            json!({
+                "type": "interrupted",
+                "stage": "after_script",
+                "run_started": run_started,
+                "queued": [QueuedCall::new("echo#2", queued_hash)],
+            }),
+        ],
+        &path,
+    );
+    inputs.tape.replay = Some(ReplayTape::load(&path, OnMiss::Fail).expect("both flags decode"));
+    for call in [probe, cutoff, queued] {
+        incoming_tx.send(ScriptEvent::Call(call)).unwrap();
+    }
+    incoming_tx
+        .send(ScriptEvent::Finished(Ok(Some(json!("done")))))
+        .unwrap();
+
+    let dispatches = AtomicUsize::new(0);
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(3),
+        runner.run_with(inputs, |_| {
+            dispatches.fetch_add(1, Ordering::SeqCst);
+            Ok(ScriptRun::external(incoming))
+        }),
+    )
+    .await
+    .expect("classification and recorded settlement finish before the 20s run deadline");
+    let observed = sink.snapshot();
+    let terminal = &observed.last().unwrap().event;
+    let Event::RunFinished { usage, .. } = terminal else {
+        panic!("expected RunFinished, got {terminal:?}");
+    };
+    assert_eq!(executor.shell_calls.load(Ordering::SeqCst), 0);
+    if run_started {
+        assert_eq!(dispatches.load(Ordering::SeqCst), 1);
+        assert!(outcome.error.is_none(), "{outcome:?}");
+        assert_eq!(outcome.failed_nodes, [cutoff_id, "<interrupted>".into()]);
+        assert_eq!(usage.total_tokens, 5);
+        assert!(replies.try_recv().expect("recorded probe reply").ok);
+    } else {
+        assert_eq!(
+            dispatches.load(Ordering::SeqCst),
+            0,
+            "an AfterScript FIFO without a recorded run start must fail before dispatch"
+        );
+        assert!(
+            matches!(
+                &outcome.error,
+                Some(RunFailure::ReplayMiss { node_id, reason })
+                    if node_id == "<run>" && reason == ReplayTape::INSUFFICIENT_TIMELINE
+            ),
+            "{outcome:?}"
+        );
+        assert_eq!(usage.total_tokens, 0);
+        assert!(matches!(
+            observed
+                .iter()
+                .map(|entry| &entry.event)
+                .collect::<Vec<_>>()
+                .as_slice(),
+            [
+                Event::RunStarted { .. },
+                Event::RunFinished {
+                    error: Some(RunFailure::ReplayMiss { .. }),
+                    ..
+                }
+            ]
+        ));
+    }
+    assert!(
+        replies.try_recv().is_err(),
+        "replay sent an unexpected reply"
+    );
+}
+
 #[tokio::test]
 #[expect(
     clippy::too_many_lines,
