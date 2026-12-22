@@ -88,12 +88,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn call_errors_declare_every_node_failure() {
-        let schema: Value =
-            serde_json::from_str(&orno_core::events_json_schema_string().unwrap()).unwrap();
-        let variants = schema["$defs"]["NodeFailure"]["oneOf"].as_array().unwrap();
-        let declarations = declarations();
+    fn failure_declarations(declarations: &str) -> (&str, &str) {
         let (_, tail) = declarations
             .split_once("type NodeFailureDetails = ")
             .unwrap();
@@ -102,6 +97,16 @@ mod tests {
             .split_once("interface OrnoError extends Error {")
             .unwrap();
         let (error, _) = error.split_once("\n}").unwrap();
+        (details, error)
+    }
+
+    #[test]
+    fn call_errors_declare_every_node_failure() {
+        let schema: Value =
+            serde_json::from_str(&orno_core::events_json_schema_string().unwrap()).unwrap();
+        let variants = schema["$defs"]["NodeFailure"]["oneOf"].as_array().unwrap();
+        let declarations = declarations();
+        let (details, error) = failure_declarations(&declarations);
         assert!(
             error
                 .lines()
