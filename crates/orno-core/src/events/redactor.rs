@@ -11,7 +11,7 @@
 //! created by replacement or omission are checked with the same matcher.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::ops::Range;
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard};
@@ -60,6 +60,10 @@ pub(crate) enum Keep {
 #[derive(Default)]
 pub struct Redactor {
     patterns: RwLock<Arc<Patterns>>,
+    #[cfg(feature = "mcp-auth")]
+    oauth: std::sync::Mutex<OAuthRegistry>,
+    #[cfg(feature = "mcp-auth")]
+    oauth_egress: RwLock<Arc<Patterns>>,
 }
 
 /// The compiled pattern set. [`Redactor::register`] swaps in a new one, so
@@ -78,7 +82,85 @@ struct Patterns {
 struct Pattern {
     value: String,
     generation: usize,
+    #[cfg(feature = "mcp-auth")]
+    permanent: bool,
 }
+
+#[cfg(feature = "mcp-auth")]
+#[derive(Default)]
+struct OAuthRegistry {
+    entries: Vec<OAuthPatterns>,
+    history: Arc<()>,
+}
+
+#[cfg(feature = "mcp-auth")]
+struct OAuthPatterns {
+    bearer: String,
+    // Permanently covered bearers join the egress matcher without taking a slot.
+    lease: Option<std::sync::Weak<()>>,
+    values: Vec<String>,
+}
+
+#[cfg(feature = "mcp-auth")]
+impl OAuthRegistry {
+    fn reuse(&mut self, bearer: &str) -> Option<Arc<()>> {
+        let entry = self
+            .entries
+            .iter_mut()
+            .find(|entry| entry.bearer == bearer)?;
+        let Some(registered) = &mut entry.lease else {
+            return Some(Arc::new(()));
+        };
+        if let Some(lease) = registered.upgrade() {
+            return Some(lease);
+        }
+        let lease = Arc::new(());
+        *registered = Arc::downgrade(&lease);
+        Some(lease)
+    }
+
+    fn slot_count(&self) -> usize {
+        self.entries
+            .iter()
+            .filter(|entry| entry.lease.is_some())
+            .count()
+    }
+
+    fn contains_pattern(&self, value: &str) -> bool {
+        self.entries.iter().any(|entry| {
+            entry
+                .values
+                .binary_search_by(|pattern| pattern.as_str().cmp(value))
+                .is_ok()
+        })
+    }
+
+    fn make_room(&mut self, values: &mut Vec<Pattern>) -> Option<()> {
+        if self.slot_count() < MAX_OAUTH_REGISTRATIONS {
+            return Some(());
+        }
+        // An open history can contain bytes from a credential whose lease has ended.
+        if Arc::strong_count(&self.history) > 1 {
+            return None;
+        }
+        self.entries.retain(|entry| {
+            entry
+                .lease
+                .as_ref()
+                .is_none_or(|lease| lease.strong_count() != 0)
+        });
+        if self.slot_count() == MAX_OAUTH_REGISTRATIONS {
+            return None;
+        }
+        values.retain(|pattern| pattern.permanent || self.contains_pattern(&pattern.value));
+        Some(())
+    }
+}
+
+#[cfg(feature = "mcp-auth")]
+const MAX_OAUTH_REGISTRATIONS: usize = 64;
+#[cfg(feature = "mcp-auth")]
+const MAX_OAUTH_TOKEN_BYTES: usize = 16 * 1024;
 
 impl Default for Patterns {
     fn default() -> Self {
@@ -289,7 +371,7 @@ impl<'a> RenderedText<'a> {
         }
     }
 
-    fn append_spans(&mut self, text: &str, spans: Vec<(usize, usize)>) {
+    fn append_spans(&mut self, text: &str, spans: impl IntoIterator<Item = (usize, usize)>) {
         let mut last = 0;
         for (start, end) in spans {
             self.append(&text[last..start], false);
@@ -405,7 +487,66 @@ fn lower_hex(bytes: &[u8]) -> String {
 /// Read-only matcher for validating a payload and its wire bytes before admission.
 pub struct RedactionSnapshot<'a>(&'a Patterns);
 
+/// Frozen matcher for sizing a Read page on the blocking worker.
+pub(crate) struct ReadMatcher(Arc<Patterns>);
+
+impl ReadMatcher {
+    pub(crate) fn snapshot(&self) -> RedactionSnapshot<'_> {
+        RedactionSnapshot(&self.0)
+    }
+}
+
 impl RedactionSnapshot<'_> {
+    /// Longest raw or derived matcher pattern, in bytes.
+    pub(crate) fn max_secret_len(&self) -> usize {
+        self.0.max_secret_len
+    }
+
+    /// Collect merged source ranges without storing every overlapping observation.
+    pub(crate) fn read_spans(&self, text: &str) -> Vec<Range<usize>> {
+        let Some(ac) = &self.0.ac else {
+            return Vec::new();
+        };
+        let mut ranges = BTreeMap::<usize, usize>::new();
+        for found in MatchText::new(text).overlapping(ac) {
+            let (mut start, mut end) = (found.start(), found.end());
+            if let Some((&left, &right)) = ranges.range(..=start).next_back()
+                && start < right
+            {
+                if end <= right {
+                    continue;
+                }
+                ranges.remove(&left);
+                start = left;
+            }
+            while let Some((&left, &right)) = ranges.range(start..end).next() {
+                end = end.max(right);
+                ranges.remove(&left);
+            }
+            ranges.insert(start, end);
+        }
+        ranges.into_iter().map(|(start, end)| start..end).collect()
+    }
+
+    /// Check or repair joins against the same matcher that located source spans.
+    pub(crate) fn redact_read_output<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        if !self.has_read_match(text) {
+            return Cow::Borrowed(text);
+        }
+        let mut out = RenderedText::new(self.0, None);
+        out.append_spans(
+            text,
+            self.read_spans(text)
+                .into_iter()
+                .map(|span| (span.start, span.end)),
+        );
+        Cow::Owned(out.text)
+    }
+
+    pub(crate) fn has_read_match(&self, text: &str) -> bool {
+        self.0.has_match(text)
+    }
+
     /// Apply secret redaction without changing the input if the boundary blocks it.
     pub fn protect_json(&self, value: &mut Value, boundary: Boundary<'_>) -> bool {
         let patterns = self.0;
@@ -464,6 +605,54 @@ pub fn valid_output_schema(schema: &Value, output: &Value) -> bool {
 }
 
 impl Redactor {
+    /// Collect known secret values for this plan, using the caller's environment lookup.
+    /// Identical names in different sources can contribute distinct values.
+    #[must_use]
+    pub fn for_pipeline(
+        spec: &crate::pipeline::PipelineSpec,
+        secrets: &BTreeMap<String, String>,
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Self {
+        let values = Self::pipeline_values(spec, secrets, lookup);
+        Self::from_secret_values(values.iter().map(String::as_str))
+    }
+
+    pub(crate) fn pipeline_values(
+        spec: &crate::pipeline::PipelineSpec,
+        secrets: &BTreeMap<String, String>,
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> BTreeSet<String> {
+        use crate::pipeline::credential_env_key;
+        use crate::pipeline::secret::opaque_env_value;
+
+        let mut values: BTreeSet<_> = secrets.values().cloned().collect();
+        values.extend(spec.literal_credentials().into_values());
+        let provider_keys: BTreeSet<_> = spec
+            .agents
+            .values()
+            .filter_map(|agent| crate::llm::provider_api_key_env(&agent.provider))
+            .collect();
+        let names: BTreeSet<_> = provider_keys
+            .iter()
+            .copied()
+            .chain(
+                spec.agents
+                    .values()
+                    .flat_map(|agent| agent.policy.bash_env.pass.iter().map(String::as_str)),
+            )
+            .collect();
+        for name in names {
+            if let Some(value) = lookup(name)
+                && (provider_keys.contains(name)
+                    || credential_env_key(name)
+                    || opaque_env_value(&value))
+            {
+                values.insert(value);
+            }
+        }
+        values
+    }
+
     /// Protect a complete JSON value before any caller formats or caps it.
     /// Return false for a blocked boundary; the value then remains intact.
     pub fn protect_json(
@@ -490,15 +679,41 @@ impl Redactor {
         admit(&RedactionSnapshot(&patterns))
     }
 
+    /// Prepare without a read guard and commit only under the same matcher.
+    #[cfg(feature = "script")]
+    pub(crate) fn with_stable_matcher<T, R>(
+        &self,
+        mut prepare: impl FnMut() -> T,
+        commit: impl FnOnce(T, &RedactionSnapshot<'_>) -> R,
+    ) -> Option<R> {
+        for _ in 0..3 {
+            let before = self.current();
+            let prepared = prepare();
+            let current = self.read_patterns();
+            if Arc::ptr_eq(&before, &current) {
+                return Some(commit(prepared, &RedactionSnapshot(&current)));
+            }
+        }
+        None
+    }
+
+    /// Freeze the matcher for Read's blocking page sizing. Admission uses the live matcher.
+    pub(crate) fn snapshot_for_read(&self) -> ReadMatcher {
+        ReadMatcher(self.current())
+    }
+
     /// Build a redactor from the run's secret values. Duplicate
     /// values collapse to one entry; empty values are dropped because a
     /// zero-width match would corrupt every position in the haystack.
     #[must_use]
     pub fn new(secrets: &BTreeMap<String, String>) -> Self {
-        let raw: Vec<&str> = secrets
-            .values()
-            .map(String::as_str)
-            .filter(|v| !v.is_empty())
+        Self::from_secret_values(secrets.values().map(String::as_str))
+    }
+
+    pub(crate) fn from_secret_values<'a>(values: impl IntoIterator<Item = &'a str>) -> Self {
+        let raw: Vec<_> = values
+            .into_iter()
+            .filter(|value| !value.is_empty())
             .collect();
         Self::from_values(Self::expand_encodings(&raw))
     }
@@ -544,10 +759,16 @@ impl Redactor {
             .map(|value| Pattern {
                 value,
                 generation: 0,
+                #[cfg(feature = "mcp-auth")]
+                permanent: true,
             })
             .collect();
         Self {
             patterns: RwLock::new(Arc::new(Patterns::compile(patterns, 0))),
+            #[cfg(feature = "mcp-auth")]
+            oauth: std::sync::Mutex::default(),
+            #[cfg(feature = "mcp-auth")]
+            oauth_egress: RwLock::default(),
         }
     }
 
@@ -557,6 +778,22 @@ impl Redactor {
 
     fn read_patterns(&self) -> RwLockReadGuard<'_, Arc<Patterns>> {
         self.patterns.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Build a snapshot covering the patterns currently in both redactors.
+    #[must_use]
+    pub fn combined_with(&self, other: &Self) -> Self {
+        let left = self.current();
+        let right = other.current();
+        let mut values: Vec<_> = left
+            .values
+            .iter()
+            .chain(&right.values)
+            .map(|pattern| pattern.value.clone())
+            .collect();
+        values.sort_unstable();
+        values.dedup();
+        Self::from_values(values)
     }
 
     /// Add a secret that only exists after construction, such as an
@@ -570,23 +807,118 @@ impl Redactor {
             .patterns
             .write()
             .unwrap_or_else(PoisonError::into_inner);
-        let generation = guard.generation + 1;
-        let added = Self::expand_encodings(&[secret])
-            .into_iter()
-            .filter(|value| {
-                guard
-                    .values
-                    .binary_search_by(|p| p.value.cmp(value))
-                    .is_err()
-            })
-            .map(|value| Pattern { value, generation })
-            .collect::<Vec<_>>();
-        if !added.is_empty() {
-            let mut values = guard.values.clone();
-            values.extend(added);
-            values.sort_unstable_by(|a, b| a.value.cmp(&b.value));
-            *guard = Arc::new(Patterns::compile(values, generation));
+        let expanded = Self::expand_encodings(&[secret]);
+        if expanded.iter().all(|value| {
+            let existing = guard.values.binary_search_by(|p| p.value.cmp(value));
+            #[cfg(feature = "mcp-auth")]
+            return existing.is_ok_and(|index| guard.values[index].permanent);
+            #[cfg(not(feature = "mcp-auth"))]
+            existing.is_ok()
+        }) {
+            return;
         }
+        let generation = guard.generation + 1;
+        let mut values = guard.values.clone();
+        add_patterns(
+            &mut values,
+            expanded,
+            generation,
+            #[cfg(feature = "mcp-auth")]
+            true,
+        );
+        *guard = Arc::new(Patterns::compile(values, generation));
+    }
+
+    #[cfg(all(test, feature = "mcp-auth"))]
+    fn register_oauth(&self, secret: &str) -> Option<Arc<()>> {
+        self.register_oauth_locked(
+            secret,
+            &mut self
+                .patterns
+                .write()
+                .unwrap_or_else(PoisonError::into_inner),
+        )
+    }
+
+    #[cfg(feature = "mcp-auth")]
+    pub(crate) async fn register_oauth_bounded(&self, secret: &str) -> Option<Arc<()>> {
+        loop {
+            let mut guard = match self.patterns.try_write() {
+                Ok(guard) => guard,
+                Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    continue;
+                },
+            };
+            return self.register_oauth_locked(secret, &mut guard);
+        }
+    }
+
+    #[cfg(feature = "mcp-auth")]
+    fn register_oauth_locked(&self, secret: &str, guard: &mut Arc<Patterns>) -> Option<Arc<()>> {
+        if secret.is_empty() || secret.len() > MAX_OAUTH_TOKEN_BYTES {
+            return None;
+        }
+
+        let mut oauth = self.oauth.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(lease) = oauth.reuse(secret) {
+            return Some(lease);
+        }
+
+        let expanded = Self::expand_encodings(&[secret]);
+        let permanent = expanded.iter().all(|value| {
+            guard
+                .values
+                .binary_search_by(|pattern| pattern.value.cmp(value))
+                .is_ok_and(|index| guard.values[index].permanent)
+        });
+        let mut values = guard.values.clone();
+        if !permanent {
+            oauth.make_room(&mut values)?;
+        }
+
+        let lease = Arc::new(());
+        let generation = guard.generation + 1;
+        add_patterns(&mut values, expanded.clone(), generation, false);
+        oauth.entries.push(OAuthPatterns {
+            bearer: secret.to_owned(),
+            lease: (!permanent).then(|| Arc::downgrade(&lease)),
+            values: expanded,
+        });
+        let egress = values
+            .iter()
+            .filter(|pattern| oauth.contains_pattern(&pattern.value))
+            .cloned()
+            .collect();
+        let egress = Patterns::compile(egress, generation);
+        *guard = Arc::new(Patterns::compile(values, generation));
+        *self
+            .oauth_egress
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Arc::new(egress);
+        Some(lease)
+    }
+
+    #[cfg(feature = "mcp-auth")]
+    pub(crate) fn protect_oauth_history(&self) -> Arc<()> {
+        Arc::clone(
+            &self
+                .oauth
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .history,
+        )
+    }
+
+    #[cfg(feature = "mcp-auth")]
+    pub(crate) fn oauth_matcher(&self) -> ReadMatcher {
+        ReadMatcher(Arc::clone(
+            &self
+                .oauth_egress
+                .read()
+                .unwrap_or_else(PoisonError::into_inner),
+        ))
     }
 
     /// `true` when the redactor holds no secrets and can be skipped.
@@ -750,10 +1082,37 @@ fn percent_encode(s: &str, lowercase_hex: bool) -> String {
     out
 }
 
+fn add_patterns(
+    values: &mut Vec<Pattern>,
+    expanded: Vec<String>,
+    generation: usize,
+    #[cfg(feature = "mcp-auth")] permanent: bool,
+) {
+    let mut added = Vec::new();
+    for value in expanded {
+        match values.binary_search_by(|pattern| pattern.value.cmp(&value)) {
+            #[cfg(feature = "mcp-auth")]
+            Ok(index) => values[index].permanent |= permanent,
+            #[cfg(not(feature = "mcp-auth"))]
+            Ok(_) => {},
+            Err(_) => added.push(Pattern {
+                value,
+                generation,
+                #[cfg(feature = "mcp-auth")]
+                permanent,
+            }),
+        }
+    }
+    values.extend(added);
+    values.sort_unstable_by(|a, b| a.value.cmp(&b.value));
+}
+
 /// Redacts one stream of text, holding enough original bytes to match secrets across chunks.
 pub struct DeltaRedactor {
     redactor: Arc<Redactor>,
     stream: DeltaStream,
+    #[cfg(feature = "mcp-auth")]
+    oauth_history: Option<Arc<()>>,
 }
 
 #[derive(Default)]
@@ -788,6 +1147,8 @@ impl DeltaRedactor {
         Self {
             redactor,
             stream: DeltaStream::default(),
+            #[cfg(feature = "mcp-auth")]
+            oauth_history: None,
         }
     }
 
@@ -821,6 +1182,9 @@ impl DeltaRedactor {
         admit: impl FnOnce(String, &RedactionSnapshot<'_>) -> T,
     ) -> T {
         self.redactor.with_snapshot(|snapshot| {
+            #[cfg(feature = "mcp-auth")]
+            self.oauth_history
+                .get_or_insert_with(|| self.redactor.protect_oauth_history());
             let patterns = snapshot.0;
             let text =
                 self.stream
@@ -837,6 +1201,8 @@ impl DeltaRedactor {
     ) -> T {
         self.redactor.with_snapshot(|snapshot| {
             let mut stream = std::mem::take(&mut self.stream);
+            #[cfg(feature = "mcp-auth")]
+            let _history = self.oauth_history.take();
             admit(stream.advance(snapshot.0, "", 0), snapshot)
         })
     }
@@ -1166,12 +1532,118 @@ impl fmt::Debug for Redactor {
             .finish_non_exhaustive()
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use rstest::rstest;
     use serde_json::json;
+
+    // OAuth registration regression tests begin.
+    #[cfg(feature = "mcp-auth")]
+    #[test]
+    fn oauth_capacity_preserves_live_tokens_static_patterns_and_open_delta() {
+        let static_token = "fixture-static-credential";
+        let redactor = Arc::new(redactor_with(&[("static", static_token)]));
+        let static_lease = redactor
+            .register_oauth(static_token)
+            .expect("an OAuth credential can overlap a static value");
+        drop(static_lease);
+        let mut live = Vec::new();
+        let rejected = (0..256).find_map(|index| {
+            let token = format!("test-credential-{index:06}-oauth");
+            if let Some(lease) = redactor.register_oauth(&token) {
+                live.push((token, lease));
+                None
+            } else {
+                Some(token)
+            }
+        });
+        let rejected = rejected.expect("a finite set of live registrations fills the redactor");
+        assert_eq!(
+            redactor.redact(&rejected),
+            rejected,
+            "a refused token is not registered"
+        );
+        assert!(!live.is_empty(), "there is room for live OAuth credentials");
+        for (token, _) in &live {
+            assert_eq!(redactor.redact(token), "***");
+        }
+
+        let (old, released) = live.pop().expect("a live OAuth registration");
+        let (prefix, suffix) = old.split_at(old.len() / 2);
+        let mut stream = DeltaRedactor::new(Arc::clone(&redactor));
+        let mut output = stream.push(&format!("before {prefix}"));
+        drop(released);
+        let rotation = redactor.register_oauth(&rejected);
+        output.push_str(&stream.push(&format!("{suffix} after")));
+        output.push_str(&stream.finish());
+        assert_eq!(output, "before *** after");
+        drop(stream);
+        drop(rotation);
+
+        for index in 0..256 {
+            let token = format!("rotated-credential-{index:06}-oauth");
+            let lease = redactor
+                .register_oauth(&token)
+                .expect("retired slots can be reused");
+            assert_eq!(redactor.redact(&token), "***");
+            drop(lease);
+        }
+        for (token, _) in &live {
+            assert_eq!(redactor.redact(token), "***");
+        }
+        assert_eq!(redactor.redact(static_token), "***");
+    }
+
+    #[cfg(feature = "mcp-auth")]
+    #[test]
+    fn oauth_reuses_live_and_retired_bearers_at_capacity() {
+        let permanent = "permanent-bearer-fixture";
+        let redactor = redactor_with(&[("static", permanent)]);
+        let bearer = "shared-bearer-fixture";
+        let original = redactor.register_oauth(bearer).expect("first lease");
+        let _other_leases: Vec<_> = (1..MAX_OAUTH_REGISTRATIONS)
+            .map(|index| {
+                redactor
+                    .register_oauth(&format!("different-bearer-{index:06}"))
+                    .expect("distinct bearer fits")
+            })
+            .collect();
+        let _history = redactor.protect_oauth_history();
+
+        let shared = redactor.register_oauth(bearer).expect("reuse live slot");
+        assert!(Arc::ptr_eq(&original, &shared));
+        drop((original, shared));
+        let _reissued = redactor.register_oauth(bearer).expect("reuse retired slot");
+        let _static = redactor.register_oauth(permanent).expect("no slot needed");
+        assert_eq!(
+            redactor
+                .oauth_matcher()
+                .snapshot()
+                .redact_read_output(permanent),
+            "***"
+        );
+        assert!(redactor.register_oauth("extra-bearer-fixture").is_none());
+    }
+
+    #[cfg(feature = "mcp-auth")]
+    #[test]
+    fn oauth_registration_updates_the_generation_seen_by_an_open_delta() {
+        let redactor = Arc::new(Redactor::default());
+        let mut stream = DeltaRedactor::new(Arc::clone(&redactor));
+        let old = redactor
+            .register_oauth("fixture-old-token")
+            .expect("old token registered");
+        let mut output = stream.push("before fixture-old-");
+        drop(old);
+        let _new = redactor
+            .register_oauth("fixture-new-token")
+            .expect("new token registered");
+        output.push_str(&stream.push("token and fixture-new-token after"));
+        output.push_str(&stream.finish());
+        assert_eq!(output, "before *** and *** after");
+    }
+    // OAuth registration regression tests end.
 
     fn redactor_with(secrets: &[(&str, &str)]) -> Redactor {
         let map: BTreeMap<String, String> = secrets

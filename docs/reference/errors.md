@@ -4,23 +4,6 @@ orno's error surface is a fixed set of `thiserror` enums in `orno-core::error`. 
 
 Most failures never reach a caller as these types. A call's failure is flattened to a typed [`NodeFailure`](events.md#nodefailure) on the event stream and to an [`OrnoError`](pipeline-js.md#ornoerror) in the script. A run's failure is a [`RunFailure`](events.md#runfailure) on `run_finished`. The CLI prints anything that stops a run before it starts as `error: <context>: <cause>` on stderr and exits `1`.
 
-## `CoreError`
-
-The umbrella enum. Wraps each subsystem error so a caller can match on the category.
-
-| Variant    | Carries         | Source                                           |
-| ---------- | --------------- | ------------------------------------------------ |
-| `Pipeline` | `PipelineError` | The spec `plan()` returned is invalid.           |
-| `Node`     | `NodeError`     | Call dispatch failure.                           |
-| `Agent`    | `AgentError`    | Agent-loop strictness breach.                    |
-| `Llm`      | `LlmError`      | LLM transport failure.                           |
-| `Tool`     | `ToolError`     | Tool-handler failure.                            |
-| `Mcp`      | `McpError`      | MCP client failure.                              |
-| `Script`   | `ScriptError`   | JS VM failure.                                   |
-| `Tape`     | `TapeError`     | Recording read or write failure.                 |
-| `Sandbox`  | `SandboxError`  | Sandbox setup or wrapping failure.               |
-| `Worktree` | `WorktreeError` | A git worktree call failed.                      |
-
 ## `PipelineError`
 
 | Variant            | Fields         | Cause                                                                                                                                       |
@@ -66,7 +49,6 @@ Failures of the call dispatch path. They surface as `NodeFailure::ExecutorError`
 
 | Variant          | Fields                                                 | Cause                                                                                     |
 | ---------------- | ------------------------------------------------------ | ----------------------------------------------------------------------------------------- |
-| `NotImplemented` | `id: String`                                           | A call reached a stub executor.                                                           |
 | `Execution`      | `id: String`, `#[source] Box<dyn Error + Send + Sync>` | The executor returned `Err`: spawn failure, agent-loop error, transport error.            |
 
 ## `WorktreeError`
@@ -191,7 +173,7 @@ Serialized as snake_case. A recording stores it, so a replayed recoverable failu
 
 ## `McpError`
 
-The MCP client returns these.
+The MCP client returns these for transport and lifecycle failures. A server's `isError: true` reply is an `McpToolCallResult` with `ok: false`. The handler returns `RecoverableKind::ToolReported` so the agent can continue.
 
 | Variant                | Fields                                                              | Cause                                                                                                                  |
 | ---------------------- | ------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
@@ -199,7 +181,6 @@ The MCP client returns these.
 | `HandshakeFailed`      | `server: String`, `#[source] Box<dyn Error + Send + Sync>`          | The `initialize` + `tools/list` handshake failed (for HTTP: bad URL, headers or auth. For stdio: process exited mid-handshake). |
 | `CallFailed`           | `server: String`, `tool: String`, `#[source] Box<dyn Error + Send + Sync>` | A `tools/call` request failed at the transport level, such as a connection drop. The agent loop treats it as terminal (`ToolError::Invocation`). |
 | `CallTimedOut`         | `server: String`, `tool: String`, `after_secs: u64`                 | No reply within the call's limit: the server's `call_timeout_secs`, else `mcp_defaults.call_timeout_secs`, else 30, cut to what is left of `budget.timeout_secs`. `after_secs` is the limit applied, rounded up to whole seconds. `after_secs: 0` means the run deadline had already passed, so the call was never sent. Otherwise the server is sent a cancel. The agent loop surfaces it to the model as `RecoverableKind::Timeout`, warning that the call may have partly run, or with `after_secs: 0` that the run's time budget ran out. |
-| `ToolError`            | `server: String`, `tool: String`, `message: String`                 | The server reported `isError: true`. The agent loop surfaces it to the model as `RecoverableKind::ToolReported`.       |
 
 ## SDK `worker_timeout`
 

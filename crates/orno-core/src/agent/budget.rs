@@ -23,6 +23,17 @@ fn usd_to_nanos(usd: f64) -> u64 {
     (usd.max(0.0) * NANOS_PER_USD).round() as u64
 }
 
+/// Adds `delta` without wrapping and returns this charge's own old value plus
+/// `delta`: a re-load could see a concurrent charger's later add.
+fn saturating_fetch_add(counter: &AtomicU64, delta: u64) -> u64 {
+    let old = counter
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
+            Some(old.saturating_add(delta))
+        })
+        .unwrap_or_else(|old| old);
+    old.saturating_add(delta)
+}
+
 #[expect(
     clippy::cast_precision_loss,
     reason = "only a reporting figure; limits are compared as integers"
@@ -39,6 +50,7 @@ pub struct BudgetScope {
     max_cost_nanos: Option<u64>,
     max_tool_calls: u32,
     tokens: AtomicU64,
+    raw_tokens: AtomicU64,
     input_tokens: AtomicU64,
     output_tokens: AtomicU64,
     cache_read_tokens: AtomicU64,
@@ -65,6 +77,7 @@ impl BudgetScope {
             max_cost_nanos: max_cost_usd.map(usd_to_nanos),
             max_tool_calls,
             tokens: AtomicU64::new(0),
+            raw_tokens: AtomicU64::new(0),
             input_tokens: AtomicU64::new(0),
             output_tokens: AtomicU64::new(0),
             cache_read_tokens: AtomicU64::new(0),
@@ -127,22 +140,31 @@ impl BudgetScope {
         let _spend = self.lock_spend();
         let mut over = false;
         for scope in self.chain() {
-            let _ = scope
-                .cost_nanos
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
-                    Some(old.saturating_add(delta))
-                });
-            over |= scope
-                .max_cost_nanos
-                .is_some_and(|max| scope.cost_nanos.load(Ordering::Relaxed) > max);
+            let spent = saturating_fetch_add(&scope.cost_nanos, delta);
+            over |= scope.max_cost_nanos.is_some_and(|max| spent > max);
         }
         if over { Err(BudgetKind::Cost) } else { Ok(()) }
     }
 
-    /// Tokens spent by this loop and its descendants.
+    /// Budget tokens (price-weighted when the agent has a cache price)
+    /// spent by this loop and its descendants.
     #[must_use]
     pub fn tokens_used(&self) -> u64 {
         self.tokens.load(Ordering::Relaxed)
+    }
+
+    /// Raw provider token totals reported for this loop and its descendants.
+    #[must_use]
+    pub fn raw_tokens_used(&self) -> u64 {
+        self.raw_tokens.load(Ordering::Relaxed)
+    }
+
+    /// Record a response's raw provider total on this scope and all
+    /// ancestors. Reporting only: limits apply to [`BudgetScope::charge_tokens`].
+    pub fn record_raw_tokens(&self, raw: u64) {
+        for scope in self.chain() {
+            saturating_fetch_add(&scope.raw_tokens, raw);
+        }
     }
 
     /// Prompt tokens spent by this loop and its descendants.
@@ -207,13 +229,8 @@ impl BudgetScope {
         let _spend = self.lock_spend();
         let mut over = false;
         for scope in self.chain() {
-            // Saturating so a huge delta cannot wrap and re-enable a spent budget.
-            let _ = scope
-                .tokens
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
-                    Some(old.saturating_add(delta))
-                });
-            over |= scope.max_tokens > 0 && scope.tokens_used() > scope.max_tokens;
+            let used = saturating_fetch_add(&scope.tokens, delta);
+            over |= scope.max_tokens > 0 && used > scope.max_tokens;
         }
         if over {
             Err(BudgetKind::Tokens)
@@ -472,5 +489,133 @@ mod tests {
         assert_eq!(scope.cost_remaining_usd(), None);
         assert!(scope.charge_cost(1e6).is_ok());
         assert!(!scope.cost_exhausted());
+    }
+
+    const RACE_LIMIT: u64 = 8;
+    const RACERS: usize = 24;
+    const ROUNDS: usize = 300;
+
+    /// Releases `RACERS` threads at once on a scope bounded at `RACE_LIMIT`
+    /// under an unbounded root, so no spend lock serializes them.
+    fn race_unit_charges(
+        bounded_child: impl Fn() -> Arc<BudgetScope>,
+        charge: impl Fn(&BudgetScope) -> Result<(), BudgetKind> + Sync,
+        kind: BudgetKind,
+    ) {
+        for round in 0..ROUNDS {
+            let child = bounded_child();
+            let barrier = std::sync::Barrier::new(RACERS);
+            let results: Vec<Result<(), BudgetKind>> = std::thread::scope(|s| {
+                let handles: Vec<_> = (0..RACERS)
+                    .map(|_| {
+                        s.spawn(|| {
+                            barrier.wait();
+                            charge(&child)
+                        })
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            let admitted = results.iter().filter(|r| r.is_ok()).count();
+            assert_eq!(
+                admitted as u64, RACE_LIMIT,
+                "round {round}: exactly the limit's worth of unit charges fits: {results:?}"
+            );
+            assert!(
+                results.iter().all(|r| r.is_ok() || *r == Err(kind)),
+                "round {round}: every refusal names {kind:?}: {results:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn concurrent_token_charges_admit_exactly_the_limit() {
+        race_unit_charges(
+            || {
+                let root = BudgetScope::new(0, None, 0, None);
+                BudgetScope::new(RACE_LIMIT, None, 0, Some(root))
+            },
+            |scope| scope.charge_tokens(1),
+            BudgetKind::Tokens,
+        );
+    }
+
+    #[test]
+    fn concurrent_cost_charges_admit_exactly_the_limit() {
+        #[expect(clippy::cast_precision_loss, reason = "a small exact integer")]
+        let limit_usd = RACE_LIMIT as f64 / NANOS_PER_USD;
+        race_unit_charges(
+            || {
+                let root = BudgetScope::new(0, None, 0, None);
+                BudgetScope::new(0, Some(limit_usd), 0, Some(root))
+            },
+            |scope| scope.charge_cost(1.0 / NANOS_PER_USD),
+            BudgetKind::Cost,
+        );
+    }
+
+    #[test]
+    fn a_charge_is_judged_by_the_old_value_plus_its_delta() {
+        let root = BudgetScope::new(0, None, 0, None);
+        let child = BudgetScope::new(RACE_LIMIT, None, 0, Some(root));
+
+        assert_eq!(child.charge_tokens(7), Ok(()));
+        assert_eq!(child.charge_tokens(1), Ok(()), "7 + 1 is exactly the limit");
+        assert_eq!(child.charge_tokens(1), Err(BudgetKind::Tokens));
+        assert_eq!(child.tokens_used(), 9, "a refused charge is still recorded");
+    }
+
+    #[test]
+    fn a_cost_charge_is_judged_by_the_old_value_plus_its_delta() {
+        let nano = 1.0 / NANOS_PER_USD;
+        let root = BudgetScope::new(0, None, 0, None);
+        #[expect(clippy::cast_precision_loss, reason = "a small exact integer")]
+        let child = BudgetScope::new(0, Some(RACE_LIMIT as f64 * nano), 0, Some(root));
+
+        assert_eq!(child.charge_cost(7.0 * nano), Ok(()));
+        assert_eq!(
+            child.charge_cost(nano),
+            Ok(()),
+            "7 + 1 nanos is exactly the limit"
+        );
+        assert_eq!(child.charge_cost(nano), Err(BudgetKind::Cost));
+        assert_eq!(
+            usd_to_nanos(child.cost_used_usd()),
+            9,
+            "a refused charge is still recorded"
+        );
+    }
+
+    #[test]
+    fn raw_tokens_reach_every_ancestor_apart_from_the_weighted_charge() {
+        let root = BudgetScope::new(10_000, None, 0, None);
+        let child = BudgetScope::new(0, None, 0, Some(Arc::clone(&root)));
+        let grandchild = BudgetScope::new(0, None, 0, Some(Arc::clone(&child)));
+
+        grandchild.record_raw_tokens(15_000);
+        assert!(grandchild.charge_tokens(6_900).is_ok());
+
+        for (name, scope) in [
+            ("root", &root),
+            ("child", &child),
+            ("grandchild", &grandchild),
+        ] {
+            assert_eq!(scope.raw_tokens_used(), 15_000, "{name} raw");
+            assert_eq!(scope.tokens_used(), 6_900, "{name} weighted");
+        }
+        assert_eq!(root.over_limit(), None, "raw spend is reporting only");
+    }
+
+    #[test]
+    fn raw_tokens_saturate_instead_of_wrapping() {
+        let root = BudgetScope::new(0, None, 0, None);
+        let child = BudgetScope::new(0, None, 0, Some(Arc::clone(&root)));
+
+        child.record_raw_tokens(u64::MAX - 1);
+        child.record_raw_tokens(10);
+
+        assert_eq!(child.raw_tokens_used(), u64::MAX);
+        assert_eq!(root.raw_tokens_used(), u64::MAX);
+        assert_eq!(root.tokens_used(), 0);
     }
 }

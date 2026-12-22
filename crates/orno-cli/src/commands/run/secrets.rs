@@ -3,14 +3,21 @@
 //! maps a script run receives.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::fs::File;
+use std::io::Read;
 use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail};
+use serde_json::Value;
 
-use orno_core::pipeline::secret::opaque_env_value;
-use orno_core::pipeline::{PipelineSpec, credential_env_key};
+use orno_core::events::Redactor;
+use orno_core::pipeline::PipelineSpec;
 
 use super::RunFlags;
+
+pub(crate) fn host_env(name: &str) -> Option<String> {
+    std::env::var(name).ok()
+}
 
 /// Values for the names a script declares in `export const env` and
 /// `export const secrets`.
@@ -25,11 +32,11 @@ pub(crate) struct ResolvedInputs {
 /// - `env`: the process environment for `env_names` < `--env-file` (later
 ///   files shadow earlier) < `-e KEY=VAL` (last flag wins).
 /// - `secrets`: the process environment for `secret_names` <
-///   `--secrets-file` (later files shadow earlier).
+///   private env files < `--secrets-file` (later files shadow earlier).
 ///
 /// Classification is by name. A binding whose key is declared in
-/// `secret_names` always lands in `secrets`, even when it arrives via an
-/// env file. A secret on `-e` is refused outright: `argv` leaks into
+/// `secret_names` always lands in `secrets`. Only private files may supply
+/// secrets on Unix. A secret on `-e` is refused because `argv` leaks into
 /// `HISTFILE` and `ps`.
 pub(crate) fn resolve_declared(
     env_names: &[String],
@@ -55,7 +62,7 @@ pub(crate) fn resolve_declared(
     }
 
     for file in &flags.env_files {
-        for (k, v) in parse_dotenv(file)? {
+        for (k, v) in read_dotenv(file, DotenvSource::Env(&declared_secrets))? {
             if declared_secrets.contains(k.as_str()) {
                 secrets.insert(k, v);
             } else if declared_env.contains(k.as_str()) {
@@ -72,7 +79,7 @@ pub(crate) fn resolve_declared(
     }
 
     for file in &flags.secrets_files {
-        for (k, v) in parse_dotenv(file)? {
+        for (k, v) in read_dotenv(file, DotenvSource::Secrets)? {
             if !declared_secrets.contains(k.as_str()) {
                 bail!(
                     "`--secrets-file` `{}` contains key `{k}` which is not declared \
@@ -109,7 +116,7 @@ fn parse_inline_env(s: &str) -> Result<(String, String)> {
         bail!("empty key in `-e` argument");
     }
     if v.is_empty() {
-        tracing::warn!(key = %k, "empty value for `-e {k}=` — did you mean to unset this variable?");
+        tracing::warn!(key = %k, "empty value for `-e`");
     }
     Ok((k.to_string(), v.to_string()))
 }
@@ -117,56 +124,6 @@ fn parse_inline_env(s: &str) -> Result<(String, String)> {
 /// Declared secrets, the API keys of the providers this pipeline uses, the
 /// credential-looking literals in the spec and `bash_env.pass` values, so
 /// credentials that were never declared as secrets are still redacted.
-pub(crate) fn redaction_values(
-    spec: &PipelineSpec,
-    secrets: &BTreeMap<String, String>,
-) -> BTreeMap<String, String> {
-    redaction_values_with(spec, secrets, |name| std::env::var(name).ok())
-}
-
-/// [`redaction_values`] reading provider keys and passed variables through `lookup`.
-pub(crate) fn redaction_values_with(
-    spec: &PipelineSpec,
-    secrets: &BTreeMap<String, String>,
-    lookup: impl Fn(&str) -> Option<String>,
-) -> BTreeMap<String, String> {
-    let providers = spec.agents.values().map(|a| a.provider.as_str());
-    let mut out = provider_key_values(secrets, providers, &lookup);
-    for (key, value) in spec.literal_credentials() {
-        out.entry(key).or_insert(value);
-    }
-    for (name, value) in bash_pass_values(spec, &lookup) {
-        // A declared secret may share the name yet hold another value; the shell gets this one.
-        if out.get(&name).is_some_and(|existing| *existing != value) {
-            out.insert(format!("bash_env.pass.{name}"), value);
-        } else {
-            out.entry(name).or_insert(value);
-        }
-    }
-    out
-}
-
-/// Values of the agents' `bash_env.pass` names that look like credentials: a
-/// credential-shaped name, or an opaque value under any name.
-pub(crate) fn bash_pass_values(
-    spec: &PipelineSpec,
-    lookup: impl Fn(&str) -> Option<String>,
-) -> BTreeMap<String, String> {
-    let names: BTreeSet<&str> = spec
-        .agents
-        .values()
-        .flat_map(|agent| agent.policy.bash_env.pass.iter().map(String::as_str))
-        .collect();
-    names
-        .into_iter()
-        .filter_map(|name| {
-            let value = lookup(name)?;
-            (credential_env_key(name) || opaque_env_value(&value))
-                .then(|| (name.to_string(), value))
-        })
-        .collect()
-}
-
 pub(crate) fn provider_key_values<'a>(
     secrets: &BTreeMap<String, String>,
     providers: impl Iterator<Item = &'a str>,
@@ -175,65 +132,164 @@ pub(crate) fn provider_key_values<'a>(
     let mut out = secrets.clone();
     for env_name in providers.filter_map(orno_core::llm::provider_api_key_env) {
         if let Some(value) = lookup(env_name) {
-            out.entry(env_name.to_string()).or_insert(value);
+            let name = if out.get(env_name).is_some_and(|existing| existing != &value) {
+                format!("provider_env:{env_name}")
+            } else {
+                env_name.to_owned()
+            };
+            out.entry(name).or_insert(value);
         }
     }
     out
 }
 
-/// Dotenv parser supporting the dialect features common to bash-style
-/// `.env` files: `KEY=VAL` per line, blank lines and full-line `#`
-/// comments skipped, optional `export` prefix stripped, double-quoted
-/// or single-quoted values (literal contents, no escape processing),
-/// and inline `# comment` after an unquoted value when preceded by
-/// whitespace. Variable expansion (`$OTHER`) is intentionally not
-/// supported — the parser must not silently change a secret literal.
-/// Later duplicate keys within the same file win on the consumer side
-/// via `BTreeMap::insert`.
-pub(super) fn parse_dotenv(path: &Path) -> Result<Vec<(String, String)>> {
-    // Refuse to read an env file whose mode allows group/other access:
-    // a secrets-bearing dotenv must be 0600 so a co-tenant on a shared
-    // host cannot tail it. The check is Unix-only — Windows ACLs do not
-    // map cleanly onto a `mode_t` and a plain bitmask check would either
-    // misclassify or impose a meaningless invariant. Operators on
-    // Windows are responsible for ACL hygiene out-of-band.
+/// Establish a redactor before validating any potentially secret-bearing plan fields.
+pub(crate) fn preliminary_redactor(
+    plan: &Value,
+    known: &BTreeMap<String, String>,
+    declared: &[String],
+) -> Redactor {
+    let providers = plan["agents"].as_object().into_iter().flat_map(|agents| {
+        agents
+            .values()
+            .filter_map(|agent| agent["provider"].as_str())
+    });
+    let inferred = provider_key_values(known, providers, host_env);
+    serde_json::from_value::<PipelineSpec>(plan.clone()).map_or_else(
+        |_| {
+            let mut literals: BTreeSet<_> = inferred.values().map(String::as_str).collect();
+            for section in ["agents", "commands", "mcp_servers"] {
+                for item in plan[section]
+                    .as_object()
+                    .into_iter()
+                    .flat_map(serde_json::Map::values)
+                {
+                    let credential_sites = [
+                        item.get("headers"),
+                        item.get("env"),
+                        item.pointer("/policy/bash_env/set"),
+                        item.get("auth"),
+                    ];
+                    for value in credential_sites.into_iter().flatten() {
+                        collect_raw_credentials(value, &mut literals);
+                    }
+                }
+            }
+            Redactor::new(
+                &literals
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, text)| (i.to_string(), text.to_owned()))
+                    .collect(),
+            )
+        },
+        |spec| {
+            Redactor::for_pipeline(&spec, known, host_env)
+                .combined_with(&spec.inspection_redactor(known, declared))
+        },
+    )
+}
+
+// Malformed credential fields can contain nested strings that serde would reject.
+fn collect_raw_credentials<'a>(value: &'a Value, values: &mut BTreeSet<&'a str>) {
+    match value {
+        Value::String(text) => {
+            values.insert(text);
+        },
+        Value::Array(items) => {
+            for item in items {
+                collect_raw_credentials(item, values);
+            }
+        },
+        Value::Object(fields) => {
+            for value in fields.values() {
+                collect_raw_credentials(value, values);
+            }
+        },
+        _ => {},
+    }
+}
+
+/// Scrub the full displayed chain while preserving the signal-based exit code.
+pub(crate) fn redacted_error(redactor: &Redactor, error: anyhow::Error) -> anyhow::Error {
+    if error.is::<crate::commands::Interrupted>() {
+        return error;
+    }
+    anyhow::Error::msg(redactor.redact(&format!("{error:#}")).into_owned())
+}
+
+const MAX_DOTENV_BYTES: usize = 1024 * 1024;
+
+#[derive(Clone, Copy)]
+enum DotenvSource<'a> {
+    Env(&'a HashSet<&'a str>),
+    Secrets,
+}
+
+fn read_dotenv(path: &Path, source: DotenvSource<'_>) -> Result<Vec<(String, String)>> {
+    let file =
+        File::open(path).with_context(|| format!("opening env file `{}`", path.display()))?;
+
+    // Check the opened object so the permission check covers the bytes we read.
     #[cfg(unix)]
-    {
+    let public_mode = {
         use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(path)
+        let mode = file
+            .metadata()
             .with_context(|| format!("checking permissions of env file `{}`", path.display()))?
             .permissions()
-            .mode();
-        if mode & 0o077 != 0 {
-            anyhow::bail!(
-                "env file `{}` has permissions {:#o} — secrets files must be 0600 \
-                 (run: chmod 600 {})",
-                path.display(),
-                mode & 0o777,
-                path.display()
-            );
-        }
+            .mode()
+            & 0o777;
+        (mode & 0o077 != 0).then_some(mode)
+    };
+    #[cfg(not(unix))]
+    let public_mode = None::<u32>;
+
+    if let (DotenvSource::Secrets, Some(mode)) = (source, public_mode) {
+        bail!(
+            "`--secrets-file` `{}` has permissions {mode:#05o} — secrets files must be 0600",
+            path.display(),
+        );
     }
 
-    let contents = std::fs::read_to_string(path)
+    let mut bytes = Vec::new();
+    file.take(MAX_DOTENV_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
         .with_context(|| format!("reading env file `{}`", path.display()))?;
+    if bytes.len() > MAX_DOTENV_BYTES {
+        bail!(
+            "env file `{}` exceeds the {MAX_DOTENV_BYTES}-byte limit",
+            path.display(),
+        );
+    }
+    let contents = std::str::from_utf8(&bytes)
+        .with_context(|| format!("env file `{}` is not valid UTF-8", path.display()))?;
+    let bindings = parse_dotenv(path, contents)?;
+    if let (DotenvSource::Env(secret_names), Some(mode)) = (source, public_mode)
+        && let Some((key, _)) = bindings
+            .iter()
+            .find(|(key, _)| secret_names.contains(key.as_str()))
+    {
+        bail!(
+            "`--env-file` `{}` has permissions {mode:#05o} and contains declared secret `{key}`; \
+             use a private file with permissions 0600",
+            path.display()
+        );
+    }
+    Ok(bindings)
+}
 
-    // Strip a leading UTF-8 BOM (`U+FEFF`). Some Windows editors prepend
-    // one when saving a file as UTF-8; leaving it in front of the first
-    // line would make the first key parse as `\u{FEFF}KEY`, which the
-    // runner then routes to the wrong env entry.
-    let stripped = contents.strip_prefix('\u{FEFF}').unwrap_or(&contents);
+fn parse_dotenv(path: &Path, contents: &str) -> Result<Vec<(String, String)>> {
+    // Some editors prepend a UTF-8 BOM that would become part of the first key.
+    let stripped = contents.strip_prefix('\u{FEFF}').unwrap_or(contents);
+    let mut lines = stripped.split_inclusive('\n').enumerate();
 
     let mut out = Vec::new();
-    for (lineno, raw) in stripped.lines().enumerate() {
-        let line = raw.trim();
+    while let Some((lineno, raw)) = lines.next() {
+        let line = raw.trim_start();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        // Strip the optional `export ` prefix (literal — a single ASCII
-        // space). Other whitespace (e.g. tabs) between `export` and the
-        // key is uncommon in real .env files and easy to flag as the
-        // user's typo by failing the `KEY=VAL` parse below.
         let body = line.strip_prefix("export ").unwrap_or(line).trim_start();
         let (k, raw_value) = body.split_once('=').ok_or_else(|| {
             anyhow!(
@@ -246,7 +302,7 @@ pub(super) fn parse_dotenv(path: &Path) -> Result<Vec<(String, String)>> {
         if key.is_empty() {
             bail!("`{}` line {}: empty key", path.display(), lineno + 1);
         }
-        let value = parse_dotenv_value(raw_value).with_context(|| {
+        let value = parse_dotenv_value(raw_value, &mut lines).with_context(|| {
             format!(
                 "`{}` line {}: malformed value for `{key}`",
                 path.display(),
@@ -258,48 +314,57 @@ pub(super) fn parse_dotenv(path: &Path) -> Result<Vec<(String, String)>> {
     Ok(out)
 }
 
-/// Decode the right-hand side of a `KEY=VAL` line according to the
-/// dotenv dialect documented on `parse_dotenv`. Single- and
-/// double-quoted forms are literal — no escape sequences are
-/// interpreted, so a secret containing `\n` round-trips byte-for-byte.
-fn parse_dotenv_value(raw: &str) -> Result<String> {
+fn parse_dotenv_value<'a>(
+    raw: &'a str,
+    lines: &mut impl Iterator<Item = (usize, &'a str)>,
+) -> Result<String> {
     let trimmed = raw.trim_start();
-    // Empty value, or value area is only an inline comment.
     if trimmed.is_empty() || trimmed.starts_with('#') {
         return Ok(String::new());
     }
 
-    if let Some(rest) = trimmed.strip_prefix('"') {
-        let end = rest
-            .find('"')
-            .ok_or_else(|| anyhow!("unterminated double-quoted value"))?;
-        let value = &rest[..end];
-        let tail = rest[end + 1..].trim_start();
-        if !tail.is_empty() && !tail.starts_with('#') {
-            bail!("trailing content after closing double-quote");
-        }
-        return Ok(value.to_string());
-    }
-    if let Some(rest) = trimmed.strip_prefix('\'') {
-        let end = rest
-            .find('\'')
-            .ok_or_else(|| anyhow!("unterminated single-quoted value"))?;
-        let value = &rest[..end];
-        let tail = rest[end + 1..].trim_start();
-        if !tail.is_empty() && !tail.starts_with('#') {
-            bail!("trailing content after closing single-quote");
-        }
-        return Ok(value.to_string());
+    if let Some(quote @ ('"' | '\'')) = trimmed.chars().next() {
+        return parse_dotenv_quoted(quote, &trimmed[1..], lines);
     }
 
-    // Unquoted value. An inline comment starts at the first whitespace
-    // followed by `#`; a `#` directly inside the token (e.g. a password
-    // with `#` characters) is preserved.
+    // Preserve hashes inside unquoted values unless separated by whitespace.
     let cut = trimmed
         .find(" #")
         .or_else(|| trimmed.find("\t#"))
         .unwrap_or(trimmed.len());
     Ok(trimmed[..cut].trim_end().to_string())
+}
+
+fn parse_dotenv_quoted<'a>(
+    quote: char,
+    rest: &'a str,
+    lines: &mut impl Iterator<Item = (usize, &'a str)>,
+) -> Result<String> {
+    let quote_name = if quote == '"' { "double" } else { "single" };
+    let mut value = String::new();
+    for line in std::iter::once(rest).chain(lines.map(|(_, line)| line)) {
+        if let Some((part, tail)) = line.split_once(quote) {
+            let tail = tail.trim_start();
+            if !tail.is_empty() && !tail.starts_with('#') {
+                bail!("trailing content after closing {quote_name}-quote");
+            }
+            value.push_str(part);
+            return Ok(if quote == '"' {
+                value.replace("\\n", "\n")
+            } else {
+                value
+            });
+        }
+        if quote == '"'
+            && let Some(part) = line.strip_suffix("\r\n")
+        {
+            value.push_str(part);
+            value.push('\n');
+        } else {
+            value.push_str(line);
+        }
+    }
+    bail!("unterminated {quote_name}-quoted value")
 }
 
 #[cfg(test)]
@@ -308,12 +373,12 @@ mod parse_dotenv_tests {
     use std::io::Write;
     use tempfile::NamedTempFile;
 
-    /// Write `body` to a temp file and parse it through `parse_dotenv`,
+    /// Write `body` to a temp file and parse it through `read_dotenv`,
     /// returning the parsed (key, value) pairs.
     fn parse(body: &str) -> Result<Vec<(String, String)>> {
         let mut tmp = NamedTempFile::new().expect("temp file");
         tmp.write_all(body.as_bytes()).expect("write");
-        parse_dotenv(tmp.path())
+        read_dotenv(tmp.path(), DotenvSource::Secrets)
     }
 
     #[test]
@@ -477,7 +542,8 @@ mod parse_dotenv_tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))
             .expect("set permissions");
 
-        let err = parse_dotenv(&path).expect_err("world-readable file must be rejected");
+        let err = read_dotenv(&path, DotenvSource::Secrets)
+            .expect_err("world-readable file must be rejected");
         // The error message should contain the remediation hint from the existing error path.
         let msg = format!("{err}");
         assert!(
@@ -516,8 +582,8 @@ mod provider_key_tests {
 mod header_redaction_tests {
     use super::*;
 
-    fn spec_with_headers(headers: &[(&str, serde_json::Value)]) -> PipelineSpec {
-        let headers: serde_json::Map<String, serde_json::Value> = headers
+    fn spec_with_headers(headers: &[(&str, Value)]) -> PipelineSpec {
+        let headers: serde_json::Map<String, Value> = headers
             .iter()
             .map(|(k, v)| ((*k).to_string(), v.clone()))
             .collect();
@@ -542,19 +608,15 @@ mod header_redaction_tests {
             ("X-Ref", serde_json::json!({ "$secret": "TENANT" })),
         ]);
 
-        let values = redaction_values(&spec, &BTreeMap::new());
-
-        assert!(values.values().any(|v| v == "literal-hdr-value"));
-        assert!(
-            !values.keys().any(|k| k.contains("X-Ref")),
-            "a reference is covered through the secret it names: {values:?}"
-        );
+        let redactor = Redactor::for_pipeline(&spec, &BTreeMap::new(), |_| None);
+        assert_ne!(redactor.redact("literal-hdr-value"), "literal-hdr-value");
+        assert_eq!(redactor.redact("TENANT"), "TENANT");
     }
 
     #[test]
     fn redactor_scrubs_a_literal_header_value_from_event_text() {
         let spec = spec_with_headers(&[("X-Literal", serde_json::json!("literal-hdr-value"))]);
-        let redactor = orno_core::events::Redactor::new(&redaction_values(&spec, &BTreeMap::new()));
+        let redactor = Redactor::for_pipeline(&spec, &BTreeMap::new(), |_| None);
 
         let redacted = redactor.redact("upstream said: bad header literal-hdr-value");
 
@@ -573,7 +635,7 @@ mod resolve_declared_tests {
     }
 
     /// `tempfile` creates files with mode 0600 on Unix, which
-    /// `parse_dotenv` requires.
+    /// `--secrets-file` requires.
     fn write_secrets_file(body: &str) -> NamedTempFile {
         let mut tmp = NamedTempFile::new().expect("temp file");
         tmp.write_all(body.as_bytes()).expect("write");
@@ -638,9 +700,9 @@ mod bash_pass_redaction_tests {
 
     use super::*;
 
-    fn agent(pass: &[&str]) -> serde_json::Value {
+    fn agent(pass: &[&str]) -> Value {
         serde_json::json!({
-            "model": "m", "provider": "ollama",
+            "model": "m", "provider": "openai",
             "policy": {
                 "max_iterations": 1, "max_total_tokens": 1, "max_tool_calls": 0,
                 "max_subagent_depth": 0, "allow_mutations": false,
@@ -675,91 +737,81 @@ mod bash_pass_redaction_tests {
     fn a_passed_credential_named_variable_joins_the_redaction_set() {
         let spec = spec_passing(&["GITHUB_TOKEN"], &[]);
 
-        let values = bash_pass_values(&spec, host_env);
-
-        assert_eq!(
-            values.get("GITHUB_TOKEN").map(String::as_str),
-            Some("ghp_abc123")
-        );
+        let redactor = Redactor::for_pipeline(&spec, &BTreeMap::new(), host_env);
+        assert_ne!(redactor.redact("ghp_abc123"), "ghp_abc123");
     }
 
     #[test]
     fn a_credential_name_is_redacted_whatever_its_value_looks_like() {
         let spec = spec_passing(&["SHORT_TOKEN"], &[]);
-
-        let values = bash_pass_values(&spec, host_env);
-
-        assert_eq!(values.get("SHORT_TOKEN").map(String::as_str), Some("x"));
+        let redactor = Redactor::for_pipeline(&spec, &BTreeMap::new(), host_env);
+        assert_ne!(redactor.redact("x"), "x");
     }
 
     #[test]
     fn an_opaque_value_under_an_ordinary_name_joins_the_redaction_set() {
         let spec = spec_passing(&[], &["MY_VAR"]);
-
-        let values = bash_pass_values(&spec, host_env);
-
-        assert_eq!(
-            values.get("MY_VAR").map(String::as_str),
-            Some("a1b2c3d4e5f6g7h8i9")
-        );
+        let redactor = Redactor::for_pipeline(&spec, &BTreeMap::new(), host_env);
+        assert_ne!(redactor.redact("a1b2c3d4e5f6g7h8i9"), "a1b2c3d4e5f6g7h8i9");
     }
 
     #[test]
     fn ordinary_values_under_ordinary_names_are_not_redacted() {
         let spec = spec_passing(&["DEBUG"], &["WORK_DIR"]);
-
-        let values = bash_pass_values(&spec, host_env);
-
-        assert!(values.is_empty(), "{values:?}");
+        let redactor = Redactor::for_pipeline(&spec, &BTreeMap::new(), host_env);
+        assert!(redactor.is_noop());
     }
 
     #[test]
     fn an_unset_passed_name_adds_nothing() {
         let spec = spec_passing(&["UNSET_TOKEN"], &[]);
-
-        let values = bash_pass_values(&spec, host_env);
-
-        assert!(values.is_empty(), "{values:?}");
+        let redactor = Redactor::for_pipeline(&spec, &BTreeMap::new(), host_env);
+        assert!(redactor.is_noop());
     }
 
     #[test]
-    fn only_names_listed_in_pass_are_read() {
+    fn only_provider_keys_and_names_listed_in_pass_are_read() {
         let spec = spec_passing(&["GITHUB_TOKEN"], &["MY_VAR", "DEBUG"]);
         let queried = std::cell::RefCell::new(BTreeSet::new());
-
-        let values = bash_pass_values(&spec, |name| {
-            queried.borrow_mut().insert(name.to_string());
+        let redactor = Redactor::for_pipeline(&spec, &BTreeMap::new(), |name| {
+            queried.borrow_mut().insert(name.to_owned());
             host_env(name)
         });
-
         assert_eq!(
             queried.into_inner(),
-            BTreeSet::from(["DEBUG", "GITHUB_TOKEN", "MY_VAR"].map(String::from))
+            BTreeSet::from(["DEBUG", "GITHUB_TOKEN", "MY_VAR", "OPENAI_API_KEY"].map(String::from))
         );
-        assert_eq!(
-            values.keys().map(String::as_str).collect::<Vec<_>>(),
-            ["GITHUB_TOKEN", "MY_VAR"]
-        );
+        assert_ne!(redactor.redact("ghp_abc123"), "ghp_abc123");
+        assert_ne!(redactor.redact("a1b2c3d4e5f6g7h8i9"), "a1b2c3d4e5f6g7h8i9");
     }
 
     #[test]
-    fn redaction_values_include_passed_credentials_and_declared_secrets() {
+    fn declared_secrets_and_host_credentials_with_the_same_name_are_all_protected() {
         let spec = spec_passing(&["GITHUB_TOKEN"], &[]);
-        let declared = BTreeMap::from([("OWN".to_string(), "own-secret-value".to_string())]);
-
-        let values = redaction_values_with(&spec, &declared, host_env);
-
-        assert_eq!(
-            values.get("GITHUB_TOKEN").map(String::as_str),
-            Some("ghp_abc123")
-        );
-        assert_eq!(
-            values.get("OWN").map(String::as_str),
-            Some("own-secret-value")
-        );
-        let redacted = orno_core::events::Redactor::new(&values)
-            .redact("bash printed ghp_abc123 and own-secret-value");
-        assert!(!redacted.contains("ghp_abc123"), "{redacted}");
-        assert!(!redacted.contains("own-secret-value"), "{redacted}");
+        let declared = BTreeMap::from([
+            (
+                "GITHUB_TOKEN".to_owned(),
+                "declared-github-value".to_owned(),
+            ),
+            (
+                "OPENAI_API_KEY".to_owned(),
+                "declared-openai-value".to_owned(),
+            ),
+        ]);
+        let redactor = Redactor::for_pipeline(&spec, &declared, |name| {
+            if name == "OPENAI_API_KEY" {
+                Some("host-openai-value".to_owned())
+            } else {
+                host_env(name)
+            }
+        });
+        for credential in [
+            "declared-github-value",
+            "ghp_abc123",
+            "declared-openai-value",
+            "host-openai-value",
+        ] {
+            assert_ne!(redactor.redact(credential), credential);
+        }
     }
 }

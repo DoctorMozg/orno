@@ -43,7 +43,8 @@ pub fn is_blocked_ipv4(v4: Ipv4Addr) -> bool {
 /// Blocks every `IPv6` address that is non-public or that embeds a
 /// blocked `IPv4` address: unspecified, loopback, multicast, link-local,
 /// unique-local, documentation, NAT64 (`64:ff9b::/96`, `64:ff9b:1::/48`)
-/// and IPv4-mapped, IPv4-compatible, 6to4 and Teredo forms.
+/// and IPv4-mapped, IPv4-compatible, 6to4 and Teredo forms. Also covers
+/// discard-only, benchmarking and deprecated site-local addresses.
 #[must_use]
 pub fn is_blocked_ipv6(v6: Ipv6Addr) -> bool {
     let s = v6.segments();
@@ -58,7 +59,11 @@ pub fn is_blocked_ipv6(v6: Ipv6Addr) -> bool {
         || (s[0] == 0x2001 && s[1] == 0x0db8)
         // 64:ff9b::/96 and 64:ff9b:1::/48 translate onto arbitrary v4 hosts.
         || (s[0] == 0x64 && s[1] == 0xff9b && (s[2] == 0 || s[2] == 1))
-        || v6.to_ipv4_mapped().is_some_and(is_blocked_ipv4)
+        || v6.to_ipv4_mapped().is_some()
+        || s[..4] == [0x100, 0, 0, 0] // 100::/64 discard-only.
+        || s[..3] == [0x2001, 2, 0] // 2001:2::/48 benchmarking.
+        || (s[0] & 0xffc0) == 0xfec0 // fec0::/10 deprecated site-local.
+        || (s[0] == 0x3fff && s[1] & 0xf000 == 0) // 3fff::/20 documentation.
         || v6.to_ipv4().is_some_and(is_blocked_ipv4)
         // 6to4 2002::/16 carries the v4 address in bits 16..48.
         || (s[0] == 0x2002 && embedded_v4(s[1], s[2]))
@@ -152,15 +157,33 @@ pub trait HostResolver: Send + Sync + Debug {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SystemResolver;
 
+impl SystemResolver {
+    fn resolve_with(
+        host: &str,
+        lookup: impl FnOnce(&str) -> std::io::Result<Vec<IpAddr>>,
+    ) -> std::io::Result<Vec<IpAddr>> {
+        let literal = host
+            .strip_prefix('[')
+            .and_then(|host| host.strip_suffix(']'))
+            .unwrap_or(host);
+        if let Ok(ip) = literal.parse::<IpAddr>() {
+            return Ok(vec![ip]);
+        }
+        lookup(host)
+    }
+}
+
 #[async_trait]
 impl HostResolver for SystemResolver {
     async fn resolve(&self, host: &str) -> std::io::Result<Vec<IpAddr>> {
         use std::net::ToSocketAddrs;
-        let target = format!("{host}:0");
+        let host = host.to_owned();
         let join = tokio::task::spawn_blocking(move || {
-            target
-                .to_socket_addrs()
-                .map(|addrs| addrs.map(|sa| sa.ip()).collect::<Vec<_>>())
+            Self::resolve_with(&host, |host| {
+                (host, 0)
+                    .to_socket_addrs()
+                    .map(|addrs| addrs.map(|sa| sa.ip()).collect())
+            })
         });
         match tokio::time::timeout(DNS_TIMEOUT, join).await {
             Ok(Ok(res)) => res,
@@ -173,8 +196,12 @@ impl HostResolver for SystemResolver {
     }
 }
 
-/// `reqwest` DNS hook that drops blocked addresses at connect time, so
-/// the address that is checked is the address that is dialed.
+/// Find the first blocked address without reordering the DNS answers.
+pub(crate) fn first_blocked_ip(addrs: &[IpAddr], is_blocked: fn(IpAddr) -> bool) -> Option<IpAddr> {
+    addrs.iter().copied().find(|ip| is_blocked(*ip))
+}
+
+/// Connect-time DNS hook that accepts a hostname only if every answer is permitted.
 #[derive(Debug, Clone)]
 pub struct GuardedDns {
     inner: Arc<dyn HostResolver>,
@@ -201,7 +228,7 @@ impl GuardedDns {
     }
 }
 
-/// Connect-time refusal of a host whose every resolved address is
+/// Connect-time refusal of a host with a resolved address that is
 /// blocked; `WebFetch` finds it in the error chain to report a denial.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("host `{host}` resolved to blocked IP `{ip}`")]
@@ -219,24 +246,25 @@ impl Resolve for GuardedDns {
         Box::pin(async move {
             let host = name.as_str();
             let addrs = inner.resolve(host).await?;
-            let (blocked, permitted): (Vec<IpAddr>, Vec<IpAddr>) =
-                addrs.into_iter().partition(|ip| is_blocked(*ip));
-            if permitted.is_empty() {
-                let Some(&ip) = blocked.first() else {
-                    tracing::warn!(net.host = %host, "resolver returned no addresses");
-                    return Err(std::io::Error::other(format!(
-                        "host `{host}` resolved to no addresses"
-                    ))
-                    .into());
-                };
-                tracing::warn!(net.host = %host, "every resolved address is in a blocked range");
+            if let Some(ip) = first_blocked_ip(&addrs, is_blocked) {
+                tracing::warn!(net.outcome = "blocked_address", "DNS answer denied");
                 return Err(BlockedResolution {
                     host: host.to_string(),
                     ip,
                 }
                 .into());
             }
-            let permitted = permitted.into_iter().map(|ip| SocketAddr::new(ip, 0));
+            if addrs.is_empty() {
+                tracing::warn!(
+                    net.outcome = "no_addresses",
+                    "resolver returned no addresses"
+                );
+                return Err(std::io::Error::other(format!(
+                    "host `{host}` resolved to no addresses"
+                ))
+                .into());
+            }
+            let permitted = addrs.into_iter().map(|ip| SocketAddr::new(ip, 0));
             Ok(Box::new(permitted) as Addrs)
         })
     }
@@ -419,4 +447,109 @@ mod tests {
             "host `empty.test` resolved to no addresses"
         );
     }
+
+    // U14 net guard regression tests begin
+    #[rstest]
+    #[case::blocked_first(&["127.0.0.1", "192.0.2.1", "1.1.1.1"])]
+    #[case::blocked_last(&["1.1.1.1", "2606:4700:4700::1111", "127.0.0.1"])]
+    #[tokio::test]
+    async fn u14_guarded_dns_denies_any_blocked_answer(#[case] answers: &[&str]) {
+        let answers = answers.iter().map(|ip| ip.parse().unwrap()).collect();
+        let error = guarded_lookup_error(FixedResolver(Ok(answers)), "answers.test").await;
+        assert_eq!(
+            error.downcast_ref::<BlockedResolution>(),
+            Some(&BlockedResolution {
+                host: "answers.test".into(),
+                ip: "127.0.0.1".parse().unwrap(),
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn u14_guarded_dns_preserves_safe_answers_in_order() {
+        let ips: Vec<IpAddr> = ["2606:4700:4700::1111", "1.1.1.1"]
+            .into_iter()
+            .map(|ip| ip.parse().unwrap())
+            .collect();
+        let dns = GuardedDns::new(Arc::new(FixedResolver(Ok(ips.clone()))));
+
+        let answer = dns.resolve("answers.test".parse().unwrap()).await.unwrap();
+
+        assert_eq!(
+            answer.collect::<Vec<_>>(),
+            ips.into_iter()
+                .map(|ip| SocketAddr::new(ip, 0))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[rstest]
+    #[case::mapped_start("::ffff:0:0", true)]
+    #[case::mapped_end("::ffff:ffff:ffff", true)]
+    #[case::mapped_public("::ffff:101:101", true)]
+    #[case::mapped_below("::fffe:ffff:ffff", false)]
+    #[case::mapped_above("::1:0:0:0", false)]
+    #[case::discard_start("100::", true)]
+    #[case::discard_end("100::ffff:ffff:ffff:ffff", true)]
+    #[case::discard_below("ff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", false)]
+    #[case::discard_above("100:0:0:1::", false)]
+    #[case::benchmark_start("2001:2::", true)]
+    #[case::benchmark_end("2001:2:0:ffff:ffff:ffff:ffff:ffff", true)]
+    #[case::benchmark_below("2001:1:ffff:ffff:ffff:ffff:ffff:ffff", false)]
+    #[case::benchmark_above("2001:2:1::", false)]
+    #[case::site_local_start("fec0::", true)]
+    #[case::site_local_end("feff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", true)]
+    #[case::site_local_below("febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff", true)]
+    #[case::site_local_above("ff00::", true)]
+    #[case::documentation_start("3fff::", true)]
+    #[case::documentation_end("3fff:fff:ffff:ffff:ffff:ffff:ffff:ffff", true)]
+    #[case::documentation_below("3ffe:ffff:ffff:ffff:ffff:ffff:ffff:ffff", false)]
+    #[case::documentation_above("3fff:1000::", false)]
+    #[tokio::test]
+    async fn u14_guarded_dns_agrees_with_literal_boundaries(
+        #[case] ip: &str,
+        #[case] blocked: bool,
+    ) {
+        let url = reqwest::Url::parse(&format!("http://[{ip}]/")).unwrap();
+        let ip: IpAddr = ip.parse().unwrap();
+        assert_eq!(literal_ip(&url), Some(ip));
+        let dns = GuardedDns::new(Arc::new(FixedResolver(Ok(vec![ip]))));
+        let answer = dns.resolve("boundary.test".parse().unwrap()).await;
+        if blocked {
+            let Err(error) = answer else {
+                panic!("{ip} must be blocked");
+            };
+            assert_eq!(error.downcast_ref::<BlockedResolution>().unwrap().ip, ip);
+        } else {
+            assert_eq!(
+                answer.unwrap().collect::<Vec<_>>(),
+                [SocketAddr::new(ip, 0)]
+            );
+        }
+        assert_eq!(is_blocked_ip(ip), blocked, "{ip}");
+    }
+    // U14 literal resolver seam tests begin
+    #[rstest]
+    #[case::bare_ipv6("2001:db8::1", "2001:db8::1")]
+    #[case::bracketed_ipv6("[2001:db8::1]", "2001:db8::1")]
+    #[case::bare_ipv4("192.0.2.1", "192.0.2.1")]
+    fn u14_system_resolver_parses_literals_before_lookup(#[case] host: &str, #[case] ip: &str) {
+        let expected: IpAddr = ip.parse().unwrap();
+        let result = SystemResolver::resolve_with(host, |_| {
+            panic!("the hostname lookup must not receive an IP literal");
+        });
+        assert_eq!(result.unwrap(), [expected]);
+    }
+
+    #[test]
+    fn u14_system_resolver_delegates_hostnames() {
+        let expected = IpAddr::from([192, 0, 2, 1]);
+        let result = SystemResolver::resolve_with("answers.test", |host| {
+            assert_eq!(host, "answers.test");
+            Ok(vec![expected])
+        });
+        assert_eq!(result.unwrap(), [expected]);
+    }
+    // U14 literal resolver seam tests end
+    // U14 net guard regression tests end
 }

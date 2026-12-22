@@ -1,19 +1,28 @@
 //! What each `LlmRequest` the loop builds takes from its `AgentRequest`: the
 //! retry policy and the completion cap.
 
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
+use async_trait::async_trait;
 use rstest::rstest;
 
 use super::helpers::{
-    EchoTool, RecordingScriptedTransport, agent_with_tools, request, text_response,
-    tool_calls_response,
+    CapturingTransport, EchoTool, RecordingScriptedTransport, agent_with_tools, request,
+    text_response, tool_calls_response,
 };
 use crate::agent::Agent;
-use crate::events::InMemorySink;
-use crate::llm::{LlmResponse, Usage};
-use crate::middleware::ResolvedMiddleware;
+use crate::error::AgentError;
+use crate::events::{Event, InMemorySink};
+use crate::llm::{
+    DestinationPolicy, Effort, EffortResolution, EndpointOverride, LlmRequest, LlmResponse,
+    OrnoChatTool, PreparedCompletion, Usage,
+};
 use crate::middleware::budget::ContextBudgetSettings;
+use crate::middleware::cache::CacheTelemetrySettings;
+use crate::middleware::privacy::{BlockReason, Disposition};
+use crate::middleware::{MiddlewareStage, ResolvedMiddleware, StageOutcome, StageRequest};
 use crate::pipeline::RetryPolicy;
 use crate::tool::ToolEffect;
 
@@ -155,4 +164,313 @@ async fn completion_cap_under_context_budget_takes_max_output_tokens(
         .expect("run must succeed");
 
     assert_eq!(transport.max_tokens_seen(), [expected]);
+}
+
+struct EditRequestFields {
+    cap: Option<u32>,
+    deadline: Option<Instant>,
+    retry: Option<RetryPolicy>,
+    original_tools: Mutex<Arc<Vec<OrnoChatTool>>>,
+}
+
+#[async_trait]
+impl MiddlewareStage for EditRequestFields {
+    fn name(&self) -> &'static str {
+        "request_editor"
+    }
+
+    async fn on_request(&self, stage: StageRequest<'_>) -> StageOutcome {
+        stage.request.max_tokens = self.cap;
+        if let Some(retry) = self.retry {
+            stage.request.retry = retry;
+        }
+        stage.request.deadline = self.deadline;
+        stage.request.prompt = Arc::from("");
+        stage.request.provider = Arc::from("anthropic");
+        stage.request.model = Arc::from("alternative-model");
+        stage.request.cache_telemetry = !stage.request.cache_telemetry;
+        *self.original_tools.lock().unwrap() = std::mem::take(&mut stage.request.tools);
+        stage.request.temperature = Some(0.5);
+        Arc::make_mut(
+            stage
+                .request
+                .endpoint
+                .as_mut()
+                .expect("override in fixture"),
+        )
+        .headers
+        .insert("x-owner".into(), "edited".into());
+        StageOutcome::Continue
+    }
+}
+
+const STAGED_RETRY: RetryPolicy = RetryPolicy {
+    max_attempts: 3,
+    base_delay_ms: 2_000,
+    max_delay_ms: 3_000,
+};
+
+#[rstest]
+#[case::raised(Some(u32::MAX), Some(30), false, None)]
+#[case::tightened(Some(250), Some(-30), true, Some(STAGED_RETRY))]
+#[case::zero_cap(Some(0), None, false, None)]
+#[tokio::test]
+async fn stages_preserve_the_loop_request_fields(
+    #[case] cap: Option<u32>,
+    #[case] deadline_offset: Option<i32>,
+    #[case] budgeted: bool,
+    #[case] staged_retry: Option<RetryPolicy>,
+) {
+    let transport = Arc::new(CapturingTransport::new(vec![text_response("done")]));
+    let sink = Arc::new(InMemorySink::new());
+    let deadline = Instant::now() + Duration::from_secs(90);
+    let staged_deadline = deadline_offset.map(|seconds| {
+        let offset = Duration::from_secs(u64::from(seconds.unsigned_abs()));
+        if seconds < 0 {
+            deadline
+                .checked_sub(offset)
+                .expect("offset fits inside fixture deadline")
+        } else {
+            deadline + offset
+        }
+    });
+    let stage = Arc::new(EditRequestFields {
+        cap,
+        deadline: staged_deadline,
+        retry: staged_retry,
+        original_tools: Mutex::default(),
+    });
+    let agent = agent_with_tools(
+        transport.clone(),
+        sink.clone(),
+        vec![Arc::new(EchoTool::new(ToolEffect::ReadOnly, "ok"))],
+    )
+    .with_middleware_stage(stage.clone());
+    let mut req = request();
+    req.policy.max_output_tokens = Some(500);
+    req.allowed_tools = vec!["EchoTool".into()];
+    req.endpoint = Some(Arc::new(EndpointOverride {
+        base_url: None,
+        headers: BTreeMap::from([("x-owner".into(), "user@example.test".into())]),
+    }));
+    req.retry = CUSTOM_RETRY;
+    req.deadline = Some(deadline);
+    req.middleware = Arc::new(ResolvedMiddleware {
+        context_budget: budgeted.then_some(ContextBudgetSettings {
+            window_tokens: 100_000,
+            completion_reserve: 1_000,
+            tools: None,
+        }),
+        cache_telemetry: budgeted.then_some(CacheTelemetrySettings {}),
+        pii: super::helpers::resolved_pii(&[super::helpers::email_rule()])
+            .pii
+            .clone(),
+        ..ResolvedMiddleware::default()
+    });
+    let (provider, model) = (Arc::clone(&req.provider), Arc::clone(&req.model));
+
+    agent
+        .run("run_test", "n", req)
+        .await
+        .result
+        .expect("run must succeed");
+
+    let sent = transport.requests();
+    let [seen] = sent.as_slice() else {
+        panic!("expected exactly one request");
+    };
+    assert_eq!(seen.tools.len(), 1);
+    assert_eq!(seen.tools[0].name, "EchoTool");
+    assert!(Arc::ptr_eq(
+        &seen.tools,
+        &stage.original_tools.lock().unwrap()
+    ));
+    assert_eq!(
+        seen.endpoint.as_ref().unwrap().headers["x-owner"],
+        "[REDACTED:EMAIL]"
+    );
+    assert_eq!(seen.temperature, None);
+    assert_eq!(
+        (
+            &seen.provider,
+            &seen.model,
+            seen.cache_telemetry,
+            seen.max_tokens,
+            seen.deadline,
+            seen.retry
+        ),
+        (
+            &provider,
+            &model,
+            budgeted,
+            Some(cap.filter(|&cap| cap > 0).unwrap_or(500).min(500)),
+            Some(staged_deadline.unwrap_or(deadline).min(deadline)),
+            CUSTOM_RETRY
+        ),
+    );
+    assert!(sink.snapshot().iter().any(|env| matches!(
+        &env.event,
+        Event::LlmRequestStarted { prompt_excerpt, .. } if prompt_excerpt.is_empty()
+    )));
+}
+
+/// Records the endpoint headers of every request it answers.
+#[derive(Default)]
+struct HeaderRecordingTransport {
+    headers_seen: Mutex<Vec<BTreeMap<String, String>>>,
+}
+
+#[async_trait::async_trait]
+impl crate::llm::LlmTransport for HeaderRecordingTransport {
+    async fn complete(&self, req: LlmRequest) -> Result<LlmResponse, crate::error::LlmError> {
+        let headers = req
+            .endpoint
+            .as_ref()
+            .map(|endpoint| endpoint.headers.clone())
+            .unwrap_or_default();
+        self.headers_seen.lock().unwrap().push(headers);
+        Ok(text_response("done"))
+    }
+}
+
+const TENANT_KEY: &str = "tenant-key-4711";
+
+// The recognizer matches the credential itself, so only the credential-header rule keeps it intact.
+#[rstest]
+#[case::azure_style("openai", "api-key")]
+#[case::gateway_x_api_key("openrouter", "X-Api-Key")]
+#[case::lower_x_api_key("openai", "x-api-key")]
+#[case::proxy_authorization("ollama", "Proxy-Authorization")]
+#[tokio::test]
+async fn credential_header_reaches_the_transport_verbatim_under_pii(
+    #[case] provider: &str,
+    #[case] header: &str,
+) {
+    let transport = Arc::new(HeaderRecordingTransport::default());
+    let agent = agent_with_tools(transport.clone(), Arc::new(InMemorySink::new()), Vec::new());
+    let mut req = request();
+    req.provider = Arc::from(provider);
+    req.endpoint = Some(Arc::new(EndpointOverride {
+        base_url: Some("https://gateway.example/v1".into()),
+        headers: BTreeMap::from([(header.to_string(), TENANT_KEY.to_string())]),
+    }));
+    let config: crate::middleware::MiddlewareConfig = serde_json::from_value(serde_json::json!({
+        "pii": {"recognizers": [
+            {"id": "tenant_key", "kind": "regex", "pattern": "tenant-key-\\d+", "action": "redact"}
+        ]}
+    }))
+    .unwrap();
+    req.middleware = Arc::new(config.resolve(None));
+
+    agent
+        .run("run_test", "n", req)
+        .await
+        .result
+        .expect("a credential header is not privacy-checked content");
+
+    let seen = transport.headers_seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].get(header).map(String::as_str), Some(TENANT_KEY));
+}
+
+/// Whether probes were allowed, and how `BLOCKED_DESTINATION` fared, as one transport method saw it.
+type PolicySeen = (bool, Result<(), Disposition>);
+
+const BLOCKED_DESTINATION: &str = "https://blocked.example/v1";
+
+/// Records what the loop's destination policy allows, from both policy-taking methods.
+#[derive(Default)]
+struct PolicyRecordingTransport {
+    effort_seen: Mutex<Vec<PolicySeen>>,
+    protected_seen: Mutex<Vec<PolicySeen>>,
+}
+
+fn observe(policy: &DestinationPolicy) -> PolicySeen {
+    let checked = match policy.check_destination(BLOCKED_DESTINATION) {
+        Ok(()) => Ok(()),
+        Err(AgentError::PrivacyBlocked { decision }) => Err(decision.disposition),
+        Err(other) => panic!("expected PrivacyBlocked, got {other:?}"),
+    };
+    (policy.allows_unprepared_probe(), checked)
+}
+
+#[async_trait::async_trait]
+impl crate::llm::LlmTransport for PolicyRecordingTransport {
+    async fn complete(&self, _req: LlmRequest) -> Result<LlmResponse, crate::error::LlmError> {
+        Ok(text_response("done"))
+    }
+
+    async fn prepare_protected(
+        &self,
+        req: LlmRequest,
+        policy: &DestinationPolicy,
+    ) -> Result<PreparedCompletion<'_>, AgentError> {
+        self.protected_seen.lock().unwrap().push(observe(policy));
+        Ok(self.complete(req))
+    }
+
+    async fn resolve_effort(
+        &self,
+        req: &LlmRequest,
+        policy: &DestinationPolicy,
+    ) -> Option<EffortResolution> {
+        self.effort_seen.lock().unwrap().push(observe(policy));
+        req.effort.map(|requested| EffortResolution {
+            requested,
+            resolved: None,
+        })
+    }
+}
+
+fn middleware(pii: bool) -> Arc<ResolvedMiddleware> {
+    if !pii {
+        return Arc::new(ResolvedMiddleware::default());
+    }
+    let config: crate::middleware::MiddlewareConfig = serde_json::from_value(serde_json::json!({
+        "pii": {"recognizers": [
+            {"id": "blocked_host", "kind": "regex", "pattern": "blocked\\.example", "action": "redact"}
+        ]}
+    }))
+    .unwrap();
+    Arc::new(config.resolve(None))
+}
+
+// Only `pii` routes the call through `prepare_protected`, so without it that method may stay unseen.
+#[rstest]
+#[case::pii(true, (false, Err(Disposition::Blocked(BlockReason::Identity))))]
+#[case::no_pii(false, (true, Ok(())))]
+#[tokio::test]
+async fn loop_hands_the_transport_the_policy_its_middleware_implies(
+    #[case] pii: bool,
+    #[case] expected: PolicySeen,
+) {
+    let transport = Arc::new(PolicyRecordingTransport::default());
+    let agent = agent_with_tools(transport.clone(), Arc::new(InMemorySink::new()), Vec::new());
+    let mut req = request();
+    req.effort = Some(Effort::High);
+    req.middleware = middleware(pii);
+
+    agent
+        .run("run_test", "n", req)
+        .await
+        .result
+        .expect("the run must finish");
+
+    let effort_seen = transport.effort_seen.lock().unwrap().clone();
+    let protected_seen = transport.protected_seen.lock().unwrap().clone();
+    assert!(!effort_seen.is_empty(), "resolve_effort was never called");
+    assert!(
+        effort_seen.iter().all(|seen| *seen == expected),
+        "{effort_seen:?}"
+    );
+    if pii {
+        assert!(
+            !protected_seen.is_empty(),
+            "prepare_protected was never called"
+        );
+    }
+    assert!(
+        protected_seen.iter().all(|seen| *seen == expected),
+        "{protected_seen:?}"
+    );
 }

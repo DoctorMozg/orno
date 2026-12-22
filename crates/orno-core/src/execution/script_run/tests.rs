@@ -1,3 +1,5 @@
+use std::num::NonZeroU64;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
@@ -6,11 +8,12 @@ use tempfile::TempDir;
 use super::*;
 use crate::agent::loop_agent::{LoopAgent, LoopAgentConfig};
 use crate::error::{AgentError, LlmError, NodeError};
-use crate::events::InMemorySink;
+use crate::events::{GitEventSink, InMemorySink};
 use crate::llm::{LlmRequest, LlmResponse, LlmTransport, Usage};
-use crate::node::agent::AgentExecutor;
-use crate::node::shell::ShellExecutor;
-use crate::node::{NodeExecutor, NodeRequest, NodeResponse};
+use crate::node::{
+    AgentExecutor, MergeDeps, MergeExecutor, NodeExecutor, NodeRequest, NodeResponse,
+    ShellExecutor, WorktreeExecutor,
+};
 use crate::script::{CallRequest, ExternalReply, ExternalSettlement, ScriptLimits};
 use crate::tool::SubagentHandler;
 use crate::util::read_tape;
@@ -112,6 +115,10 @@ pub(super) fn spec_json(budget: &Value) -> Value {
     })
 }
 
+pub(super) fn fixture_id(id: u32) -> NonZeroU64 {
+    NonZeroU64::new(u64::from(id)).expect("positive fixture ID")
+}
+
 pub(super) fn budget(max_agent_calls: u32, timeout_secs: u64) -> Value {
     json!({ "max_agent_calls": max_agent_calls, "timeout_secs": timeout_secs })
 }
@@ -199,9 +206,10 @@ pub(super) struct TapeSetup {
     pub(super) record_to: Option<std::path::PathBuf>,
     pub(super) replay: Option<ReplayTape>,
     pub(super) redactor: Option<Arc<Redactor>>,
-    pub(super) bwrap: Option<Arc<crate::sandbox::Bwrap>>,
+    pub(super) bwrap: Option<Arc<dyn crate::sandbox::SandboxBackend>>,
     pub(super) agent_executor: Option<Arc<dyn NodeExecutor>>,
     pub(super) shell_executor: Option<Arc<dyn NodeExecutor>>,
+    pub(super) merge_shell_executor: Option<Arc<dyn NodeExecutor>>,
     /// Registers a worktree executor over this repository.
     pub(super) repo: Option<std::path::PathBuf>,
     /// Gives agents the builtin tools; without it they can only converse.
@@ -210,7 +218,10 @@ pub(super) struct TapeSetup {
     pub(super) started_at: Option<Instant>,
 }
 
-fn test_recorder(path: &std::path::Path, inner: Arc<InMemorySink>) -> Arc<TapeRecorder> {
+pub(super) async fn test_recorder(
+    path: &std::path::Path,
+    inner: Arc<InMemorySink>,
+) -> Arc<TapeRecorder> {
     let header = TapeHeader {
         format_version: TAPE_FORMAT_VERSION,
         script: ScriptRef {
@@ -222,7 +233,9 @@ fn test_recorder(path: &std::path::Path, inner: Arc<InMemorySink>) -> Arc<TapeRe
         env: BTreeMap::new(),
         policy_digest: None,
     };
-    TapeRecorder::create(path, header, inner).expect("recording is created")
+    TapeRecorder::create(path, header, inner)
+        .await
+        .expect("recording is created")
 }
 
 fn test_registry(
@@ -248,17 +261,21 @@ fn test_registry(
     });
     registry.register("agent", agent);
     if let Some(repo) = setup.repo.clone() {
-        let worktrees = Arc::new(crate::node::worktree::WorktreeExecutor::new(
-            repo,
+        let redactor = setup.redactor.clone().unwrap_or_default();
+        let git_sink = Arc::new(GitEventSink::new(
             Arc::clone(sink),
+            spec.middleware.resolve(None),
+            redactor.clone(),
         ));
+        let worktrees = Arc::new(WorktreeExecutor::new(repo, git_sink.clone()));
         registry.register("worktree", worktrees.clone());
+        registry.register_workspace_provider(worktrees.clone());
         if let Some(git) = &spec.git {
-            let merge = crate::node::merge::MergeExecutor::new(crate::node::merge::MergeDeps {
+            let merge = MergeExecutor::new(MergeDeps {
                 worktrees,
-                shell,
-                sink: Arc::clone(sink),
-                redactor: Arc::new(Redactor::default()),
+                shell: setup.merge_shell_executor.clone().unwrap_or(shell),
+                sink: git_sink,
+                redactor,
                 git: git.clone(),
                 max_output_bytes: 2048,
             })
@@ -269,6 +286,7 @@ fn test_registry(
     registry
 }
 
+// U11 grouped repair 1 test region
 fn test_agent_executor(
     transport: Arc<FakeTransport>,
     sink: &Arc<dyn EventSink>,
@@ -280,6 +298,16 @@ fn test_agent_executor(
     } else {
         Vec::new()
     };
+    let (agent, middleware) = test_loop_agent(transport, sink, spec, tools);
+    AgentExecutor::from_agent(agent).with_middleware(middleware)
+}
+
+fn test_loop_agent(
+    transport: Arc<FakeTransport>,
+    sink: &Arc<dyn EventSink>,
+    spec: &PipelineSpec,
+    tools: Vec<Arc<dyn crate::tool::ToolHandler>>,
+) -> (Arc<LoopAgent>, BTreeMap<String, Arc<ResolvedMiddleware>>) {
     let middleware: BTreeMap<_, _> = spec
         .agents
         .iter()
@@ -288,7 +316,7 @@ fn test_agent_executor(
             (name.clone(), Arc::new(resolved))
         })
         .collect();
-    let agent = Arc::new_cyclic(|parent| {
+    let agent = Arc::<LoopAgent>::new_cyclic(|parent| {
         let mut tools = tools;
         for (name, config) in &spec.agents {
             tools.push(Arc::new(
@@ -310,7 +338,7 @@ fn test_agent_executor(
             tools,
         })
     });
-    AgentExecutor::from_agent(agent).with_middleware(middleware)
+    (agent, middleware)
 }
 
 pub(super) async fn run_script_with(
@@ -323,9 +351,9 @@ pub(super) async fn run_script_with(
         max_parallel_calls: max_parallel,
         ..RunnerConfig::default()
     };
-    let (run, inputs) = TestRun::new(script, transport, config, setup);
+    let (run, inputs) = TestRun::new(script, transport, config, setup).await;
     let outcome = run.runner.run(&script.vm, inputs).await;
-    run.finish(script, outcome)
+    run.finish(script, outcome).await
 }
 
 /// One run's sink, recorder and runner built from a `TapeSetup`; the VM and SDK-bridge
@@ -337,17 +365,17 @@ struct TestRun {
 }
 
 impl TestRun {
-    fn new(
+    async fn new(
         script: &Script,
         transport: Arc<FakeTransport>,
         config: RunnerConfig,
         setup: TapeSetup,
     ) -> (Self, ScriptRunInputs) {
         let memory = Arc::new(InMemorySink::new());
-        let recorder = setup
-            .record_to
-            .as_deref()
-            .map(|path| test_recorder(path, memory.clone()));
+        let recorder = match setup.record_to.as_deref() {
+            Some(path) => Some(test_recorder(path, memory.clone()).await),
+            None => None,
+        };
         let sink: Arc<dyn EventSink> = match &recorder {
             Some(recorder) => recorder.clone(),
             None => memory.clone(),
@@ -375,9 +403,9 @@ impl TestRun {
         (run, inputs)
     }
 
-    fn finish(&self, script: &Script, outcome: ScriptRunOutcome) -> Finished {
+    async fn finish(&self, script: &Script, outcome: ScriptRunOutcome) -> Finished {
         if let Some(recorder) = &self.recorder {
-            recorder.finish().expect("recording is written");
+            recorder.finish().await.expect("recording is written");
         }
         let events = normalized(&self.memory, script);
         Finished { outcome, events }
@@ -609,6 +637,60 @@ async fn a_failing_command_resolves_with_its_exit_code() {
     assert_eq!(output["exit_code"], 3);
     assert_eq!(output["stderr"], "oops\n");
     insta::assert_yaml_snapshot!(with_redacted_orno_version(&done.events));
+}
+
+#[derive(Default)]
+pub(super) struct GenericOnlyShell {
+    pub(super) calls: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl NodeExecutor for GenericOnlyShell {
+    async fn execute(
+        &self,
+        _run_id: &str,
+        id: &str,
+        request: NodeRequest,
+    ) -> Result<NodeResponse, NodeError> {
+        assert!(matches!(request, NodeRequest::Shell(_)));
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        Ok(NodeResponse {
+            node_id: id.to_string(),
+            output: json!({
+                "stdout": "generic shell success",
+                "stderr": "",
+                "exit_code": 0,
+                "signal": null,
+                "timed_out": false,
+            }),
+        })
+    }
+}
+
+#[tokio::test]
+async fn registry_command_refuses_an_executor_without_typed_shell_support() {
+    let shell = Arc::new(GenericOnlyShell::default());
+    let s = script(
+        &spec_json(&budget(1, 30)),
+        "try { await ctx.cmd.echo(); return 'resolved'; }
+         catch (error) { return error.kind; }",
+    );
+
+    let done = run_script_with(
+        &s,
+        FakeTransport::echo(),
+        1,
+        TapeSetup {
+            shell_executor: Some(shell.clone()),
+            ..TapeSetup::default()
+        },
+    )
+    .await;
+
+    assert!(done.outcome.ok, "{:?}", done.outcome);
+    assert_eq!(done.outcome.output, Some(json!("executor_error")));
+    assert_eq!(done.outcome.failed_nodes, ["echo#1"]);
+    assert_eq!(shell.calls.load(Ordering::Relaxed), 0);
 }
 
 #[tokio::test]
@@ -1225,7 +1307,7 @@ fn queue_sdk_call(
     let (events, receiver) = tokio::sync::mpsc::unbounded_channel();
     let (replies, mut reply) = tokio::sync::mpsc::unbounded_channel::<ExternalReply>();
     let call = HostCall::external(
-        1,
+        fixture_id(1),
         CallRequest {
             kind: HostKind::Agent,
             name: "lens".to_string(),
@@ -1259,7 +1341,8 @@ async fn sdk_agent_call(
         agent_executor: Some(agent),
         ..setup
     };
-    let (run, inputs) = TestRun::new(s, FakeTransport::echo(), RunnerConfig::default(), setup);
+    let (run, inputs) =
+        TestRun::new(s, FakeTransport::echo(), RunnerConfig::default(), setup).await;
     let (receiver, caller) = queue_sdk_call(payload);
 
     let outcome = run
@@ -1267,7 +1350,7 @@ async fn sdk_agent_call(
         .run_with(inputs, |_| Ok(ScriptRun::external(receiver)))
         .await;
     assert!(outcome.ok, "{outcome:?}");
-    let finished = run.finish(s, outcome);
+    let finished = run.finish(s, outcome).await;
     let reply = caller.await.expect("caller task");
     (reply, finished)
 }
@@ -1283,10 +1366,11 @@ async fn sdk_external_settlement_accounts_for_the_admitted_outcome_once() {
         FakeTransport::echo(),
         RunnerConfig::default(),
         TapeSetup::default(),
-    );
+    )
+    .await;
     let (events, receiver) = tokio::sync::mpsc::unbounded_channel();
     let (settlements, mut candidates) = tokio::sync::mpsc::unbounded_channel();
-    let call = sdk_lens_settlement_call(settlements);
+    let call = sdk_lens_settlement_call(fixture_id(41), settlements);
     events.send(ScriptEvent::Call(call)).expect("send call");
     let mut executing = std::pin::pin!(
         run.runner
@@ -1296,7 +1380,7 @@ async fn sdk_external_settlement_accounts_for_the_admitted_outcome_once() {
         outcome = &mut executing => panic!("run ended before settlement: {outcome:?}"),
         candidate = candidates.recv() => candidate.expect("SDK settlement candidate"),
     };
-    assert_eq!(candidate.reply().id, 41);
+    assert_eq!(candidate.reply().id, fixture_id(41));
     assert!(candidate.reply().ok);
     assert_eq!(candidate.reply().value["text"], "echo: go");
     assert_eq!(candidate.node_id(), "lens#1");
@@ -1314,14 +1398,15 @@ async fn sdk_external_settlement_accounts_for_the_admitted_outcome_once() {
     let outcome = executing.await;
     assert!(outcome.ok, "{outcome:?}");
     assert_eq!(outcome.failed_nodes, ["lens#1"]);
-    assert_sdk_privacy_refusal_events(run.finish(&s, outcome));
+    assert_sdk_privacy_refusal_events(run.finish(&s, outcome).await);
 }
 
 fn sdk_lens_settlement_call(
+    id: NonZeroU64,
     settlements: tokio::sync::mpsc::UnboundedSender<ExternalSettlement>,
 ) -> HostCall {
     HostCall::external_with_settlement(
-        41,
+        id,
         CallRequest {
             kind: HostKind::Agent,
             name: "lens".to_string(),
@@ -1429,7 +1514,7 @@ fn sdk_lens_call(
     replies: &tokio::sync::mpsc::UnboundedSender<ExternalReply>,
 ) -> HostCall {
     HostCall::external(
-        id,
+        fixture_id(id),
         CallRequest {
             kind: HostKind::Agent,
             name: "lens".to_string(),
@@ -1451,7 +1536,8 @@ async fn cancelled_sdk_call(max_agent_calls: u32, second_call: bool) -> (Externa
         agent_executor: Some(Arc::new(AgentExecutor::from_agent(agent.clone()))),
         ..TapeSetup::default()
     };
-    let (run, inputs) = TestRun::new(&s, FakeTransport::echo(), RunnerConfig::default(), setup);
+    let (run, inputs) =
+        TestRun::new(&s, FakeTransport::echo(), RunnerConfig::default(), setup).await;
     let (events, receiver) = tokio::sync::mpsc::unbounded_channel();
     let (replies, mut reply) = tokio::sync::mpsc::unbounded_channel::<ExternalReply>();
     let (handle, signal) = crate::agent::cancel_pair();
@@ -1478,7 +1564,7 @@ async fn cancelled_sdk_call(max_agent_calls: u32, second_call: bool) -> (Externa
         .runner
         .run_with(inputs, |_| Ok(ScriptRun::external(receiver)))
         .await;
-    let finished = run.finish(&s, outcome);
+    let finished = run.finish(&s, outcome).await;
     (host.await.expect("host task"), finished)
 }
 
@@ -1567,7 +1653,7 @@ async fn sdk_cancel_settles_behind_a_live_queued_call(#[case] over_budget: bool)
         max_parallel_calls: 1,
         ..RunnerConfig::default()
     };
-    let (run, inputs) = TestRun::new(&s, FakeTransport::echo(), config, setup);
+    let (run, inputs) = TestRun::new(&s, FakeTransport::echo(), config, setup).await;
     let (events, receiver) = tokio::sync::mpsc::unbounded_channel();
     let (replies, mut reply) = tokio::sync::mpsc::unbounded_channel::<ExternalReply>();
     let (handle, signal) = crate::agent::cancel_pair();
@@ -1602,7 +1688,7 @@ async fn sdk_cancel_settles_behind_a_live_queued_call(#[case] over_budget: bool)
         admitted.await.expect("the driver is waiting");
         handle.cancel();
         let answer = reply.recv().await.expect("the cancellation is answered");
-        assert_eq!(answer.id, 3);
+        assert_eq!(answer.id, fixture_id(3));
         assert!(!answer.ok);
         assert_eq!(answer.value["kind"], "cancelled");
         assert_eq!(answer.value["node_id"], "lens#3");
@@ -1616,7 +1702,7 @@ async fn sdk_cancel_settles_behind_a_live_queued_call(#[case] over_budget: bool)
             agent.release.notify_one();
             for id in [1, 2] {
                 let answer = reply.recv().await.expect("live call answered");
-                assert_eq!(answer.id, id);
+                assert_eq!(answer.id, fixture_id(id));
                 assert!(answer.ok, "{answer:?}");
             }
             events
@@ -2979,7 +3065,7 @@ impl LlmTransport for HighEffortTransport {
     async fn resolve_effort(
         &self,
         req: &LlmRequest,
-        _middleware: &ResolvedMiddleware,
+        _policy: &crate::llm::DestinationPolicy,
     ) -> Option<crate::llm::EffortResolution> {
         req.effort.map(|requested| crate::llm::EffortResolution {
             requested,
@@ -3059,3 +3145,1585 @@ async fn run_finished_usage_omits_cache_counts_when_pii_is_active(
         })
     );
 }
+
+#[cfg(unix)]
+#[tokio::test(start_paused = true)]
+async fn runner_preserves_shell_timeout_reply_and_terminal_failure() {
+    use crate::node::shell::tests::{SHELL_DEADLINE_FIXTURE, run_past_shell_deadline};
+
+    let dir = TempDir::new().expect("timeout fixture");
+    let limit = Duration::from_secs(1);
+    let mut spec = spec_json(&budget(1, 15));
+    spec["commands"]["slow"] = json!({
+        "argv": ["sh", "-c", SHELL_DEADLINE_FIXTURE, "sh", dir.path()],
+        "timeout_secs": limit.as_secs(),
+    });
+    let s = script(&spec, "return await ctx.cmd.slow();");
+
+    let run = Box::pin(run_script(&s, FakeTransport::echo(), 1));
+    let done = run_past_shell_deadline(dir.path(), limit, run).await;
+
+    assert!(done.outcome.ok, "{:?}", done.outcome);
+    assert_eq!(done.outcome.failed_nodes, ["slow#1"]);
+    assert_eq!(
+        done.outcome.output,
+        Some(json!({
+            "stdout": "partial-out\n",
+            "stderr": "partial-err\n",
+            "exit_code": null,
+            "signal": null,
+            "timed_out": true,
+            "ok": false,
+        }))
+    );
+    let terminal: Vec<_> = done
+        .events
+        .iter()
+        .map(|envelope| &envelope["event"])
+        .filter(|event| {
+            matches!(
+                event["type"].as_str(),
+                Some("node_timed_out" | "node_finished")
+            )
+        })
+        .collect();
+    let [timeout, finished] = terminal.as_slice() else {
+        panic!("expected one timeout and one terminal event: {terminal:?}");
+    };
+    assert_eq!(timeout["node_id"], "slow#1");
+    assert_eq!(timeout["type"], "node_timed_out");
+    assert_eq!(timeout["limit_secs"], 1);
+    assert_eq!(finished["node_id"], "slow#1");
+    assert_eq!(finished["type"], "node_finished");
+    assert_eq!(finished["ok"], false);
+    assert_eq!(finished["failure"]["kind"], "timed_out");
+    assert_eq!(finished["failure"]["limit_secs"], 1);
+    assert_eq!(finished["failure"]["stderr_tail"], "partial-err\n");
+}
+
+const RECORDED_EXTERNAL_ID: NonZeroU64 = NonZeroU64::new(1 << 32).unwrap();
+
+#[tokio::test]
+async fn recorded_external_call_uses_immediate_settlement() {
+    let mut spec = spec_json(&budget(1, 15));
+    spec["agents"]["lens"]["policy"]["max_tool_calls"] = json!(1);
+    let fixture = script(&spec, "return null;");
+    let tape = fixture.dir.path().join("recorded-external.ndjson");
+    let transport = FakeTransport::new(|_| {
+        let mut reply = text_reply("");
+        reply.finish_reason = Some("tool_calls".to_string());
+        reply.tool_calls = vec![crate::llm::OrnoChatToolCall {
+            call_id: "denied".to_string(),
+            fn_name: "NotAllowed".to_string(),
+            fn_arguments: json!({}),
+        }];
+        Ok(reply)
+    });
+
+    let (recorded, live_reply) = run_recorded_external(
+        &fixture,
+        transport,
+        TapeSetup {
+            record_to: Some(tape.clone()),
+            ..TapeSetup::default()
+        },
+    )
+    .await;
+    let failure = json!({
+        "kind": "tool_denied", "tool_name": "NotAllowed",
+        "reason_code": "not_listed",
+        "reason": crate::events::failure::NOT_LISTED_REASON,
+    });
+    assert_eq!(live_reply.id, RECORDED_EXTERNAL_ID);
+    assert!(!live_reply.ok);
+    assert_eq!(live_reply.value["kind"], failure["kind"]);
+    assert_eq!(live_reply.value["tool_name"], failure["tool_name"]);
+    assert_eq!(live_reply.value["reason_code"], failure["reason_code"]);
+
+    let lines: Vec<Value> = read_tape(&tape).expect("finished tape");
+    let [header, call] = lines.as_slice() else {
+        panic!("expected header and call: {lines:?}");
+    };
+    assert!(header.get("policy_digest").is_none());
+    assert_eq!(call["node_id"], "lens#1");
+    assert_eq!(call["failure"], failure);
+    let event_count = call["events"].as_array().expect("captured events").len();
+    assert_eq!(
+        call["order"],
+        json!((0..event_count + 2).collect::<Vec<_>>())
+    );
+
+    let (replayed, replay_reply) = run_recorded_external(
+        &fixture,
+        FakeTransport::new(|_| panic!("strict replay reached the model")),
+        TapeSetup {
+            replay: Some(ReplayTape::load(&tape, OnMiss::Fail).expect("load finished tape")),
+            ..TapeSetup::default()
+        },
+    )
+    .await;
+    assert_eq!(replayed.events, recorded.events);
+    assert_eq!(replayed.outcome.failed_nodes, ["lens#1"]);
+    assert_eq!(replay_reply.id, live_reply.id);
+    assert_eq!(replay_reply.ok, live_reply.ok);
+    assert_eq!(replay_reply.value, live_reply.value);
+}
+
+async fn run_recorded_external(
+    fixture: &Script,
+    transport: Arc<FakeTransport>,
+    tape: TapeSetup,
+) -> (Finished, ExternalReply) {
+    let (run, inputs) = TestRun::new(fixture, transport, RunnerConfig::default(), tape).await;
+    let (events, receiver) = tokio::sync::mpsc::unbounded_channel();
+    let (settlements, mut candidates) = tokio::sync::mpsc::unbounded_channel();
+    let (replies, mut reply_rx) = tokio::sync::mpsc::unbounded_channel();
+    let call = sdk_lens_settlement_call(RECORDED_EXTERNAL_ID, settlements.clone())
+        .with_immediate_replies(replies);
+    events
+        .send(ScriptEvent::Call(call))
+        .expect("send recorded call");
+
+    let mut executing = std::pin::pin!(
+        run.runner
+            .run_with(inputs, |_| Ok(ScriptRun::external(receiver)))
+    );
+    let reply = tokio::select! {
+        outcome = &mut executing => panic!("runner ended before reply: {outcome:?}"),
+        candidate = candidates.recv() => panic!("recorded call attempted FIFO admission: {}", candidate.is_some()),
+        result = tokio::time::timeout(Duration::from_secs(5), reply_rx.recv()) => {
+            result.expect("reply promptly").expect("immediate reply")
+        },
+    };
+    let terminal: Vec<_> = run
+        .memory
+        .snapshot()
+        .into_iter()
+        .filter_map(|envelope| match envelope.event {
+            Event::NodeFinished {
+                node_id,
+                failure,
+                ok,
+                ..
+            } => Some((node_id, failure, ok)),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        matches!(
+            terminal.as_slice(),
+            [(node_id, Some(NodeFailure::ToolDenied { reason_code: crate::events::ToolDenialCode::NotListed, .. }), false)]
+                if node_id == "lens#1"
+        ),
+        "{terminal:?}"
+    );
+    events
+        .send(ScriptEvent::Finished(Ok(None)))
+        .expect("finish external run");
+    let outcome = tokio::time::timeout(Duration::from_secs(5), executing)
+        .await
+        .expect("external run finishes");
+    assert!(outcome.ok, "{outcome:?}");
+    assert_eq!(outcome.failed_nodes, ["lens#1"]);
+    assert!(reply_rx.try_recv().is_err(), "one immediate reply");
+    assert!(
+        candidates.try_recv().is_err(),
+        "zero provisional candidates"
+    );
+    drop(settlements);
+    (run.finish(fixture, outcome).await, reply)
+}
+
+const FIXTURE_DENIAL_CAP_BYTES: usize = 64;
+const FIXTURE_DENIAL_REASON: &str = "fixture path is outside its roots";
+
+struct LongNamedDenyingTool(String);
+
+#[async_trait::async_trait]
+impl crate::tool::ToolHandler for LongNamedDenyingTool {
+    fn name(&self) -> &str {
+        &self.0
+    }
+
+    fn description(&self) -> &str {
+        "Refuses a fixture request."
+    }
+
+    fn schema(&self) -> Value {
+        json!({ "type": "object" })
+    }
+
+    fn effect(&self) -> crate::tool::ToolEffect {
+        crate::tool::ToolEffect::ReadOnly
+    }
+
+    async fn invoke(
+        &self,
+        _: crate::tool::ToolInvocation<'_>,
+        _: Value,
+    ) -> Result<String, crate::error::ToolError> {
+        Err(crate::error::ToolError::Denied {
+            code: crate::events::ToolDenialCode::OutsideRoots,
+            reason: FIXTURE_DENIAL_REASON.to_string(),
+        })
+    }
+}
+
+fn real_agent_denial_script(tool_name: &str) -> Script {
+    let mut spec = spec_json(&budget(1, 10));
+    spec["agents"]["lens"]["policy"]["max_tool_calls"] = json!(1);
+    let mut fixture = script(
+        &spec,
+        "try { await ctx.agent.lens('x'); }
+         catch (e) { return { kind: e.kind, tool_name: e.tool_name, reason: e.reason,
+                              reason_code: e.reason_code }; }",
+    );
+    // The embedded executor contributes a tool outside the script's builtin list.
+    fixture
+        .spec
+        .agents
+        .get_mut("lens")
+        .expect("fixture agent")
+        .allowed_tools = vec![tool_name.to_string()];
+    fixture
+}
+
+fn real_agent_denial_transport() -> Arc<FakeTransport> {
+    FakeTransport::new(|req| {
+        let mut reply = text_reply("");
+        reply.finish_reason = Some("tool_calls".to_string());
+        reply.tool_calls = vec![crate::llm::OrnoChatToolCall {
+            call_id: "fixture-denial".to_string(),
+            fn_name: req.tools[0].name.clone(),
+            fn_arguments: json!({}),
+        }];
+        Ok(reply)
+    })
+}
+
+async fn run_real_agent_denial(
+    fixture: &Script,
+    transport: Arc<FakeTransport>,
+    setup: TapeSetup,
+) -> Finished {
+    let config = RunnerConfig {
+        max_output_bytes: FIXTURE_DENIAL_CAP_BYTES,
+        ..RunnerConfig::default()
+    };
+    let (run, inputs) = TestRun::new(fixture, transport, config, setup).await;
+    let outcome = run.runner.run(&fixture.vm, inputs).await;
+    run.finish(fixture, outcome).await
+}
+
+fn assert_real_agent_denial_events(live: &Finished, loop_events: &InMemorySink, tool_name: &str) {
+    use crate::events::ToolDenialCode;
+
+    assert!(loop_events.snapshot().iter().any(|event| matches!(
+        &event.event,
+        Event::ToolDenied { tool_name: denied, reason_code: ToolDenialCode::OutsideRoots, terminal: true, .. }
+            if denied == tool_name
+    )));
+    assert_eq!(live.outcome.failed_nodes, ["lens#1"]);
+}
+
+/// A failure excerpt fits `cap` bytes, keeps a whole UTF-8 prefix and hides the canary.
+fn assert_bounded_excerpt(value: &Value, cap: usize) -> &str {
+    let excerpt = value.as_str().expect("UTF-8 excerpt");
+    assert!(
+        excerpt.len() <= cap,
+        "excerpt exceeds {cap} bytes: {excerpt:?}"
+    );
+    assert!(
+        excerpt.contains('界'),
+        "split or discarded the UTF-8 prefix: {excerpt:?}"
+    );
+    assert!(
+        !excerpt.contains('\u{fffd}'),
+        "split a UTF-8 character: {excerpt:?}"
+    );
+    assert!(
+        !excerpt.contains(FAILURE_CANARY),
+        "registered value was exposed"
+    );
+    excerpt
+}
+
+fn assert_real_agent_denial_recording(live: &Finished, tape: &std::path::Path) {
+    let live_reply = live.outcome.output.as_ref().expect("caught typed denial");
+    assert_eq!(live_reply["kind"], "tool_denied");
+    assert_eq!(live_reply["reason_code"], "outside_roots");
+    assert_eq!(live_reply["reason"], FIXTURE_DENIAL_REASON);
+    let excerpt = assert_bounded_excerpt(&live_reply["tool_name"], FIXTURE_DENIAL_CAP_BYTES);
+    assert!(
+        excerpt.starts_with("tool-***-界"),
+        "redacted UTF-8 prefix: {excerpt:?}"
+    );
+
+    let terminal = live
+        .events
+        .iter()
+        .map(|envelope| &envelope["event"])
+        .find(|event| event["type"] == "node_finished")
+        .expect("live terminal event");
+    assert_eq!(terminal["node_id"], "lens#1");
+    assert_eq!(terminal["ok"], false);
+    assert_eq!(&terminal["failure"], live_reply);
+
+    let tape_lines: Vec<Value> = read_tape(tape).expect("finished recording");
+    let [_, call] = tape_lines.as_slice() else {
+        panic!("expected one finished call in the recording");
+    };
+    assert_eq!(call["node_id"], "lens#1");
+    assert_eq!(&call["failure"], live_reply);
+    for key in ["kind", "tool_name", "reason", "reason_code"] {
+        assert_eq!(call["result"]["rejected"][key], live_reply[key]);
+    }
+}
+
+#[tokio::test]
+async fn a_real_agent_denial_stays_redacted_and_bounded_through_strict_replay() {
+    let tool_name = format!("tool-{FAILURE_CANARY}-{}", "界".repeat(28));
+    let fixture = real_agent_denial_script(&tool_name);
+    let model = real_agent_denial_transport();
+    let loop_events = Arc::new(InMemorySink::new());
+    let agent = LoopAgent::new(LoopAgentConfig {
+        transport: model.clone(),
+        sink: loop_events.clone(),
+        redactor: Arc::default(),
+        body_excerpt_max_bytes: FIXTURE_DENIAL_CAP_BYTES,
+        tools: vec![Arc::new(LongNamedDenyingTool(tool_name.clone()))],
+    });
+    let redactor = Arc::new(Redactor::default());
+    redactor.register(FAILURE_CANARY);
+    let tape = fixture.dir.path().join("denial.ndjson");
+
+    let live = run_real_agent_denial(
+        &fixture,
+        model.clone(),
+        TapeSetup {
+            record_to: Some(tape.clone()),
+            redactor: Some(redactor.clone()),
+            agent_executor: Some(Arc::new(AgentExecutor::from_agent(Arc::new(agent)))),
+            ..TapeSetup::default()
+        },
+    )
+    .await;
+    assert!(live.outcome.ok, "{:?}", live.outcome.error);
+    assert_eq!(model.prompts(), ["x"]);
+    assert_real_agent_denial_events(&live, &loop_events, &tool_name);
+    assert_real_agent_denial_recording(&live, &tape);
+
+    let offline = run_real_agent_denial(
+        &fixture,
+        FakeTransport::new(|_| panic!("strict replay reached the model")),
+        TapeSetup {
+            replay: Some(ReplayTape::load(&tape, OnMiss::Fail).expect("load finished recording")),
+            redactor: Some(redactor),
+            ..TapeSetup::default()
+        },
+    )
+    .await;
+    assert!(offline.outcome.ok, "{:?}", offline.outcome.error);
+    assert_eq!(offline.outcome.output, live.outcome.output);
+    assert_eq!(offline.outcome.failed_nodes, live.outcome.failed_nodes);
+    assert_eq!(offline.events, live.events);
+}
+
+#[tokio::test]
+async fn a_typed_denial_preserves_its_reason_code_and_bounds_both_utf8_excerpts() {
+    struct RefusingAgent;
+
+    #[async_trait::async_trait]
+    impl NodeExecutor for RefusingAgent {
+        async fn execute(
+            &self,
+            _run_id: &str,
+            node_id: &str,
+            _: NodeRequest,
+        ) -> Result<NodeResponse, NodeError> {
+            Err(NodeError::Execution {
+                id: node_id.to_string(),
+                source: Box::new(AgentError::Tool {
+                    name: format!("tool-{FAILURE_CANARY}-{}", "界".repeat(50)),
+                    source: crate::error::ToolError::Denied {
+                        code: crate::events::ToolDenialCode::OutsideRoots,
+                        reason: format!("reason-{FAILURE_CANARY}-{}", "界".repeat(50)),
+                    },
+                }),
+            })
+        }
+    }
+
+    let s = script(
+        &spec_json(&budget(1, 10)),
+        "try { await ctx.agent.lens('x'); }
+         catch (e) { return { tool_name: e.tool_name, reason: e.reason, reason_code: e.reason_code }; }",
+    );
+    let redactor = Arc::new(Redactor::default());
+    redactor.register(FAILURE_CANARY);
+    let (run, inputs) = TestRun::new(
+        &s,
+        FakeTransport::new(|_| panic!("custom denial dispatched a model call")),
+        RunnerConfig {
+            max_output_bytes: 31,
+            ..RunnerConfig::default()
+        },
+        TapeSetup {
+            redactor: Some(redactor),
+            agent_executor: Some(Arc::new(RefusingAgent)),
+            ..TapeSetup::default()
+        },
+    )
+    .await;
+    let outcome = run.runner.run(&s.vm, inputs).await;
+    let value = outcome.output.expect("caught typed denial");
+    assert_eq!(value["reason_code"], "outside_roots");
+    for key in ["tool_name", "reason"] {
+        assert_bounded_excerpt(&value[key], 31);
+    }
+}
+
+// BEGIN U11 nested callback cutoff pairing
+mod u11_nested_cutoff {
+    use std::io::{Error, ErrorKind};
+
+    use async_trait::async_trait;
+    use tokio::sync::Notify;
+
+    use crate::agent::loop_agent::tests::helpers::{
+        assert_paired_agent_replies, failed_descendant_lifecycle,
+    };
+    use crate::agent::{Agent, AgentRequest, AgentRun};
+    use crate::error::ToolError;
+    use crate::llm::OrnoChatToolCall;
+    use crate::tool::{CallbackHub, CallbackToolHandler};
+
+    use super::*;
+
+    struct ObservedRootAgent {
+        inner: Arc<LoopAgent>,
+        settled: Arc<Notify>,
+    }
+
+    #[async_trait]
+    impl Agent for ObservedRootAgent {
+        async fn run(&self, run_id: &str, node_id: &str, req: AgentRequest) -> AgentRun {
+            let run = self.inner.run(run_id, node_id, req).await;
+            let Err(AgentError::Tool {
+                source: ToolError::Invocation { source, .. },
+                ..
+            }) = &run.result
+            else {
+                panic!(
+                    "expected the callback refusal at the root: {:?}",
+                    run.result
+                );
+            };
+            assert_eq!(
+                source.downcast_ref::<Error>().map(Error::kind),
+                Some(ErrorKind::BrokenPipe)
+            );
+            self.settled.notify_one();
+            run
+        }
+    }
+
+    fn fixture() -> Script {
+        let mut spec = spec_json(&budget(1, 20));
+        spec["agents"] = json!({
+            "lens": agent_cfg(Some("root")),
+            "middle": agent_cfg(Some("middle")),
+            "leaf": agent_cfg(Some("leaf")),
+        });
+        for (i, (agent, tool)) in [
+            ("lens", "subagent.middle"),
+            ("middle", "subagent.leaf"),
+            ("leaf", "callback.lookup"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            spec["agents"][agent]["allowed_tools"] = json!([tool]);
+            spec["agents"][agent]["policy"]["max_subagent_depth"] = json!(2 - i);
+            spec["agents"][agent]["policy"]["max_tool_calls"] = json!(3 - i);
+        }
+        spec["callback_tools"]["lookup"] = json!({"description":"Look up a fixture.","input_schema":{"type":"object"},"effect":"read_only"});
+        script(
+            &spec,
+            "try { await ctx.agent.lens('x'); } catch (e) { return e.kind; }",
+        )
+    }
+
+    fn model() -> Arc<FakeTransport> {
+        FakeTransport::new(|req| {
+            let (tool, args) = match req.system.as_deref() {
+                Some("root") => ("subagent_middle", json!({"prompt":"delegate"})),
+                Some("middle") => ("subagent_leaf", json!({"prompt":"delegate"})),
+                Some("leaf") => ("callback_lookup", json!({})),
+                other => panic!("unexpected model request {other:?}"),
+            };
+            Ok(LlmResponse::tool_calls(vec![OrnoChatToolCall {
+                call_id: tool.into(),
+                fn_name: tool.into(),
+                fn_arguments: args,
+            }]))
+        })
+    }
+
+    #[derive(Default)]
+    struct LeafTerminalGate {
+        events: InMemorySink,
+        parked: Notify,
+        release: Notify,
+    }
+
+    #[async_trait]
+    impl EventSink for LeafTerminalGate {
+        async fn record(&self, event: Event) {
+            if matches!(&event, Event::LlmRequestFailed { model, .. } if model == "fixture-leaf") {
+                self.parked.notify_one();
+                self.release.notified().await;
+            }
+            self.events.record(event).await;
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum RunnerCutoff {
+        CancelCall,
+        CallTimeout,
+        RunTimeout,
+    }
+
+    fn backpressured_runner(
+        sink: Arc<dyn EventSink>,
+        budget_secs: u64,
+    ) -> (ScriptRunner, ScriptRunInputs) {
+        let mut spec = fixture().spec.to_plan_value().expect("plan serializes");
+        spec["budget"] = budget(2, budget_secs);
+        spec["agents"]["witness"] = agent_cfg(Some("witness"));
+        spec["agents"]["leaf"]["model"] = json!("fixture-leaf");
+        spec["agents"]["leaf"]["allowed_tools"] = json!([]);
+        let script = script(&spec, "return null;");
+        let transport = FakeTransport::new(|req| {
+            let tool = match req.system.as_deref() {
+                Some("root") => "subagent_middle",
+                Some("middle") => "subagent_leaf",
+                Some("leaf") => return Err(LlmError::Rejected("synthetic leaf failure".into())),
+                Some("witness") => return Ok(text_reply("slot available")),
+                other => panic!("unexpected request: {other:?}"),
+            };
+            Ok(LlmResponse::tool_calls(vec![OrnoChatToolCall {
+                call_id: tool.into(),
+                fn_name: tool.into(),
+                fn_arguments: json!({"prompt": "delegate"}),
+            }]))
+        });
+        let (agent, middleware) = test_loop_agent(transport, &sink, &script.spec, vec![]);
+        let mut registry = NodeRegistry::new();
+        registry.register(
+            "agent",
+            Arc::new(AgentExecutor::from_agent(agent).with_middleware(middleware)),
+        );
+        let runner = ScriptRunner::new(
+            sink,
+            Arc::new(registry),
+            Arc::new(Redactor::default()),
+            RunnerConfig {
+                max_parallel_calls: 1,
+                ..RunnerConfig::default()
+            },
+        );
+        let inputs = ScriptRunInputs {
+            run_id: "run_test".into(),
+            spec: Arc::new(script.spec),
+            env: BTreeMap::new(),
+            clock_ms: 0.0,
+            plan_value: spec,
+            tape: ScriptTape::default(),
+            started_at: Instant::now(),
+        };
+        (runner, inputs)
+    }
+
+    #[rstest::rstest]
+    #[case::explicit_cancel(RunnerCutoff::CancelCall, "cancelled")]
+    #[case::call_timeout(RunnerCutoff::CallTimeout, "timed_out")]
+    #[case::run_timeout(RunnerCutoff::RunTimeout, "cancelled")]
+    #[tokio::test]
+    async fn repair2_runner_cutoff_preserves_a_backpressured_child_terminal(
+        #[case] cutoff: RunnerCutoff,
+        #[case] reply_kind: &str,
+    ) {
+        let run_timeout = matches!(cutoff, RunnerCutoff::RunTimeout);
+        let budget_secs = if run_timeout { 2 } else { 20 };
+        let sink = Arc::new(LeafTerminalGate::default());
+        let (runner, inputs) = backpressured_runner(sink.clone(), budget_secs);
+        let (events, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (replies, mut reply) = tokio::sync::mpsc::unbounded_channel();
+        let (handle, signal) = crate::agent::cancel_pair();
+        let mut call = sdk_lens_call(1, 1, &replies).with_controls(crate::node::CallControls {
+            cancel: Some(signal),
+            ..crate::node::CallControls::default()
+        });
+        if matches!(cutoff, RunnerCutoff::CallTimeout) {
+            call.payload["timeout_secs"] = json!(1);
+        }
+        events.send(ScriptEvent::Call(call)).expect("queue call");
+        let host = async {
+            sink.parked.notified().await;
+            if !matches!(cutoff, RunnerCutoff::CallTimeout) {
+                handle.cancel();
+            }
+            if run_timeout {
+                tokio::time::pause();
+                // The driver drops the script receiver when it takes the run cutoff.
+                events.closed().await;
+                sink.release.notify_one();
+                return None;
+            }
+            let mut witness = sdk_lens_call(2, 1, &replies);
+            witness.name = "witness".into();
+            events
+                .send(ScriptEvent::Call(witness))
+                .expect("queue witness");
+            let progress = tokio::time::timeout(Duration::from_secs(3), reply.recv()).await;
+            sink.release.notify_one();
+            let answers = if matches!(&progress, Ok(Some(answer)) if answer.id == fixture_id(2)) {
+                let answer = reply
+                    .recv()
+                    .await
+                    .expect("affected node replied after release");
+                let published = sink.events.snapshot().iter().any(|entry| {
+                    matches!(
+                        &entry.event, Event::NodeFinished { node_id, .. } if node_id == "lens#1"
+                    )
+                });
+                Some((answer, published))
+            } else {
+                None
+            };
+            events
+                .send(ScriptEvent::Finished(Ok(None)))
+                .expect("end the call driver");
+            Some((progress, answers))
+        };
+        let (outcome, answer) = tokio::time::timeout(Duration::from_secs(8), async {
+            tokio::join!(
+                biased;
+                runner.run_with(inputs, |_| Ok(ScriptRun::external(receiver))),
+                host
+            )
+        })
+        .await
+        .expect("runner and finite sink gate settle");
+
+        if let Some((progress, answers)) = answer {
+            let witness = progress
+                .expect("a second call must get the sole execution slot while publication is held")
+                .expect("the driver answers the witness");
+            assert_eq!(
+                witness.id,
+                fixture_id(2),
+                "the affected reply waits for terminal publication"
+            );
+            assert!(witness.ok, "{witness:?}");
+            assert_eq!(witness.value["text"], "slot available");
+            let (answer, published) = answers.expect("affected reply and publication");
+            assert!(published, "node publication precedes its reply");
+            assert_eq!(answer.id, fixture_id(1));
+            assert!(!answer.ok);
+            assert_eq!(answer.value["kind"], reply_kind);
+            assert!(outcome.ok, "{outcome:?}");
+        } else {
+            assert!(
+                matches!(
+                    outcome.error,
+                    Some(RunFailure::BudgetExceeded {
+                        budget_kind: BudgetKind::WallClock
+                    })
+                ),
+                "{outcome:?}"
+            );
+        }
+        assert_leaf_terminal_order(&sink.events.snapshot());
+    }
+
+    fn assert_leaf_terminal_order(events: &[crate::events::EventEnvelope]) {
+        assert_eq!(
+            failed_descendant_lifecycle(events, "run_test", "lens#1"),
+            [
+                ("start", "middle", 1),
+                ("start", "leaf", 2),
+                ("failure", "leaf", 2),
+                ("failure", "middle", 1),
+            ]
+        );
+        let terminal_order: Vec<_> = events
+            .iter()
+            .filter_map(|entry| match &entry.event {
+                Event::LlmRequestStarted {
+                    run_id,
+                    node_id,
+                    model,
+                    ..
+                } if model == "fixture-leaf" => {
+                    assert_eq!((run_id.as_str(), node_id.as_str()), ("run_test", "lens#1"));
+                    Some("leaf LLM start")
+                },
+                Event::LlmRequestFailed {
+                    run_id,
+                    node_id,
+                    model,
+                    ..
+                } if model == "fixture-leaf" => {
+                    assert_eq!((run_id.as_str(), node_id.as_str()), ("run_test", "lens#1"));
+                    Some("leaf LLM failure")
+                },
+                Event::SubagentFailed { child_agent, .. } if child_agent == "leaf" => Some("leaf"),
+                Event::SubagentFailed { child_agent, .. } if child_agent == "middle" => {
+                    Some("middle")
+                },
+                Event::NodeFinished {
+                    node_id, ok: false, ..
+                } if node_id == "lens#1" => Some("node"),
+                Event::RunFinished { .. } => Some("run"),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            terminal_order,
+            [
+                "leaf LLM start",
+                "leaf LLM failure",
+                "leaf",
+                "middle",
+                "node",
+                "run"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn cutoff_releases_each_nested_failure_once_after_the_callback_is_refused() {
+        let script = fixture();
+        let transport = model();
+        let (hub, mut calls) = CallbackHub::new();
+        let lookup =
+            CallbackToolHandler::new("lookup", &script.spec.callback_tools["lookup"], hub.clone());
+        let sink = Arc::new(InMemorySink::new());
+        let event_sink: Arc<dyn EventSink> = sink.clone();
+        let (agent, middleware) = test_loop_agent(
+            transport.clone(),
+            &event_sink,
+            &script.spec,
+            vec![Arc::new(lookup)],
+        );
+        let settled = Arc::new(Notify::new());
+        let root = Arc::new(ObservedRootAgent {
+            inner: agent,
+            settled: settled.clone(),
+        });
+        let (run, inputs) = TestRun::new(
+            &script,
+            transport,
+            RunnerConfig::default(),
+            TapeSetup {
+                agent_executor: Some(Arc::new(
+                    AgentExecutor::from_agent(root).with_middleware(middleware),
+                )),
+                ..TapeSetup::default()
+            },
+        )
+        .await;
+
+        let host = async {
+            let call = calls.recv().await.expect("the leaf queues a callback");
+            assert_eq!(call.agent_node_id, "lens#1");
+            let cutoff = hub.close_dispatch();
+            settled.notified().await;
+            assert_eq!(
+                failed_descendant_lifecycle(&sink.snapshot(), "run_test", "lens#1"),
+                [("start", "middle", 1), ("start", "leaf", 2)],
+            );
+            cutoff.seal_admission();
+            cutoff.release().await;
+        };
+        let (outcome, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(run.runner.run(&script.vm, inputs), host)
+        })
+        .await
+        .expect("cutoff settles");
+        assert!(outcome.ok, "{:?}", outcome.error);
+        assert_eq!(outcome.output, Some(json!("executor_error")));
+        let events = sink.snapshot();
+        assert_eq!(
+            failed_descendant_lifecycle(&events, "run_test", "lens#1"),
+            [
+                ("start", "middle", 1),
+                ("start", "leaf", 2),
+                ("failure", "leaf", 2),
+                ("failure", "middle", 1),
+            ]
+        );
+        assert_paired_agent_replies(&events, "run_test", "lens#1", 3);
+    }
+    // Begin nested callback lifecycle tests
+
+    fn sdk_callback_runner(
+        sink: Arc<dyn EventSink>,
+        hub: Arc<CallbackHub>,
+        wrap: impl FnOnce(Arc<LoopAgent>) -> Arc<dyn Agent>,
+    ) -> (ScriptRunner, ScriptRunInputs) {
+        let script = fixture();
+        let lookup = CallbackToolHandler::new("lookup", &script.spec.callback_tools["lookup"], hub);
+        let (agent, middleware) =
+            test_loop_agent(model(), &sink, &script.spec, vec![Arc::new(lookup)]);
+        let mut registry = NodeRegistry::new();
+        registry.register(
+            "agent",
+            Arc::new(AgentExecutor::from_agent(wrap(agent)).with_middleware(middleware)),
+        );
+        let runner = ScriptRunner::new(
+            sink,
+            Arc::new(registry),
+            Arc::new(Redactor::default()),
+            RunnerConfig::default(),
+        );
+        let inputs = ScriptRunInputs {
+            run_id: "run_test".into(),
+            plan_value: script.spec.to_plan_value().expect("plan serializes"),
+            spec: Arc::new(script.spec),
+            env: BTreeMap::new(),
+            clock_ms: 0.0,
+            tape: ScriptTape::default(),
+            started_at: Instant::now(),
+        };
+        (runner, inputs)
+    }
+
+    fn assert_callback_agent_terminals(sink: &InMemorySink) {
+        let events = sink.snapshot();
+        assert_eq!(
+            failed_descendant_lifecycle(&events, "run_test", "lens#1"),
+            [
+                ("start", "middle", 1),
+                ("start", "leaf", 2),
+                ("failure", "leaf", 2),
+                ("failure", "middle", 1),
+            ]
+        );
+        assert_paired_agent_replies(&events, "run_test", "lens#1", 3);
+        let order: Vec<_> = events
+            .iter()
+            .filter_map(|entry| match &entry.event {
+                Event::SubagentFailed { child_agent, .. } => Some(child_agent.as_str()),
+                Event::NodeFinished { node_id, ok, .. } => {
+                    assert_eq!(node_id, "lens#1");
+                    assert!(!ok);
+                    Some("node")
+                },
+                Event::RunFinished { .. } => Some("run"),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(order, ["leaf", "middle", "node", "run"]);
+    }
+
+    #[track_caller]
+    fn assert_wall_clock_timeout(outcome: &ScriptRunOutcome) {
+        assert!(
+            matches!(
+                outcome.error,
+                Some(RunFailure::BudgetExceeded {
+                    budget_kind: BudgetKind::WallClock
+                })
+            ),
+            "{outcome:?}"
+        );
+    }
+
+    #[derive(Default)]
+    struct RootTerminalGate {
+        events: InMemorySink,
+        parked: Notify,
+        resume: Notify,
+    }
+
+    impl RootTerminalGate {
+        async fn release_cutoff(&self, cutoff: crate::tool::DispatchCutoff) -> bool {
+            let release = cutoff.release();
+            tokio::pin!(release);
+            // Poll release first if it and the parked node write are both ready.
+            let released_early = tokio::select! {
+                biased;
+                () = &mut release => {
+                    self.parked.notified().await;
+                    true
+                }
+                () = self.parked.notified() => false,
+            };
+            self.resume.notify_one();
+            if !released_early {
+                release.await;
+            }
+            released_early
+        }
+    }
+
+    #[async_trait]
+    impl EventSink for RootTerminalGate {
+        async fn record(&self, event: Event) {
+            if matches!(&event, Event::NodeFinished { node_id, .. } if node_id == "lens#1") {
+                self.parked.notify_one();
+                self.resume.notified().await;
+            }
+            self.events.record(event).await;
+        }
+    }
+
+    struct CutoffWitness {
+        root: ObservedRootAgent,
+        runner_cancel: tokio::sync::mpsc::UnboundedSender<CancelSignal>,
+    }
+
+    #[async_trait]
+    impl Agent for CutoffWitness {
+        async fn run(&self, run_id: &str, node_id: &str, req: AgentRequest) -> AgentRun {
+            self.runner_cancel
+                .send(AgentPublications::runner_cancel().expect("runner owns cancellation"))
+                .expect("the SDK host observes the cutoff");
+            self.root.run(run_id, node_id, req).await
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn repair3_run_timeout_pairs_children_while_sdk_callback_release_is_held() {
+        let (hub, mut callbacks) = CallbackHub::new();
+        let sink = Arc::new(RootTerminalGate::default());
+        let settled = Arc::new(Notify::new());
+        let (runner_cancel, mut cancelled) = tokio::sync::mpsc::unbounded_channel();
+        let (runner, inputs) = sdk_callback_runner(sink.clone(), hub.clone(), |inner| {
+            Arc::new(CutoffWitness {
+                root: ObservedRootAgent {
+                    inner,
+                    settled: settled.clone(),
+                },
+                runner_cancel,
+            })
+        });
+        let (events, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (replies, _reply) = tokio::sync::mpsc::unbounded_channel();
+        events
+            .send(ScriptEvent::Call(sdk_lens_call(1, 1, &replies)))
+            .expect("queue the SDK call");
+        let host = async {
+            let call = callbacks.recv().await.expect("the leaf queues a callback");
+            hub.mark_sent(call.id);
+            let cutoff = hub.close_dispatch();
+            hub.finish_dispatch();
+            settled.notified().await;
+            cutoff.seal_admission();
+            cancelled
+                .recv()
+                .await
+                .expect("observe the runner's cancellation at the node")
+                .cancelled()
+                .await;
+            // The paused clock lets ready cutoff work run while release stays closed.
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            assert_eq!(
+                failed_descendant_lifecycle(&sink.events.snapshot(), "run_test", "lens#1"),
+                [("start", "middle", 1), ("start", "leaf", 2)],
+                "child failures wait for SDK release after the run deadline",
+            );
+            sink.release_cutoff(cutoff).await
+        };
+        let (outcome, released_early) = tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::join!(
+                runner.run_with(inputs, |_| Ok(ScriptRun::external(receiver))),
+                host
+            )
+        })
+        .await
+        .expect("the timeout and SDK release both settle");
+
+        assert_callback_agent_terminals(&sink.events);
+        assert!(
+            !released_early,
+            "SDK release must wait for the root node terminal event to be recorded"
+        );
+        assert_wall_clock_timeout(&outcome);
+    }
+
+    struct AgentWithOwnCancel {
+        inner: Arc<LoopAgent>,
+        cancel: CancelSignal,
+    }
+
+    #[async_trait]
+    impl Agent for AgentWithOwnCancel {
+        async fn run(&self, run_id: &str, node_id: &str, mut req: AgentRequest) -> AgentRun {
+            req.cancel = Some(self.cancel.clone());
+            let run = self.inner.run(run_id, node_id, req).await;
+            assert!(
+                matches!(run.result, Err(AgentError::Cancelled)),
+                "{:?}",
+                run.result
+            );
+            run
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::wrapper_signal(true)]
+    #[case::runner_deadline(false)]
+    #[tokio::test(start_paused = true)]
+    async fn repair3_either_cancel_source_stops_a_wrapped_loop_with_a_parked_delegate(
+        #[case] cancel_wrapper: bool,
+    ) {
+        let (handle, cancel) = crate::agent::cancel_pair();
+        let (hub, mut callbacks) = CallbackHub::new();
+        let sink = Arc::new(InMemorySink::new());
+        let (runner, inputs) = sdk_callback_runner(sink.clone(), hub.clone(), |inner| {
+            Arc::new(AgentWithOwnCancel { inner, cancel })
+        });
+        let (events, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (replies, mut reply) = tokio::sync::mpsc::unbounded_channel();
+        events
+            .send(ScriptEvent::Call(sdk_lens_call(1, 1, &replies)))
+            .expect("queue the SDK call");
+        let host = async {
+            let call = callbacks
+                .recv()
+                .await
+                .expect("the leaf parks on its callback");
+            assert!(hub.is_pending(call.id));
+            if cancel_wrapper {
+                handle.cancel();
+                let answer = tokio::time::timeout(Duration::from_secs(1), reply.recv())
+                    .await
+                    .expect("the wrapper's signal cancels the parked loop before the run deadline")
+                    .expect("the SDK call receives a reply");
+                assert!(!answer.ok);
+                assert_eq!(answer.value["kind"], "cancelled");
+                events
+                    .send(ScriptEvent::Finished(Ok(None)))
+                    .expect("the SDK run is still active");
+            } else {
+                events.closed().await;
+            }
+            call.id
+        };
+        let (outcome, callback_id) = tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::join!(
+                runner.run_with(inputs, |_| Ok(ScriptRun::external(receiver))),
+                host
+            )
+        })
+        .await
+        .expect("the parked delegate stops");
+
+        if cancel_wrapper {
+            assert!(outcome.ok, "{outcome:?}");
+        } else {
+            assert_wall_clock_timeout(&outcome);
+        }
+        assert!(
+            !hub.is_pending(callback_id),
+            "cancellation clears the pending callback entry"
+        );
+        assert_callback_agent_terminals(&sink);
+    }
+    // Begin U11 repair 4 callback drain regressions
+    struct RefusalOnTimeout {
+        root: ObservedRootAgent,
+        returned: Arc<Notify>,
+    }
+
+    #[async_trait]
+    impl Agent for RefusalOnTimeout {
+        async fn run(&self, run_id: &str, node_id: &str, req: AgentRequest) -> AgentRun {
+            let cancel = AgentPublications::runner_cancel().expect("runner owns cancellation");
+            let run = self.root.run(run_id, node_id, req).await;
+            // Return the already classified refusal on the deadline's cooperative poll.
+            cancel.cancelled().await;
+            self.returned.notify_one();
+            run
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn repair4_call_timeout_retains_the_accepted_refusal_through_root_publication() {
+        let (hub, mut callbacks) = CallbackHub::new();
+        let sink = Arc::new(RootTerminalGate::default());
+        let settled = Arc::new(Notify::new());
+        let returned = Arc::new(Notify::new());
+        let (runner, inputs) = sdk_callback_runner(sink.clone(), hub.clone(), |inner| {
+            Arc::new(RefusalOnTimeout {
+                root: ObservedRootAgent {
+                    inner,
+                    settled: settled.clone(),
+                },
+                returned: returned.clone(),
+            })
+        });
+        let (events, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (replies, mut reply) = tokio::sync::mpsc::unbounded_channel();
+        let mut call = sdk_lens_call(1, 1, &replies);
+        call.payload["timeout_secs"] = json!(1);
+        events
+            .send(ScriptEvent::Call(call))
+            .expect("queue the call");
+
+        let host = async {
+            let call = callbacks.recv().await.expect("the leaf queues a callback");
+            hub.mark_sent(call.id);
+            let cutoff = hub.close_dispatch();
+            hub.finish_dispatch();
+            settled.notified().await;
+            cutoff.seal_admission();
+            returned.notified().await;
+            assert_eq!(
+                failed_descendant_lifecycle(&sink.events.snapshot(), "run_test", "lens#1"),
+                [("start", "middle", 1), ("start", "leaf", 2)],
+                "descendant failures wait for SDK release after the call deadline",
+            );
+            let released_early = sink.release_cutoff(cutoff).await;
+            assert_sdk_timeout_reply(&mut reply).await;
+            events
+                .send(ScriptEvent::Finished(Ok(None)))
+                .expect("finish the still-active run");
+            released_early
+        };
+        let (outcome, released_early) = tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::join!(
+                runner.run_with(inputs, |_| Ok(ScriptRun::external(receiver))),
+                host
+            )
+        })
+        .await
+        .expect("the timeout and SDK cutoff settle");
+
+        assert!(outcome.ok, "{outcome:?}");
+        assert_call_timeout_events(&sink.events);
+        assert_callback_agent_terminals(&sink.events);
+        assert!(
+            !released_early,
+            "the accepted ticket must stay live while the root terminal write is held"
+        );
+    }
+
+    async fn assert_sdk_timeout_reply(
+        reply: &mut tokio::sync::mpsc::UnboundedReceiver<ExternalReply>,
+    ) {
+        let answer = reply
+            .recv()
+            .await
+            .expect("the SDK receives the call result");
+        assert_eq!(answer.id, fixture_id(1));
+        assert!(!answer.ok);
+        assert_eq!(answer.value["kind"], "timed_out");
+        assert_eq!(answer.value["limit_secs"], 1);
+    }
+
+    fn assert_call_timeout_events(sink: &InMemorySink) {
+        let events = sink.snapshot();
+        let order: Vec<_> = events
+            .iter()
+            .filter_map(|entry| match &entry.event {
+                Event::NodeTimedOut {
+                    run_id,
+                    node_id,
+                    limit_secs,
+                    ..
+                } => {
+                    assert_eq!((run_id.as_str(), node_id.as_str()), ("run_test", "lens#1"));
+                    assert_eq!(*limit_secs, 1);
+                    Some("timeout")
+                },
+                Event::NodeFinished {
+                    node_id, failure, ..
+                } if node_id == "lens#1" => {
+                    assert!(
+                        matches!(
+                            failure,
+                            Some(NodeFailure::TimedOut {
+                                limit_secs: 1,
+                                stderr_tail: None
+                            })
+                        ),
+                        "expected a typed per-call timeout: {failure:?}"
+                    );
+                    Some("node")
+                },
+                _ => None,
+            })
+            .collect();
+        assert_eq!(order, ["timeout", "node"]);
+    }
+
+    #[derive(Default)]
+    struct PostSealTerminalSink {
+        events: InMemorySink,
+        cancel: std::sync::OnceLock<CancelSignal>,
+    }
+
+    #[async_trait]
+    impl EventSink for PostSealTerminalSink {
+        async fn record(&self, event: Event) {
+            if matches!(&event, Event::SubagentFailed { parent_node_id, .. } if parent_node_id == "lens#1")
+            {
+                assert!(
+                    self.cancel.get().is_some_and(CancelSignal::is_cancelled),
+                    "ticketless failures must publish during runner teardown"
+                );
+            }
+            self.events.record(event).await;
+        }
+    }
+
+    struct ObservePostSealRefusal {
+        inner: Arc<LoopAgent>,
+        drained: Arc<Notify>,
+        sink: Arc<PostSealTerminalSink>,
+    }
+
+    #[async_trait]
+    impl Agent for ObservePostSealRefusal {
+        async fn run(&self, run_id: &str, node_id: &str, req: AgentRequest) -> AgentRun {
+            self.sink
+                .cancel
+                .set(AgentPublications::runner_cancel().expect("runner owns cancellation"))
+                .expect("runner cancellation is captured once");
+            let run = self.inner.run(run_id, node_id, req).await;
+            assert!(
+                matches!(
+                    &run.result,
+                    Err(AgentError::Tool {
+                        source: ToolError::Invocation { source, .. },
+                        ..
+                    }) if crate::tool::CutOffCause::of(source.as_ref()).is_some()
+                ),
+                "expected a dispatch cutoff refusal at the root: {:?}",
+                run.result
+            );
+            self.drained.notify_one();
+            run
+        }
+    }
+
+    async fn assert_cutoff_has_no_ticket(cutoff: crate::tool::DispatchCutoff) {
+        let mut release = pin!(cutoff.release());
+        let released = tokio::task::unconstrained(poll_fn(|cx| {
+            Poll::Ready(release.as_mut().poll(cx).is_ready())
+        }))
+        .await;
+        assert!(released, "the post-seal refusal cannot enroll a ticket");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn repair4_post_seal_callback_drain_pairs_descendants_during_teardown() {
+        let (hub, mut callbacks) = CallbackHub::new();
+        let sink = Arc::new(PostSealTerminalSink::default());
+        let drained = Arc::new(Notify::new());
+        let (runner, inputs) = sdk_callback_runner(sink.clone(), hub.clone(), |inner| {
+            Arc::new(ObservePostSealRefusal {
+                inner,
+                drained: drained.clone(),
+                sink: sink.clone(),
+            })
+        });
+        let (events, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (replies, mut reply) = tokio::sync::mpsc::unbounded_channel();
+        events
+            .send(ScriptEvent::Call(sdk_lens_call(1, 1, &replies)))
+            .expect("queue the call");
+        let host = async {
+            let call = callbacks.recv().await.expect("the leaf queues a callback");
+            assert_eq!(call.agent_node_id, "lens#1");
+            hub.mark_sent(call.id);
+            let cutoff = hub.close_dispatch();
+            cutoff.seal_admission();
+            assert!(hub.is_pending(call.id), "sent callbacks await the drain");
+            assert_eq!(
+                failed_descendant_lifecycle(&sink.events.snapshot(), "run_test", "lens#1"),
+                [("start", "middle", 1), ("start", "leaf", 2)],
+            );
+            hub.finish_dispatch();
+            // Check release while the callback's response still holds the refusal.
+            assert_cutoff_has_no_ticket(cutoff).await;
+            drained.notified().await;
+            assert!(!hub.is_pending(call.id));
+            // Keep the driver active while any ordinary reply could settle.
+            assert!(
+                tokio::time::timeout(Duration::from_secs(1), reply.recv())
+                    .await
+                    .is_err(),
+                "the sealed callback must not reply while the driver is active"
+            );
+            assert!(
+                sink.cancel
+                    .get()
+                    .is_some_and(|signal| !signal.is_cancelled()),
+                "the reply observation must finish before teardown"
+            );
+            events
+                .send(ScriptEvent::Finished(Ok(None)))
+                .expect("tear down the run");
+        };
+        let (outcome, ()) = tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::join!(
+                runner.run_with(inputs, |_| Ok(ScriptRun::external(receiver))),
+                host
+            )
+        })
+        .await
+        .expect("the drained callback and run settle");
+
+        assert!(outcome.ok, "{outcome:?}");
+        assert!(
+            reply.try_recv().is_err(),
+            "the sealed callback must not produce an ordinary SDK reply"
+        );
+        assert_callback_agent_terminals(&sink.events);
+    }
+    // End U11 repair 4 callback drain regressions
+    // End nested callback lifecycle tests
+}
+// END U11 nested callback cutoff pairing
+// End U11 grouped repair 1 test region
+
+// U20 Rust host boundary tests begin
+#[derive(Default)]
+struct U20ShellProbe {
+    calls: Mutex<Vec<crate::node::ShellNodeRequest>>,
+}
+
+#[async_trait::async_trait]
+impl NodeExecutor for U20ShellProbe {
+    async fn execute(
+        &self,
+        _: &str,
+        _: &str,
+        request: NodeRequest,
+    ) -> Result<NodeResponse, NodeError> {
+        panic!("unexpected dispatch: {request:?}");
+    }
+
+    async fn run_shell(
+        &self,
+        _: &str,
+        _: &str,
+        request: crate::node::ShellNodeRequest,
+    ) -> Result<crate::node::ShellOutput, NodeError> {
+        self.calls.lock().expect("probe requests").push(request);
+        Ok(crate::node::ShellOutput {
+            stdout: "probe executed".into(),
+            stderr: String::new(),
+            exit_code: Some(0),
+            signal: None,
+            timed_out: false,
+        })
+    }
+}
+
+fn u20_shell_plan() -> Value {
+    let mut plan = spec_json(&budget(1, 10));
+    plan["commands"]["echo"]["env"] = json!({"ORNO_TEST_PAYLOAD":"configured"});
+    plan["commands"]["echo"]["timeout_secs"] = json!(4);
+    plan
+}
+
+async fn u20_external_reply(
+    request: CallRequest,
+    transport: Arc<FakeTransport>,
+    setup: TapeSetup,
+) -> ExternalReply {
+    let fixture = script(&u20_shell_plan(), "return null;");
+    let (run, inputs) = TestRun::new(&fixture, transport, RunnerConfig::default(), setup).await;
+    let (events, incoming) = tokio::sync::mpsc::unbounded_channel();
+    let (reply_to, mut replies) = tokio::sync::mpsc::unbounded_channel();
+    let id = serde_json::from_value(json!(7)).expect("nonzero external ID");
+    let call = HostCall::external(id, request, reply_to).expect("external call");
+    events.send(ScriptEvent::Call(call)).expect("submit call");
+    let executing = run
+        .runner
+        .run_with(inputs, |_| Ok(ScriptRun::external(incoming)));
+    tokio::pin!(executing);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let reply = tokio::select! {
+            outcome = &mut executing => panic!("runner exited before reply: {outcome:?}"),
+            reply = replies.recv() => reply.expect("external reply"),
+        };
+        events
+            .send(ScriptEvent::Finished(Ok(None)))
+            .expect("finish callback");
+        assert!(executing.await.ok);
+        reply
+    })
+    .await
+    .expect("callback settles")
+}
+
+fn u20_external_request(kind: HostKind, name: &str, payload: Value) -> CallRequest {
+    CallRequest {
+        kind,
+        name: name.into(),
+        seq: 1,
+        payload,
+        metadata: CallMetadata::default(),
+    }
+}
+
+#[rstest::rstest]
+#[case::non_object(json!([]), "payload")]
+#[case::env_wrong_kind(json!({"env": []}), "env")]
+#[case::env_value_wrong_kind(json!({"env": {"ORNO_TEST_PAYLOAD": 5}}), "env")]
+#[case::env_key_empty(json!({"env": {"": "fixture"}}), "env")]
+#[case::env_key_equals(json!({"env": {"ORNO=FIXTURE": "fixture"}}), "env")]
+#[case::env_key_nul(json!({"env": {"ORNO\0FIXTURE": "fixture"}}), "env")]
+#[case::stdin_wrong_kind(json!({"stdin": 5}), "stdin")]
+#[case::args_wrong_kind(json!({"args": "argument"}), "args")]
+#[case::args_element_wrong_kind(json!({"args": ["argument", 5]}), "args")]
+#[tokio::test]
+async fn u20_external_shell_rejects_malformed_payload_before_dispatch(
+    #[case] payload: Value,
+    #[case] option: &str,
+) {
+    let probe = Arc::new(U20ShellProbe::default());
+    let reply = u20_external_reply(
+        u20_external_request(HostKind::Cmd, "echo", payload),
+        FakeTransport::echo(),
+        TapeSetup {
+            shell_executor: Some(probe.clone()),
+            ..TapeSetup::default()
+        },
+    )
+    .await;
+    assert!(
+        probe.calls.lock().expect("probe requests").is_empty(),
+        "{option} reached the shell"
+    );
+    assert!(!reply.ok, "{reply:?}");
+    assert_eq!(reply.value["kind"], "executor_error");
+    assert!(reply.value.to_string().contains(option), "{reply:?}");
+}
+
+#[rstest::rstest]
+#[case::omitted(json!({}), "configured", 4, None)]
+#[case::null(json!({"env":null, "args":null, "stdin":null}), "configured", 4, None)]
+#[case::override_values(json!({"env":{"ORNO_TEST_PAYLOAD":"override"}, "args":["arg"], "stdin":"in", "timeout_secs":2}), "override", 2, Some("in"))]
+#[tokio::test]
+async fn u20_external_shell_passes_default_or_explicit_options_to_the_executor(
+    #[case] payload: Value,
+    #[case] env: &str,
+    #[case] timeout: u64,
+    #[case] stdin: Option<&str>,
+) {
+    let probe = Arc::new(U20ShellProbe::default());
+    let reply = u20_external_reply(
+        u20_external_request(HostKind::Cmd, "echo", payload),
+        FakeTransport::echo(),
+        TapeSetup {
+            shell_executor: Some(probe.clone()),
+            ..TapeSetup::default()
+        },
+    )
+    .await;
+    assert!(reply.ok, "{reply:?}");
+    let calls = probe.calls.lock().expect("probe requests");
+    let [request] = calls.as_slice() else {
+        panic!("expected one executor call, got {}", calls.len());
+    };
+    assert_eq!(request.env["ORNO_TEST_PAYLOAD"], env);
+    assert_eq!(request.timeout, Some(Duration::from_secs(timeout)));
+    assert_eq!(request.stdin.as_deref(), stdin);
+    assert_eq!(
+        request.args,
+        if stdin.is_some() {
+            &["arg"][..]
+        } else {
+            &[][..]
+        }
+    );
+}
+
+#[rstest::rstest]
+#[case::zero(json!(0))]
+#[case::negative(json!(-1))]
+#[case::fractional(json!(0.5))]
+#[case::out_of_range(json!(18_446_744_073_709_551_616.0_f64))]
+#[case::string(json!("2"))]
+#[case::null(json!(null))]
+#[tokio::test]
+async fn u20_external_run_rejects_invalid_timeout_before_dispatch(#[case] timeout: Value) {
+    let transport = FakeTransport::echo();
+    let probe = Arc::new(U20ShellProbe::default());
+    for (kind, name) in [(HostKind::Agent, "lens"), (HostKind::Cmd, "echo")] {
+        let reply = u20_external_reply(
+            u20_external_request(
+                kind,
+                name,
+                json!({"prompt":"fixture", "timeout_secs":timeout}),
+            ),
+            transport.clone(),
+            TapeSetup {
+                shell_executor: Some(probe.clone()),
+                ..TapeSetup::default()
+            },
+        )
+        .await;
+        assert!(!reply.ok, "{kind:?} accepted {timeout}: {reply:?}");
+        assert_eq!(reply.value["kind"], "executor_error");
+        assert!(
+            reply.value.to_string().contains("timeout_secs"),
+            "{reply:?}"
+        );
+    }
+    assert!(transport.prompts().is_empty());
+    assert!(probe.calls.lock().expect("probe requests").is_empty());
+}
+
+#[rstest::rstest]
+#[case::zero("0")]
+#[case::negative("-1")]
+#[case::fractional("0.5")]
+#[case::out_of_range("2 ** 64")]
+#[case::string("'2'")]
+#[case::null("null")]
+#[tokio::test]
+async fn u20_js_run_rejects_invalid_timeouts_on_both_call_kinds(#[case] value: &str) {
+    let fixture = script(&u20_shell_plan(), &format!(
+        "const options = {{timeout_secs: {value}}};
+         const results = await Promise.allSettled([Promise.resolve().then(() => ctx.agent.lens('fixture', options)), Promise.resolve().then(() => ctx.cmd.echo([], options))]);
+         return results.map(result => result.status === 'rejected' ? result.reason.message : 'accepted');"
+    ));
+    let transport = FakeTransport::echo();
+    let probe = Arc::new(U20ShellProbe::default());
+    let result = run_script_with(
+        &fixture,
+        transport.clone(),
+        2,
+        TapeSetup {
+            shell_executor: Some(probe.clone()),
+            ..TapeSetup::default()
+        },
+    )
+    .await;
+    assert!(result.outcome.ok, "{:?}", result.outcome);
+    let output = result.outcome.output.expect("script results");
+    let replies = output.as_array().expect("per-call outcomes");
+    assert_eq!(replies.len(), 2);
+    for reply in replies {
+        assert!(
+            reply
+                .as_str()
+                .is_some_and(|value| value.contains("timeout_secs")),
+            "{output}"
+        );
+    }
+    assert!(transport.prompts().is_empty());
+    assert!(probe.calls.lock().expect("probe requests").is_empty());
+}
+// U20 Rust host boundary tests end

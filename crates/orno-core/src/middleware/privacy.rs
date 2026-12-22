@@ -5,7 +5,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::ops::Range;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock, OnceLock};
 
 use regex::{Regex, RegexBuilder};
 use schemars::JsonSchema;
@@ -14,6 +14,7 @@ use serde_json::Value;
 
 use super::ResolvedMiddleware;
 use crate::events::Redactor;
+use crate::events::redactor::{REDACTION_MARKER, RedactionSnapshot};
 
 const MAX_RULES_PER_KIND: usize = 64;
 const MAX_ID_BYTES: usize = 64;
@@ -92,8 +93,36 @@ pub struct PiiSettings {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(length(max = "MAX_RULES_PER_KIND"))]
     pub recognizers: Vec<Recognizer>,
+    /// Rules compiled from the two lists above. Leave it at its default; it fills on first use.
+    #[serde(skip)]
+    pub compiled: CompiledRules,
 }
 
+/// Recognizers compiled once per policy. Derived from the rules, so it never
+/// serializes and never makes two policies with the same rules unequal.
+#[derive(Clone, Default)]
+pub struct CompiledRules(OnceLock<Arc<RuleSet>>);
+
+impl PartialEq for CompiledRules {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for CompiledRules {}
+
+/// The rules a compilation started from, so a policy edited after it can tell.
+struct RuleSet {
+    fields: Vec<FieldRule>,
+    recognizers: Vec<Recognizer>,
+    /// `None` when the rules do not validate.
+    rules: Option<Arc<[TextRule]>>,
+}
+
+#[expect(
+    clippy::missing_fields_in_debug,
+    reason = "compiled rules are derived from the counted lists and never shown"
+)]
 impl fmt::Debug for PiiSettings {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PiiSettings")
@@ -108,7 +137,62 @@ impl PiiSettings {
         self.compile_recognizers(path, errors);
     }
 
-    fn compile_recognizers(&self, path: &str, errors: &mut Vec<String>) -> Vec<TextRule<'_>> {
+    /// Compiles the rules now, so the first payload does not pay for it.
+    pub(super) fn precompile(&self) {
+        drop(self.rule_set());
+    }
+
+    /// The compiled rules, from the cache while it still matches the rules.
+    fn rule_set(&self) -> Arc<RuleSet> {
+        if let Some(set) = self.compiled.0.get()
+            && set.fields == self.fields
+            && set.recognizers == self.recognizers
+        {
+            return Arc::clone(set);
+        }
+        let mut errors = Vec::new();
+        let rules = self.compile_recognizers("pii", &mut errors);
+        let set = Arc::new(RuleSet {
+            fields: self.fields.clone(),
+            recognizers: self.recognizers.clone(),
+            rules: errors.is_empty().then(|| rules.into()),
+        });
+        drop(self.compiled.0.set(Arc::clone(&set)));
+        set
+    }
+
+    /// This policy with every `/headers/<name>` field pointer's name lowercased, the way header
+    /// checks see names; `None` when none changes. It reuses the compiled recognizers, since
+    /// lowercasing a name keeps every pointer and id as valid as it was.
+    pub(crate) fn with_lowercase_header_fields(&self) -> Option<Self> {
+        const PREFIX: &str = "/headers/";
+        let mut fields = None;
+        for (index, field) in self.fields.iter().enumerate() {
+            let Some(suffix) = field.pointer.strip_prefix(PREFIX) else {
+                continue;
+            };
+            let name = suffix.split('/').next().unwrap_or_default();
+            if name.bytes().any(|byte| byte.is_ascii_uppercase()) {
+                let fields: &mut Vec<FieldRule> = fields.get_or_insert_with(|| self.fields.clone());
+                fields[index].pointer[PREFIX.len()..PREFIX.len() + name.len()]
+                    .make_ascii_lowercase();
+            }
+        }
+        let fields = fields?;
+        let set = self.rule_set();
+        let compiled = CompiledRules(OnceLock::from(Arc::new(RuleSet {
+            fields: fields.clone(),
+            recognizers: set.recognizers.clone(),
+            rules: set.rules.clone(),
+        })));
+        Some(Self {
+            fields,
+            recognizers: self.recognizers.clone(),
+            compiled,
+        })
+    }
+
+    fn compile_recognizers(&self, path: &str, errors: &mut Vec<String>) -> Vec<TextRule> {
         if self.fields.len() > MAX_RULES_PER_KIND || self.recognizers.len() > MAX_RULES_PER_KIND {
             errors.push(format!(
                 "{path} allows at most {MAX_RULES_PER_KIND} rules of each kind"
@@ -135,16 +219,20 @@ impl PiiSettings {
                 Recognizer::Luhn { action, .. } => (*action, TextPattern::Luhn),
                 Recognizer::Regex {
                     action, pattern, ..
-                } => match compile_regex(pattern) {
-                    Ok(regex) => (*action, TextPattern::Custom(regex)),
-                    Err(reason) => {
-                        errors.push(format!("{site}.pattern {reason}"));
-                        continue;
-                    },
+                } => {
+                    #[cfg(test)]
+                    super::pipeline::counters::record(|c| c.regex_compiles += 1);
+                    match compile_regex(pattern) {
+                        Ok(regex) => (*action, TextPattern::Custom(regex)),
+                        Err(reason) => {
+                            errors.push(format!("{site}.pattern {reason}"));
+                            continue;
+                        },
+                    }
                 },
             };
             compiled.push(TextRule {
-                id: recognizer.id(),
+                id: recognizer.id().to_owned(),
                 action,
                 pattern,
             });
@@ -190,7 +278,7 @@ fn valid_pointer(pointer: &str) -> bool {
 ///
 /// Errors are static, because regex parser diagnostics can contain the rule text.
 /// Match consumers must ignore zero-length matches at contextual assertions.
-pub fn compile_regex(pattern: &str) -> Result<Regex, &'static str> {
+fn compile_regex(pattern: &str) -> Result<Regex, &'static str> {
     if pattern.is_empty() || pattern.len() > MAX_PATTERN_BYTES {
         return Err("has an invalid length");
     }
@@ -209,7 +297,8 @@ pub fn compile_regex(pattern: &str) -> Result<Regex, &'static str> {
 /// Version of privacy evaluation for configured replay identity.
 pub const ALGORITHM_VERSION: u32 = 1;
 
-const MAX_PAYLOAD_BYTES: usize = 1024 * 1024;
+/// Largest text or JSON payload a privacy check accepts; larger ones are blocked as `Limit`.
+pub(crate) const MAX_PAYLOAD_BYTES: usize = 1024 * 1024;
 const MAX_JSON_NODES: usize = 64 * 1024;
 const MAX_JSON_DEPTH: usize = 64;
 const MAX_MATCHES: usize = 4096;
@@ -235,7 +324,6 @@ static PLACEHOLDER: LazyLock<Regex> = LazyLock::new(|| {
 pub enum Payload<'a> {
     Json(&'a mut Value),
     Text(&'a mut String),
-    Incomplete,
     Malformed,
 }
 
@@ -289,7 +377,6 @@ pub enum BlockReason {
     Identity,
     RequiredType,
     Schema,
-    Incomplete,
     Malformed,
     InvalidPolicy,
     Limit,
@@ -325,30 +412,125 @@ pub fn apply(
     policy: &ResolvedMiddleware,
     secrets: Option<&Redactor>,
 ) -> Decision {
-    let Some(settings) = &policy.pii else {
-        return Decision {
-            disposition: Disposition::Unchanged,
-            rules: Vec::new(),
-        };
-    };
-    let mut errors = Vec::new();
-    let rules = settings.compile_recognizers("pii", &mut errors);
-    if !errors.is_empty() {
-        return Decision {
-            disposition: Disposition::Blocked(BlockReason::InvalidPolicy),
-            rules: Vec::new(),
-        };
+    match payload {
+        Payload::Json(value) => {
+            let (decision, replacement) = evaluate_json(value, boundary, policy, secrets);
+            if let Some(replacement) = replacement {
+                *value = replacement;
+            }
+            decision
+        },
+        Payload::Text(text) => {
+            let (decision, replacement) = evaluate_text(text, boundary, policy, secrets);
+            if let Some(replacement) = replacement {
+                *text = replacement;
+            }
+            decision
+        },
+        Payload::Malformed => {
+            evaluate(policy, secrets, |_, _| {
+                Err::<Option<()>, _>(BlockReason::Malformed)
+            })
+            .0
+        },
     }
+}
 
-    let mut eval = Evaluation::new(&rules, secrets);
-    let outcome = match payload {
-        Payload::Json(value) => apply_json(value, boundary, settings, &mut eval),
-        Payload::Text(text) => apply_text(text, boundary, &mut eval),
-        Payload::Malformed => Err(BlockReason::Malformed),
-        Payload::Incomplete => Err(BlockReason::Incomplete),
+/// [`apply`] to text it leaves alone: the replacement comes back only on `Redacted`.
+pub(crate) fn evaluate_text(
+    text: &str,
+    boundary: Boundary<'_>,
+    policy: &ResolvedMiddleware,
+    secrets: Option<&Redactor>,
+) -> (Decision, Option<String>) {
+    evaluate(policy, secrets, |_, eval| apply_text(text, boundary, eval))
+}
+
+/// A configured replacement mapped to bytes in the original Read text.
+pub(crate) struct ReadSpan {
+    pub(crate) range: Range<usize>,
+    pub(crate) marker: &'static str,
+}
+
+impl ReadSpan {
+    pub(crate) fn credential(range: Range<usize>) -> Self {
+        Self {
+            range,
+            marker: REDACTION_MARKER,
+        }
+    }
+}
+
+/// Observe both logical lines and contiguous content under one decision budget.
+pub(crate) fn evaluate_read_text(
+    text: &str,
+    policy: &ResolvedMiddleware,
+    secrets: Option<&RedactionSnapshot<'_>>,
+) -> (Decision, Option<Vec<ReadSpan>>) {
+    evaluate(policy, None, |_, eval| {
+        let matches = eval.read_spans(text)?;
+        let mut spans: Vec<_> = merge_spans(matches)
+            .into_iter()
+            .map(|span| ReadSpan {
+                range: span.start..span.end,
+                marker: span.entity.marker(),
+            })
+            .collect();
+        if let Some(secrets) = secrets {
+            spans.extend(
+                secrets
+                    .read_spans(text)
+                    .into_iter()
+                    .map(ReadSpan::credential),
+            );
+        }
+        Ok((!spans.is_empty()).then_some(spans))
+    })
+}
+
+/// Check the complete replacement under the same line and text semantics.
+pub(crate) fn check_read_replacement(
+    text: &str,
+    policy: &ResolvedMiddleware,
+) -> Result<(), BlockReason> {
+    let (checked, _) = evaluate_read_text(text, policy, None);
+    match checked.disposition {
+        Disposition::Unchanged => Ok(()),
+        Disposition::Blocked(BlockReason::Limit) => Err(BlockReason::Limit),
+        _ => Err(BlockReason::Unstable),
+    }
+}
+
+/// [`apply`] to JSON it leaves alone: the replacement comes back only on `Redacted`.
+pub(crate) fn evaluate_json(
+    value: &Value,
+    boundary: Boundary<'_>,
+    policy: &ResolvedMiddleware,
+    secrets: Option<&Redactor>,
+) -> (Decision, Option<Value>) {
+    evaluate(policy, secrets, |settings, eval| {
+        apply_json(value, boundary, settings, eval)
+    })
+}
+
+fn evaluate<T>(
+    policy: &ResolvedMiddleware,
+    secrets: Option<&Redactor>,
+    check: impl for<'e> FnOnce(&'e PiiSettings, &mut Evaluation<'e>) -> Result<Option<T>, BlockReason>,
+) -> (Decision, Option<T>) {
+    let Some(settings) = &policy.pii else {
+        return (decision(Disposition::Unchanged), None);
     };
-
-    let counts = if outcome == Err(BlockReason::Limit) {
+    let set = settings.rule_set();
+    let Some(rules) = &set.rules else {
+        return (
+            decision(Disposition::Blocked(BlockReason::InvalidPolicy)),
+            None,
+        );
+    };
+    let mut eval = Evaluation::new(rules, secrets);
+    let outcome = check(settings, &mut eval);
+    let rules = if matches!(outcome, Err(BlockReason::Limit)) {
         Vec::new()
     } else {
         eval.counts
@@ -360,18 +542,27 @@ pub fn apply(
             })
             .collect()
     };
+    let (disposition, replacement) = match outcome {
+        Ok(None) => (Disposition::Unchanged, None),
+        Ok(Some(replacement)) => (Disposition::Redacted, Some(replacement)),
+        Err(reason) => (Disposition::Blocked(reason), None),
+    };
+    (Decision { disposition, rules }, replacement)
+}
+
+fn decision(disposition: Disposition) -> Decision {
     Decision {
-        disposition: outcome.unwrap_or_else(Disposition::Blocked),
-        rules: counts,
+        disposition,
+        rules: Vec::new(),
     }
 }
 
-fn apply_json<'policy>(
-    original: &mut Value,
+fn apply_json<'e>(
+    original: &Value,
     boundary: Boundary<'_>,
-    settings: &'policy PiiSettings,
-    eval: &mut Evaluation<'_, 'policy>,
-) -> Result<Disposition, BlockReason> {
+    settings: &'e PiiSettings,
+    eval: &mut Evaluation<'e>,
+) -> Result<Option<Value>, BlockReason> {
     check_json_size(original)?;
     let mut candidate = original.clone();
     eval.json(&mut candidate)?;
@@ -379,7 +570,7 @@ fn apply_json<'policy>(
     eval.require_allowed()?;
 
     if candidate == *original {
-        return Ok(Disposition::Unchanged);
+        return Ok(None);
     }
     match boundary {
         Boundary::Identity => return Err(BlockReason::Identity),
@@ -411,15 +602,14 @@ fn apply_json<'policy>(
     if rescan.blocked.is_some() || checked != candidate {
         return Err(BlockReason::Unstable);
     }
-    *original = candidate;
-    Ok(Disposition::Redacted)
+    Ok(Some(candidate))
 }
 
 fn apply_text(
-    original: &mut String,
+    original: &str,
     boundary: Boundary<'_>,
-    eval: &mut Evaluation<'_, '_>,
-) -> Result<Disposition, BlockReason> {
+    eval: &mut Evaluation<'_>,
+) -> Result<Option<String>, BlockReason> {
     if matches!(boundary, Boundary::Structured { .. }) {
         return Err(BlockReason::Malformed);
     }
@@ -429,7 +619,7 @@ fn apply_text(
     let candidate = eval.text(original)?;
     eval.require_allowed()?;
     let Some(candidate) = candidate else {
-        return Ok(Disposition::Unchanged);
+        return Ok(None);
     };
     if matches!(boundary, Boundary::Identity) {
         return Err(BlockReason::Identity);
@@ -441,8 +631,7 @@ fn apply_text(
     if rescan.text(&candidate)?.is_some() || rescan.blocked.is_some() {
         return Err(BlockReason::Unstable);
     }
-    *original = candidate;
-    Ok(Disposition::Redacted)
+    Ok(Some(candidate))
 }
 
 fn check_json_size(value: &Value) -> Result<(), BlockReason> {
@@ -481,8 +670,8 @@ enum TextPattern {
     Custom(Regex),
 }
 
-struct TextRule<'a> {
-    id: &'a str,
+struct TextRule {
+    id: String,
     action: PrivacyAction,
     pattern: TextPattern,
 }
@@ -493,22 +682,29 @@ struct Span {
     entity: EntityType,
 }
 
-struct TextSpans {
+struct TextSpans<'a> {
     placeholders: Vec<Range<usize>>,
     matches: Vec<Span>,
+    read: Option<ReadObservations<'a>>,
 }
 
-struct Evaluation<'rules, 'policy> {
-    rules: &'rules [TextRule<'policy>],
-    secrets: Option<&'rules Redactor>,
-    counts: BTreeMap<(&'policy str, EntityType), usize>,
+#[derive(Default)]
+struct ReadObservations<'a> {
+    base: usize,
+    seen: BTreeSet<(&'a str, usize, usize)>,
+}
+
+struct Evaluation<'a> {
+    rules: &'a [TextRule],
+    secrets: Option<&'a Redactor>,
+    counts: BTreeMap<(&'a str, EntityType), usize>,
     blocked: Option<BlockReason>,
     matches_left: usize,
     search_bytes_left: usize,
 }
 
-impl<'rules, 'policy> Evaluation<'rules, 'policy> {
-    fn new(rules: &'rules [TextRule<'policy>], secrets: Option<&'rules Redactor>) -> Self {
+impl<'a> Evaluation<'a> {
+    fn new(rules: &'a [TextRule], secrets: Option<&'a Redactor>) -> Self {
         Self {
             rules,
             secrets,
@@ -532,7 +728,7 @@ impl<'rules, 'policy> Evaluation<'rules, 'policy> {
 
     fn matched(
         &mut self,
-        id: &'policy str,
+        id: &'a str,
         entity: EntityType,
         action: PrivacyAction,
     ) -> Result<(), BlockReason> {
@@ -548,7 +744,7 @@ impl<'rules, 'policy> Evaluation<'rules, 'policy> {
         &mut self,
         original: &Value,
         candidate: &mut Value,
-        fields: &'policy [FieldRule],
+        fields: &'a [FieldRule],
     ) -> Result<(), BlockReason> {
         for rule in fields {
             let Some(value) = original.pointer(&rule.pointer) else {
@@ -598,6 +794,7 @@ impl<'rules, 'policy> Evaluation<'rules, 'policy> {
         let mut spans = TextSpans {
             placeholders: PLACEHOLDER.find_iter(text).map(|m| m.range()).collect(),
             matches: Vec::new(),
+            read: None,
         };
         self.scan(text, &mut spans)?;
 
@@ -619,7 +816,25 @@ impl<'rules, 'policy> Evaluation<'rules, 'policy> {
         Ok(Some(replace_spans(text, &merged)))
     }
 
-    fn scan(&mut self, text: &str, spans: &mut TextSpans) -> Result<(), BlockReason> {
+    fn read_spans(&mut self, text: &str) -> Result<Vec<Span>, BlockReason> {
+        if text.len() > MAX_PAYLOAD_BYTES {
+            return Err(BlockReason::Limit);
+        }
+        let mut spans = TextSpans {
+            placeholders: PLACEHOLDER.find_iter(text).map(|m| m.range()).collect(),
+            matches: Vec::new(),
+            read: Some(ReadObservations::default()),
+        };
+        self.scan(text, &mut spans)?;
+        for line in text.split_inclusive('\n') {
+            self.scan(line, &mut spans)?;
+            spans.read.as_mut().expect("Read scan").base += line.len();
+        }
+        self.require_allowed()?;
+        Ok(spans.matches)
+    }
+
+    fn scan(&mut self, text: &str, spans: &mut TextSpans<'a>) -> Result<(), BlockReason> {
         if text.is_empty() {
             return Ok(());
         }
@@ -647,9 +862,9 @@ impl<'rules, 'policy> Evaluation<'rules, 'policy> {
 
     fn luhn(
         &mut self,
-        rule: &TextRule<'policy>,
+        rule: &'a TextRule,
         text: &str,
-        spans: &mut TextSpans,
+        spans: &mut TextSpans<'a>,
     ) -> Result<(), BlockReason> {
         for found in LUHN_CANDIDATE.find_iter(text) {
             // Spaces alone cannot establish separate fields within a valid
@@ -685,10 +900,10 @@ impl<'rules, 'policy> Evaluation<'rules, 'policy> {
 
     fn custom(
         &mut self,
-        rule: &TextRule<'policy>,
+        rule: &'a TextRule,
         pattern: &Regex,
         text: &str,
-        spans: &mut TextSpans,
+        spans: &mut TextSpans<'a>,
     ) -> Result<(), BlockReason> {
         let mut cursor = 0;
         while cursor < text.len() {
@@ -713,35 +928,43 @@ impl<'rules, 'policy> Evaluation<'rules, 'policy> {
 
     fn span(
         &mut self,
-        rule: &TextRule<'policy>,
+        rule: &'a TextRule,
         entity: EntityType,
-        span: Range<usize>,
-        spans: &mut TextSpans,
+        mut span: Range<usize>,
+        spans: &mut TextSpans<'a>,
     ) -> Result<(), BlockReason> {
-        // Marker syntax alone does not establish provenance for a block rule.
-        if rule.action == PrivacyAction::Block {
-            return self.matched(rule.id, entity, rule.action);
+        if let Some(read) = &spans.read {
+            span = span.start + read.base..span.end + read.base;
         }
-
+        // Marker syntax alone does not establish provenance for a block rule.
         // Exempt redact matches confined to a marker to keep redaction stable.
         // A match crossing its edge must remove the whole marker and raw span.
-        let placeholders = &spans.placeholders;
-        let first = placeholders.partition_point(|marker| marker.end <= span.start);
-        let past_last = placeholders.partition_point(|marker| marker.start < span.end);
         let mut start = span.start;
         let mut end = span.end;
-        if first < past_last {
-            if first + 1 == past_last
-                && placeholders[first].start <= start
-                && end <= placeholders[first].end
-            {
-                return Ok(());
+        if rule.action == PrivacyAction::Redact {
+            let placeholders = &spans.placeholders;
+            let first = placeholders.partition_point(|marker| marker.end <= span.start);
+            let past_last = placeholders.partition_point(|marker| marker.start < span.end);
+            if first < past_last {
+                if first + 1 == past_last
+                    && placeholders[first].start <= start
+                    && end <= placeholders[first].end
+                {
+                    return Ok(());
+                }
+                start = start.min(placeholders[first].start);
+                end = end.max(placeholders[past_last - 1].end);
             }
-            start = start.min(placeholders[first].start);
-            end = end.max(placeholders[past_last - 1].end);
         }
-        self.matched(rule.id, entity, rule.action)?;
-        spans.matches.push(Span { start, end, entity });
+        if let Some(read) = &mut spans.read
+            && !read.seen.insert((&rule.id, span.start, span.end))
+        {
+            return Ok(());
+        }
+        self.matched(&rule.id, entity, rule.action)?;
+        if rule.action == PrivacyAction::Redact {
+            spans.matches.push(Span { start, end, entity });
+        }
         Ok(())
     }
 }
@@ -854,6 +1077,7 @@ mod tests {
             pii: Some(PiiSettings {
                 fields,
                 recognizers,
+                ..PiiSettings::default()
             }),
             ..ResolvedMiddleware::default()
         }
@@ -1291,7 +1515,7 @@ mod tests {
     }
 
     #[test]
-    fn incomplete_and_malformed_sources_are_refused_under_active_policy() {
+    fn malformed_sources_are_refused_under_active_policy() {
         let active = policy(vec![email(PrivacyAction::Redact)], vec![]);
         let disabled = ResolvedMiddleware::default();
         for fragment in ["synthetic@exam", "ple.test"] {
@@ -1301,18 +1525,12 @@ mod tests {
                 Disposition::Unchanged
             );
         }
-        for (payload, reason) in [
-            (Payload::Incomplete, BlockReason::Incomplete),
-            (Payload::Malformed, BlockReason::Malformed),
-        ] {
-            let decision = apply(payload, Boundary::Content, &active, None);
-            assert_eq!(decision.disposition, Disposition::Blocked(reason));
-            assert!(decision.rules.is_empty());
-        }
+        let decision = apply(Payload::Malformed, Boundary::Content, &active, None);
         assert_eq!(
-            apply(Payload::Incomplete, Boundary::Content, &disabled, None).disposition,
-            Disposition::Unchanged
+            decision.disposition,
+            Disposition::Blocked(BlockReason::Malformed)
         );
+        assert!(decision.rules.is_empty());
         let mut text = EMAIL.to_owned();
         assert_eq!(
             redact_text(&mut text, &disabled).disposition,

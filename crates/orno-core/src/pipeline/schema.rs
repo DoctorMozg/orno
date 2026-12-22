@@ -7,7 +7,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-pub use jsonschema::{Draft as SchemaDraft, Registry as SchemaRegistry, Uri as SchemaUri};
+pub(crate) use jsonschema::{Draft as SchemaDraft, Registry as SchemaRegistry, Uri as SchemaUri};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -22,7 +22,7 @@ use super::secret::{RedactedValues, SecretString};
 /// Resolve the resource part of a schema URI reference without retrieving it.
 /// The fallback base is the same one used by the runtime schema validator.
 #[must_use]
-pub fn resolve_schema_resource(base: Option<&str>, reference: &str) -> Option<String> {
+pub(crate) fn resolve_schema_resource(base: Option<&str>, reference: &str) -> Option<String> {
     let resolved = match base {
         Some(base) => {
             jsonschema::uri::resolve_against(&jsonschema::Uri::parse(base).ok()?, reference)
@@ -36,7 +36,7 @@ pub fn resolve_schema_resource(base: Option<&str>, reference: &str) -> Option<St
 /// Prepare a document for reference resolution using the validator's default
 /// draft and base URI. The registry's default retriever never fetches external resources.
 #[must_use]
-pub fn schema_reference_registry(
+pub(crate) fn schema_reference_registry(
     schema: &serde_json::Value,
 ) -> Option<(
     jsonschema::Registry<'_>,
@@ -61,6 +61,7 @@ pub fn schema_reference_registry(
 /// `allowed_tools`.
 #[derive(Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct AgentConfig {
     /// Provider-side model identifier. For `OpenRouter` this is the
     /// slash-prefixed route (`openai/gpt-5`); for direct-vendor
@@ -114,6 +115,27 @@ pub struct AgentConfig {
 }
 
 impl AgentConfig {
+    /// Create an `AgentConfig` with its optional fields set to their defaults.
+    #[must_use]
+    pub fn new(model: impl Into<String>, provider: impl Into<String>, policy: AgentPolicy) -> Self {
+        Self {
+            model: model.into(),
+            effort: None,
+            provider: provider.into(),
+            system: None,
+            allowed_tools: Vec::new(),
+            output_schema: None,
+            base_url: None,
+            headers: BTreeMap::new(),
+            price: None,
+            policy,
+            retry: None,
+            middleware: MiddlewareConfig::default(),
+        }
+    }
+}
+
+impl AgentConfig {
     /// The endpoint override this agent's `base_url` and `headers` ask for,
     /// `None` when it uses its provider's default.
     ///
@@ -158,6 +180,7 @@ impl fmt::Debug for AgentConfig {
 /// cached prompt tokens are charged at the input price.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct Price {
     pub input_usd_per_mtok: f64,
     pub output_usd_per_mtok: f64,
@@ -172,6 +195,20 @@ pub struct Price {
     /// TTL; unset means the input price. Anthropic charges 2x input.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_write_1h_usd_per_mtok: Option<f64>,
+}
+
+impl Price {
+    /// Create a `Price` with its optional fields set to their defaults.
+    #[must_use]
+    pub fn new(input_usd_per_mtok: f64, output_usd_per_mtok: f64) -> Self {
+        Self {
+            input_usd_per_mtok,
+            output_usd_per_mtok,
+            cache_read_usd_per_mtok: None,
+            cache_write_usd_per_mtok: None,
+            cache_write_1h_usd_per_mtok: None,
+        }
+    }
 }
 
 impl Price {
@@ -203,12 +240,11 @@ impl Price {
             / 1_000_000.0
     }
 
-    /// Tokens one call charges against `max_total_tokens`: a cached prompt
-    /// token counts at the ratio of the cache-read price to the input price,
-    /// a cache write counts 1:1.
+    /// Tokens one call charges against `max_total_tokens`: the raw total, with
+    /// cache reads at the cache-read to input price ratio and writes at 1:1.
     #[must_use]
     pub fn budget_tokens(self, usage: &Usage) -> u64 {
-        let total = u64::from(usage.total_tokens);
+        let total = usage.raw_total_tokens();
         let cached = self.discounted_cache_reads(usage);
         let Some(cache_price) = self.cache_read_usd_per_mtok else {
             return total;
@@ -223,7 +259,7 @@ impl Price {
             reason = "ratio is in [0, 1], so the product stays within the u32 cache count"
         )]
         let weighted = (f64::from(cached) * ratio).ceil() as u64;
-        total - u64::from(cached) + weighted
+        total.saturating_sub(u64::from(cached)) + weighted
     }
 
     /// Cache reads that get the cache price, never more than the prompt.
@@ -241,6 +277,7 @@ impl Price {
 /// and the per-call `timeout_secs` option bound it.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct AgentPolicy {
     pub max_iterations: u32,
     pub max_total_tokens: u64,
@@ -347,6 +384,44 @@ pub struct AgentPolicy {
     pub sandbox: Option<crate::sandbox::SandboxSpec>,
 }
 
+impl AgentPolicy {
+    /// Build a bounded policy with effects disabled.
+    #[must_use]
+    pub fn new(
+        max_iterations: u32,
+        max_total_tokens: u64,
+        max_tool_calls: u32,
+        max_subagent_depth: u32,
+    ) -> Self {
+        Self {
+            max_iterations,
+            max_total_tokens,
+            max_output_tokens: None,
+            max_cost_usd: None,
+            max_tool_calls,
+            max_subagent_depth,
+            max_tool_output_bytes: None,
+            allow_mutations: false,
+            allow_network: false,
+            allow_context_writes: false,
+            allowed_domains: Vec::new(),
+            blocked_domains: Vec::new(),
+            max_parse_retries: 0,
+            on_tool_denied: DenialRecovery::default(),
+            on_unknown_tool: DenialRecovery::default(),
+            max_output_corrections: None,
+            on_iteration_limit: OnIterationLimit::default(),
+            roots: Vec::new(),
+            search: SearchPolicy::default(),
+            bash_env: BashEnv::default(),
+            max_message_history_bytes: default_max_message_history_bytes(),
+            on_history_overflow: OnHistoryOverflow::default(),
+            unconfined_shell: false,
+            sandbox: None,
+        }
+    }
+}
+
 fn default_max_message_history_bytes() -> Option<usize> {
     Some(4 * 1024 * 1024)
 }
@@ -443,6 +518,7 @@ impl From<Root> for RootRepr {
 /// How `Grep` and `Glob` walk the roots.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct SearchPolicy {
     /// Visit hidden files and directories.
     #[serde(default)]
@@ -480,6 +556,7 @@ fn default_true() -> bool {
 /// Environment for the `Bash` child beyond the safe allowlist.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct BashEnv {
     /// Variables set to these values. A value may be a secret handle, which is
     /// always redacted; a literal only when its name or value looks like a credential.
@@ -609,8 +686,9 @@ impl From<DeclaredEffect> for ToolEffect {
 }
 
 /// Plan-wide defaults for MCP servers.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct McpDefaults {
     /// Per-call `tools/call` timeout in seconds for servers that do not set
     /// their own; a server's value wins, then this, then 30.
@@ -641,6 +719,7 @@ impl McpServerConfig {
 
 #[derive(Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct McpStdioConfig {
     /// argv vector. Not passed through a shell.
     pub command: Vec<String>,
@@ -659,8 +738,23 @@ pub struct McpStdioConfig {
     pub effect: DeclaredEffect,
 }
 
+impl McpStdioConfig {
+    /// Create a `McpStdioConfig` with its optional fields set to their defaults.
+    #[must_use]
+    pub fn new(command: Vec<String>) -> Self {
+        Self {
+            command,
+            env: BTreeMap::new(),
+            call_timeout_secs: None,
+            startup_timeout_secs: None,
+            effect: DeclaredEffect::default(),
+        }
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct McpHttpConfig {
     pub url: String,
     #[serde(default)]
@@ -678,6 +772,21 @@ pub struct McpHttpConfig {
     /// read: this is the only grant, and the default assumes both.
     #[serde(default, skip_serializing_if = "is_default_effect")]
     pub effect: DeclaredEffect,
+}
+
+impl McpHttpConfig {
+    /// Create a `McpHttpConfig` with its optional fields set to their defaults.
+    #[must_use]
+    pub fn new(url: impl Into<String>) -> Self {
+        Self {
+            url: url.into(),
+            auth: None,
+            headers: BTreeMap::new(),
+            call_timeout_secs: None,
+            startup_timeout_secs: None,
+            effect: DeclaredEffect::default(),
+        }
+    }
 }
 
 #[expect(
@@ -1057,6 +1166,42 @@ mod price_tests {
     #[case::reads_and_writes(WRITE_PRICED, usage(Some(30_000), Some(20_000), Some(5_000)), 83_000)]
     #[case::unset_write_prices(CACHED, usage(Some(30_000), Some(20_000), None), 83_000)]
     fn cache_write_tokens_count_one_to_one_against_the_token_budget(
+        #[case] price: Price,
+        #[case] usage: Usage,
+        #[case] tokens: u64,
+    ) {
+        assert_eq!(price.budget_tokens(&usage), tokens);
+    }
+
+    fn split(input: u32, output: u32, total: u32, reads: Option<u32>) -> Usage {
+        Usage {
+            input_tokens: input,
+            output_tokens: output,
+            total_tokens: total,
+            cache_read_tokens: reads,
+            cache_write_tokens: None,
+            cache_write_1h_tokens: None,
+        }
+    }
+
+    const BIG: u64 = 4_294_967_295;
+
+    #[rstest]
+    // 15k raw minus 9k reads plus 9k / 10.
+    #[case::discounted_fixture(CACHED, split(12_000, 3_000, 15_000, Some(9_000)), 6_900)]
+    // The reads exceed the reported total: raw is widened to the 100-token split first.
+    #[case::reads_above_the_total(CACHED, split(100, 0, 50, Some(100)), 10)]
+    #[case::reads_with_a_zero_total(CACHED, split(100, 10, 0, Some(100)), 20)]
+    #[case::total_below_the_split_cached(CACHED, split(100, 25, 50, None), 125)]
+    #[case::total_below_the_split_uncached(UNCACHED, split(100, 25, 50, Some(80)), 125)]
+    #[case::split_beyond_u32(UNCACHED, split(u32::MAX, u32::MAX, u32::MAX, None), 2 * BIG)]
+    // 2 * BIG raw minus BIG reads plus ceil(BIG / 10).
+    #[case::split_beyond_u32_cached(
+        CACHED,
+        split(u32::MAX, u32::MAX, u32::MAX, Some(u32::MAX)),
+        BIG + 429_496_730
+    )]
+    fn budget_tokens_start_from_the_widened_raw_total(
         #[case] price: Price,
         #[case] usage: Usage,
         #[case] tokens: u64,

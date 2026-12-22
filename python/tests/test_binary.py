@@ -2,7 +2,9 @@ import importlib.metadata
 import os
 import stat
 import subprocess
+import sys
 from pathlib import Path
+from types import ModuleType
 
 import pytest
 
@@ -104,6 +106,38 @@ class TestBinaryPath:
         assert "ORNO_BINARY" in message
 
 
+@pytest.mark.parametrize("source", ["env", "bundled", "path"])
+def test_worker_info_raises_file_not_found(
+    scripts_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    missing = tmp_path / NAME
+    if source == "env":
+        monkeypatch.setenv("ORNO_BINARY", str(missing))
+    elif source == "bundled":
+        monkeypatch.setattr(_binary, "_BUNDLED", missing)
+    else:
+        set_path(monkeypatch, missing.parent)
+    with pytest.raises(FileNotFoundError):
+        orno.worker_info()
+
+
+@pytest.mark.parametrize("generated", [False, True])
+def test_version_without_distribution_metadata(
+    monkeypatch: pytest.MonkeyPatch, generated: bool
+) -> None:
+    def missing_metadata(name: str) -> str:
+        raise importlib.metadata.PackageNotFoundError(name)
+
+    monkeypatch.setattr(importlib.metadata, "version", missing_metadata)
+    if generated:
+        version = ModuleType("orno._version")
+        setattr(version, "VERSION", "3.0.7")
+        monkeypatch.setitem(sys.modules, version.__name__, version)
+    else:
+        monkeypatch.setitem(sys.modules, "orno._version", None)
+    assert _binary.sdk_version() == ("3.0.7" if generated else "0+unknown")
+
+
 def fake_worker(version: str) -> bytes:
     """Answers `--version`; any other call leaves a marker using only shell builtins (PATH is empty)."""
     return f"""#!/bin/sh
@@ -120,7 +154,12 @@ def expected_sdk_version() -> str:
     try:
         return importlib.metadata.version("orno")
     except importlib.metadata.PackageNotFoundError:
-        return "0+unknown"
+        generated = Path(orno.__file__).with_name("_version.py")
+        return (
+            generated.read_text(encoding="utf-8").split('"')[1]
+            if generated.exists()
+            else "0+unknown"
+        )
 
 
 def patch_sdk_version(monkeypatch: pytest.MonkeyPatch, version: str) -> None:

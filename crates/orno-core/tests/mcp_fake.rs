@@ -10,7 +10,7 @@
 
 use orno_core::error::McpError;
 use orno_core::mcp::{InvalidMcpTimeout, McpClient, RmcpClient};
-use orno_core::pipeline::schema::{DeclaredEffect, McpDefaults, McpHttpConfig, McpStdioConfig};
+use orno_core::pipeline::schema::{McpDefaults, McpHttpConfig, McpStdioConfig};
 use rstest::rstest;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
@@ -121,17 +121,98 @@ fn tool_available(bin: &str) -> bool {
 }
 
 fn fake_server_config() -> McpStdioConfig {
-    McpStdioConfig {
-        command: vec![
-            "python3".to_string(),
-            "-c".to_string(),
-            FAKE_MCP_SCRIPT.to_string(),
-        ],
-        env: std::collections::BTreeMap::new(),
-        call_timeout_secs: None,
-        startup_timeout_secs: None,
-        effect: DeclaredEffect::default(),
+    McpStdioConfig::new(vec![
+        "python3".to_string(),
+        "-c".to_string(),
+        FAKE_MCP_SCRIPT.to_string(),
+    ])
+}
+
+#[tokio::test]
+async fn metadata_only_pool_silences_startup_and_requires_host_filter_for_spawned_traces() {
+    use std::sync::Mutex;
+
+    use tracing_subscriber::EnvFilter;
+
+    if !tool_available("python3") {
+        return;
     }
+
+    let trace = tempfile::NamedTempFile::new().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(Mutex::new(trace.reopen().unwrap()))
+        .with_env_filter("trace")
+        .with_filter_reloading();
+    let filter = subscriber.reload_handle();
+    tracing::subscriber::set_global_default(subscriber.finish()).unwrap();
+
+    call_metadata_only_pool("unfiltered-reply-canary").await;
+    let raw = std::fs::read_to_string(trace.path()).unwrap();
+    assert!(
+        raw.lines()
+            .any(|line| line.contains("PeerMessage") && line.contains("unfiltered-reply-canary")),
+        "rmcp's spawned service uses the host subscriber"
+    );
+    assert!(
+        !raw.lines()
+            .any(|line| line.contains("Service initialized as client")
+                && line.contains("metadata-handshake-canary")),
+        "rmcp's inline handshake must be quiet"
+    );
+
+    filter.reload(EnvFilter::new("trace,rmcp=off")).unwrap();
+    call_metadata_only_pool("filtered-reply-canary").await;
+    let filtered = std::fs::read_to_string(trace.path()).unwrap();
+    assert!(!filtered[raw.len()..].contains("filtered-reply-canary"));
+}
+
+async fn call_metadata_only_pool(marker: &str) {
+    use std::sync::Arc;
+
+    use orno_core::events::{InMemorySink, Redactor};
+    use orno_core::mcp::{McpSessionConfig, McpSessionPool};
+    use orno_core::pipeline::{BashEnv, PipelineSpec};
+    use orno_core::tool::ToolInvocation;
+    use serde_json::json;
+
+    let mut spec = PipelineSpec::from_plan_value(json!({
+        "budget":{"max_agent_calls":1,"timeout_secs":20},
+        "agents":{"a":{
+            "provider":"openai","model":"fixture","allowed_tools":["mcp.fake.*"],
+            "policy":{"max_iterations":1,"max_total_tokens":1000,"max_tool_calls":1,
+                      "max_subagent_depth":0,"allow_mutations":false,"allow_network":false}
+        }},
+        "mcp_servers":{"fake":{"transport":"stdio","effect":"read_only","command":[
+            "python3","-c",FAKE_MCP_SCRIPT.replace(r#""name":"fake""#, r#""name":"metadata-handshake-canary""#)
+        ]}}
+    }), &[]).unwrap();
+    let mut pool = McpSessionPool::start(
+        &mut spec,
+        McpSessionConfig {
+            run_id: "run_fixture".into(),
+            started_at: tokio::time::Instant::now(),
+            sink: Arc::new(InMemorySink::new()),
+            redactor: Arc::new(Redactor::default()),
+            body_excerpt_max_bytes: 128,
+            metadata_only: true,
+        },
+        std::future::pending(),
+    )
+    .await
+    .unwrap();
+    let handlers = pool.take_tool_handlers();
+    assert_eq!(
+        handlers[0]
+            .invoke(
+                ToolInvocation::new("run_fixture", "a#1", "trace-fixture", &BashEnv::default()),
+                json!({"message": marker})
+            )
+            .await
+            .unwrap(),
+        marker
+    );
+    pool.shutdown().await;
 }
 
 #[tokio::test]
@@ -142,7 +223,7 @@ async fn rmcp_client_initialize_returns_tools() {
     }
 
     let cfg = fake_server_config();
-    let mut client = RmcpClient::new_stdio("fake".to_string(), &cfg, None).expect("client builds");
+    let client = RmcpClient::new_stdio("fake".to_string(), &cfg, None).expect("client builds");
     let tools = client
         .initialize()
         .await
@@ -163,7 +244,7 @@ async fn rmcp_client_call_tool_returns_content() {
     }
 
     let cfg = fake_server_config();
-    let mut client = RmcpClient::new_stdio("fake".to_string(), &cfg, None).expect("client builds");
+    let client = RmcpClient::new_stdio("fake".to_string(), &cfg, None).expect("client builds");
     client
         .initialize()
         .await
@@ -211,8 +292,7 @@ async fn startup_timeout_bounds_handshake_and_tool_listing_together() {
         cfg
     };
 
-    let mut tight =
-        RmcpClient::new_stdio("fake".to_string(), &slow_steps(1), None).expect("builds");
+    let tight = RmcpClient::new_stdio("fake".to_string(), &slow_steps(1), None).expect("builds");
     let err = tight
         .initialize()
         .await
@@ -223,8 +303,7 @@ async fn startup_timeout_bounds_handshake_and_tool_listing_together() {
         "{err:?}"
     );
 
-    let mut roomy =
-        RmcpClient::new_stdio("fake".to_string(), &slow_steps(5), None).expect("builds");
+    let roomy = RmcpClient::new_stdio("fake".to_string(), &slow_steps(5), None).expect("builds");
     roomy.initialize().await.expect("1.4s of steps fit in 5s");
     roomy.shutdown().await.expect("shutdown");
 }
@@ -236,7 +315,7 @@ async fn rmcp_client_non_object_args_return_error() {
         return;
     }
 
-    let mut client = RmcpClient::new_stdio("fake".to_string(), &fake_server_config(), None)
+    let client = RmcpClient::new_stdio("fake".to_string(), &fake_server_config(), None)
         .expect("client builds");
     client.initialize().await.expect("initialize");
 
@@ -262,7 +341,7 @@ async fn rmcp_client_image_only_result_yields_placeholder() {
         return;
     }
 
-    let mut client = RmcpClient::new_stdio("fake".to_string(), &extra_tools_config(None), None)
+    let client = RmcpClient::new_stdio("fake".to_string(), &extra_tools_config(None), None)
         .expect("client builds");
     client.initialize().await.expect("initialize");
 
@@ -284,7 +363,7 @@ async fn rmcp_client_repeated_initialize_returns_cached_tools() {
         return;
     }
 
-    let mut client = RmcpClient::new_stdio("fake".to_string(), &fake_server_config(), None)
+    let client = RmcpClient::new_stdio("fake".to_string(), &fake_server_config(), None)
         .expect("client builds");
     let first = client.initialize().await.expect("first initialize");
     let second = client.initialize().await.expect("second initialize");
@@ -318,7 +397,7 @@ async fn rmcp_client_call_timeout_is_configurable() {
         return;
     }
 
-    let mut client = RmcpClient::new_stdio("fake".to_string(), &extra_tools_config(Some(1)), None)
+    let client = RmcpClient::new_stdio("fake".to_string(), &extra_tools_config(Some(1)), None)
         .expect("client builds");
     client.initialize().await.expect("initialize");
 
@@ -351,17 +430,10 @@ fn mcp_client_resolves_the_call_timeout_for_both_transports(
     #[case] default_secs: Option<u64>,
     #[case] expected_secs: u64,
 ) {
-    let defaults = McpDefaults {
-        call_timeout_secs: default_secs,
-    };
-    let http_cfg = McpHttpConfig {
-        url: "http://127.0.0.1:9/mcp".to_string(),
-        auth: None,
-        headers: std::collections::BTreeMap::new(),
-        call_timeout_secs: server_secs,
-        startup_timeout_secs: None,
-        effect: DeclaredEffect::default(),
-    };
+    let mut defaults = McpDefaults::default();
+    defaults.call_timeout_secs = default_secs;
+    let mut http_cfg = McpHttpConfig::new("http://127.0.0.1:9/mcp");
+    http_cfg.call_timeout_secs = server_secs;
     let stdio = RmcpClient::new_stdio(
         "fake".to_string(),
         &extra_tools_config(server_secs),
@@ -384,9 +456,8 @@ async fn time_out_slow_call(
     default_secs: Option<u64>,
     deadline_in: Option<Duration>,
 ) -> (McpError, Duration) {
-    let defaults = McpDefaults {
-        call_timeout_secs: default_secs,
-    };
+    let mut defaults = McpDefaults::default();
+    defaults.call_timeout_secs = default_secs;
     let mut client = RmcpClient::new_stdio(
         "fake".to_string(),
         &extra_tools_config(server_secs),
@@ -495,7 +566,7 @@ async fn mcp_call_after_run_deadline_never_reaches_the_server() {
 
     // Control: an empty log below only proves something if the recorder sees a real call.
     let control_log = dir.path().join("control.log");
-    let mut control = logged_client(&control_log);
+    let control = logged_client(&control_log);
     control.initialize().await.expect("initialize");
     assert!(control.has_time_left().await);
     control
@@ -506,9 +577,9 @@ async fn mcp_call_after_run_deadline_never_reaches_the_server() {
     assert_eq!(recorded_calls(&control_log), ["echo"]);
 
     let late_log = dir.path().join("late.log");
-    let mut late = logged_client(&late_log);
+    let late = logged_client(&late_log);
     late.initialize().await.expect("initialize");
-    let mut late = late.with_run_deadline(Instant::now());
+    let late = late.with_run_deadline(Instant::now());
     assert!(
         !late.has_time_left().await,
         "a passed run deadline must leave no time"
@@ -539,7 +610,7 @@ async fn mcp_server_exiting_mid_call_is_call_failed_not_a_timeout() {
     let mut cfg = extra_tools_config(Some(30));
     cfg.env
         .insert("FAKE_MCP_EXIT_ON_CALL".to_string(), "1".to_string().into());
-    let mut client = RmcpClient::new_stdio("fake".to_string(), &cfg, None).expect("client builds");
+    let client = RmcpClient::new_stdio("fake".to_string(), &cfg, None).expect("client builds");
     client.initialize().await.expect("initialize");
 
     let err = client
@@ -571,14 +642,8 @@ async fn rmcp_client_call_tool_before_initialize_returns_error() {
 
 #[tokio::test]
 async fn rmcp_client_empty_command_returns_spawn_error() {
-    let cfg = McpStdioConfig {
-        command: vec![],
-        env: std::collections::BTreeMap::new(),
-        call_timeout_secs: None,
-        startup_timeout_secs: None,
-        effect: DeclaredEffect::default(),
-    };
-    let mut client = RmcpClient::new_stdio("empty".to_string(), &cfg, None).expect("client builds");
+    let cfg = McpStdioConfig::new(vec![]);
+    let client = RmcpClient::new_stdio("empty".to_string(), &cfg, None).expect("client builds");
     let err = client.initialize().await.unwrap_err();
     let msg = err.to_string();
     assert!(
@@ -630,7 +695,7 @@ async fn rmcp_client_from_pipes_serves_a_host_spawned_server_without_signaling_i
         return;
     }
     let mut child = host_spawned_server(&[]);
-    let mut client = client_over_host_pipes("host", &mut child);
+    let client = client_over_host_pipes("host", &mut child);
 
     let tools = client
         .initialize()
@@ -664,10 +729,9 @@ async fn rmcp_client_from_pipes_serves_a_host_spawned_server_without_signaling_i
 #[tokio::test]
 async fn rmcp_client_from_pipes_are_spent_after_a_failed_handshake() {
     // An immediate EOF fails the handshake without any server process.
-    let mut client =
-        RmcpClient::from_pipes("spent".to_string(), tokio::io::empty(), tokio::io::sink())
-            .with_startup_timeout(Some(Duration::from_secs(2)))
-            .expect("a non-zero startup timeout is accepted");
+    let client = RmcpClient::from_pipes("spent".to_string(), tokio::io::empty(), tokio::io::sink())
+        .with_startup_timeout(Some(Duration::from_secs(2)))
+        .expect("a non-zero startup timeout is accepted");
 
     let first = tokio::time::timeout(Duration::from_secs(10), client.initialize())
         .await
@@ -688,7 +752,7 @@ async fn rmcp_client_from_pipes_handshake_is_bounded_by_the_startup_timeout() {
         return;
     }
     let mut child = host_spawned_server(&[("FAKE_MCP_NEVER_ANSWER", "1")]);
-    let mut client = client_over_host_pipes("host-silent", &mut child)
+    let client = client_over_host_pipes("host-silent", &mut child)
         .with_startup_timeout(Some(Duration::from_secs(1)))
         .expect("a non-zero startup timeout is accepted");
 
@@ -730,7 +794,7 @@ async fn rmcp_client_timeout_off_startup_setter_wins_over_the_config() {
         eprintln!("skipping mcp_fake: python3 not available");
         return;
     }
-    let mut client = RmcpClient::new_stdio("fake".to_string(), &slow_start_config("1.5", 30), None)
+    let client = RmcpClient::new_stdio("fake".to_string(), &slow_start_config("1.5", 30), None)
         .expect("client builds")
         .with_startup_timeout(Some(Duration::from_secs(1)))
         .expect("a non-zero startup timeout is accepted");
@@ -759,7 +823,7 @@ async fn rmcp_client_timeout_sub_second_startup_reports_whole_second() {
         eprintln!("skipping mcp_fake: python3 not available");
         return;
     }
-    let mut client = RmcpClient::new_stdio("fake".to_string(), &slow_start_config("1.5", 30), None)
+    let client = RmcpClient::new_stdio("fake".to_string(), &slow_start_config("1.5", 30), None)
         .expect("client builds")
         .with_startup_timeout(Some(Duration::from_millis(500)))
         .expect("a sub-second startup timeout is accepted");
@@ -788,7 +852,7 @@ async fn rmcp_client_timeout_off_startup_none_lets_a_slow_server_start() {
         return;
     }
     // The config's 1s alone would fail this start (see the startup_timeout test above).
-    let mut client = RmcpClient::new_stdio("fake".to_string(), &slow_start_config("0.7", 1), None)
+    let client = RmcpClient::new_stdio("fake".to_string(), &slow_start_config("0.7", 1), None)
         .expect("client builds")
         .with_startup_timeout(None)
         .expect("None switches the startup timeout off");
@@ -807,7 +871,7 @@ async fn rmcp_client_timeout_off_call_none_waits_for_the_slow_tool() {
         eprintln!("skipping mcp_fake: python3 not available");
         return;
     }
-    let mut client = RmcpClient::new_stdio("fake".to_string(), &extra_tools_config(Some(1)), None)
+    let client = RmcpClient::new_stdio("fake".to_string(), &extra_tools_config(Some(1)), None)
         .expect("client builds")
         .with_call_timeout(None)
         .expect("None switches the call timeout off");
@@ -828,7 +892,7 @@ async fn rmcp_client_timeout_off_call_setter_wins_over_a_longer_config() {
         eprintln!("skipping mcp_fake: python3 not available");
         return;
     }
-    let mut client = RmcpClient::new_stdio("fake".to_string(), &extra_tools_config(Some(30)), None)
+    let client = RmcpClient::new_stdio("fake".to_string(), &extra_tools_config(Some(30)), None)
         .expect("client builds")
         .with_call_timeout(Some(Duration::from_secs(1)))
         .expect("a non-zero call timeout is accepted");
@@ -852,12 +916,12 @@ async fn rmcp_client_timeout_off_call_is_still_cut_by_the_run_deadline() {
         eprintln!("skipping mcp_fake: python3 not available");
         return;
     }
-    let mut client = RmcpClient::new_stdio("fake".to_string(), &extra_tools_config(Some(30)), None)
+    let client = RmcpClient::new_stdio("fake".to_string(), &extra_tools_config(Some(30)), None)
         .expect("client builds")
         .with_call_timeout(None)
         .expect("None switches the call timeout off");
     client.initialize().await.expect("initialize");
-    let mut client = client.with_run_deadline(Instant::now() + Duration::from_secs(1));
+    let client = client.with_run_deadline(Instant::now() + Duration::from_secs(1));
 
     let started = Instant::now();
     let err = client
@@ -914,7 +978,7 @@ fn rmcp_client_timeout_off_rejects_zero_startup_timeout() {
 
 mod http_transport {
     use orno_core::mcp::{McpClient, RmcpClient};
-    use orno_core::pipeline::schema::{DeclaredEffect, McpAuthConfig, McpHttpConfig};
+    use orno_core::pipeline::schema::{McpAuthConfig, McpHttpConfig};
     use std::collections::BTreeMap;
     use std::error::Error as _;
     use wiremock::matchers::{header, method, path};
@@ -941,16 +1005,9 @@ mod http_transport {
             .mount(&server)
             .await;
 
-        let cfg = McpHttpConfig {
-            url: format!("{}/mcp", server.uri()),
-            auth: None,
-            headers: BTreeMap::new(),
-            call_timeout_secs: None,
-            startup_timeout_secs: None,
-            effect: DeclaredEffect::default(),
-        };
+        let cfg = McpHttpConfig::new(format!("{}/mcp", server.uri()));
 
-        let mut client =
+        let client =
             RmcpClient::new_http("http-server".to_string(), &cfg, None).expect("client builds");
         let err = client
             .initialize()
@@ -976,18 +1033,12 @@ mod http_transport {
             .mount(&server)
             .await;
 
-        let cfg = McpHttpConfig {
-            url: format!("{}/mcp", server.uri()),
-            auth: Some(McpAuthConfig::Bearer {
-                token: "test-token-abc".into(),
-            }),
-            headers: BTreeMap::new(),
-            call_timeout_secs: None,
-            startup_timeout_secs: None,
-            effect: DeclaredEffect::default(),
-        };
+        let mut cfg = McpHttpConfig::new(format!("{}/mcp", server.uri()));
+        cfg.auth = Some(McpAuthConfig::Bearer {
+            token: "test-token-abc".into(),
+        });
 
-        let mut client =
+        let client =
             RmcpClient::new_http("http-bearer".to_string(), &cfg, None).expect("client builds");
         // We expect the handshake to fail (server returned 500). The real
         // assertion is on `MockServer::drop` — the `.expect(1u64..)` matcher
@@ -1013,16 +1064,10 @@ mod http_transport {
         let mut headers = BTreeMap::new();
         headers.insert("X-Orno-Test".to_string(), "demo-123".into());
 
-        let cfg = McpHttpConfig {
-            url: format!("{}/mcp", server.uri()),
-            auth: None,
-            headers,
-            call_timeout_secs: None,
-            startup_timeout_secs: None,
-            effect: DeclaredEffect::default(),
-        };
+        let mut cfg = McpHttpConfig::new(format!("{}/mcp", server.uri()));
+        cfg.headers = headers;
 
-        let mut client =
+        let client =
             RmcpClient::new_http("http-headers".to_string(), &cfg, None).expect("client builds");
         assert!(
             client.initialize().await.is_err(),
@@ -1042,19 +1087,13 @@ mod http_transport {
             .mount(&server)
             .await;
 
-        let cfg = McpHttpConfig {
-            url: format!("{}/mcp", server.uri()),
-            auth: Some(McpAuthConfig::Basic {
-                user: "u".to_string(),
-                password: "p".into(),
-            }),
-            headers: BTreeMap::new(),
-            call_timeout_secs: None,
-            startup_timeout_secs: None,
-            effect: DeclaredEffect::default(),
-        };
+        let mut cfg = McpHttpConfig::new(format!("{}/mcp", server.uri()));
+        cfg.auth = Some(McpAuthConfig::Basic {
+            user: "u".to_string(),
+            password: "p".into(),
+        });
 
-        let mut client =
+        let client =
             RmcpClient::new_http("http-basic".to_string(), &cfg, None).expect("client builds");
         assert!(
             client.initialize().await.is_err(),
@@ -1070,16 +1109,10 @@ mod http_transport {
         let mut headers = BTreeMap::new();
         headers.insert("Bad Header".to_string(), "value".into());
 
-        let cfg = McpHttpConfig {
-            url: "http://127.0.0.1:1/mcp".to_string(),
-            auth: None,
-            headers,
-            call_timeout_secs: None,
-            startup_timeout_secs: None,
-            effect: DeclaredEffect::default(),
-        };
+        let mut cfg = McpHttpConfig::new("http://127.0.0.1:1/mcp".to_string());
+        cfg.headers = headers;
 
-        let mut client =
+        let client =
             RmcpClient::new_http("http-bad-header".to_string(), &cfg, None).expect("client builds");
         let err = client
             .initialize()
@@ -1182,7 +1215,7 @@ mod grandchild {
         let dir = tempfile::tempdir().expect("tempdir");
         let pid_file = dir.path().join("grandchild.pid");
 
-        let mut client = RmcpClient::new_stdio(
+        let client = RmcpClient::new_stdio(
             "fake".to_string(),
             &grandchild_config(&pid_file, false),
             None,
@@ -1209,7 +1242,7 @@ mod grandchild {
         let dir = tempfile::tempdir().expect("tempdir");
         let pid_file = dir.path().join("grandchild.pid");
 
-        let mut client = RmcpClient::new_stdio(
+        let client = RmcpClient::new_stdio(
             "fake".to_string(),
             &grandchild_config(&pid_file, false),
             None,
@@ -1256,8 +1289,7 @@ mod grandchild {
         cfg.env
             .insert("FAKE_MCP_EXIT_ON_CALL".to_string(), "1".to_string().into());
 
-        let mut client =
-            RmcpClient::new_stdio("fake".to_string(), &cfg, None).expect("client builds");
+        let client = RmcpClient::new_stdio("fake".to_string(), &cfg, None).expect("client builds");
         client.initialize().await.expect("initialize");
         let helper = read_pid(&pid_file).await;
         // Not `ReapOnDrop`: once reaped, this pid may belong to someone else.
@@ -1298,8 +1330,7 @@ mod grandchild {
         cfg.env
             .insert("FAKE_MCP_NEVER_ANSWER".to_string(), "1".into());
         cfg.startup_timeout_secs = Some(1);
-        let mut client =
-            RmcpClient::new_stdio("fake".to_string(), &cfg, None).expect("client builds");
+        let client = RmcpClient::new_stdio("fake".to_string(), &cfg, None).expect("client builds");
 
         let started = std::time::Instant::now();
         let err = client
@@ -1339,7 +1370,7 @@ mod grandchild {
         let dir = tempfile::tempdir().expect("tempdir");
         let pid_file = dir.path().join("grandchild.pid");
 
-        let mut client = RmcpClient::new_stdio(
+        let client = RmcpClient::new_stdio(
             "fake".to_string(),
             &grandchild_config(&pid_file, true),
             None,
@@ -1360,5 +1391,329 @@ mod grandchild {
             "grandchild {} still alive after failed handshake",
             helper.0
         );
+    }
+}
+
+#[cfg(feature = "script")]
+mod managed_http_close {
+    use std::collections::BTreeMap;
+    use std::future::pending;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, OnceLock};
+
+    use async_trait::async_trait;
+    use orno_core::agent::cancel_pair;
+    use orno_core::events::{Event, EventSink, InMemorySink, Redactor};
+    use orno_core::execution::{
+        OnMiss, PreparedRun, ReplayTape, RunBindings, RunBuilder, RunCompletion, ScriptRef,
+        ScriptTape, TAPE_FORMAT_VERSION, TapeHeader, TapePhase, TapeRecorder, new_run_id,
+    };
+    use orno_core::llm::ScriptedTransport;
+    use orno_core::pipeline::PipelineSpec;
+    use orno_core::script::{ScriptLimits, ScriptVm};
+    use serde_json::json;
+    use tokio::process::Command;
+    use tokio::time::{Instant, sleep, timeout};
+
+    use super::{Duration, rstest, tool_available};
+
+    const STEP: Duration = Duration::from_secs(8);
+    // Give lifecycle publication one second of the five-second drain grace.
+    const MIN_HELD_DRAIN: Duration = Duration::from_secs(4);
+    const SERVER: &str = r#"
+import json, pathlib, sys, time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+root = pathlib.Path(sys.argv[1])
+session = "fixture-stateful-session"
+
+class Handler(BaseHTTPRequestHandler):
+    def respond(self, status, body=None):
+        self.send_response(status)
+        if body is not None:
+            data = json.dumps(body).encode()
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Mcp-Session-Id", session)
+        self.end_headers()
+        if body is not None:
+            self.wfile.write(data)
+
+    def do_POST(self):
+        msg = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        method = msg["method"]
+        if method == "initialize":
+            # This fixture exercises stateful DELETE. MCP 2026-07-28 removed sessions.
+            result = {"protocolVersion": "2025-11-25",
+                      "capabilities": {"tools": {}},
+                      "serverInfo": {"name": "fixture", "version": "1"}}
+        else:
+            assert self.headers["Mcp-Session-Id"] == session
+            if method == "notifications/initialized":
+                self.respond(202)
+                return
+            assert method == "tools/list", method
+            (root / "tools-listed").touch()
+            result = {"tools": []}
+        self.respond(200, {"jsonrpc": "2.0", "id": msg["id"], "result": result})
+
+    def do_GET(self):
+        self.respond(405)
+
+    def do_DELETE(self):
+        assert self.headers["Mcp-Session-Id"] == session
+        (root / "delete-entered").touch()
+        deadline = time.monotonic() + 15
+        while not (root / "release-delete").exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.send_response(204)
+        (root / "delete-responding").touch()
+        self.end_headers()
+
+    def log_message(self, *_):
+        pass
+
+server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+(root / "port").write_text(str(server.server_port))
+server.serve_forever()
+"#;
+
+    async fn wait_for_file(path: &Path) {
+        timeout(STEP, poll_for_file(path))
+            .await
+            .unwrap_or_else(|_| panic!("HTTP fixture did not create {}", path.display()));
+    }
+
+    async fn poll_for_file(path: &Path) {
+        while !path.exists() {
+            sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    fn lifecycle(event: &Event) -> Option<&'static str> {
+        match event {
+            Event::McpServerShuttingDown { server, .. } if server == "fixture" => Some("shutdown"),
+            Event::McpServerExited { server, .. } if server == "fixture" => Some("exit"),
+            Event::RunFinished { .. } => Some("terminal"),
+            _ => None,
+        }
+    }
+
+    #[derive(Default)]
+    struct DrainSink {
+        events: InMemorySink,
+        started: OnceLock<Instant>,
+        exited: OnceLock<(Instant, bool)>,
+        response: PathBuf,
+    }
+
+    #[async_trait]
+    impl EventSink for DrainSink {
+        async fn record(&self, event: Event) {
+            match lifecycle(&event) {
+                Some("shutdown") => {
+                    self.started.get_or_init(Instant::now);
+                },
+                Some("exit") => {
+                    self.exited
+                        .get_or_init(|| (Instant::now(), self.response.exists()));
+                },
+                _ => {},
+            }
+            self.events.record(event).await;
+        }
+    }
+
+    #[rstest]
+    #[case::held_delete(true)]
+    #[case::prompt_delete(false)]
+    #[tokio::test]
+    async fn stateful_http_close_pairs_lifecycle_before_terminal(#[case] held: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let server = Command::new("python3")
+            .args(["-c", SERVER])
+            .arg(&root)
+            .kill_on_drop(true)
+            .spawn();
+        let mut server = match server {
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound && !tool_available("python3") =>
+            {
+                eprintln!("skipping mcp_fake: python3 not available");
+                return;
+            },
+            server => server.expect("start HTTP fixture"),
+        };
+        let assertions = tokio::spawn(async move { check_http_close(&root, held).await }).await;
+        let cleanup = timeout(STEP, server.kill()).await;
+        cleanup.expect("HTTP fixture was reaped").unwrap();
+        if let Err(error) = assertions {
+            std::panic::resume_unwind(error.into_panic());
+        }
+    }
+
+    async fn check_http_close(root: &Path, held: bool) {
+        wait_for_file(&root.join("port")).await;
+        let port = timeout(STEP, async {
+            loop {
+                if let Ok(port) = std::fs::read_to_string(root.join("port"))
+                    .unwrap()
+                    .parse::<u16>()
+                {
+                    break port;
+                }
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let sink = Arc::new(DrainSink {
+            response: root.join("delete-responding"),
+            ..DrainSink::default()
+        });
+        let (run, vm) = prepare_http_run(root, port, &sink).await;
+        let done = complete_http_run(root, run, &vm, held).await;
+        if held {
+            let started = *sink.started.get().expect("HTTP drain started");
+            let exited = sink
+                .exited
+                .get()
+                .map_or_else(Instant::now, |&(time, _)| time);
+            let elapsed = exited.duration_since(started);
+            assert!(
+                elapsed >= MIN_HELD_DRAIN,
+                "held HTTP close returned before its cutoff after {elapsed:?}"
+            );
+            assert!(!sink.response.exists(), "held DELETE began responding");
+            std::fs::write(root.join("release-delete"), "").unwrap();
+        } else {
+            assert_eq!(
+                sink.exited.get().map(|&(_, responding)| responding),
+                Some(true),
+                "HTTP exit was published before DELETE began responding",
+            );
+        }
+
+        assert!(done.outcome.ok, "{done:?}");
+        assert_eq!(done.outcome.output, Some(json!("done")));
+        assert!(done.recording_error.is_none());
+        let live = sink.events.snapshot();
+        assert_eq!(
+            live.iter()
+                .filter_map(|item| lifecycle(&item.event))
+                .collect::<Vec<_>>(),
+            ["shutdown", "exit", "terminal"],
+        );
+        let recorded = ReplayTape::load(&root.join("http.ndjson"), OnMiss::Fail).unwrap();
+        assert_eq!(
+            recorded
+                .run_events(TapePhase::Drain)
+                .filter_map(lifecycle)
+                .collect::<Vec<_>>(),
+            ["shutdown", "exit"],
+        );
+    }
+
+    fn http_plan(port: u16) -> serde_json::Value {
+        json!({
+            "budget": {"max_agent_calls": 1, "timeout_secs": 30},
+            "agents": {"worker": {
+                "provider": "openai", "model": "fixture", "allowed_tools": ["mcp.fixture.*"],
+                "policy": {"max_iterations": 1, "max_total_tokens": 100, "max_tool_calls": 1,
+                           "max_subagent_depth": 0, "allow_mutations": false, "allow_network": false}
+            }},
+            "mcp_servers": {"fixture": {
+                "transport": "http", "effect": "read_only", "url": format!("http://127.0.0.1:{port}/mcp")
+            }}
+        })
+    }
+
+    async fn prepare_http_run(
+        root: &Path,
+        port: u16,
+        sink: &Arc<DrainSink>,
+    ) -> (PreparedRun, ScriptVm) {
+        let declaration = http_plan(port);
+        let script = root.join("pipeline.js");
+        std::fs::write(
+            &script,
+            format!("export function plan() {{ return {declaration}; }} export async function run() {{ return 'done'; }}"),
+        )
+        .unwrap();
+        let vm = ScriptVm::load_async(&script, &ScriptLimits::default())
+            .await
+            .unwrap();
+        let spec = PipelineSpec::from_plan_value(declaration, &[]).unwrap();
+        let prep = RunBuilder::new(spec, sink.clone(), Arc::new(Redactor::default()))
+            .with_transport(Arc::new(ScriptedTransport::new(vec![])))
+            .preflight(&BTreeMap::new())
+            .unwrap();
+        let run_id = new_run_id();
+        let tape = root.join("http.ndjson");
+        let recorder = TapeRecorder::create(
+            &tape,
+            TapeHeader {
+                format_version: TAPE_FORMAT_VERSION,
+                script: ScriptRef {
+                    path: "pipeline.js".to_owned(),
+                    blake3: vm.entry_blake3().to_owned(),
+                },
+                run_id: run_id.clone(),
+                clock_ms: 0.0,
+                env: BTreeMap::new(),
+                policy_digest: None,
+            },
+            sink.clone(),
+        )
+        .await
+        .unwrap();
+        let run = timeout(
+            STEP,
+            prep.start(
+                RunBindings {
+                    run_id,
+                    env: BTreeMap::new(),
+                    clock_ms: 0.0,
+                    started_at: Instant::now(),
+                    tape: ScriptTape {
+                        recorder: Some(recorder),
+                        replay: None,
+                    },
+                },
+                pending(),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(root.join("tools-listed").exists());
+        (run, vm)
+    }
+
+    async fn complete_http_run(
+        root: &Path,
+        run: PreparedRun,
+        vm: &ScriptVm,
+        held: bool,
+    ) -> RunCompletion {
+        let (_, signal) = cancel_pair();
+        let delete_entered = root.join("delete-entered");
+        // DELETE entry and completion share the five-second grace plus three seconds.
+        let done = timeout(STEP, async {
+            let mut completion = std::pin::pin!(run.run(vm, &signal));
+            tokio::select! {
+                early = &mut completion => panic!("managed run returned before DELETE release: {early:?}"),
+                () = poll_for_file(&delete_entered) => {},
+            }
+            if !held {
+                std::fs::write(root.join("release-delete"), "").unwrap();
+            }
+            completion.await
+        })
+        .await
+        .expect("HTTP drain reached DELETE and completed within its deadline");
+        assert!(delete_entered.exists());
+        done
     }
 }

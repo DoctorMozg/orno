@@ -1,9 +1,9 @@
 //! [`Agent`] implementation for [`LoopAgent`]: the iteration loop,
 //! tool dispatch and final-answer assembly.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
 use serde_json::{Map, Value};
@@ -15,31 +15,32 @@ use crate::agent::output_schema::{
     missing_respond_feedback, reserved_turn_feedback,
 };
 use crate::agent::{
-    Agent, AgentOutput, AgentRequest, AgentRun, BudgetScope, CancelSignal, RESPOND_ACCEPTED_RESULT,
+    Agent, AgentOutput, AgentPublications, AgentRequest, AgentRun, BudgetScope,
+    RESPOND_ACCEPTED_RESULT, finish_delegation,
 };
 use crate::error::{AgentError, LlmError, ToolError};
 use crate::events::failure::NOT_LISTED_REASON;
 use crate::events::redactor::Keep;
 use crate::events::{BudgetKind, Event, LlmFailure, ToolDenialCode};
 use crate::llm::{
-    EffortResolution, LlmRequest, LlmResponse, OrnoChatMessage, OrnoChatTool, OrnoChatToolCall,
-    PreparedCompletion,
+    DestinationPolicy, EffortResolution, LlmRequest, LlmResponse, OrnoChatMessage, OrnoChatTool,
+    OrnoChatToolCall, PreparedCompletion, StreamDelta, StreamObserver, Usage,
 };
 use crate::middleware::budget::{self, ContextBudgetError, ContextFit};
 use crate::middleware::cache::CacheTtl;
+use crate::middleware::pipeline::{StageAbort, check_response};
 use crate::middleware::privacy::{BlockReason, Boundary, Decision, Disposition, Payload};
 use crate::middleware::{ResolvedMiddleware, compress};
 use crate::pipeline::{DEFAULT_OUTPUT_CORRECTIONS, DenialRecovery, OnIterationLimit};
-use crate::tool::callback::CallbackFailure;
-use crate::tool::mcp_handler::{check_json_cap, check_rendered_json};
-use crate::tool::net_guard::DomainRules;
-use crate::tool::{StateHandle, ToolInvocation};
+use crate::tool::{
+    CallbackFailure, DomainRules, StateHandle, ToolInvocation, check_json_cap, check_rendered_json,
+};
 
 use super::history::History;
 use super::hooks::{AssistantTurn, HookAbort, HookContext, LlmCallKind};
-use super::policy::{Denial, ToolCall, ToolFeedback};
+use super::policy::{ArgumentValidators, Denial, ToolCall, ToolFeedback};
 use super::turns::{OpenBatch, check_seeded_history, opening_turns};
-use super::{LoopAgent, SUBAGENT_PREFIX, wire_name};
+use super::{LoopAgent, check_tool_alias, wire_name};
 
 /// Appended to the last tool result before the final turn under `wrap_up`.
 const WRAP_UP_NOTICE: &str = "This is your last turn: calling a tool on it fails the task. \
@@ -61,6 +62,55 @@ fn final_state(buf: &Mutex<Value>) -> Option<Value> {
     match &*guard {
         Value::Object(m) if m.is_empty() => None,
         other => Some(other.clone()),
+    }
+}
+
+/// Forwards a streamed turn's text deltas and keeps each attempt's last usage
+/// snapshot, so spend the reply never reports (failed attempts, a cut stream) is charged.
+struct UsageMeter {
+    forward: Arc<dyn StreamObserver>,
+    attempts: Mutex<Vec<Option<Usage>>>,
+}
+
+impl UsageMeter {
+    /// A meter for a request that has an observer to stream to.
+    fn for_stream(forward: Option<&Arc<dyn StreamObserver>>) -> Option<Self> {
+        forward.map(|forward| Self {
+            forward: Arc::clone(forward),
+            attempts: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// Last usage of every finished attempt, and the latest attempt's last snapshot.
+    fn spent(&self) -> (Vec<Usage>, Option<Usage>) {
+        let attempts = self.attempts.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some((latest, finished)) = attempts.split_last() else {
+            return (Vec::new(), None);
+        };
+        (finished.iter().flatten().cloned().collect(), latest.clone())
+    }
+}
+
+impl StreamObserver for UsageMeter {
+    fn on_delta(&self, delta: &StreamDelta) {
+        self.forward.on_delta(delta);
+    }
+
+    fn on_attempt(&self) {
+        self.attempts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(None);
+    }
+
+    fn on_usage(&self, usage: &Usage) {
+        let mut attempts = self.attempts.lock().unwrap_or_else(PoisonError::into_inner);
+        if attempts.is_empty() {
+            attempts.push(None);
+        }
+        if let Some(last) = attempts.last_mut() {
+            *last = Some(usage.clone());
+        }
     }
 }
 
@@ -139,13 +189,37 @@ fn hook_outcome(
     })
 }
 
+/// Turns a middleware stage's refusal into the run's terminal error.
+fn stage_outcome<T>(st: &RunState<'_>, outcome: Result<T, StageAbort>) -> Result<T, AgentError> {
+    outcome.map_err(|abort| {
+        warn!(
+            node.id = %st.node_id,
+            agent.depth = st.req.depth,
+            middleware.stage = %abort.stage,
+            // Stage-supplied text, unredacted: only its size reaches the logs.
+            stage.reason_len = abort.reason.len(),
+            "middleware stage aborted the model call",
+        );
+        AgentError::HookAborted {
+            hook: abort.stage,
+            reason: abort.reason,
+        }
+    })
+}
+
 /// Awaits a hook answer; a cancel already set or arriving while it is pending ends the call.
 async fn await_hook(
     st: &RunState<'_>,
     hook: &'static str,
     answer: impl Future<Output = Result<(), HookAbort>>,
 ) -> Result<(), AgentError> {
-    let Some(outcome) = answer_unless_cancelled(st.req.cancel.as_ref(), answer).await else {
+    st.check_cancel()?;
+    let outcome = if st.req.depth == 0 {
+        answer_unless_cancelled(st.req.cancel.as_ref(), answer).await
+    } else {
+        unless_cancelled(st.req.cancel.as_ref(), answer).await
+    };
+    let Some(outcome) = outcome else {
         return Err(st.cancelled());
     };
     hook_outcome(st, hook, outcome)
@@ -158,8 +232,10 @@ pub(super) struct RunState<'a> {
     pub(super) req: &'a AgentRequest,
     state_buffer: &'a Mutex<Value>,
     declared_tools: Arc<Vec<OrnoChatTool>>,
-    wire_to_declared: HashMap<String, String>,
+    wire_to_declared: HashMap<String, &'a str>,
     pub(super) history: History,
+    /// Seeded messages precede new calls, whose tool names come from this run's schemas.
+    pub(super) seeded_prefix_len: usize,
     /// Messages this call added to the conversation; compaction never touches it.
     pub(super) transcript: Vec<OrnoChatMessage>,
     /// Calibration and eviction cut for `context_budget`, kept across turns.
@@ -173,6 +249,7 @@ pub(super) struct RunState<'a> {
     iteration: u32,
     /// The effort the last conversation turn resolved to; `send_llm` only borrows the state.
     last_effort: Mutex<Option<EffortResolution>>,
+    validators: ArgumentValidators,
 }
 
 impl RunState<'_> {
@@ -197,12 +274,7 @@ impl RunState<'_> {
     }
 
     fn check_cancel(&self) -> Result<(), AgentError> {
-        if self
-            .req
-            .cancel
-            .as_ref()
-            .is_some_and(CancelSignal::is_cancelled)
-        {
+        if AgentPublications::cancel_requested(self.req.cancel.as_ref()) {
             return Err(self.cancelled());
         }
         Ok(())
@@ -210,10 +282,24 @@ impl RunState<'_> {
 
     fn tool_failure(&self, error: AgentError) -> AgentError {
         match error {
+            AgentError::Cancelled => self.cancelled(),
             AgentError::Tool {
                 source: ToolError::HookAborted { hook, reason },
                 ..
-            } => AgentError::HookAborted { hook, reason },
+            } => self
+                .check_cancel()
+                .err()
+                .unwrap_or(AgentError::HookAborted { hook, reason }),
+            AgentError::Tool {
+                source: ToolError::Invocation { ref source, .. },
+                ..
+            } if matches!(
+                source.downcast_ref::<AgentError>(),
+                Some(AgentError::Cancelled)
+            ) =>
+            {
+                self.cancelled()
+            },
             // The hub can retire a callback, directly or below a subagent, after the select
             // polled the signal.
             AgentError::Tool {
@@ -293,27 +379,30 @@ impl Agent for LoopAgent {
             agent.depth = req.depth,
         ),
     )]
-    async fn run(&self, run_id: &str, node_id: &str, req: AgentRequest) -> AgentRun {
-        // One buffer per `run`: a subagent's `run` gets its own, so child
-        // state never leaks into the parent.
-        let state_buffer = Mutex::new(Value::Object(Map::new()));
-        let started = self
-            .validate_request(&req)
-            .and_then(|()| self.new_run_state(run_id, node_id, &req, &state_buffer));
-        let mut st = match started {
-            Ok(st) => st,
-            Err(err) => {
-                return AgentRun {
-                    transcript: opening_turns(&req),
-                    result: Err(err),
-                };
-            },
-        };
-        let result = self.drive(&mut st).await;
-        AgentRun {
-            transcript: st.transcript,
-            result,
-        }
+    async fn run(&self, run_id: &str, node_id: &str, mut req: AgentRequest) -> AgentRun {
+        AgentPublications::with_runner_cancel(req.cancel.take(), |cancel| async move {
+            req.cancel = cancel;
+            // A subagent owns its own state buffer so it cannot change its parent's state.
+            let state_buffer = Mutex::new(Value::Object(Map::new()));
+            let started = self.validate_request(&req).and_then(|names| {
+                self.new_run_state(run_id, node_id, &req, (&state_buffer, names))
+            });
+            let mut st = match started {
+                Ok(st) => st,
+                Err(err) => {
+                    return AgentRun {
+                        transcript: opening_turns(&req),
+                        result: Err(err),
+                    };
+                },
+            };
+            let result = Box::pin(AgentPublications::run(self.drive(&mut st))).await;
+            AgentRun {
+                transcript: st.transcript,
+                result,
+            }
+        })
+        .await
     }
 }
 
@@ -339,7 +428,10 @@ impl LoopAgent {
         })
     }
 
-    fn validate_request(&self, req: &AgentRequest) -> Result<(), AgentError> {
+    fn validate_request<'a>(
+        &self,
+        req: &'a AgentRequest,
+    ) -> Result<HashMap<String, &'a str>, AgentError> {
         if req.policy.max_iterations == 0 {
             return Err(AgentError::InvalidPolicy(
                 "max_iterations must be >= 1".to_string(),
@@ -352,43 +444,34 @@ impl LoopAgent {
         }
         check_seeded_history(&req.history).map_err(AgentError::InvalidPolicy)?;
 
-        // Without a root the path-jail is a no-op, so any handler that
-        // declares `requires_jail` forces `policy.roots` to be set.
-        let uses_jail_tool = req
-            .allowed_tools
-            .iter()
-            .any(|t| self.find_handler(t).is_some_and(|h| h.requires_jail()));
-        if uses_jail_tool && req.policy.roots.is_empty() {
-            return Err(AgentError::InvalidPolicy(
-                "policy.roots must be non-empty when allowed_tools contains \
-                 a handler that requires a root jail (Read, Write, Edit, or \
-                 any handler overriding requires_jail())"
-                    .to_string(),
-            ));
+        let mut registered = HashSet::new();
+        for handler in &self.config.tools {
+            if !registered.insert(handler.name()) {
+                return Err(AgentError::InvalidPolicy(format!(
+                    "duplicate registered tool `{}`",
+                    handler.name()
+                )));
+            }
+        }
+
+        let mut by_wire = HashMap::new();
+        for name in &req.allowed_tools {
+            if let Some(reason) =
+                check_tool_alias(&mut by_wire, name, req.output_schema.is_some()).next()
+            {
+                return Err(AgentError::InvalidPolicy(reason));
+            }
         }
 
         // Fail up-front so the model never sees a schema it cannot call.
         for name in &req.allowed_tools {
-            if self.find_handler(name).is_none() {
-                return Err(AgentError::UnregisteredTool { name: name.clone() });
-            }
-        }
-
-        // The model calls tools by wire name, so two declared names sharing one
-        // would make the dispatch target ambiguous.
-        let mut by_wire: HashMap<String, &str> = HashMap::new();
-        for name in &req.allowed_tools {
-            let wire = wire_name(name);
-            match by_wire.get(&wire) {
-                Some(&first) if first != name => {
-                    return Err(AgentError::InvalidPolicy(format!(
-                        "allowed_tools `{first}` and `{name}` both map to wire name `{wire}`"
-                    )));
-                },
-                Some(_) => {},
-                None => {
-                    by_wire.insert(wire, name);
-                },
+            let handler = self
+                .find_handler(name)
+                .ok_or_else(|| AgentError::UnregisteredTool { name: name.clone() })?;
+            if handler.requires_jail() && req.policy.roots.is_empty() {
+                return Err(AgentError::InvalidPolicy(format!(
+                    "policy.roots must be non-empty for tool `{name}`, which requires a root jail"
+                )));
             }
         }
 
@@ -398,7 +481,7 @@ impl LoopAgent {
                     .to_string(),
             ));
         }
-        Ok(())
+        Ok(by_wire)
     }
 
     fn new_run_state<'a>(
@@ -406,7 +489,7 @@ impl LoopAgent {
         run_id: &'a str,
         node_id: &'a str,
         req: &'a AgentRequest,
-        state_buffer: &'a Mutex<Value>,
+        (state_buffer, wire_to_declared): (&'a Mutex<Value>, HashMap<String, &'a str>),
     ) -> Result<RunState<'a>, AgentError> {
         let allowed = || {
             self.config
@@ -437,12 +520,6 @@ impl LoopAgent {
             })
             .collect();
         declared_tools.extend(output.as_ref().map(OutputContract::tool));
-        // The model answers with wire names; handlers are registered under
-        // their declared names.
-        let wire_to_declared = allowed()
-            .map(|h| (wire_name(h.name()), h.name().to_string()))
-            .collect();
-
         let mut st = RunState {
             run_id,
             node_id,
@@ -451,6 +528,7 @@ impl LoopAgent {
             declared_tools: Arc::new(declared_tools),
             wire_to_declared,
             history: History::new(),
+            seeded_prefix_len: 0,
             transcript: Vec::new(),
             context: ContextFit::default(),
             // Linked to the parent scope so child spend counts against
@@ -465,8 +543,10 @@ impl LoopAgent {
             output,
             iteration: 0,
             last_effort: Mutex::new(None),
+            validators: ArgumentValidators::default(),
         };
         st.open_conversation();
+        st.seeded_prefix_len = st.history.snapshot().len();
         Ok(st)
     }
 
@@ -479,9 +559,13 @@ impl LoopAgent {
         iteration: u32,
     ) -> Result<Option<AgentOutput>, AgentError> {
         let raw = std::mem::take(&mut response.raw_blocks);
+        let reasoning = std::mem::take(&mut response.reasoning);
+        let transcript_reasoning =
+            self.transcript_reasoning(&st.req.middleware, st.node_id, &reasoning)?;
         let Some(contract) = st.output.as_mut() else {
             st.transcript.push(OrnoChatMessage::Assistant {
                 content: response.content.clone(),
+                reasoning: transcript_reasoning,
                 raw,
             });
             return Ok(Some(Self::finish(st, response, iteration, None)));
@@ -493,12 +577,9 @@ impl LoopAgent {
                     empty = response.content.is_empty(),
                     "agent finished without calling `Respond`, which output_schema requires",
                 );
-                // Raw blocks alone still make a turn: the provider expects them back.
-                if !response.content.is_empty() || !raw.is_empty() {
-                    st.push_turn(OrnoChatMessage::Assistant {
-                        content: response.content,
-                        raw,
-                    });
+                // Reasoning or raw blocks alone still make a turn: the provider expects them back.
+                if !response.content.is_empty() || !reasoning.is_empty() || !raw.is_empty() {
+                    st.push_reply(response.content, reasoning, transcript_reasoning, raw);
                 }
                 let mut content = missing_respond_feedback();
                 self.protect_text(&st.req.middleware, &mut content)?;
@@ -547,6 +628,7 @@ impl LoopAgent {
         };
         let hooked = self.hook_before_dispatch(st, &turn).await;
         let mut batch = OpenBatch::new(
+            response.content.clone(),
             reasoning,
             transcript_reasoning,
             raw,
@@ -712,6 +794,7 @@ impl LoopAgent {
             endpoint: st.req.endpoint.clone(),
             retry: st.req.retry,
             deadline: st.req.deadline,
+            cache_telemetry: st.req.middleware.cache_telemetry.is_some(),
         })
     }
 
@@ -724,7 +807,7 @@ impl LoopAgent {
     }
 
     /// Returns the provider copy and, under `context_budget`, its uncalibrated estimate.
-    fn prepare_llm_request(
+    async fn prepare_llm_request(
         &self,
         st: &RunState<'_>,
         mut llm_req: LlmRequest,
@@ -738,32 +821,37 @@ impl LoopAgent {
                 budget::select_tools(&llm_req, settings, &req.allowed_tools, require_respond)
                     .map_err(AgentError::ContextOverflow)?;
         }
-        if let Some(settings) = middleware.compression {
-            compress::apply(&mut llm_req, settings, 0);
+        if middleware.compression.is_some() {
+            compress::apply_to_history(&mut llm_req, 0, st.seeded_prefix_len, |name, seeded| {
+                self.verbatim_tool_output(st, name, seeded)
+            });
         }
         self.protect_provider_request(middleware, &mut llm_req)?;
+        let history_len = llm_req.messages.len();
+        self.stage_request(st, kind, &mut llm_req).await?;
 
         let Some(settings) = &middleware.context_budget else {
             return Ok((llm_req, None));
         };
         let allowed = &req.allowed_tools;
+        let transport = &self.config.transport;
+        let input_bytes = |request: &LlmRequest| transport.estimate_input_bytes(request);
         llm_req = match kind {
             RequestKind::Turn { .. } => st.context.fit_turn(
                 &llm_req,
                 settings,
                 allowed,
                 require_respond,
-                st.history.pinned(),
+                (history_len, st.history.pinned()),
+                &input_bytes,
             ),
-            RequestKind::Summary => {
-                st.context
-                    .fit_once(&llm_req, settings, allowed, require_respond)
-            },
-        }
-        .map_err(AgentError::ContextOverflow)?;
-        self.protect_provider_request(middleware, &mut llm_req)?;
-
-        let estimated_input_tokens = st.context.estimate(&llm_req);
+            RequestKind::Summary => st
+                .context
+                .fit_once(&llm_req, settings, allowed, require_respond, &input_bytes)
+                .map_err(AgentError::ContextOverflow),
+        }?;
+        // Fitting only drops whole messages and schemas from the protected copy, so it stays protected.
+        let estimated_input_tokens = st.context.estimate(&llm_req, &input_bytes);
         let available_input_tokens = settings.window_tokens - settings.completion_reserve;
         if estimated_input_tokens > available_input_tokens {
             return Err(AgentError::ContextOverflow(
@@ -773,11 +861,149 @@ impl LoopAgent {
                 },
             ));
         }
-        llm_req.max_tokens = llm_req
-            .max_tokens
-            .map(|cap| cap.min(settings.window_tokens - estimated_input_tokens));
-        let uncalibrated = budget::estimate_input_tokens(&llm_req);
+        let uncalibrated = budget::estimate_input_tokens(&llm_req, &input_bytes);
         Ok((llm_req, Some(uncalibrated)))
+    }
+
+    pub(super) fn verbatim_tool_output(&self, st: &RunState<'_>, name: &str, seeded: bool) -> bool {
+        if !seeded {
+            let declared = st.wire_to_declared.get(name).copied().unwrap_or(name);
+            return self
+                .find_handler(declared)
+                .is_some_and(|handler| handler.skip_output_compression());
+        }
+        if name == "Read" {
+            // Read results can predate the receiving registry and its current root policy.
+            return true;
+        }
+        self.config.tools.iter().any(|handler| {
+            handler.skip_output_compression()
+                && (handler.name() == name || wire_name(handler.name()) == name)
+        })
+    }
+
+    async fn hook_before_llm_request(
+        &self,
+        st: &RunState<'_>,
+        kind: RequestKind,
+        request: &LlmRequest,
+    ) -> Result<(), AgentError> {
+        let mut observed = LlmRequest {
+            endpoint: None,
+            ..request.clone()
+        };
+        let middleware = &st.req.middleware;
+        if middleware.pii.is_some() {
+            for (index, message) in request.messages.iter().enumerate() {
+                let (OrnoChatMessage::Assistant { reasoning, .. }
+                | OrnoChatMessage::ToolCalls { reasoning, .. }) = message
+                else {
+                    continue;
+                };
+                let protected = self.transcript_reasoning(middleware, st.node_id, reasoning)?;
+                if protected != *reasoning {
+                    let (OrnoChatMessage::Assistant { reasoning, .. }
+                    | OrnoChatMessage::ToolCalls { reasoning, .. }) =
+                        &mut Arc::make_mut(&mut observed.messages)[index]
+                    else {
+                        unreachable!("the request copy preserves message variants");
+                    };
+                    *reasoning = protected;
+                }
+            }
+        }
+        let ctx = st.hook_context();
+        let answer = self
+            .hooks
+            .before_llm_request(&ctx, kind.call_kind(), &observed);
+        await_hook(st, "before_llm_request", answer).await?;
+        st.check_cancel()
+    }
+
+    async fn hook_after_llm_call(
+        &self,
+        st: &RunState<'_>,
+        kind: RequestKind,
+        response: &LlmResponse,
+    ) -> Result<(), AgentError> {
+        let mut observed = response.clone();
+        let middleware = &st.req.middleware;
+        for call in &mut observed.tool_calls {
+            self.protect_denied_arguments(middleware, &mut call.fn_arguments);
+        }
+        observed.reasoning =
+            self.transcript_reasoning(middleware, st.node_id, &response.reasoning)?;
+        observed.usage = Self::event_usage(st.req, response);
+        let ctx = st.hook_context();
+        let answer = self.hooks.after_llm_call(&ctx, kind.call_kind(), &observed);
+        await_hook(st, "after_llm_call", answer).await?;
+        st.check_cancel()
+    }
+
+    /// Validate the request chain and protect its new text before fitting or dispatch.
+    async fn stage_request(
+        &self,
+        st: &RunState<'_>,
+        kind: RequestKind,
+        request: &mut LlmRequest,
+    ) -> Result<(), AgentError> {
+        if self.stages.is_empty() {
+            return Ok(());
+        }
+        let before = request.clone();
+        let staged = self.stages.on_request(kind.call_kind(), request);
+        let Some(outcome) = unless_cancelled(st.req.cancel.as_ref(), staged).await else {
+            return Err(st.cancelled());
+        };
+        stage_outcome(st, outcome)?;
+        stage_outcome(
+            st,
+            self.stages.check_request(
+                kind.call_kind(),
+                !st.req.history.is_empty(),
+                &before,
+                request,
+            ),
+        )?;
+        let middleware = &st.req.middleware;
+        if middleware.pii.is_some() {
+            if request.prompt != before.prompt {
+                self.protect_request_string(middleware, &mut request.prompt, Boundary::Content)?;
+            }
+            if request.system != before.system
+                && let Some(system) = &mut request.system
+            {
+                self.protect_request_string(middleware, system, Boundary::Content)?;
+            }
+            let history_len = before.messages.len();
+            drop(before);
+            self.protect_messages(middleware, &mut request.messages, history_len)?;
+        }
+        Ok(())
+    }
+
+    /// Runs registered stages on a protected reply, then final egress on what they hand back.
+    async fn stage_response(
+        &self,
+        st: &RunState<'_>,
+        kind: RequestKind,
+        response: &mut LlmResponse,
+    ) -> Result<(), AgentError> {
+        if self.stages.is_empty() {
+            return Ok(());
+        }
+        let before = response.clone();
+        let staged = self.stages.on_response(kind.call_kind(), response);
+        let Some(outcome) = unless_cancelled(st.req.cancel.as_ref(), staged).await else {
+            return Err(st.cancelled());
+        };
+        stage_outcome(st, outcome)?;
+        stage_outcome(st, check_response(&before, response))?;
+        let middleware = &st.req.middleware;
+        if middleware.pii.is_some() {
+            self.protect_text(middleware, &mut response.content)?;
+        }
+        Ok(())
     }
 
     fn protect_llm_response(
@@ -817,16 +1043,19 @@ impl LoopAgent {
         kind: RequestKind,
     ) -> Result<LlmResponse, AgentError> {
         let req = st.req;
-        let (llm_req, estimated_input_tokens) = self.prepare_llm_request(st, llm_req, kind)?;
+        let (llm_req, estimated_input_tokens) = self.prepare_llm_request(st, llm_req, kind).await?;
         self.hook_before_llm_call(st, kind).await?;
+        self.hook_before_llm_request(st, kind, &llm_req).await?;
         let prompt_excerpt = self.prompt_excerpt(req, &llm_req)?;
         let system_excerpt = llm_req.system.as_deref().map(|s| self.excerpt_for_wire(s));
         let effort_req = llm_req.effort.is_some().then(|| llm_req.clone());
-        let completion = self.prepare_completion(st, llm_req, kind).await?;
+        let owned_meter = UsageMeter::for_stream(req.stream.as_ref());
+        let meter = owned_meter.as_ref();
+        let completion = self.prepare_completion(st, llm_req, kind, meter).await?;
         let effort = self.resolve_effort(st, effort_req.as_ref(), kind).await?;
-        self.config
-            .sink
-            .record(Event::LlmRequestStarted {
+        AgentPublications::record(
+            &self.config.sink,
+            Event::LlmRequestStarted {
                 run_id: st.run_id.to_string(),
                 node_id: st.node_id.to_string(),
                 provider: req.provider.to_string(),
@@ -834,18 +1063,37 @@ impl LoopAgent {
                 prompt_excerpt,
                 system_excerpt,
                 effort,
-            })
-            .await;
+            },
+            st.req.cancel.as_ref(),
+        )
+        .await;
 
-        let mut response = self.await_completion(st, completion).await?;
+        let mut response = self.await_completion(st, completion, meter).await?;
 
         if let (Some(estimated), Some(usage)) = (estimated_input_tokens, &response.usage) {
             st.context.observe(estimated, usage.input_tokens);
         }
         // A received reply can be billable even when privacy blocks its payload.
-        let charged = Self::charge_usage(st, &response);
+        let charged = Self::charge_reply(st, meter, &response);
         let protection = self.protect_llm_response(&req.middleware, &mut response);
-        let (finish_reason, content_excerpt) = if protection.is_ok() {
+        self.record_llm_response(st, &response, protection.is_ok())
+            .await;
+        protection?;
+        charged?;
+        self.stage_response(st, kind, &mut response).await?;
+        self.hook_after_llm_call(st, kind, &response).await?;
+        reject_empty_reply(kind, &response)?;
+        Ok(response)
+    }
+
+    async fn record_llm_response(
+        &self,
+        st: &RunState<'_>,
+        response: &LlmResponse,
+        protected: bool,
+    ) {
+        let req = st.req;
+        let (finish_reason, content_excerpt) = if protected {
             (
                 response.finish_reason.clone(),
                 self.excerpt_for_wire(&response.content),
@@ -853,31 +1101,20 @@ impl LoopAgent {
         } else {
             (None, String::new())
         };
-        let mut usage = response.usage.clone();
-        if req.middleware.pii.is_some()
-            && let Some(usage) = &mut usage
-        {
-            // Cache counts reveal whether a prompt shares a prefix with earlier ones.
-            usage.cache_read_tokens = None;
-            usage.cache_write_tokens = None;
-            usage.cache_write_1h_tokens = None;
-        }
-        self.config
-            .sink
-            .record(Event::LlmResponseReceived {
+        AgentPublications::record(
+            &self.config.sink,
+            Event::LlmResponseReceived {
                 run_id: st.run_id.to_string(),
                 node_id: st.node_id.to_string(),
                 finish_reason,
-                usage,
+                usage: Self::event_usage(req, response),
                 reported_usage: req.middleware.cache_telemetry.and(response.reported_usage),
-                cost_usd: Self::response_cost(st, &response),
+                cost_usd: Self::response_cost(st, response),
                 content_excerpt,
-            })
-            .await;
-        protection?;
-        charged?;
-        reject_empty_reply(kind, &response)?;
-        Ok(response)
+            },
+            st.req.cancel.as_ref(),
+        )
+        .await;
     }
 
     /// Called after `prepare_completion`, so a protected call resolves through its
@@ -891,10 +1128,8 @@ impl LoopAgent {
         let Some(llm_req) = llm_req else {
             return Ok(None);
         };
-        let discovery = self
-            .config
-            .transport
-            .resolve_effort(llm_req, &st.req.middleware);
+        let policy = DestinationPolicy::from_middleware(Arc::clone(&st.req.middleware));
+        let discovery = self.config.transport.resolve_effort(llm_req, &policy);
         // No request has started yet, so a cancel here has no `LlmRequestFailed` to pair.
         let Some(effort) = unless_cancelled(st.req.cancel.as_ref(), discovery).await else {
             return Err(st.cancelled());
@@ -907,12 +1142,14 @@ impl LoopAgent {
         Ok(effort)
     }
 
-    /// Starts the model call; a turn streams to the request's observer unless `pii` is set.
+    /// Starts the model call; a turn streams through `meter` to the request's
+    /// observer unless `pii` is set.
     async fn prepare_completion<'a>(
         &'a self,
         st: &'a RunState<'_>,
         llm_req: LlmRequest,
         kind: RequestKind,
+        meter: Option<&'a UsageMeter>,
     ) -> Result<PreparedCompletion<'a>, AgentError> {
         let req = st.req;
         let transport = &self.config.transport;
@@ -923,15 +1160,14 @@ impl LoopAgent {
             }
             // Preparation can probe the endpoint; no request has started, so a
             // cancel here has no `LlmRequestFailed` to pair.
-            let preparation = transport.prepare_protected(llm_req, &req.middleware);
+            let policy = DestinationPolicy::from_middleware(Arc::clone(&req.middleware));
+            let preparation = transport.prepare_protected(llm_req, &policy);
             return unless_cancelled(req.cancel.as_ref(), preparation)
                 .await
                 .unwrap_or_else(|| Err(st.cancelled()));
         }
-        Ok(match (&req.stream, kind) {
-            (Some(observer), RequestKind::Turn { .. }) => {
-                transport.stream(llm_req, observer.as_ref())
-            },
+        Ok(match (meter, kind) {
+            (Some(meter), RequestKind::Turn { .. }) => transport.stream(llm_req, meter),
             _ => transport.complete(llm_req),
         })
     }
@@ -943,7 +1179,7 @@ impl LoopAgent {
         req: &AgentRequest,
         llm_req: &LlmRequest,
     ) -> Result<String, AgentError> {
-        if !llm_req.prompt.is_empty() {
+        if !llm_req.prompt.is_empty() || req.history.is_empty() {
             return Ok(self.excerpt_for_wire(&llm_req.prompt));
         }
         let mut prompt = req.initial_prompt.to_string();
@@ -951,24 +1187,36 @@ impl LoopAgent {
         Ok(self.excerpt_for_wire(&prompt))
     }
 
-    /// Every exit but a reply pairs the started request with `LlmRequestFailed`.
+    /// Every exit but a reply pairs the started request with `LlmRequestFailed`
+    /// and charges what the stream reported. A breach there shows through
+    /// `over_limit`; the call keeps its transport or cancel error.
     async fn await_completion(
         &self,
         st: &RunState<'_>,
         completion: impl Future<Output = Result<LlmResponse, LlmError>> + Send,
+        meter: Option<&UsageMeter>,
     ) -> Result<LlmResponse, AgentError> {
-        match unless_cancelled(st.req.cancel.as_ref(), completion).await {
-            Some(Ok(response)) => Ok(response),
+        let outcome = unless_cancelled(st.req.cancel.as_ref(), completion).await;
+        if let Some(Ok(response)) = outcome {
+            return Ok(response);
+        }
+        if let Some((mut spent, latest)) = meter.map(UsageMeter::spent) {
+            spent.extend(latest);
+            if let Err(breach) = Self::charge_spent(st, &spent) {
+                debug!(node.id = %st.node_id, error = %breach, "an unfinished stream's usage breached the budget");
+            }
+        }
+        match outcome {
             Some(Err(err)) => Err(self.report_llm_error(st, err).await),
-            None => Err(self.report_llm_cancel(st).await),
+            _ => Err(self.report_llm_cancel(st).await),
         }
     }
 
     /// Pairs the started request with a failure, since its completion was dropped.
     async fn report_llm_cancel(&self, st: &RunState<'_>) -> AgentError {
-        self.config
-            .sink
-            .record(Event::LlmRequestFailed {
+        AgentPublications::record(
+            &self.config.sink,
+            Event::LlmRequestFailed {
                 run_id: st.run_id.to_string(),
                 node_id: st.node_id.to_string(),
                 provider: st.req.provider.to_string(),
@@ -976,8 +1224,10 @@ impl LoopAgent {
                 failure: LlmFailure::Other {
                     message: "cancelled".to_owned(),
                 },
-            })
-            .await;
+            },
+            st.req.cancel.as_ref(),
+        )
+        .await;
         st.cancelled()
     }
 
@@ -989,16 +1239,18 @@ impl LoopAgent {
             &self.config.redactor,
             self.config.body_excerpt_max_bytes,
         );
-        self.config
-            .sink
-            .record(Event::LlmRequestFailed {
+        AgentPublications::record(
+            &self.config.sink,
+            Event::LlmRequestFailed {
                 run_id: st.run_id.to_string(),
                 node_id: st.node_id.to_string(),
                 provider: req.provider.to_string(),
                 model: req.model.to_string(),
                 failure,
-            })
-            .await;
+            },
+            st.req.cancel.as_ref(),
+        )
+        .await;
         // The body becomes the node failure message, and providers can echo
         // request headers back in it.
         let error = match error {
@@ -1016,10 +1268,10 @@ impl LoopAgent {
         AgentError::from(error)
     }
 
-    /// `None` without a price or without reported usage. Writes reported
-    /// without a TTL split are priced at the agent's `prompt_cache` TTL.
-    fn response_cost(st: &RunState<'_>, response: &LlmResponse) -> Option<f64> {
-        let (price, usage) = st.req.price.zip(response.usage.as_ref())?;
+    /// `None` without a price. Writes reported without a TTL split are priced
+    /// at the agent's `prompt_cache` TTL.
+    fn usage_cost(st: &RunState<'_>, usage: &Usage) -> Option<f64> {
+        let price = st.req.price?;
         let ttl = st
             .req
             .middleware
@@ -1029,39 +1281,88 @@ impl LoopAgent {
         Some(price.cost_usd_with_write_ttl(usage, ttl))
     }
 
+    /// The reply's usage as events carry it: without cache counts under `pii`.
+    fn event_usage(req: &AgentRequest, response: &LlmResponse) -> Option<Usage> {
+        let mut usage = response.usage.clone();
+        if req.middleware.pii.is_some()
+            && let Some(usage) = &mut usage
+        {
+            // Cache counts reveal whether a prompt shares a prefix with earlier ones.
+            usage.cache_read_tokens = None;
+            usage.cache_write_tokens = None;
+            usage.cache_write_1h_tokens = None;
+        }
+        usage
+    }
+
+    fn response_cost(st: &RunState<'_>, response: &LlmResponse) -> Option<f64> {
+        Self::usage_cost(st, response.usage.as_ref()?)
+    }
+
+    /// Charges the attempts a retry replaced, then the reply's usage, which stands for the
+    /// winning attempt's snapshots; a reply without usage is charged that attempt's last one.
+    fn charge_reply(
+        st: &RunState<'_>,
+        meter: Option<&UsageMeter>,
+        response: &LlmResponse,
+    ) -> Result<(), AgentError> {
+        let (mut spent, winner) = meter.map(UsageMeter::spent).unwrap_or_default();
+        if response.usage.is_none()
+            && let Some(winner) = winner
+        {
+            spent.push(winner);
+            return Self::charge_spent(st, &spent);
+        }
+        Self::charge_spent(st, &spent).and(Self::charge_usage(st, response))
+    }
+
+    /// Charges each usage in turn, every one of them even after a breach.
+    fn charge_spent(st: &RunState<'_>, spent: &[Usage]) -> Result<(), AgentError> {
+        let mut charged = Ok(());
+        for usage in spent {
+            charged = charged.and(Self::charge_spend(st, usage));
+        }
+        charged
+    }
+
+    fn charge_spend(st: &RunState<'_>, usage: &Usage) -> Result<(), AgentError> {
+        st.budget.record_split(
+            u64::from(usage.input_tokens),
+            u64::from(usage.output_tokens),
+        );
+        // Cache counts reveal shared prompt prefixes; skipping them here keeps a
+        // pii call's counts out of every scope up the chain, not just its own.
+        if st.req.middleware.pii.is_none() {
+            st.budget.record_cache(
+                u64::from(usage.cache_read_tokens.unwrap_or(0)),
+                u64::from(usage.cache_write_tokens.unwrap_or(0)),
+            );
+        }
+        st.budget.record_raw_tokens(usage.raw_total_tokens());
+        let charged = st
+            .req
+            .price
+            .map_or(usage.raw_total_tokens(), |price| price.budget_tokens(usage));
+        let token_charge = st.budget.charge_tokens(charged);
+        let cost_charge = Self::usage_cost(st, usage).map(|cost| st.budget.charge_cost(cost));
+        if cost_charge.is_none()
+            && let Some(remaining) = st.budget.cost_remaining_usd()
+        {
+            warn!(
+                budget.cost_remaining_usd = remaining,
+                llm.provider = %st.req.provider,
+                llm.model = %st.req.model,
+                "agent has no price; cost budget enforcement is degraded for this response",
+            );
+        }
+        token_charge
+            .and(cost_charge.unwrap_or(Ok(())))
+            .map_err(|kind| AgentError::BudgetExceeded { kind })
+    }
+
     fn charge_usage(st: &RunState<'_>, response: &LlmResponse) -> Result<(), AgentError> {
         if let Some(usage) = &response.usage {
-            st.budget.record_split(
-                u64::from(usage.input_tokens),
-                u64::from(usage.output_tokens),
-            );
-            // Cache counts reveal shared prompt prefixes; skipping them here keeps a
-            // pii call's counts out of every scope up the chain, not just its own.
-            if st.req.middleware.pii.is_none() {
-                st.budget.record_cache(
-                    u64::from(usage.cache_read_tokens.unwrap_or(0)),
-                    u64::from(usage.cache_write_tokens.unwrap_or(0)),
-                );
-            }
-            let charged = st.req.price.map_or(u64::from(usage.total_tokens), |price| {
-                price.budget_tokens(usage)
-            });
-            let token_charge = st.budget.charge_tokens(charged);
-            let cost_charge =
-                Self::response_cost(st, response).map(|cost| st.budget.charge_cost(cost));
-            if cost_charge.is_none()
-                && let Some(remaining) = st.budget.cost_remaining_usd()
-            {
-                warn!(
-                    budget.cost_remaining_usd = remaining,
-                    llm.provider = %st.req.provider,
-                    llm.model = %st.req.model,
-                    "agent has no price; cost budget enforcement is degraded for this response",
-                );
-            }
-            token_charge
-                .and(cost_charge.unwrap_or(Ok(())))
-                .map_err(|kind| AgentError::BudgetExceeded { kind })?;
+            Self::charge_spend(st, usage)?;
         } else if st.budget.tokens_remaining().is_some() || st.budget.cost_remaining_usd().is_some()
         {
             // Checks the whole chain: an uncapped child still spends its
@@ -1113,7 +1414,8 @@ impl LoopAgent {
             finish_reason: response.finish_reason,
             usage,
             iterations: iteration,
-            total_tokens: st.budget.tokens_used(),
+            total_tokens: st.budget.raw_tokens_used(),
+            budget_tokens: st.budget.tokens_used(),
             input_tokens: st.budget.input_tokens_used(),
             output_tokens: st.budget.output_tokens_used(),
             cache_read_tokens: cache(st.budget.cache_read_tokens_used()),
@@ -1173,7 +1475,8 @@ impl LoopAgent {
         let tool_name = st
             .wire_to_declared
             .get(&tool_call.fn_name)
-            .map_or(tool_call.fn_name.as_str(), String::as_str);
+            .copied()
+            .unwrap_or(tool_call.fn_name.as_str());
         let allowed = st.req.allowed_tools.iter().any(|n| n == tool_name);
         let held = self
             .find_handler(tool_name)
@@ -1217,28 +1520,53 @@ impl LoopAgent {
             return Ok(Dispatched::Continue(feedback));
         }
 
-        let mut feedback = if let Some(content) = self.subagent_depth_denial(st, tool_name).await {
-            let mut call = tool_call.clone();
-            self.protect_denied_arguments(&st.req.middleware, &mut call.fn_arguments);
-            ToolFeedback::from_loop(call, content)
-        } else {
-            // Copied out because `invoke_tool` already borrows `st`.
-            let mut parse_retries_used = st.parse_retries_used;
-            // Dropping the handler future cancels the tool, a subagent's whole loop included.
-            let content = unless_cancelled(
-                st.req.cancel.as_ref(),
-                self.invoke_tool(st, tool_name, tool_call, &mut parse_retries_used),
-            )
+        let mut parse_retries_used = st.parse_retries_used;
+        let feedback = self
+            .dispatch_listed_tool(st, tool_name, tool_call, &mut parse_retries_used)
             .await;
-            st.parse_retries_used = parse_retries_used;
-            let Some(content) = content else {
-                return Err(st.cancelled());
-            };
-            content.map_err(|error| st.tool_failure(error))?
-        };
-
+        st.parse_retries_used = parse_retries_used;
+        let mut feedback = feedback?;
         self.protect_text(&st.req.middleware, &mut feedback.content)?;
         Ok(Dispatched::Continue(feedback))
+    }
+
+    async fn dispatch_listed_tool(
+        &self,
+        st: &RunState<'_>,
+        tool_name: &str,
+        tool_call: &OrnoChatToolCall,
+        parse_retries_used: &mut u8,
+    ) -> Result<ToolFeedback, AgentError> {
+        let child = self
+            .find_handler(tool_name)
+            .and_then(|handler| handler.delegated_agent());
+        let depth_denial = if let Some(child) = child {
+            unless_cancelled(
+                st.req.cancel.as_ref(),
+                self.subagent_depth_denial(st, child),
+            )
+            .await
+            .ok_or_else(|| st.cancelled())?
+        } else {
+            None
+        };
+        if let Some(content) = depth_denial {
+            let mut call = tool_call.clone();
+            self.protect_denied_arguments(&st.req.middleware, &mut call.fn_arguments);
+            return Ok(ToolFeedback::from_loop(call, content));
+        }
+
+        let invocation = self.invoke_tool(st, tool_name, tool_call, parse_retries_used);
+        let content = if child.is_some() {
+            finish_delegation(st.req.cancel.as_ref(), invocation).await
+        } else {
+            unless_cancelled(st.req.cancel.as_ref(), invocation).await
+        };
+        match content {
+            Some(Ok(feedback)) => Ok(feedback),
+            Some(Err(error)) => Err(st.tool_failure(error)),
+            None => Err(st.cancelled()),
+        }
     }
 
     /// Validates a `Respond` call against the output schema. A valid call
@@ -1312,10 +1640,14 @@ impl LoopAgent {
         let tool_name = st
             .wire_to_declared
             .get(&feedback.call.fn_name)
-            .map_or(feedback.call.fn_name.as_str(), String::as_str);
+            .copied()
+            .unwrap_or(feedback.call.fn_name.as_str());
         let middleware = &st.req.middleware;
-        let content = if middleware.pii.is_some() && tool_name.starts_with("mcp.") {
-            self.bound_mcp_feedback(middleware, &feedback.content, cap)?
+        let structured = self
+            .find_handler(tool_name)
+            .is_some_and(|handler| handler.structured_output());
+        let content = if middleware.pii.is_some() && structured {
+            self.bound_structured_feedback(middleware, &feedback.content, cap)?
         } else {
             self.config
                 .redactor
@@ -1335,7 +1667,7 @@ impl LoopAgent {
         Ok((feedback.call, result))
     }
 
-    pub(super) fn bound_mcp_feedback(
+    pub(super) fn bound_structured_feedback(
         &self,
         middleware: &ResolvedMiddleware,
         rendered: &str,
@@ -1373,9 +1705,9 @@ impl LoopAgent {
         result_content: &str,
         reason_code: Option<ToolDenialCode>,
     ) {
-        self.config
-            .sink
-            .record(Event::ToolCallRecorded {
+        AgentPublications::record(
+            &self.config.sink,
+            Event::ToolCallRecorded {
                 run_id: st.run_id.to_string(),
                 node_id: st.node_id.to_string(),
                 tool_name: tool_call.fn_name.clone(),
@@ -1385,14 +1717,15 @@ impl LoopAgent {
                 ),
                 output_excerpt: self.excerpt_for_wire(result_content),
                 reason_code,
-            })
-            .await;
+            },
+            st.req.cancel.as_ref(),
+        )
+        .await;
     }
 
     /// The denial string fed back to the model when a subagent call would
     /// exceed `max_subagent_depth`; the child loop is never entered then.
-    async fn subagent_depth_denial(&self, st: &RunState<'_>, tool_name: &str) -> Option<String> {
-        let child_agent = tool_name.strip_prefix(SUBAGENT_PREFIX)?;
+    async fn subagent_depth_denial(&self, st: &RunState<'_>, child_agent: &str) -> Option<String> {
         let child_depth = st.req.depth.saturating_add(1);
         // `max_subagent_depth` counts the levels of delegation still allowed
         // below this agent, so it is compared with 1, not with the absolute depth.
@@ -1447,6 +1780,7 @@ impl LoopAgent {
             middleware: Some(&st.req.middleware),
             redactor: Some(&self.config.redactor),
             deadline: st.req.deadline,
+            cancel: st.req.cancel.clone(),
             workspace: st.req.workspace.as_deref(),
             output_cap: Some(st.model_output_cap()),
         };
@@ -1456,6 +1790,7 @@ impl LoopAgent {
             policy: &st.req.policy,
             middleware: &st.req.middleware,
             model_cap: st.model_output_cap(),
+            validators: &st.validators,
         };
         self.invoke_with_parse_retry(&call, inv, parse_retries_used)
             .await

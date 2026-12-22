@@ -6,7 +6,6 @@
 //! servers are never spawned, and their recorded lifecycle events are
 //! re-emitted around the run.
 
-use std::cell::Cell;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -15,15 +14,15 @@ use anyhow::{Context, Result, bail, ensure};
 use orno_core::events::{Redactor, StreamingSink};
 use orno_core::execution::{
     OnMiss, ReplayTape, RunnerConfig, ScriptRunInputs, ScriptRunner, ScriptTape, TapeHeader,
-    TapePhase, digest_of,
 };
 use orno_core::node::NodeRegistry;
 use orno_core::pipeline::PipelineSpec;
+use orno_core::script::ScriptEntry;
 use serde_json::Value;
 
-use super::progress::with_progress;
 use super::run::js::finish_script_run;
 use super::script::{LoadedScript, load_script_recorded};
+use super::{Interrupted, ShutdownRequest, emit_interrupted, progress::with_progress};
 
 /// Everything a replay needs from the recording and the script it names.
 struct Prepared {
@@ -31,14 +30,14 @@ struct Prepared {
     loaded: LoadedScript,
     plan_value: Value,
     spec: PipelineSpec,
+    redactor: Arc<Redactor>,
 }
 
-fn prepare(recording: &Path, script: Option<&Path>) -> Result<Prepared> {
-    let tape = ReplayTape::load(recording, OnMiss::Fail)
-        .with_context(|| format!("loading recording `{}`", recording.display()))?;
+async fn prepare(tape: ReplayTape, recording: &Path, script: Option<&Path>) -> Result<Prepared> {
     let header = tape.header();
     let path = script.map_or_else(|| header.script.resolve(recording), Path::to_path_buf);
-    let found = digest_of(&path)?;
+    let entry = ScriptEntry::read_async(&path).await?;
+    let found = entry.blake3();
     if found != header.script.blake3 {
         bail!(
             "`{}` changed since it was recorded (recorded {}, found {}); \
@@ -48,7 +47,7 @@ fn prepare(recording: &Path, script: Option<&Path>) -> Result<Prepared> {
             found,
         );
     }
-    let loaded = tokio::task::block_in_place(|| load_script_recorded(&path, &header.env))?;
+    let loaded = load_script_recorded(entry, &header.env).await?;
     ensure!(
         header.policy_digest == TapeHeader::policy_digest(&loaded.spec),
         "recording middleware policy does not match the pipeline"
@@ -61,32 +60,43 @@ fn prepare(recording: &Path, script: Option<&Path>) -> Result<Prepared> {
         .spec
         .resolve_secrets(&loaded.secrets)
         .with_context(|| format!("resolving secrets of `{}`", path.display()))?;
+    let redactor = Arc::new(Redactor::for_pipeline(
+        &loaded.spec,
+        &loaded.secrets,
+        super::run::secrets::host_env,
+    ));
+    loaded.vm.admit_console_async(&loaded.spec, &redactor).await;
     Ok(Prepared {
         tape,
         loaded,
         plan_value,
         spec,
+        redactor,
     })
 }
 
 pub async fn run(recording: &Path, script: Option<&Path>, progress: bool) -> Result<()> {
     let mut signals = super::ShutdownSignals::install();
+    let tape = ReplayTape::load_async(recording, OnMiss::Fail)
+        .await
+        .with_context(|| format!("loading recording `{}`", recording.display()))?;
+    let run_id = tape.header().run_id.clone();
+    let streaming_sink = Arc::new(StreamingSink::stdout());
+    let sink = with_progress(streaming_sink.clone(), progress);
     let Prepared {
         tape,
         loaded,
         plan_value,
         spec,
-    } = prepare(recording, script)?;
-    let header = tape.header().clone();
-    let redactor = Arc::new(Redactor::new(&loaded.spec.literal_credentials()));
-    loaded.vm.admit_console(&loaded.spec, &redactor);
-
-    let streaming_sink = Arc::new(StreamingSink::stdout());
-    let sink = with_progress(streaming_sink.clone(), progress);
-    for event in tape.run_events(TapePhase::Before) {
-        sink.record(event.clone()).await;
-    }
-    let after: Vec<_> = tape.run_events(TapePhase::After).cloned().collect();
+        redactor,
+    } = tokio::select! {
+        biased;
+        sig = signals.recv() => {
+            emit_interrupted(&sink, &run_id, false, Vec::new()).await;
+            return Err(Interrupted(sig).into());
+        }
+        result = prepare(tape, recording, script) => result?,
+    };
 
     let runner = ScriptRunner::new(
         sink.clone(),
@@ -95,10 +105,10 @@ pub async fn run(recording: &Path, script: Option<&Path>, progress: bool) -> Res
         RunnerConfig::default(),
     );
     let inputs = ScriptRunInputs {
-        run_id: header.run_id.clone(),
+        run_id: run_id.clone(),
         spec: Arc::new(spec),
         env: loaded.env,
-        clock_ms: header.clock_ms,
+        clock_ms: tape.header().clock_ms,
         plan_value,
         tape: ScriptTape {
             recorder: None,
@@ -106,22 +116,15 @@ pub async fn run(recording: &Path, script: Option<&Path>, progress: bool) -> Res
         },
         started_at: tokio::time::Instant::now(),
     };
-    let started = Cell::new(false);
-    let run = async {
-        started.set(true);
-        runner.run(&loaded.vm, inputs).await
-    };
-    let outcome = tokio::select! {
-        biased;
-        sig = signals.recv() => {
-            super::emit_interrupted(&sink, &header.run_id, started.get(), Vec::new()).await;
-            loaded.vm.cancel();
-            return Err(super::Interrupted(sig).into());
-        }
-        outcome = run => outcome,
-    };
-    for event in after {
-        sink.record(event).await;
-    }
-    finish_script_run(&streaming_sink, &outcome)
+    let shutdown = ShutdownRequest::new();
+    let replay = Box::pin(runner.run_replay(&loaded.vm, inputs, &shutdown.signal));
+    signals
+        .drive(&shutdown, async {
+            let (outcome, cancelled) = replay.await;
+            if cancelled {
+                return Err(shutdown.interrupted().into());
+            }
+            finish_script_run(&streaming_sink, &outcome)
+        })
+        .await
 }

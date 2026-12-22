@@ -3,62 +3,64 @@
 //! domain lists) run in `LoopAgent` before the handler sees the call —
 //! handlers assume they are already cleared to act.
 
-pub mod bash;
-pub mod callback;
-pub mod command;
-pub mod edit;
+pub(crate) mod bash;
+pub(crate) mod callback;
+pub(crate) mod command;
+pub(crate) mod edit;
 mod fs_util;
-pub mod glob;
-pub mod grep;
-pub mod mcp_handler;
-pub mod net_guard;
+pub(crate) mod glob;
+pub(crate) mod grep;
+pub(crate) mod mcp_handler;
+pub(crate) mod net_guard;
 mod path_guard;
-pub mod read;
+pub(crate) mod read;
 mod search_util;
-pub mod set_state;
-pub mod subagent;
-pub mod web_fetch;
-pub mod write;
+pub(crate) mod set_state;
+pub(crate) mod subagent;
+pub(crate) mod web_fetch;
+pub(crate) mod write;
 
 use std::fmt;
-use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::Mutex;
-use std::time::Instant;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use serde_json::Value;
 
-use crate::agent::BudgetScope;
+use crate::agent::{BudgetScope, CancelSignal};
 use crate::error::ToolError;
 use crate::events::Redactor;
 use crate::execution::render_error_chain;
 use crate::llm::ImagePart;
 use crate::middleware::ResolvedMiddleware;
 use crate::middleware::privacy::{self, BlockReason, Boundary, Decision, Disposition, Payload};
-use crate::pipeline::{BashEnv, Root, SearchPolicy};
-use crate::sandbox::{Bwrap, SandboxSpec};
-use net_guard::DomainRules;
+use crate::pipeline::{AgentPolicy, BashEnv, Root, SearchPolicy};
+use crate::sandbox::{SandboxBackend, SandboxSpec};
 
 pub use bash::BashHandler;
+pub(crate) use callback::CallbackFailure;
 pub use callback::{
-    CallbackCall, CallbackHub, CallbackReply, CallbackToolHandler, callback_tool_handlers,
+    CallbackCall, CallbackHub, CallbackReply, CallbackToolHandler, DispatchCutoff,
+    callback_tool_handlers,
 };
+#[cfg(feature = "script")]
+pub(crate) use callback::{CutOffCause, CutoffPublication};
 pub use command::{CommandToolHandler, command_tool_handlers};
 pub use edit::EditHandler;
 pub use glob::GlobHandler;
 pub use grep::GrepHandler;
 pub use mcp_handler::{McpToolHandler, McpToolHandlerConfig};
+pub(crate) use mcp_handler::{check_json_cap, check_rendered_json};
+pub use net_guard::{DomainRules, DomainVerdict};
 pub use read::ReadHandler;
 pub use set_state::SetStateHandler;
 pub use subagent::SubagentHandler;
 pub use web_fetch::WebFetchHandler;
 pub use write::WriteHandler;
 
-/// Declared effect class for a tool handler. Used by `LoopAgent` to
-/// gate tool calls against `AgentPolicy` (bounded effects) and by
-/// `orno plan` for static analysis. Enforcement lives in `LoopAgent`,
-/// not in the handler itself.
+/// Legacy effect class for a tool handler, translated to independent [`ToolEffects`]
+/// for plan validation and dispatch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ToolEffect {
@@ -97,9 +99,66 @@ impl ToolEffect {
     }
 }
 
-/// Every builtin tool name with its declared effect. Pipeline validation
-/// reads this table; [`builtin_handlers`] must stay in step with it, which
-/// a unit test enforces.
+/// Independent policy grants a tool requires.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ToolEffects {
+    /// Requires `allow_mutations`.
+    pub mutations: bool,
+    /// Requires `allow_network`.
+    pub network: bool,
+    /// Requires `allow_context_writes`.
+    pub context_self: bool,
+}
+
+impl ToolEffects {
+    pub(crate) fn from_policy(policy: &AgentPolicy) -> Self {
+        Self {
+            mutations: policy.allow_mutations,
+            network: policy.allow_network,
+            context_self: policy.allow_context_writes,
+        }
+    }
+}
+
+impl From<ToolEffect> for ToolEffects {
+    fn from(effect: ToolEffect) -> Self {
+        Self {
+            mutations: effect.requires_mutations(),
+            network: effect.requires_network(),
+            context_self: effect.requires_context_writes(),
+        }
+    }
+}
+
+/// A handler's name and the static capabilities used to validate its use in a plan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolDescriptor {
+    /// Declared name before provider wire aliasing.
+    pub name: String,
+    /// Grants required to dispatch the handler.
+    pub effects: ToolEffects,
+    /// Whether the caller must declare a filesystem root.
+    pub requires_jail: bool,
+}
+
+pub(crate) fn builtin_descriptor(name: &str) -> Option<&'static ToolDescriptor> {
+    static DESCRIPTORS: OnceLock<Vec<ToolDescriptor>> = OnceLock::new();
+    DESCRIPTORS
+        .get_or_init(|| {
+            BUILTIN_TOOLS
+                .iter()
+                .map(|&(name, effect)| ToolDescriptor {
+                    name: name.to_owned(),
+                    effects: effect.into(),
+                    requires_jail: JAILED_BUILTINS.contains(&name),
+                })
+                .collect()
+        })
+        .iter()
+        .find(|descriptor| descriptor.name == name)
+}
+
+/// Every builtin tool name with its legacy effect class.
 pub const BUILTIN_TOOLS: &[(&str, ToolEffect)] = &[
     ("Bash", ToolEffect::MutationsAndNetwork),
     ("Read", ToolEffect::ReadOnly),
@@ -123,7 +182,7 @@ pub fn builtin_effect(name: &str) -> Option<ToolEffect> {
         .map(|(_, effect)| *effect)
 }
 
-/// One handler per [`BUILTIN_TOOLS`] entry. `bwrap` is what a sandboxed
+/// One handler per [`BUILTIN_TOOLS`] entry. The backend is what a sandboxed
 /// `Bash` call runs through; without it, or without the `sandbox` feature,
 /// such a call is denied. `SetState` shares the run-level redactor so secret
 /// leaves are scrubbed before state reaches the wire.
@@ -131,10 +190,10 @@ pub fn builtin_effect(name: &str) -> Option<ToolEffect> {
 pub fn builtin_handlers(
     redactor: &Arc<Redactor>,
     body_excerpt_max_bytes: usize,
-    bwrap: Option<Arc<Bwrap>>,
+    backend: Option<Arc<dyn SandboxBackend>>,
 ) -> Vec<Arc<dyn ToolHandler>> {
     vec![
-        Arc::new(BashHandler::with_sandbox(bwrap)),
+        Arc::new(BashHandler::with_sandbox(backend)),
         Arc::new(ReadHandler),
         Arc::new(WriteHandler),
         Arc::new(EditHandler),
@@ -159,6 +218,7 @@ pub fn builtin_handlers(
 /// its writes without relying on global state. Builtin handlers that
 /// care about none of these typically ignore every field but `call_id`.
 #[derive(Clone)]
+#[non_exhaustive]
 pub struct ToolInvocation<'a> {
     /// Run identifier the parent agent is executing under (`run_<ULID>`).
     pub run_id: &'a str,
@@ -210,9 +270,11 @@ pub struct ToolInvocation<'a> {
     pub middleware: Option<&'a ResolvedMiddleware>,
     /// Configured credential redaction, applied alongside local privacy.
     pub redactor: Option<&'a Redactor>,
-    /// Wall-clock end of the calling agent call, from `AgentRequest::deadline`.
+    /// Wall-clock end of the calling agent call, possibly shortened by tool dispatch.
     /// `None` outside a `LoopAgent` and for calls without a deadline.
     pub deadline: Option<Instant>,
+    /// Embedder cancellation shared with any delegated agent.
+    pub cancel: Option<CancelSignal>,
     /// Worktree the calling agent call is bound to, from `AgentRequest::workspace`;
     /// `cmd.*` tools start there. `None` for unbound calls and outside a `LoopAgent`.
     pub workspace: Option<&'a std::path::Path>,
@@ -229,7 +291,57 @@ impl fmt::Debug for ToolInvocation<'_> {
     }
 }
 
-impl ToolInvocation<'_> {
+impl<'a> ToolInvocation<'a> {
+    /// Create a standalone invocation with the supplied identity and default policy context.
+    #[must_use]
+    pub fn new(run_id: &'a str, node_id: &'a str, call_id: &'a str, bash_env: &'a BashEnv) -> Self {
+        Self {
+            run_id,
+            node_id,
+            call_id,
+            depth: 0,
+            state_handle: None,
+            budget: None,
+            roots: &[],
+            ancestor_roots: &[],
+            search: SearchPolicy::default(),
+            bash_env,
+            domains: DomainRules::default(),
+            sandbox: None,
+            middleware: None,
+            redactor: None,
+            deadline: None,
+            cancel: None,
+            workspace: None,
+            output_cap: None,
+        }
+    }
+
+    /// Cap the tool timeout by the time left on the calling agent's deadline.
+    /// An expired deadline returns a recoverable timeout before launch.
+    pub fn effective_timeout(
+        &self,
+        name: &str,
+        timeout: Option<Duration>,
+    ) -> Result<Option<Duration>, ToolError> {
+        let left = self
+            .deadline
+            .map(|end| end.saturating_duration_since(Instant::now()));
+        match (timeout, left) {
+            (_, Some(Duration::ZERO)) => Err(deadline_expired(name)),
+            (Some(own), Some(left)) => Ok(Some(own.min(left))),
+            (own, left) => Ok(own.or(left)),
+        }
+    }
+
+    /// Shorten the invocation deadline to include work the tool requires before launch.
+    pub(crate) fn cap_deadline(&mut self, timeout: Duration) -> Option<Instant> {
+        if let Some(end) = Instant::now().checked_add(timeout) {
+            self.deadline = Some(self.deadline.map_or(end, |current| current.min(end)));
+        }
+        self.deadline
+    }
+
     fn pii_policy(&self) -> Option<&ResolvedMiddleware> {
         self.middleware.filter(|policy| policy.pii.is_some())
     }
@@ -264,17 +376,21 @@ impl ToolInvocation<'_> {
     }
 }
 
-async fn jail_mutation_target(
-    inv: &ToolInvocation<'_>,
-    requested: &str,
-) -> Result<PathBuf, ToolError> {
-    let resolution = path_guard::jail_file(inv.roots, requested, path_guard::Access::Write).await;
-    if !inv.has_identity_protection() {
-        return resolution;
+fn deadline_expired(name: &str) -> ToolError {
+    ToolError::Recoverable {
+        name: name.to_string(),
+        kind: crate::error::RecoverableKind::Timeout,
+        message: "not started: the calling agent's deadline has passed".to_string(),
     }
-    let target = resolution.map_err(|error| protect_jail_diagnostic(inv, error))?;
-    inv.check_effect_identity(&target.to_string_lossy())?;
-    Ok(target)
+}
+
+/// A recoverable timeout for a request which could not finish before its deadline.
+pub(crate) fn request_timed_out(name: &str) -> ToolError {
+    ToolError::Recoverable {
+        name: name.to_owned(),
+        kind: crate::error::RecoverableKind::Timeout,
+        message: "request timed out".to_owned(),
+    }
 }
 
 fn protect_jail_diagnostic(inv: &ToolInvocation<'_>, error: ToolError) -> ToolError {
@@ -293,20 +409,38 @@ fn protect_jail_diagnostic(inv: &ToolInvocation<'_>, error: ToolError) -> ToolEr
             },
         },
         ToolError::Invocation { name, source } => {
+            let kind = source
+                .downcast_ref::<std::io::Error>()
+                .map_or(std::io::ErrorKind::Other, std::io::Error::kind);
             let source = if protect_all {
-                Box::new(std::io::Error::other("file path resolution failed"))
+                Box::new(std::io::Error::new(kind, "file path resolution failed"))
             } else if let Some(redactor) = inv.redactor {
                 let diagnostic = render_error_chain(source.as_ref());
                 let safe = redactor.redact(&diagnostic);
                 if safe == diagnostic {
                     source
                 } else {
-                    Box::new(std::io::Error::other(safe.into_owned()))
+                    Box::new(std::io::Error::new(kind, safe.into_owned()))
                 }
             } else {
                 source
             };
             ToolError::Invocation { name, source }
+        },
+        ToolError::Recoverable {
+            name,
+            kind,
+            message,
+        } => ToolError::Recoverable {
+            name,
+            kind,
+            message: if protect_all {
+                "file path resolution failed".into()
+            } else if let Some(redactor) = inv.redactor {
+                redactor.redact(&message).into_owned()
+            } else {
+                message
+            },
         },
         other => other,
     }
@@ -347,25 +481,7 @@ impl<'a> ToolInvocation<'a> {
     /// / node identity. Keeps test bodies from repeating the same four
     /// placeholder fields in every assertion.
     pub(crate) fn for_test(call_id: &'a str) -> Self {
-        Self {
-            run_id: "run_test",
-            node_id: "n",
-            call_id,
-            depth: 0,
-            state_handle: None,
-            budget: None,
-            roots: &[],
-            ancestor_roots: &[],
-            search: SearchPolicy::default(),
-            bash_env: &NO_BASH_ENV,
-            domains: DomainRules::default(),
-            sandbox: None,
-            middleware: None,
-            redactor: None,
-            deadline: None,
-            workspace: None,
-            output_cap: None,
-        }
+        Self::new("run_test", "n", call_id, &NO_BASH_ENV)
     }
 
     /// Variant of `for_test` for handler tests that need to exercise
@@ -373,23 +489,8 @@ impl<'a> ToolInvocation<'a> {
     /// so the test can build it from `tempfile::TempDir` paths.
     pub(crate) fn for_test_with_roots(call_id: &'a str, roots: &'a [Root]) -> Self {
         Self {
-            run_id: "run_test",
-            node_id: "n",
-            call_id,
-            depth: 0,
-            state_handle: None,
-            budget: None,
             roots,
-            ancestor_roots: &[],
-            search: SearchPolicy::default(),
-            bash_env: &NO_BASH_ENV,
-            domains: DomainRules::default(),
-            sandbox: None,
-            middleware: None,
-            redactor: None,
-            deadline: None,
-            workspace: None,
-            output_cap: None,
+            ..Self::for_test(call_id)
         }
     }
 }
@@ -438,9 +539,83 @@ pub trait ToolHandler: Send + Sync {
     /// Presented to the LLM via `OrnoChatTool.schema`.
     fn schema(&self) -> Value;
 
-    /// Declared effect class. Used by `LoopAgent` to gate against the
-    /// agent's `allow_mutations` / `allow_network` policy before dispatch.
-    fn effect(&self) -> ToolEffect;
+    /// Legacy effect class. The default requires mutation and network grants.
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::MutationsAndNetwork
+    }
+
+    /// Independent grants needed for dispatch. Override to combine context writes with other effects.
+    fn effects(&self) -> ToolEffects {
+        ToolEffects::from(self.effect())
+    }
+
+    /// Capabilities an embedder can register for static plan validation.
+    fn descriptor(&self) -> ToolDescriptor {
+        ToolDescriptor {
+            name: self.name().to_owned(),
+            effects: self.effects(),
+            requires_jail: self.requires_jail(),
+        }
+    }
+
+    /// JSON pointers to arguments whose values must remain unchanged by redaction.
+    fn protected_argument_pointers(&self, _args: &Value) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Whether conventional path fields name destinations and must remain unchanged.
+    fn protect_target_paths(&self) -> bool {
+        false
+    }
+
+    /// Check a target's handler-specific representations before network authorization.
+    fn check_argument_target(
+        &self,
+        _inv: &ToolInvocation<'_>,
+        _args: &Value,
+    ) -> Result<(), Decision> {
+        Ok(())
+    }
+
+    /// Whether dispatch checks URL arguments against the caller's domain policy.
+    fn gate_network_arguments(&self) -> bool {
+        self.effects().network
+    }
+
+    /// Total request time, including network policy checks before invocation.
+    /// The loop passes the resulting deadline to `invoke`.
+    #[doc(hidden)]
+    fn request_timeout(&self, _args: &Value) -> Option<Duration> {
+        None
+    }
+
+    /// Whether a structured result must remain intact when applying privacy and output caps.
+    fn structured_output(&self) -> bool {
+        false
+    }
+
+    /// Whether model-facing compression must preserve this handler's output verbatim.
+    fn skip_output_compression(&self) -> bool {
+        false
+    }
+
+    /// Whether protected arguments must pass the handler's schema before invocation.
+    #[doc(hidden)]
+    fn validate_protected_arguments(&self) -> bool {
+        false
+    }
+
+    /// Whether this handler needs the original arguments when only diagnostic redaction is set.
+    #[doc(hidden)]
+    fn preserve_arguments_without_pii(&self) -> bool {
+        false
+    }
+
+    /// The delegated agent's name. Delegation observes cancellation cooperatively.
+    #[doc(hidden)]
+    fn delegated_agent(&self) -> Option<&str> {
+        None
+    }
 
     /// Returns `true` when this handler must only be invoked under a
     /// non-empty `roots` list. The agent loop refuses to start when any
@@ -465,31 +640,17 @@ pub trait ToolHandler: Send + Sync {
     /// Must not check policy — callers are already cleared to call this.
     async fn invoke(&self, inv: ToolInvocation<'_>, args: Value) -> Result<String, ToolError>;
 
-    /// Invoke with the model's output budget available to handlers that
-    /// can preserve evidence when rendering bounded output.
-    #[doc(hidden)]
-    async fn invoke_bounded(
-        &self,
-        inv: ToolInvocation<'_>,
-        args: Value,
-        _model_cap: usize,
-    ) -> Result<String, ToolError> {
-        self.invoke(inv, args).await
-    }
-
-    /// The entry point the agent loop calls; the default is [`Self::invoke`]'s text alone. Override it
-    /// to return images, bounding the text to `model_cap`; the loop validates every returned image.
+    /// The loop calls this entry point, which wraps [`Self::invoke`]'s text by default.
+    /// Override it to return images or render useful text within `model_cap`. The loop caps the text.
     /// Per call: at most 20 images, each at most 5 MiB of base64, at most 20 MiB in total; over any
     /// bound, or on an invalid image, the loop turns the whole call into a tool error.
     async fn invoke_output(
         &self,
         inv: ToolInvocation<'_>,
         args: Value,
-        model_cap: usize,
+        _model_cap: usize,
     ) -> Result<ToolOutput, ToolError> {
-        self.invoke_bounded(inv, args, model_cap)
-            .await
-            .map(ToolOutput::from)
+        self.invoke(inv, args).await.map(ToolOutput::from)
     }
 }
 
@@ -513,6 +674,69 @@ mod builtin_table_tests {
             .collect();
         assert_eq!(jailed, JAILED_BUILTINS);
     }
+
+    // U11 grouped repair 1 test region
+    #[test]
+    fn repair_u11_static_builtin_descriptors_match_live_dispatch() {
+        let handlers = builtin_handlers(&Arc::default(), 1024, None);
+        for handler in handlers {
+            let actual = builtin_descriptor(handler.name()).expect("registered builtin");
+            assert_eq!(actual, &handler.descriptor());
+        }
+        assert!(builtin_descriptor("not-a-builtin").is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn repair_u11_plan_validation_needs_no_tls_trust_store() {
+        const EMPTY_TLS_TEST: &str = "ORNO_REPAIR_U11_EMPTY_TLS_STORE";
+        if std::env::var_os(EMPTY_TLS_TEST).is_some() {
+            let plan = serde_json::json!({
+                "budget": {"max_agent_calls": 1, "timeout_secs": 10},
+                "agents": {"offline": {
+                    "provider": "openai",
+                    "model": "fixture",
+                    "allowed_tools": ["SetState"],
+                    "policy": {
+                        "max_iterations": 1,
+                        "max_total_tokens": 1000,
+                        "max_tool_calls": 1,
+                        "max_subagent_depth": 0,
+                        "allow_context_writes": true,
+                        "allow_mutations": false,
+                        "allow_network": false
+                    }
+                }}
+            });
+            let parsed = crate::pipeline::PipelineSpec::from_plan_value(plan, &[])
+                .expect("offline plan validation cannot depend on TLS initialization");
+            assert_eq!(parsed.agents["offline"].allowed_tools, ["SetState"]);
+            return;
+        }
+
+        // A subprocess keeps trust-store configuration and the builtin cache isolated.
+        let empty = tempfile::tempdir().expect("empty certificate directory");
+        let missing = empty.path().join("missing.pem");
+        let out = std::process::Command::new(std::env::current_exe().expect("test executable"))
+            .args([
+                "--exact",
+                "tool::builtin_table_tests::repair_u11_plan_validation_needs_no_tls_trust_store",
+                "--nocapture",
+            ])
+            .env(EMPTY_TLS_TEST, "1")
+            .env("SSL_CERT_FILE", &missing)
+            .env("SSL_CERT_DIR", empty.path())
+            .output()
+            .expect("isolated test process");
+        assert!(
+            out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+            "status: {}\nstdout: {}\nstderr: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+    }
+    // End U11 grouped repair 1 test region
 }
 
 #[cfg(all(test, unix))]

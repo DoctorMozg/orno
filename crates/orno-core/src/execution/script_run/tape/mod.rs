@@ -30,7 +30,8 @@ use crate::events::{BudgetKind, CallMetadata, Event, NodeFailure};
 use crate::middleware::ResolvedMiddleware;
 use crate::middleware::privacy;
 use crate::pipeline::PipelineSpec;
-use crate::util::canonical_json;
+use crate::script::read_bounded_regular_file;
+use crate::util::{canonical_json, is_zero_u64};
 
 pub(super) use order::{OrderedCall, Publication};
 pub(crate) use recorder::FinishedCall;
@@ -67,6 +68,17 @@ impl ScriptRef {
     /// Errors: `TapeError::Io` when the script or the recording's directory
     /// cannot be resolved.
     pub fn for_recording(script: &Path, recording: &Path) -> Result<Self, TapeError> {
+        Self::for_recording_with_digest(script, recording, digest_of(script)?)
+    }
+
+    /// Identify an already loaded entry using the BLAKE3 digest of its evaluated bytes.
+    ///
+    /// Errors: `TapeError::Io` when either path cannot be resolved.
+    pub fn for_recording_with_digest(
+        script: &Path,
+        recording: &Path,
+        entry_blake3: impl Into<String>,
+    ) -> Result<Self, TapeError> {
         let io = |path: &Path| {
             let path = path.display().to_string();
             move |source| TapeError::Io { path, source }
@@ -77,7 +89,7 @@ impl ScriptRef {
         let shown = relative_to(&script_abs, &dir_abs).unwrap_or(script_abs);
         Ok(Self {
             path: shown.display().to_string(),
-            blake3: digest_of(script)?,
+            blake3: entry_blake3.into(),
         })
     }
 
@@ -90,9 +102,9 @@ impl ScriptRef {
 
 /// Hex BLAKE3 of the file at `path`, as `ScriptRef::blake3` holds it.
 ///
-/// Errors: `TapeError::Io` when it cannot be read.
+/// Errors: `TapeError::Io` when the bounded regular-file read fails.
 pub fn digest_of(path: &Path) -> Result<String, TapeError> {
-    let bytes = std::fs::read(path).map_err(|source| TapeError::Io {
+    let bytes = read_bounded_regular_file(path).map_err(|source| TapeError::Io {
         path: path.display().to_string(),
         source,
     })?;
@@ -144,11 +156,11 @@ impl TapeHeader {
     /// including agents reachable as children of other agents.
     #[must_use]
     pub fn policy_digest(spec: &PipelineSpec) -> Option<String> {
-        let defaults = spec.middleware.resolve(None);
+        let defaults = spec.default_middleware();
         let agents: BTreeMap<_, _> = spec
             .agents
-            .iter()
-            .map(|(name, agent)| (name, spec.middleware.resolve(Some(&agent.middleware))))
+            .keys()
+            .filter_map(|name| spec.resolved_middleware(name).map(|policy| (name, policy)))
             .collect();
         if defaults.is_empty() && agents.values().all(ResolvedMiddleware::is_empty) {
             return None;
@@ -177,8 +189,27 @@ impl TapeHeader {
 pub enum TapePhase {
     /// Before `run_started`: MCP servers coming up.
     Before,
-    /// After `run_finished`: MCP servers going down.
+    /// Between `run_started` and `run_finished`, including managed MCP shutdown.
+    Drain,
+    /// After `run_finished`, used by legacy recordings and standalone callers.
     After,
+}
+
+/// Where a run was when it received its first graceful cancellation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+#[expect(
+    clippy::enum_variant_names,
+    reason = "the variants define the recording wire format"
+)]
+pub enum InterruptStage {
+    /// Before dispatch, including MCP startup.
+    BeforeScript,
+    /// After dispatch while the script was still running.
+    DuringScript,
+    /// After the script finished, while the managed run was draining.
+    AfterScript,
 }
 
 /// Whether and how a call settled in the script.
@@ -210,20 +241,26 @@ pub struct CallUsage {
     pub total_tokens: u64,
     pub input_tokens: u64,
     pub output_tokens: u64,
-    #[serde(default, skip_serializing_if = "is_zero")]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub cache_read_tokens: u64,
-    #[serde(default, skip_serializing_if = "is_zero")]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub cache_write_tokens: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_usd: Option<f64>,
+    /// Raw provider total, kept only when it exceeds
+    /// [`CallUsage::implied_raw_total`]; reporting only, never charged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_total_tokens: Option<u64>,
 }
 
-#[expect(
-    clippy::trivially_copy_pass_by_ref,
-    reason = "serde's skip_serializing_if passes a reference"
-)]
-fn is_zero(count: &u64) -> bool {
-    *count == 0
+impl CallUsage {
+    /// The raw total a line without `raw_total_tokens` stands for: older tapes
+    /// and calls whose raw total is the larger of the charge and the split.
+    #[must_use]
+    pub fn implied_raw_total(&self) -> u64 {
+        self.total_tokens
+            .max(self.input_tokens.saturating_add(self.output_tokens))
+    }
 }
 
 /// One finished host call.
@@ -264,10 +301,45 @@ pub(crate) struct RunEventLine {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct CallLine {
     #[serde(flatten)]
-    entry: CallEntry,
+    pub(super) entry: CallEntry,
     /// Positions of the start, each call event, and the finish publication.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     order: Option<Vec<u64>>,
+    /// The terminal event reported success before the final privacy check refused the result.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) terminal_succeeded: bool,
+}
+
+/// Evidence of a call that was admitted but never started.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct QueuedCall {
+    node_hash: String,
+    request_hash: String,
+}
+
+impl QueuedCall {
+    pub(super) fn new(node_id: &str, request_hash: String) -> Self {
+        Self {
+            node_hash: Self::node_hash(node_id),
+            request_hash,
+        }
+    }
+
+    pub(super) fn matches_node(&self, node_id: &str) -> bool {
+        self.node_hash == Self::node_hash(node_id)
+    }
+
+    pub(super) fn request_hash(&self) -> &str {
+        &self.request_hash
+    }
+
+    fn node_hash(node_id: &str) -> String {
+        blake3::Hasher::new_derive_key("orno queued node identity v1")
+            .update(node_id.as_bytes())
+            .finalize()
+            .to_hex()
+            .to_string()
+    }
 }
 
 /// One line of a recording.
@@ -277,6 +349,12 @@ pub(crate) enum TapeLine {
     Header(TapeHeader),
     RunEvent(RunEventLine),
     Call(CallLine),
+    Interrupted {
+        stage: InterruptStage,
+        run_started: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        queued: Vec<QueuedCall>,
+    },
 }
 
 /// Replacement for every secret value, for callers that build a script's

@@ -1,6 +1,6 @@
 //! The functions the pipeline's JS prelude and the `orno` module call into.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -12,42 +12,76 @@ use crate::events::{CallMetadata, Redactor};
 use crate::middleware::ResolvedMiddleware;
 use crate::middleware::privacy::{self, Boundary, Disposition, Payload};
 
+use super::ScriptLimits;
 use super::jail::PipelineDir;
+use super::modules::StartupInputs;
 use super::run::{AgentInput, CallRequest, HostKind, RunLink};
 
 /// State behind the host functions. `declared_secrets` is `None` until the
 /// module has loaded, because `export const secrets` cannot be read earlier.
 pub(crate) struct HostState {
     pub(crate) jail: PipelineDir,
-    pub(crate) console: RefCell<Option<Box<ConsolePolicy>>>,
+    pub(crate) startup: Rc<StartupInputs>,
+    pub(crate) console: Rc<RefCell<ScriptConsole>>,
+    pub(crate) replaying: Cell<bool>,
     pub(crate) declared_secrets: RefCell<Option<Vec<String>>>,
     /// Set while `run()` executes; the only time a host call has somewhere to go.
     pub(crate) run: RefCell<Option<RunLink>>,
+    /// Gates access to host I/O, secrets, and console logging during retirement.
+    pub(crate) draining: Cell<bool>,
 }
 
-/// Build the object handed to the prelude and, through a one-shot global,
-/// to the `orno` module.
-pub(crate) fn build_host<'js>(ctx: &Ctx<'js>, state: &Rc<HostState>) -> Result<Object<'js>> {
+/// Build the privileged host surface kept private to `prelude.js`:
+/// console logging and run-phase host-call dispatch.
+pub(crate) fn build_prelude_host<'js>(
+    ctx: &Ctx<'js>,
+    state: &Rc<HostState>,
+) -> Result<Object<'js>> {
     let host = Object::new(ctx.clone())?;
 
     let console = Rc::clone(state);
     host.set(
         "log",
         Function::new(ctx.clone(), move |level: String, arguments: String| {
-            if let Some(policy) = console.console.borrow().as_ref() {
-                log_line(&level, &policy.render(&arguments));
+            if console.draining.get() || console.replaying.get() {
+                return;
             }
+            console.console.borrow_mut().record(level, arguments);
         })?,
     )?;
+
+    host.set("dispatch", dispatch_function(ctx, state)?)?;
+
+    let draining = Rc::clone(state);
+    host.set(
+        "isDraining",
+        Function::new(ctx.clone(), move || draining.draining.get())?,
+    )?;
+
+    Ok(host)
+}
+
+/// Build the capability-scoped host surface handed solely to the pre-evaluated
+/// `orno` built-in module: `readFile`, `checkSecret`, and `fence`.
+pub(crate) fn build_orno_host<'js>(
+    ctx: &Ctx<'js>,
+    state: &Rc<HostState>,
+    fence: Function<'js>,
+) -> Result<Object<'js>> {
+    let host = Object::new(ctx.clone())?;
 
     let files = Rc::clone(state);
     host.set(
         "readFile",
         Function::new(ctx.clone(), move |ctx: Ctx<'js>, rel: String| {
-            files
-                .jail
-                .read_text(&rel)
-                .map_err(|reason| Exception::throw_message(&ctx, &reason))
+            if files.draining.get() {
+                return Err(Exception::throw_message(&ctx, "script phase has ended"));
+            }
+            let text = files
+                .startup
+                .read_file(&files.jail, &rel)
+                .map_err(|reason| Exception::throw_message(&ctx, &reason))?;
+            rquickjs::String::from_str(ctx, &text)
         })?,
     )?;
 
@@ -55,6 +89,9 @@ pub(crate) fn build_host<'js>(ctx: &Ctx<'js>, state: &Rc<HostState>) -> Result<O
     host.set(
         "checkSecret",
         Function::new(ctx.clone(), move |ctx: Ctx<'js>, name: String| {
+            if secrets.draining.get() {
+                return Err(Exception::throw_message(&ctx, "script phase has ended"));
+            }
             let declared = secrets.declared_secrets.borrow();
             let Some(declared) = declared.as_ref() else {
                 return Err(Exception::throw_message(
@@ -73,7 +110,7 @@ pub(crate) fn build_host<'js>(ctx: &Ctx<'js>, state: &Rc<HostState>) -> Result<O
         })?,
     )?;
 
-    host.set("dispatch", dispatch_function(ctx, state)?)?;
+    host.set("fence", fence)?;
 
     Ok(host)
 }
@@ -98,6 +135,9 @@ fn dispatch_function<'js>(ctx: &Ctx<'js>, state: &Rc<HostState>) -> Result<Funct
               seq: u32,
               data: String,
               input_json: Option<String>| {
+            if calls.draining.get() {
+                return Err(Exception::throw_message(&ctx, "script phase has ended"));
+            }
             let link = calls.run.borrow();
             let Some(link) = link.as_ref() else {
                 return Err(Exception::throw_message(
@@ -155,6 +195,88 @@ pub(crate) struct ConsolePolicy {
     pub(crate) redactor: Arc<Redactor>,
     /// There is agent-only privacy and no single policy for a shared log.
     pub(crate) metadata_only: bool,
+}
+
+struct DeferredConsoleRecord {
+    level: String,
+    arguments: String,
+}
+
+/// Deferred records and the eventual admission policy are owned by the VM, not a realm.
+pub(crate) struct ScriptConsole {
+    policy: Option<Box<ConsolePolicy>>,
+    deferred: Vec<DeferredConsoleRecord>,
+    retained_bytes: usize,
+    byte_limit: usize,
+    omitted: usize,
+}
+
+impl ScriptConsole {
+    pub(crate) fn new(heap_limit: usize) -> Self {
+        let default_limit = ScriptLimits::default().memory_bytes;
+        let byte_limit = if heap_limit == 0 {
+            default_limit
+        } else {
+            heap_limit.min(default_limit)
+        };
+        Self {
+            policy: None,
+            deferred: Vec::new(),
+            retained_bytes: 0,
+            byte_limit,
+            omitted: 0,
+        }
+    }
+
+    fn record(&mut self, level: String, arguments: String) {
+        if let Some(policy) = &self.policy {
+            log_line(&level, &policy.render(&arguments));
+            return;
+        }
+        let bytes = self
+            .retained_bytes
+            .saturating_add(size_of::<DeferredConsoleRecord>())
+            .saturating_add(level.capacity())
+            .saturating_add(arguments.capacity());
+        if self.omitted > 0 || bytes > self.byte_limit {
+            self.omitted = self.omitted.saturating_add(1);
+            return;
+        }
+        self.retained_bytes = bytes;
+        self.deferred
+            .push(DeferredConsoleRecord { level, arguments });
+    }
+
+    /// Defer output until the replacement plan has an admitted policy.
+    pub(crate) fn defer_until_admitted(&mut self) {
+        self.policy = None;
+    }
+
+    pub(crate) fn admit(
+        &mut self,
+        policy: Box<ConsolePolicy>,
+        subscriber: &tracing::Dispatch,
+    ) -> bool {
+        if self.policy.is_some() {
+            return false;
+        }
+        let deferred = std::mem::take(&mut self.deferred);
+        self.retained_bytes = 0;
+        tracing::dispatcher::with_default(subscriber, || {
+            for record in deferred {
+                log_line(&record.level, &policy.render(&record.arguments));
+            }
+            let omitted = std::mem::take(&mut self.omitted);
+            if omitted != 0 {
+                tracing::warn!(
+                    omitted,
+                    "deferred JS console records exceeded their retained bytes limit"
+                );
+            }
+        });
+        self.policy = Some(policy);
+        true
+    }
 }
 
 #[derive(Deserialize)]

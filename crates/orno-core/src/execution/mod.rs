@@ -8,7 +8,17 @@ mod config;
 )]
 mod failure;
 #[cfg(feature = "script")]
-pub mod script_run;
+mod run_builder;
+#[cfg(feature = "script")]
+mod script_run;
+#[cfg(feature = "script")]
+pub mod sdk_protocol;
+
+#[cfg(feature = "script")]
+pub use run_builder::{
+    PreparedRun, RunBindings, RunBuilder, RunCompletion, RunPreparation, RunPreparationError,
+    RunRecordingError,
+};
 
 pub use config::{DEFAULT_MAX_PARALLEL_CALLS, RunnerConfig};
 pub(crate) use failure::render_error_chain;
@@ -16,9 +26,14 @@ pub(crate) use failure::render_error_chain;
 pub(crate) use failure::typed_agent_failure;
 #[cfg(feature = "script")]
 pub use script_run::{
-    OnMiss, ReplayTape, ScriptRef, ScriptRunInputs, ScriptRunOutcome, ScriptRunner, ScriptTape,
-    TAPE_FORMAT_VERSION, TapeHeader, TapePhase, TapeRecorder, digest_of, masked_secrets,
+    CallEntry, CallResult, CallUsage, InterruptStage, OnMiss, ReplayTape, ScriptRef,
+    ScriptRunInputs, ScriptRunOutcome, ScriptRunner, ScriptTape, TAPE_FORMAT_VERSION, TapeHeader,
+    TapePhase, TapeRecorder, digest_of, masked_secrets,
 };
+
+#[cfg(feature = "script")]
+#[doc(hidden)]
+pub use crate::util::tape::TapeIoHooks;
 
 /// Generate a fresh run identifier in the form `run_<ULID>`.
 ///

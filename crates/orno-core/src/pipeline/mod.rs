@@ -2,6 +2,7 @@
 
 pub mod checks;
 pub mod git;
+mod mask;
 pub mod schema;
 pub mod secret;
 pub mod spec;
@@ -15,7 +16,9 @@ pub use schema::{
     SearchPolicy,
 };
 pub use secret::{SecretRef, SecretString, credential_env_key};
-pub use spec::{CallbackToolSpec, CommandSpec, CommandTool, PipelineSpec, SpecBudget};
+pub use spec::{
+    CallbackToolSpec, CommandSpec, CommandTool, PipelineSpec, SpecBudget, ValidationOptions,
+};
 pub use wildcards::expand_agent_wildcards;
 
 #[cfg(test)]

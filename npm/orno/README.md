@@ -104,7 +104,7 @@ error. Don't swallow it. See the `cancelled` row of
 To request cancellation of one agent call, pass a `signal` in its options
 (`SdkAgentCallOptions`). This example uses an OpenRouter API key and asks the
 worker to cancel the call after 60 seconds within a 90-second run budget.
-The signal sends a cancellation request. Use the call's `timeout_secs` option
+The signal sends a cancellation request. Use the call's positive safe integer `timeout_secs` option
 for a per-call execution limit enforced by the worker.
 
 ```ts
@@ -193,7 +193,8 @@ through the SDK.
 
 Use `workerEnv` to give the worker a specific process environment. Pass
 `{}` to start without inherited application variables. Include variables
-the worker needs, such as `PATH` for commands. Pass credentials through
+the worker needs, such as `PATH` for commands. Both maps take string values
+and nonempty names without `=` or NUL. Pass credentials through
 `secrets` instead. On Windows, Node may supply OS variables such as
 `SystemRoot`. Your Node callbacks use the application's environment.
 
@@ -201,11 +202,15 @@ When Orno reports a structured run failure, the SDK throws an `OrnoError`
 with `kind` and `details`. A run that exceeds its wall-clock budget has kind
 `budget_exceeded` and `details.budget_kind` of `wall_clock`.
 A failed `ctx.agent` or `ctx.cmd` call rejects with one too: it carries the
-call's `node_id` (`review#1`) and the node failure's fields, such as
+call's `node_id` (`review#1`) when the worker supplies it, and the node failure's fields, such as
 `tool_name` and `reason_code` for kind `tool_denied`. When the run callback
 throws, the `OrnoError` has kind `exception`, its `cause` is the thrown value,
 and `stack_tail` holds the top frames of its stack, redacted like any other
-diagnostic.
+diagnostic. Check `error.details.kind` to narrow the fields in TypeScript.
+A failure kind this SDK doesn't recognize keeps its name on `error.kind`
+and exposes its fields through details of kind `unknown`. Worker startup,
+transport, and protocol failures also use `OrnoError`. Aborting the whole
+run via its signal throws an `AbortError`.
 
 `orno.workerInfo()` resolves to the worker `run()` would start, without
 opening a session: its `path`, its `source` (`env` for `ORNO_BINARY`, or
@@ -248,8 +253,11 @@ enough text to redact a known secret split across chunks.
 Only top-level conversation turns stream. The worker skips streaming for
 subagents, history-compaction summaries and calls under `pii` middleware.
 SDK runs always execute live. CLI replay of JavaScript pipelines reads
-recorded results without streaming. Streamed turns omit raw blocks, so leave
-`onDelta` unset if you need those blocks.
+recorded results without streaming. Streamed Anthropic turns keep the provider
+blocks the provider finished streaming, the same `raw` blocks a non-streamed
+turn returns, with the same privacy filtering. A turn keeps at most 64 blocks
+and 4 MiB of block data per attempt; blocks past either bound, and a block
+still open when the stream ends, are left out.
 
 ## Callback tools
 
@@ -273,7 +281,9 @@ plan.callback_tools = {
 await run(() => plan, pipeline, { tools: { lookup } });
 ```
 
-A function may be synchronous or `async`. A string result goes to the model as
+A function may be synchronous or `async`. Its optional second parameter
+receives a frozen context with `agentNodeId`, the ID of the calling agent
+node. A string result goes to the model as
 is, and any other JSON value as compact JSON. A result must be plain JSON, as
 for `run()`: a `BigInt`, a cycle, a non-finite number or a class instance such
 as a `Date` counts as a failure. When the function throws or its result is not
@@ -286,8 +296,8 @@ serve callback tools and refuses such a plan. See
 
 Once the worker processes the cancel request, it stops starting callback frames
 for that agent call. A frame whose first byte reached the worker's stdout pipe
-before the cutoff can finish writing and run its handler. The worker discards
-the late result.
+before the cutoff can finish writing. A handler already started by the SDK
+can finish locally, and its result is discarded.
 
 The same cutoff applies to the whole run once the worker handles `finish` or
 `fail`. From then on it writes no new `tool_call` for any agent call. A

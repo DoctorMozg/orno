@@ -1,31 +1,69 @@
 """Public pipeline configuration and result types."""
 
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import (
     Generic,
     Literal,
     NotRequired,
+    Protocol,
     TypeAlias,
     TypeGuard,
     TypedDict,
     TypeVar,
 )
 
-from ._events import Effort, EffortResolution, MergeStatus, ReportedUsage, RunUsage
+from ._events import EffortResolution, MergeStatus, ReportedUsage, RunUsage
 
 JsonValue: TypeAlias = (
     "str | int | float | bool | None | list[JsonValue] | dict[str, JsonValue]"
 )
+
+
+class _ListOutput(Protocol):
+    # The sort signature distinguishes lists from binary sequences without invariance.
+    def sort(self, *, key: Callable[[object], int]) -> None: ...
+    def __iter__(self) -> Iterator[object]: ...
+
+
 # Mapping also admits TypedDict while preserving the callback's exact return type.
 OutputValue: TypeAlias = (
-    str | int | float | bool | None | Sequence[object] | Mapping[str, object]
+    str
+    | int
+    | float
+    | bool
+    | None
+    | _ListOutput
+    | tuple[object, ...]
+    | Mapping[str, object]
 )
 OutputT = TypeVar("OutputT", bound=OutputValue)
 
-SecretRef = TypedDict("SecretRef", {"$secret": str, "prefix": NotRequired[str]})
-SecretValue: TypeAlias = str | SecretRef
+# BEGIN GENERATED pipeline types
+Effort: TypeAlias = Literal["NONE", "LOW", "MEDIUM", "HIGH", "XHIGH", "MAX"]
+
+
+class Price(TypedDict):
+    cache_read_usd_per_mtok: NotRequired[float | None]
+    cache_write_1h_usd_per_mtok: NotRequired[float | None]
+    cache_write_usd_per_mtok: NotRequired[float | None]
+    input_usd_per_mtok: float
+    output_usd_per_mtok: float
+
+
+class RetryPolicy(TypedDict):
+    base_delay_ms: int
+    max_attempts: int
+    max_delay_ms: int
+
+
+DenialRecovery: TypeAlias = Literal["fail", "feedback"]
+
+OnHistoryOverflow: TypeAlias = Literal["truncate", "summarize"]
+
+OnIterationLimit: TypeAlias = Literal["fail", "wrap_up"]
 
 
 class SandboxSpec(TypedDict):
@@ -34,174 +72,166 @@ class SandboxSpec(TypedDict):
     rw: NotRequired[list[str]]
 
 
-RootMode: TypeAlias = Literal["ro", "rw"]
-
-
-class RootEntry(TypedDict):
-    path: str
-    mode: RootMode
-
-
-# A bare path is an `rw` root.
-Root: TypeAlias = str | RootEntry
-
-
 class SearchPolicy(TypedDict):
-    """How Grep and Glob walk the roots; defaults are hidden=False, respect_ignore=True."""
-
     hidden: NotRequired[bool]
     respect_ignore: NotRequired[bool]
 
 
-# `pass` is a keyword, hence the functional form. `set` values may be secret handles.
-BashEnv = TypedDict(
-    "BashEnv",
-    {"set": NotRequired[dict[str, SecretValue]], "pass": NotRequired[list[str]]},
-)
+class CacheTelemetrySettings(TypedDict):
+    pass
 
 
-class AgentPolicy(TypedDict):
-    max_iterations: int
-    max_total_tokens: int
-    max_output_tokens: NotRequired[int]
-    max_tool_calls: int
-    max_subagent_depth: int
-    allow_mutations: bool
-    allow_network: bool
-    max_parse_retries: NotRequired[int]
-    on_tool_denied: NotRequired[Literal["fail", "feedback"]]
-    on_unknown_tool: NotRequired[Literal["fail", "feedback"]]
-    max_output_corrections: NotRequired[int | None]
-    on_iteration_limit: NotRequired[Literal["fail", "wrap_up"]]
-    max_cost_usd: NotRequired[float | None]
-    max_tool_output_bytes: NotRequired[int | None]
-    allow_context_writes: NotRequired[bool]
-    allowed_domains: NotRequired[list[str]]
-    blocked_domains: NotRequired[list[str]]
-    roots: NotRequired[list[Root]]
-    search: NotRequired[SearchPolicy]
-    bash_env: NotRequired[BashEnv]
-    max_message_history_bytes: NotRequired[int | None]
-    on_history_overflow: NotRequired[Literal["truncate", "summarize"]]
-    unconfined_shell: NotRequired[bool]
-    sandbox: NotRequired[SandboxSpec | None]
+DisabledMiddleware: TypeAlias = Literal[False]
 
-
-class Price(TypedDict):
-    input_usd_per_mtok: float
-    output_usd_per_mtok: float
-    cache_read_usd_per_mtok: NotRequired[float]
-    cache_write_usd_per_mtok: NotRequired[float]  # 5-minute TTL; unset: input price
-    cache_write_1h_usd_per_mtok: NotRequired[float]  # 1-hour TTL; unset: input price
-
-
-class RetryPolicy(TypedDict):
-    """LLM call retries; defaults are 3 attempts, 500 ms base and 8000 ms max delay."""
-
-    max_attempts: int
-    base_delay_ms: int
-    max_delay_ms: int
-
+CacheTtl: TypeAlias = Literal["5m", "1h"]
 
 DeclaredEffect: TypeAlias = Literal[
-    "read_only", "network", "mutations", "mutations_and_network"
+    "read_only",
+    "network",
+    "mutations",
+    "mutations_and_network",
 ]
 
 
-class ToggleMiddlewareSettings(TypedDict):
-    """Enable a middleware control that takes no additional options."""
+class CommandFilterSettings(TypedDict):
+    pass
+
+
+class CompressionSettings(TypedDict):
+    pass
 
 
 class ContextBudgetSettings(TypedDict):
-    window_tokens: int
     completion_reserve: int
     tools: NotRequired[list[str]]
+    window_tokens: int
 
 
 PrivacyAction: TypeAlias = Literal["redact", "block"]
 
 
+class GitSpec(TypedDict):
+    max_worktrees: int
+    merge_into: NotRequired[list[str]]
+    repo: str
+
+
+JwtAlgorithm: TypeAlias = Literal["RS256", "RS384", "RS512", "ES256", "ES384"]
+
+
+class McpDefaults(TypedDict):
+    call_timeout_secs: NotRequired[int | None]
+
+
+class SpecBudget(TypedDict):
+    max_agent_calls: int
+    max_cmd_calls: NotRequired[int | None]
+    max_cost_usd: NotRequired[float | None]
+    max_total_tokens: NotRequired[int | None]
+    timeout_secs: int
+
+
+RootMode: TypeAlias = Literal["ro", "rw"]
+
+SecretRef = TypedDict(
+    "SecretRef",
+    {
+        "$secret": str,
+        "prefix": NotRequired[str | None],
+    },
+)
+
+CacheTelemetrySettingsDeclaration: TypeAlias = (
+    CacheTelemetrySettings | DisabledMiddleware
+)
+
+
+class PromptCacheSettings(TypedDict):
+    ttl: NotRequired[CacheTtl]
+
+
+class CallbackToolSpec(TypedDict):
+    description: str
+    effect: DeclaredEffect
+    input_schema: dict[str, JsonValue]
+    timeout_secs: NotRequired[int | None]
+
+
+class CommandTool(TypedDict):
+    allow_args: NotRequired[bool]
+    description: str
+    effect: NotRequired[DeclaredEffect]
+
+
+CommandFilterSettingsDeclaration: TypeAlias = CommandFilterSettings | DisabledMiddleware
+
+CompressionSettingsDeclaration: TypeAlias = CompressionSettings | DisabledMiddleware
+
+ContextBudgetSettingsDeclaration: TypeAlias = ContextBudgetSettings | DisabledMiddleware
+
+
 class PiiFieldRule(TypedDict):
+    action: PrivacyAction
     id: str
     pointer: str
+
+
+class EmailPiiRecognizer(TypedDict):
+    kind: Literal["email"]
     action: PrivacyAction
-
-
-class BuiltinPiiRecognizer(TypedDict):
     id: str
-    kind: Literal["email", "luhn"]
+
+
+class LuhnPiiRecognizer(TypedDict):
+    kind: Literal["luhn"]
     action: PrivacyAction
+    id: str
 
 
 class RegexPiiRecognizer(TypedDict):
-    id: str
     kind: Literal["regex"]
     action: PrivacyAction
+    id: str
     pattern: str
 
+
+BuiltinPiiRecognizer: TypeAlias = EmailPiiRecognizer | LuhnPiiRecognizer
 
 PiiRecognizer: TypeAlias = BuiltinPiiRecognizer | RegexPiiRecognizer
 
 
-class PiiSettings(TypedDict, total=False):
-    fields: list[PiiFieldRule]
-    recognizers: list[PiiRecognizer]
+class RootEntry(TypedDict):
+    mode: RootMode
+    path: str
 
 
-class PromptCacheSettings(TypedDict, total=False):
-    ttl: Literal["5m", "1h"]
+SecretValue: TypeAlias = SecretRef | str
+
+PromptCacheSettingsDeclaration: TypeAlias = PromptCacheSettings | DisabledMiddleware
 
 
-class MiddlewareConfig(TypedDict, total=False):
-    """Omission inherits defaults, an object enables a control, and False disables it."""
-
-    command_filter: ToggleMiddlewareSettings | Literal[False]
-    compression: ToggleMiddlewareSettings | Literal[False]
-    context_budget: ContextBudgetSettings | Literal[False]
-    pii: PiiSettings | Literal[False]
-    cache_telemetry: ToggleMiddlewareSettings | Literal[False]
-    prompt_cache: PromptCacheSettings | Literal[False]
+class PiiSettings(TypedDict):
+    fields: NotRequired[list[PiiFieldRule]]
+    recognizers: NotRequired[list[PiiRecognizer]]
 
 
-class AgentConfig(TypedDict):
-    model: str
-    provider: str
-    policy: AgentPolicy
-    effort: NotRequired[Effort | None]
-    system: NotRequired[str | None]
-    # Omitted equals []: the model gets no tools, and any tool call ends the call.
-    allowed_tools: NotRequired[list[str]]
-    output_schema: NotRequired[dict[str, JsonValue] | None]
-    base_url: NotRequired[str | None]
-    headers: NotRequired[dict[str, SecretValue]]
-    price: NotRequired[Price | None]
-    retry: NotRequired[RetryPolicy]
-    middleware: NotRequired[MiddlewareConfig]
+Root: TypeAlias = str | RootEntry
 
-
-class CommandTool(TypedDict):
-    """Offers a command to agents as `cmd.<name>`; effect defaults to mutations_and_network."""
-
-    description: str
-    effect: NotRequired[DeclaredEffect]
-    allow_args: NotRequired[bool]
+BashEnv = TypedDict(
+    "BashEnv",
+    {
+        "pass": NotRequired[list[str]],
+        "set": NotRequired[dict[str, SecretValue]],
+    },
+)
 
 
 class CommandSpec(TypedDict):
     argv: list[str]
     env: NotRequired[dict[str, SecretValue]]
-    timeout_secs: NotRequired[int | None]
     sandbox: NotRequired[SandboxSpec | None]
-    tool: NotRequired[CommandTool]
-
-
-class CallbackToolSpec(TypedDict):
-    """A tool served by a function passed to `orno.run(..., tools=...)`; agents call `callback.<name>`."""
-
-    description: str
-    input_schema: dict[str, JsonValue]
-    effect: DeclaredEffect
     timeout_secs: NotRequired[int | None]
+    tool: NotRequired[CommandTool]
 
 
 class McpBearerAuth(TypedDict):
@@ -211,67 +241,135 @@ class McpBearerAuth(TypedDict):
 
 class McpBasicAuth(TypedDict):
     kind: Literal["basic"]
-    user: str
     password: SecretValue
+    user: str
+
+
+class McpOAuthClientSecretAuth(TypedDict):
+    kind: Literal["oauth_client_secret"]
+    client_id: str
+    client_secret: SecretValue
+    resource: NotRequired[str | None]
+    scopes: NotRequired[list[str]]
+
+
+class McpOAuthPrivateKeyJwtAuth(TypedDict):
+    kind: Literal["oauth_private_key_jwt"]
+    algorithm: JwtAlgorithm
+    audience: NotRequired[str | None]
+    client_id: str
+    private_key: SecretValue
+    resource: NotRequired[str | None]
+    scopes: NotRequired[list[str]]
 
 
 class McpNoAuth(TypedDict):
     kind: Literal["none"]
 
 
+McpAuthConfig: TypeAlias = (
+    McpBearerAuth
+    | McpBasicAuth
+    | McpOAuthClientSecretAuth
+    | McpOAuthPrivateKeyJwtAuth
+    | McpNoAuth
+)
+
+PiiSettingsDeclaration: TypeAlias = PiiSettings | DisabledMiddleware
+
+
+class AgentPolicy(TypedDict):
+    allow_context_writes: NotRequired[bool]
+    allow_mutations: bool
+    allow_network: bool
+    allowed_domains: NotRequired[list[str]]
+    bash_env: NotRequired[BashEnv]
+    blocked_domains: NotRequired[list[str]]
+    max_cost_usd: NotRequired[float | None]
+    max_iterations: int
+    max_message_history_bytes: NotRequired[int | None]
+    max_output_corrections: NotRequired[int | None]
+    max_output_tokens: NotRequired[int | None]
+    max_parse_retries: NotRequired[int]
+    max_subagent_depth: int
+    max_tool_calls: int
+    max_tool_output_bytes: NotRequired[int | None]
+    max_total_tokens: int
+    on_history_overflow: NotRequired[OnHistoryOverflow]
+    on_iteration_limit: NotRequired[OnIterationLimit]
+    on_tool_denied: NotRequired[DenialRecovery]
+    on_unknown_tool: NotRequired[DenialRecovery]
+    roots: NotRequired[list[Root]]
+    sandbox: NotRequired[SandboxSpec | None]
+    search: NotRequired[SearchPolicy]
+    unconfined_shell: NotRequired[bool]
+
+
 class McpStdioConfig(TypedDict):
     transport: Literal["stdio"]
-    command: list[str]
-    env: NotRequired[dict[str, SecretValue]]
-    # Seconds per tools/call; default mcp_defaults.call_timeout_secs, else 30.
     call_timeout_secs: NotRequired[int | None]
-    startup_timeout_secs: NotRequired[int | None]
+    command: list[str]
     effect: NotRequired[DeclaredEffect]
+    env: NotRequired[dict[str, SecretValue]]
+    startup_timeout_secs: NotRequired[int | None]
 
 
 class McpHttpConfig(TypedDict):
     transport: Literal["http"]
-    url: str
-    headers: NotRequired[dict[str, SecretValue]]
-    auth: NotRequired[McpBearerAuth | McpBasicAuth | McpNoAuth | None]
-    # Seconds per tools/call; default mcp_defaults.call_timeout_secs, else 30.
+    auth: NotRequired[McpAuthConfig | None]
     call_timeout_secs: NotRequired[int | None]
-    startup_timeout_secs: NotRequired[int | None]
     effect: NotRequired[DeclaredEffect]
+    headers: NotRequired[dict[str, SecretValue]]
+    startup_timeout_secs: NotRequired[int | None]
+    url: str
 
 
-class SpecBudget(TypedDict):
-    max_agent_calls: int
-    timeout_secs: int
-    max_cmd_calls: NotRequired[int | None]
-    max_total_tokens: NotRequired[int | None]
-    max_cost_usd: NotRequired[float | None]
+McpServerConfig: TypeAlias = McpStdioConfig | McpHttpConfig
 
 
-class McpDefaults(TypedDict, total=False):
-    call_timeout_secs: int | None  # for servers without their own, default 30
+class MiddlewareConfig(TypedDict):
+    cache_telemetry: NotRequired[CacheTelemetrySettingsDeclaration]
+    command_filter: NotRequired[CommandFilterSettingsDeclaration]
+    compression: NotRequired[CompressionSettingsDeclaration]
+    context_budget: NotRequired[ContextBudgetSettingsDeclaration]
+    pii: NotRequired[PiiSettingsDeclaration]
+    prompt_cache: NotRequired[PromptCacheSettingsDeclaration]
 
 
-class GitSpec(TypedDict):
-    repo: str
-    max_worktrees: int
-    merge_into: NotRequired[list[str]]
+class AgentConfig(TypedDict):
+    allowed_tools: NotRequired[list[str]]
+    base_url: NotRequired[str | None]
+    effort: NotRequired[Effort | None]
+    headers: NotRequired[dict[str, SecretValue]]
+    middleware: NotRequired[MiddlewareConfig]
+    model: str
+    output_schema: NotRequired[dict[str, JsonValue] | None]
+    policy: AgentPolicy
+    price: NotRequired[Price | None]
+    provider: str
+    retry: NotRequired[RetryPolicy | None]
+    system: NotRequired[str | None]
 
 
 class PlanSpec(TypedDict):
-    """Configuration returned by the synchronous plan callback."""
-
-    budget: SpecBudget
     agents: NotRequired[dict[str, AgentConfig]]
-    commands: NotRequired[dict[str, CommandSpec]]
+    budget: SpecBudget
     callback_tools: NotRequired[dict[str, CallbackToolSpec]]
-    mcp_servers: NotRequired[dict[str, McpStdioConfig | McpHttpConfig]]
+    commands: NotRequired[dict[str, CommandSpec]]
     git: NotRequired[GitSpec | None]
+    mcp_defaults: NotRequired[McpDefaults | None]
+    mcp_servers: NotRequired[dict[str, McpServerConfig]]
     middleware: NotRequired[MiddlewareConfig]
-    retry: NotRequired[RetryPolicy]
-    mcp_defaults: NotRequired[McpDefaults]
+    retry: NotRequired[RetryPolicy | None]
 
 
+ToggleMiddlewareSettings: TypeAlias = (
+    CacheTelemetrySettings | CommandFilterSettings | CompressionSettings
+)
+# END GENERATED pipeline types
+
+
+# Runtime types for contexts, transcripts, results, and errors.
 class EventEnvelope(TypedDict):
     """A structured event emitted by the Rust runner."""
 
@@ -360,6 +458,11 @@ def is_run_usage(value: object) -> TypeGuard[RunUsage]:
     return 0 <= cost <= sys.float_info.max
 
 
+ImageMediaType: TypeAlias = Literal[
+    "image/png", "image/jpeg", "image/gif", "image/webp"
+]
+
+
 class ImagePart(TypedDict):
     """An inline image: a media type such as ``image/png`` and its base64 data."""
 
@@ -381,9 +484,30 @@ class RawBlock(TypedDict):
     data: JsonValue
 
 
+class ReasoningText(TypedDict):
+    type: Literal["text"]
+    text: str
+
+
+class ReasoningSignature(TypedDict):
+    type: Literal["signature"]
+    signature: str
+
+
+class ReasoningBlock(TypedDict):
+    type: Literal["block"]
+    data: JsonValue
+
+
+ReasoningPart: TypeAlias = ReasoningText | ReasoningSignature | ReasoningBlock
+
+
 class AssistantMessage(TypedDict):
+    """reasoning is the provider's, sent back with the reply."""
+
     role: Literal["assistant"]
     content: str
+    reasoning: NotRequired[list[JsonValue] | list[ReasoningPart]]
     raw: NotRequired[list[RawBlock]]
 
 
@@ -394,11 +518,12 @@ class ChatToolCall(TypedDict):
 
 
 class ToolCallsMessage(TypedDict):
-    """Each call needs its tool_result right after; reasoning is the provider's."""
+    """Each call needs its tool_result right after; content is prose sent with the calls."""
 
     role: Literal["tool_calls"]
     calls: list[ChatToolCall]
-    reasoning: NotRequired[list[JsonValue]]
+    content: NotRequired[str]
+    reasoning: NotRequired[list[JsonValue] | list[ReasoningPart]]
     raw: NotRequired[list[RawBlock]]
 
 
@@ -478,7 +603,9 @@ class OrnoError(RuntimeError):
     ) -> None:
         super().__init__(message)
         self.kind = kind
-        self.details = details
+        self.details: Mapping[str, JsonValue] | None = (
+            MappingProxyType(dict(details)) if details is not None else None
+        )
 
 
 def secret(name: str, *, prefix: str | None = None) -> SecretRef:

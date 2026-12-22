@@ -1,10 +1,10 @@
 import { isAsyncFunction, isGeneratorFunction } from "node:util/types";
 import type { RunSignal } from "./index.js";
 import type {
-  AgentCallOptions, AgentResult, CmdCallOptions, GitSpec, MergeOptions, PlanSpec,
+  AgentCallOptions, AgentResult, CallMetadata, CmdCallOptions, GitSpec, MergeOptions, PlanSpec,
   RunContext as PipelineRunContext, Worktree, WorktreeCreateOptions,
 } from "./pipeline-types.js";
-import type { CallFrame } from "./protocol.js";
+import { stringMap, type CallFrame } from "./protocol.js";
 
 type CommandNames<P> = P extends { commands: infer Commands }
   ? Extract<keyof Commands, string> : "commands" extends keyof P ? string : never;
@@ -29,9 +29,9 @@ export interface SdkAgentCallOptions extends AgentCallOptions {
    * Aborting it cancels this call in the worker, and the call rejects with an `OrnoError` of kind `cancelled`.
    * A privacy field rule that blocks `/reason` makes the kind `privacy_blocked`, and a reply already on its way can still settle the call first.
    */
-  signal?: RunSignal;
+  signal?: RunSignal | undefined;
   /** Receives the call's text deltas synchronously. Async and generator callbacks are rejected. */
-  onDelta?: (delta: StreamDelta) => void;
+  onDelta?: ((delta: StreamDelta) => void) | undefined;
 }
 
 export interface PlanContext {
@@ -48,8 +48,8 @@ export type RunContext<P extends PlanSpec = PlanSpec> = PlanContext & {
 
 /** Per-call controls that stay on the host and never enter the call frame. */
 export interface CallControls {
-  signal?: RunSignal;
-  onDelta?: (delta: StreamDelta) => void;
+  signal?: RunSignal | undefined;
+  onDelta?: ((delta: StreamDelta) => void) | undefined;
 }
 
 const UNSUPPORTED_DELTA_HANDLERS: ReadonlyMap<string, string> = new Map([
@@ -90,14 +90,21 @@ function agentControls(options: SdkAgentCallOptions): CallControls | undefined {
 
 type Dispatch = <Result>(call: Omit<CallFrame, "type" | "id">, controls?: CallControls) => Promise<Result>;
 
-type ExecutionOptions = { phase?: string; label?: string };
+type ExecutionOptions = Pick<CallFrame, "phase" | "label">;
 
-function metadata(options: ExecutionOptions): ExecutionOptions {
+function metadata(options: CallMetadata): ExecutionOptions {
   const { phase, label } = options;
   return {
     ...(phase === undefined ? {} : { phase }),
     ...(label === undefined ? {} : { label }),
   };
+}
+
+function callTimeout(value: number | undefined): number | undefined {
+  if (value !== undefined && (!Number.isSafeInteger(value) || value <= 0)) {
+    throw new RangeError("timeout_secs must be a positive safe integer");
+  }
+  return value;
 }
 
 function workspace(tree: Worktree | undefined): Pick<Worktree, "name" | "path"> | undefined {
@@ -133,7 +140,7 @@ export function createRunContext<P extends PlanSpec>(
         return dispatch({
           kind: "agent", name, ...metadata(options),
           payload: {
-            prompt, input: options.input, timeout_secs: options.timeout_secs,
+            prompt, input: options.input, timeout_secs: callTimeout(options.timeout_secs),
             workspace: workspace(options.workspace), history: options.history,
           },
         }, controls);
@@ -146,7 +153,7 @@ export function createRunContext<P extends PlanSpec>(
       name,
       async (args: string[] = [], options: CmdCallOptions = {}) => dispatch({
         kind: "cmd", name, ...metadata(options),
-        payload: { args, stdin: options.stdin, env: options.env, timeout_secs: options.timeout_secs, workspace: workspace(options.workspace) },
+        payload: { args, stdin: options.stdin, env: stringMap(options.env, "env"), timeout_secs: callTimeout(options.timeout_secs), workspace: workspace(options.workspace) },
       }),
     ]),
   ));

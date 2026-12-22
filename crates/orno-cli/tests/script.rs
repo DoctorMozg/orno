@@ -1,8 +1,10 @@
-//! `orno validate` / `orno plan` on JS pipeline files.
+//! CLI commands on JS pipeline files.
 
 use assert_cmd::Command;
 use predicates::prelude::*;
 use predicates::str::contains;
+#[cfg(target_os = "linux")]
+use rustix::fs::inotify::{self, CreateFlags, ReadFlags, WatchFlags};
 use serde_json::Value;
 
 const FIXTURES: &str = "tests/fixtures/js";
@@ -59,6 +61,263 @@ fn plan_never_prints_secret_values_and_keeps_stdout_pure_json() {
     // console.info in plan() goes to the stderr tracing stream.
     assert!(stderr.contains("planning ticket"), "{stderr}");
     assert!(stderr.contains("\"js.level\":\"info\""), "{stderr}");
+}
+
+const MCP_AUTH_SOURCE: &str = r#"
+export function plan() {
+    const url = "https://mcp.example.invalid/rpc";
+    return {
+        budget: { max_agent_calls: 1, timeout_secs: 30 },
+        mcp_servers: {
+            shared: { transport: "http", url, auth: {
+                kind: "oauth_client_secret", client_id: "fixture-client-id",
+                client_secret: "fixture-client-secret", scopes: ["fixture-oauth-scope"],
+                resource: "https://example.invalid/fixture-oauth-resource",
+            } },
+            signed: { transport: "http", url, auth: {
+                kind: "oauth_private_key_jwt", client_id: "fixture-signed-id",
+                private_key: "fixture-private-key", algorithm: "RS256",
+                audience: "https://example.invalid/fixture-oauth-audience",
+            } },
+            basic: { transport: "http", url, auth: {
+                kind: "basic", user: "fixture-basic-user", password: "fixture-password",
+            } },
+            bearer: { transport: "http", url, auth: {
+                kind: "bearer", token: "fixture-bearer-token",
+            } },
+        },
+    };
+}
+export async function run() {}
+"#;
+
+const MCP_AUTH_MARKERS: [&str; 10] = [
+    "fixture-client-id",
+    "fixture-client-secret",
+    "fixture-oauth-scope",
+    "fixture-oauth-resource",
+    "fixture-signed-id",
+    "fixture-private-key",
+    "fixture-oauth-audience",
+    "fixture-basic-user",
+    "fixture-password",
+    "fixture-bearer-token",
+];
+
+#[cfg(feature = "test-transport")]
+#[test]
+fn plan_and_draft_mask_oauth_credentials_and_anchors() {
+    let (dir, path) = write_script("oauth.js", MCP_AUTH_SOURCE);
+    let plan = orno().arg("plan").arg(&path).assert().success();
+    let tape = dir.path().join("draft-tape.json");
+    std::fs::write(
+        &tape,
+        serde_json::json!([{ "content": MCP_AUTH_SOURCE }]).to_string(),
+    )
+    .expect("write scripted draft");
+    let draft = orno()
+        .current_dir(dir.path())
+        .env("ORNO_TEST_LLM_TRANSPORT", "scripted")
+        .env("ORNO_TEST_SCRIPTED_TAPE", tape)
+        .env_remove("ORNO_TEST_SCRIPTED_REQUESTS")
+        .args([
+            "draft",
+            "Write a test workflow",
+            "--provider",
+            "openai",
+            "--model",
+            "fixture-model",
+            "--output",
+            "draft.js",
+        ])
+        .assert()
+        .success();
+
+    let mut exposed = Vec::new();
+    for (command, result) in [("plan", plan.get_output()), ("draft", draft.get_output())] {
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        if MCP_AUTH_MARKERS
+            .into_iter()
+            .any(|marker| stdout.contains(marker) || stderr.contains(marker))
+        {
+            exposed.push(command);
+        }
+        let displayed: Value = serde_json::from_str(&stdout).expect("display JSON");
+        let spec = if command == "plan" {
+            &displayed
+        } else {
+            &displayed["plan"]
+        };
+        let servers = &spec["mcp_servers"];
+        assert_eq!(servers["shared"]["url"], "https://mcp.example.invalid/rpc");
+        assert_eq!(servers["shared"]["auth"]["kind"], "oauth_client_secret");
+        assert_eq!(servers["signed"]["auth"]["algorithm"], "RS256");
+        assert_eq!(servers["basic"]["auth"]["kind"], "basic");
+        assert_eq!(servers["bearer"]["auth"]["kind"], "bearer");
+    }
+
+    assert!(
+        exposed.is_empty(),
+        "{exposed:?} exposed a fixture credential or auth anchor"
+    );
+}
+
+#[test]
+fn plan_masks_auth_metadata_and_handle_prefixes_in_console_records() {
+    let source = MCP_AUTH_SOURCE
+        .replace("return {", "const config = {")
+        .replace(
+            "};",
+            "};\n    console.log(\"planning fixture server\", JSON.stringify(config.mcp_servers));\n    return config;",
+        )
+        .replace(
+            "\"fixture-client-secret\"",
+            r#"secret("MCP_SHARED", { prefix: "fixture-shared-prefix" })"#,
+        );
+    let source = format!(
+        "import {{ secret }} from \"orno\";\nexport const secrets = [\"MCP_SHARED\"];\n{source}"
+    );
+    let (_dir, path) = write_script("oauth-console.js", &source);
+    let result = orno()
+        .arg("plan")
+        .arg(&path)
+        .env("MCP_SHARED", "fixture-resolved-credential")
+        .assert()
+        .success();
+    let stdout = String::from_utf8_lossy(&result.get_output().stdout);
+    let stderr = String::from_utf8_lossy(&result.get_output().stderr);
+    assert!(stderr.contains("planning fixture server"));
+    for marker in MCP_AUTH_MARKERS
+        .into_iter()
+        .chain(["fixture-shared-prefix"])
+    {
+        assert!(
+            !stdout.contains(marker) && !stderr.contains(marker),
+            "plan emits {marker}"
+        );
+    }
+}
+
+#[test]
+fn run_masks_auth_metadata_in_post_resolution_setup_errors() {
+    let (dir, path) = write_script(
+        "missing-repo.js",
+        &MCP_AUTH_SOURCE.replace(
+            "mcp_servers: {",
+            r#"git: { repo: "missing-fixture-client-id", max_worktrees: 1, merge_into: [] },
+        mcp_servers: {"#,
+        ),
+    );
+    let result = orno()
+        .current_dir(dir.path())
+        .arg("run")
+        .arg(path)
+        .assert()
+        .failure();
+    let stderr = String::from_utf8_lossy(&result.get_output().stderr);
+    assert!(
+        stderr.contains("the run needs a git repository"),
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains("fixture-client-id"),
+        "run setup exposes the OAuth client id"
+    );
+}
+
+#[test]
+fn plan_masks_mcp_auth_handle_prefixes_and_keeps_names() {
+    let cases = [
+        (
+            "shared",
+            "client_secret",
+            "MCP_SHARED",
+            "fixture-client-secret",
+        ),
+        ("signed", "private_key", "MCP_SIGNED", "fixture-private-key"),
+        ("basic", "password", "MCP_PASSWORD", "fixture-password"),
+        ("bearer", "token", "MCP_BEARER", "fixture-bearer-token"),
+    ];
+    let mut source = MCP_AUTH_SOURCE.to_owned();
+    for (_, _, name, marker) in cases {
+        source = source.replace(
+            &format!("{marker:?}"),
+            &format!(r#"secret("{name}", {{ prefix: "{marker}-prefix" }})"#),
+        );
+    }
+    let source = format!(
+        r#"import {{ secret }} from "orno";
+export const secrets = ["MCP_SHARED", "MCP_SIGNED", "MCP_PASSWORD", "MCP_BEARER"];
+{source}"#
+    );
+    let (_dir, path) = write_script("oauth-handles.js", &source);
+    let plan = orno()
+        .arg("plan")
+        .arg(&path)
+        .envs(cases.map(|(_, _, name, _)| (name, "fixture-resolved-credential")))
+        .assert()
+        .success();
+    let stdout = String::from_utf8_lossy(&plan.get_output().stdout);
+    let stderr = String::from_utf8_lossy(&plan.get_output().stderr);
+    let displayed: Value = serde_json::from_str(&stdout).expect("display JSON");
+    assert!(
+        !stdout.contains("fixture-resolved-credential")
+            && !stderr.contains("fixture-resolved-credential")
+    );
+    for (server, field, name, marker) in cases {
+        assert_eq!(
+            displayed["mcp_servers"][server]["auth"][field]["$secret"],
+            name
+        );
+        let prefix = format!("{marker}-prefix");
+        assert!(
+            !stdout.contains(&prefix) && !stderr.contains(&prefix),
+            "{server} exposes its credential handle prefix"
+        );
+    }
+}
+
+#[test]
+fn plan_preserves_ordinary_bash_env_and_masks_credentials() {
+    let (_dir, path) = write_script(
+        "bash-env.js",
+        r#"
+export function plan() {
+    return {
+        budget: { max_agent_calls: 1, timeout_secs: 30 },
+        agents: { shell: {
+            provider: "openai", model: "fixture-model", allowed_tools: ["Bash"],
+            policy: {
+                max_iterations: 1, max_total_tokens: 100, max_tool_calls: 1,
+                max_subagent_depth: 0,
+                allow_mutations: true, allow_network: true,
+                bash_env: { set: {
+                    MODE: "plain",
+                    API_TOKEN: "fixture-bash-token",
+                    UPSTREAM: "k9Fq2LzP0wXa7RtY",
+                } },
+            },
+        } },
+    };
+}
+export async function run() {}
+"#,
+    );
+    let plan = orno().arg("plan").arg(&path).assert().success();
+    let stdout = String::from_utf8_lossy(&plan.get_output().stdout);
+    let stderr = String::from_utf8_lossy(&plan.get_output().stderr);
+    for marker in ["fixture-bash-token", "k9Fq2LzP0wXa7RtY"] {
+        assert!(
+            !stdout.contains(marker) && !stderr.contains(marker),
+            "plan exposes Bash credentials"
+        );
+    }
+    let displayed: Value = serde_json::from_str(&stdout).expect("display JSON");
+    assert_eq!(
+        displayed["agents"]["shell"]["policy"]["bash_env"]["set"],
+        serde_json::json!({"MODE": "plain", "API_TOKEN": "***", "UPSTREAM": "***"})
+    );
 }
 
 #[test]
@@ -322,6 +581,200 @@ fn last_event(envelopes: &[Value]) -> &Value {
     &envelopes.last().expect("some events")["event"]
 }
 
+const REPLAY_ORIGINAL: &str = r#"
+            export function plan() { return { budget: { max_agent_calls: 1, timeout_secs: 5 } }; }
+            export function run() { return { message: "café" }; }
+        "#;
+const REPLAY_REPLACEMENT: &str = concat!(
+    "import { file } from \"orno\";\r\n",
+    "const café = Number(file(\"evaluation-marker.txt\"));\r\n",
+    "export function plan() {\r\n",
+    "    return { budget: { max_agent_calls: café, timeout_secs: 5 } };\r\n",
+    "}\r\n",
+    "export function run() {}\r\n",
+);
+
+fn run_fixture(path: &std::path::Path) -> Command {
+    let mut cmd = orno();
+    cmd.arg("run")
+        .arg(path)
+        .timeout(std::time::Duration::from_secs(5));
+    cmd
+}
+
+fn record_fixture(dir: &std::path::Path, path: &std::path::Path) -> assert_cmd::assert::Assert {
+    run_fixture(path)
+        .arg("--record")
+        .arg(dir.join("recording.ndjson"))
+        .assert()
+        .success()
+}
+
+fn recorded_replay_fixture() -> (tempfile::TempDir, std::path::PathBuf) {
+    let (dir, path) = write_script("pipeline.js", REPLAY_ORIGINAL);
+    record_fixture(dir.path(), &path);
+    (dir, path)
+}
+
+fn replay_fixture(dir: &std::path::Path) -> Command {
+    let mut cmd = orno();
+    cmd.arg("replay")
+        .arg(dir.join("recording.ndjson"))
+        .timeout(std::time::Duration::from_secs(5));
+    cmd
+}
+
+#[test]
+fn replay_unchanged_entry_emits_the_recorded_output() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("pipeline.js");
+    let nested = dir.path().join("nested.js");
+    let argv = serde_json::json!([assert_cmd::cargo::cargo_bin!("orno"), "plan", nested]);
+    std::fs::write(
+        &path,
+        format!(
+            r"
+            export function plan() {{
+                return {{
+                    budget: {{ max_agent_calls: 1, max_cmd_calls: 1, timeout_secs: 5 }},
+                    commands: {{ nested: {{ argv: {argv} }} }},
+                }};
+            }}
+            export async function run(ctx) {{
+                const result = await ctx.cmd.nested();
+                return JSON.parse(result.stdout).budget.max_agent_calls;
+            }}
+        "
+        ),
+    )
+    .expect("write pipeline");
+    let write_nested_plan = |max_agent_calls: u32| {
+        std::fs::write(
+            &nested,
+            format!(
+                "export function plan() {{ return {{ budget: {{ max_agent_calls: {max_agent_calls}, \
+                 timeout_secs: 5 }} }}; }}\nexport function run() {{}}\n"
+            ),
+        )
+        .expect("write nested pipeline");
+    };
+    write_nested_plan(3);
+    let recorded = record_fixture(dir.path(), &path);
+    assert_eq!(
+        last_event(&envelopes(&recorded.get_output().stdout))["output"],
+        3
+    );
+
+    write_nested_plan(7);
+    let live = run_fixture(&path).assert().success();
+    assert_eq!(
+        last_event(&envelopes(&live.get_output().stdout))["output"],
+        7
+    );
+
+    let replay = replay_fixture(dir.path()).assert().success();
+    let stream = envelopes(&replay.get_output().stdout);
+    let end = last_event(&stream);
+    assert_eq!(end["type"], "run_finished");
+    assert_eq!(end["ok"], true);
+    assert_eq!(end["output"], 3);
+}
+
+#[test]
+fn replay_reports_exact_changed_entry_digests_before_evaluation() {
+    let (dir, path) = recorded_replay_fixture();
+    std::fs::write(&path, REPLAY_REPLACEMENT).expect("replace entry with distinct raw bytes");
+    let marker = dir.path().join("evaluation-marker.txt");
+    let marker_value = 37;
+    std::fs::write(&marker, marker_value.to_string()).expect("write evaluation marker");
+    let recorded = "c6a3991901b07b61501d8148e460bc7bb9508c73f135ef3cf0a7536424ca1e3e";
+    let found = "da0a59bd180261695e5085f5021a6941aad2610eaf44c4797bab20431cfc66bc";
+
+    #[cfg(target_os = "linux")]
+    let mut buffer = [std::mem::MaybeUninit::uninit(); 128];
+    #[cfg(target_os = "linux")]
+    let (mut opens, watch) = {
+        let fd = inotify::init(CreateFlags::NONBLOCK | CreateFlags::CLOEXEC)
+            .expect("create file-open watch");
+        let watch = inotify::add_watch(&fd, &marker, WatchFlags::OPEN)
+            .expect("watch the evaluation marker for opens");
+        (inotify::Reader::new(fd, &mut buffer), watch)
+    };
+
+    replay_fixture(dir.path())
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(contains(format!(
+            "`{}` changed since it was recorded (recorded {recorded}, found {found}); \
+             replay the recording with the script it was made from, or use `orno run --resume`",
+            path.display()
+        )));
+
+    #[cfg(target_os = "linux")]
+    {
+        let observed = opens.next();
+        assert!(
+            matches!(observed, Err(rustix::io::Errno::AGAIN)),
+            "expected no marker open during replay, got {observed:?}"
+        );
+    }
+
+    let direct = orno()
+        .arg("plan")
+        .arg(&path)
+        .timeout(std::time::Duration::from_secs(5))
+        .assert()
+        .success();
+    let spec: Value = serde_json::from_slice(&direct.get_output().stdout).expect("direct plan");
+    assert_eq!(spec["budget"]["max_agent_calls"], marker_value);
+
+    #[cfg(target_os = "linux")]
+    {
+        let opened = opens.next().expect("direct evaluation opened the marker");
+        assert!(
+            opened.wd() == watch && opened.events().contains(ReadFlags::OPEN),
+            "expected the evaluation marker open event, got {opened:?}"
+        );
+    }
+}
+
+#[test]
+fn replay_rejects_directory_entry_before_emitting_events() {
+    let (dir, path) = recorded_replay_fixture();
+    std::fs::remove_file(&path).expect("remove recorded entry");
+    std::fs::create_dir(&path).expect("replace entry with directory");
+
+    let replay = replay_fixture(dir.path())
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(contains(path.to_string_lossy().as_ref()))
+        .stderr(contains("changed since it was recorded").not());
+    if cfg!(unix) {
+        replay.stderr(contains("not a regular file"));
+    }
+}
+
+#[test]
+fn replay_rejects_oversize_entry_before_emitting_events() {
+    let (dir, path) = recorded_replay_fixture();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .expect("open recorded entry")
+        .set_len(4 * 1024 * 1024 + 1)
+        .expect("grow entry past the size limit");
+
+    replay_fixture(dir.path())
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(contains(path.to_string_lossy().as_ref()))
+        .stderr(contains("over the 4194304-byte limit"))
+        .stderr(contains("changed since it was recorded").not());
+}
+
 #[test]
 fn run_streams_the_example_and_ends_with_its_output() {
     let out = orno_with_dummy_transport()
@@ -545,54 +998,330 @@ fn fanned_out_commands_overlap_unless_max_parallel_is_one() {
 }
 
 #[cfg(unix)]
-#[test]
-fn sigint_ends_a_script_run_with_130_and_a_closing_event() {
-    use std::io::BufRead as _;
-    use std::process::{Command as StdCommand, Stdio};
-    use std::time::{Duration, Instant};
+mod script_interrupts {
+    use std::path::Path;
+    use std::process::Stdio;
+    use std::time::Duration;
 
-    let (_dir, path) = script_file(
-        "nap: { argv: [\"sleep\", \"30\"] }",
-        "await ctx.cmd.nap(); return 1;",
-    );
-    let mut child = StdCommand::new(assert_cmd::cargo::cargo_bin("orno"))
-        .args(["run", path.to_str().expect("utf8 path")])
-        .env("ORNO_TEST_LLM_TRANSPORT", "dummy")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn orno");
-    let mut lines = std::io::BufReader::new(child.stdout.take().expect("piped")).lines();
-    let mut seen = String::new();
-    for line in lines.by_ref() {
-        let line = line.expect("read stdout");
-        seen.push_str(&line);
-        seen.push('\n');
-        if line.contains(r#""type":"node_started""#) {
-            break;
+    use rustix::process::{Pid, Signal, kill_process};
+    use serde_json::Value;
+    use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, BufReader, Lines};
+    use tokio::process::{Child, ChildStdout, Command};
+    use tokio::time::timeout;
+
+    use super::{PROVIDER_KEY_ENVS, envelopes, last_event, record_fixture, write_script};
+
+    const STEP_TIMEOUT: Duration = Duration::from_secs(5);
+    type EventLines = Lines<BufReader<ChildStdout>>;
+
+    fn orno_child(command: &str, path: &Path) -> Command {
+        let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("orno"));
+        for name in PROVIDER_KEY_ENVS {
+            cmd.env_remove(name);
+        }
+        cmd.arg(command)
+            .arg(path)
+            .env("TOKIO_WORKER_THREADS", "2")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        cmd
+    }
+
+    fn interrupt(child: &Child, signal: Signal) {
+        let id = i32::try_from(child.id().expect("orno is running")).expect("child PID fits i32");
+        kill_process(Pid::from_raw(id).expect("nonzero child PID"), signal).expect("signal orno");
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn wait_for_kernel_signal_delivery(child: &Child, signal: Signal) {
+        let path = format!("/proc/{}/status", child.id().expect("orno is running"));
+        let bit = 1_u64 << (signal.as_raw() - 1);
+        timeout(STEP_TIMEOUT, async {
+            loop {
+                let status = std::fs::read_to_string(&path).expect("read orno process status");
+                let mask = |field| {
+                    let entry = status
+                        .lines()
+                        .find_map(|line| line.strip_prefix(field))
+                        .expect("signal mask in process status");
+                    u64::from_str_radix(entry.trim(), 16).expect("hex signal mask")
+                };
+                assert_ne!(
+                    mask("SigCgt:") & bit,
+                    0,
+                    "orno has a handler for {signal:?}"
+                );
+                if mask("ShdPnd:") & bit == 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("orno did not dequeue the process-directed signal");
+    }
+
+    async fn read_event(lines: &mut EventLines) -> Option<Value> {
+        lines
+            .next_line()
+            .await
+            .expect("read the event stream")
+            .map(|line| serde_json::from_str(&line).expect("expected an NDJSON event"))
+    }
+
+    async fn assert_interrupted(
+        child: &mut Child,
+        mut lines: EventLines,
+        mut events: Vec<Value>,
+        exit_code: i32,
+    ) {
+        let status = timeout(STEP_TIMEOUT, async {
+            while let Some(event) = read_event(&mut lines).await {
+                events.push(event);
+            }
+            child.wait().await.expect("wait for orno")
+        })
+        .await
+        .expect("orno did not exit after the interrupt");
+        assert_eq!(status.code(), Some(exit_code), "{events:?}");
+        let lifecycle: Vec<_> = events
+            .iter()
+            .map(|envelope| &envelope["event"])
+            .filter(|event| event["type"] == "run_started" || event["type"] == "run_finished")
+            .collect();
+        assert_eq!(lifecycle.len(), 2, "{events:?}");
+        assert_eq!(lifecycle[0]["type"], "run_started", "{events:?}");
+        let end = last_event(&events);
+        assert_eq!(end["type"], "run_finished", "{events:?}");
+        assert_eq!(end["run_id"], lifecycle[0]["run_id"], "{events:?}");
+        assert_eq!(end["ok"], false, "{events:?}");
+        let failed_in_order: Vec<_> = events
+            .iter()
+            .map(|envelope| &envelope["event"])
+            .filter(|event| event["type"] == "node_finished" && event["ok"] == false)
+            .map(|event| event["node_id"].as_str().expect("failed node id"))
+            .chain(std::iter::once("<interrupted>"))
+            .collect();
+        assert_eq!(end["failed_nodes"], serde_json::json!(failed_in_order));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn run_and_replay_signals_close_a_started_run_exactly_once() {
+        let (dir, path) = write_script(
+            "pipeline.js",
+            r#"
+            import { file } from "orno";
+            export function plan() {
+                return {
+                    budget: { max_agent_calls: 1, max_cmd_calls: 1, timeout_secs: 60 },
+                    commands: { nap: { argv: ["sleep", "30"] } },
+                };
+            }
+            export async function run(ctx) {
+                const mode = file("mode.txt");
+                if (mode === "live") await ctx.cmd.nap();
+                if (mode === "replay") await new Promise(() => {});
+                return 1;
+            }
+            "#,
+        );
+        let mode = dir.path().join("mode.txt");
+        std::fs::write(&mode, "record").expect("allow the recording to complete");
+        record_fixture(dir.path(), &path);
+        let recording = dir.path().join("recording.ndjson");
+
+        for (command, target, pending_mode, marker) in [
+            ("run", &path, "live", "node_started"),
+            ("replay", &recording, "replay", "run_started"),
+        ] {
+            std::fs::write(&mode, pending_mode).expect("keep the invocation pending");
+            for (signal, exit_code) in [(Signal::INT, 130), (Signal::TERM, 143)] {
+                let mut child = orno_child(command, target).spawn().expect("spawn orno");
+                let mut lines = BufReader::new(child.stdout.take().expect("piped stdout")).lines();
+                let events = timeout(STEP_TIMEOUT, async {
+                    let mut events = Vec::new();
+                    while let Some(event) = read_event(&mut lines).await {
+                        let reached_marker = event["event"]["type"] == marker;
+                        events.push(event);
+                        if reached_marker {
+                            return events;
+                        }
+                    }
+                    panic!("{command} closed before {marker}: {events:?}");
+                })
+                .await
+                .expect("orno did not start");
+                interrupt(&child, signal);
+                assert_interrupted(&mut child, lines, events, exit_code).await;
+            }
         }
     }
 
-    let killed = StdCommand::new("kill")
-        .args(["-INT", &child.id().to_string()])
-        .status()
-        .expect("kill");
-    assert!(killed.success());
-    seen.extend(lines.map(|l| l.expect("read stdout") + "\n"));
+    #[tokio::test(flavor = "current_thread")]
+    async fn run_sigint_during_terminal_write_keeps_published_outcome() {
+        assert_published_outcome("run", Signal::INT).await;
+    }
 
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let status = loop {
-        if let Some(status) = child.try_wait().expect("try_wait") {
-            break status;
+    #[tokio::test(flavor = "current_thread")]
+    async fn run_sigterm_during_terminal_write_keeps_published_outcome() {
+        assert_published_outcome("run", Signal::TERM).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn replay_signals_during_terminal_write_keep_published_outcome() {
+        for signal in [Signal::INT, Signal::TERM] {
+            assert_published_outcome("replay", signal).await;
         }
-        assert!(Instant::now() < deadline, "orno ignored SIGINT: {seen}");
-        std::thread::sleep(Duration::from_millis(50));
-    };
-    assert_eq!(status.code(), Some(130), "{seen}");
-    assert!(
-        seen.contains(r#""type":"run_finished""#) && seen.contains("<interrupted>"),
-        "{seen}"
-    );
+    }
+
+    async fn read_blocked_terminal_prefix(
+        stdout: &mut BufReader<ChildStdout>,
+        output_bytes: usize,
+    ) -> Vec<u8> {
+        let mut started = String::new();
+        let mut prefix = [0; 512];
+        timeout(STEP_TIMEOUT, async {
+            stdout
+                .read_line(&mut started)
+                .await
+                .expect("read run_started");
+            stdout
+                .read_exact(&mut prefix)
+                .await
+                .expect("read terminal prefix");
+        })
+        .await
+        .expect("orno did not start writing the terminal event");
+        assert_eq!(
+            last_event(&envelopes(started.as_bytes()))["type"],
+            "run_started"
+        );
+        let terminal_prefix = std::str::from_utf8(&prefix).expect("ASCII terminal prefix");
+        assert!(terminal_prefix.contains(r#""type":"run_finished""#));
+        assert!(terminal_prefix.contains(r#""ok":true"#));
+        assert!(!terminal_prefix.contains('\n'));
+
+        // The rest of the envelope exceeds the pipe capacity. Signal before draining it.
+        let unread = usize::try_from(
+            rustix::io::ioctl_fionread(stdout.get_ref()).expect("inspect stdout pipe"),
+        )
+        .expect("pipe byte count fits usize");
+        assert!(prefix.len() + stdout.buffer().len() + unread < output_bytes);
+        let mut output = started.into_bytes();
+        output.extend_from_slice(&prefix);
+        output
+    }
+
+    async fn assert_published_outcome(command: &str, signal: Signal) {
+        const OUTPUT_BYTES: usize = 2 * 1024 * 1024;
+        let (dir, path) = write_script(
+            "pipeline.js",
+            &format!(
+                r#"
+                export function plan() {{ return {{ budget: {{ max_agent_calls: 1, timeout_secs: 30 }} }}; }}
+                export function run() {{ return "x".repeat({OUTPUT_BYTES}); }}
+                "#,
+            ),
+        );
+        let target = if command == "replay" {
+            record_fixture(dir.path(), &path);
+            dir.path().join("recording.ndjson")
+        } else {
+            path
+        };
+        let mut child = orno_child(command, &target).spawn().expect("spawn orno");
+        let mut stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
+        let mut output = read_blocked_terminal_prefix(&mut stdout, OUTPUT_BYTES).await;
+        assert!(child.try_wait().expect("check orno status").is_none());
+        interrupt(&child, signal);
+        #[cfg(target_os = "linux")]
+        wait_for_kernel_signal_delivery(&child, signal).await;
+        // Keep stdout blocked while Tokio's signal driver publishes the notification.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(child.try_wait().expect("check orno status").is_none());
+        let status = timeout(STEP_TIMEOUT, async {
+            stdout.read_to_end(&mut output).await.expect("drain stdout");
+            child.wait().await.expect("wait for orno")
+        })
+        .await
+        .expect("orno did not exit after stdout was drained");
+
+        let stream = envelopes(&output);
+        let lifecycle: Vec<_> = stream
+            .iter()
+            .map(|envelope| &envelope["event"])
+            .filter(|event| event["type"] == "run_started" || event["type"] == "run_finished")
+            .collect();
+        assert_eq!(lifecycle.len(), 2);
+        assert_eq!(lifecycle[0]["type"], "run_started");
+        let finished = last_event(&stream);
+        assert_eq!(finished["type"], "run_finished");
+        assert_eq!(finished["run_id"], lifecycle[0]["run_id"]);
+        assert_eq!(finished["ok"], true);
+        let payload = finished["output"].as_str().expect("terminal output");
+        assert_eq!(payload.len(), OUTPUT_BYTES);
+        assert!(payload.bytes().all(|byte| byte == b'x'));
+        assert_eq!(status.code(), Some(0), "{command} received {signal:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn sigint_closes_the_run_while_waiting_for_env_file_eof() {
+        use std::fs::OpenOptions;
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        use rustix::fs::{CWD, Mode, OFlags, mkfifoat};
+        use rustix::io::Errno;
+
+        let (dir, path) = write_script(
+            "pipeline.js",
+            r#"
+            export const env = ["ORNO_FIFO_INPUT"];
+            export function plan() { return { budget: { max_agent_calls: 1, timeout_secs: 60 } }; }
+            export function run() { return 1; }
+            "#,
+        );
+        let fifo = dir.path().join("input.env");
+        mkfifoat(CWD, &fifo, Mode::RUSR | Mode::WUSR).expect("create an owner-only env FIFO");
+        let mut child = orno_child("run", &path)
+            .arg("--env-file")
+            .arg(&fifo)
+            .spawn()
+            .expect("spawn orno");
+        let mut lines = BufReader::new(child.stdout.take().expect("piped stdout")).lines();
+
+        // A nonblocking writer opens only after the CLI has tried to read the FIFO.
+        let mut open_writer = OpenOptions::new();
+        open_writer
+            .write(true)
+            .custom_flags(OFlags::NONBLOCK.bits().cast_signed());
+        let writer = timeout(STEP_TIMEOUT, async {
+            loop {
+                match open_writer.open(&fifo) {
+                    Ok(writer) => break writer,
+                    Err(error) if error.raw_os_error() == Some(Errno::NXIO.raw_os_error()) => {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    },
+                    Err(error) => panic!("open env FIFO writer: {error}"),
+                }
+            }
+        })
+        .await
+        .expect("orno never opened the env FIFO");
+        interrupt(&child, Signal::INT);
+        let interrupted = timeout(STEP_TIMEOUT, async {
+            let started = read_event(&mut lines).await.expect("run_started event");
+            let finished = read_event(&mut lines).await.expect("run_finished event");
+            vec![started, finished]
+        })
+        .await;
+        // The CLI may wait for its blocking file task during runtime shutdown.
+        drop(writer);
+        let events = interrupted
+            .expect("orno did not close its event stream while the env file was pending");
+        assert_interrupted(&mut child, lines, events, 130).await;
+    }
 }
 
 const CONSOLE_FIELD_RULE: &str =

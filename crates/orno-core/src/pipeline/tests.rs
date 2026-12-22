@@ -35,6 +35,60 @@ fn spec(agents: Value, mcp_servers: Value) -> Value {
     })
 }
 
+#[test]
+fn plan_masks_oauth_scope_and_preserves_local_schema_pointer() {
+    let mut cfg = agent(&[]);
+    cfg["output_schema"] = json!({
+        "type": "object",
+        "properties": { "result": { "type": "string" }, "copy": { "$ref": "#/properties/result" } }
+    });
+    let plan = spec(
+        json!({ "fixture": cfg }),
+        json!({
+            "fixture": { "transport": "http", "url": "https://mcp.example.invalid/rpc",
+                         "auth": { "kind": "oauth_client_secret", "client_id": "fixture-client",
+                                   "client_secret": "fixture-secret", "scopes": ["properties"] } }
+        }),
+    );
+    let displayed = check(plan)
+        .expect("valid plan")
+        .to_plan_display_value()
+        .expect("display plan");
+    assert_eq!(
+        displayed["mcp_servers"]["fixture"]["auth"]["scopes"][0],
+        "***"
+    );
+    let schema = &displayed["agents"]["fixture"]["output_schema"];
+    let reference = schema["properties"]["copy"]["$ref"]
+        .as_str()
+        .expect("reference");
+    assert_eq!(reference, "#/properties/result");
+    assert_eq!(
+        schema.pointer(&reference[1..]),
+        Some(&json!({"type": "string"}))
+    );
+}
+
+#[test]
+fn masked_schema_errors_hide_dynamic_instance_keys() {
+    let canary = "fixture-sensitive-map-key";
+    let mut cfg = agent(&[]);
+    cfg["model"] = json!(42);
+    let plan = spec(json!({ canary: cfg }), json!({}));
+    let error = PipelineSpec::from_plan_value_with(
+        plan,
+        &[],
+        &super::ValidationOptions::default().with_masked_schema_errors(),
+    )
+    .expect_err("invalid model")
+    .to_string();
+    assert!(!error.contains(canary), "diagnostic exposes the map key");
+    assert!(
+        error.contains("model") && error.contains("string"),
+        "{error}"
+    );
+}
+
 fn stdio() -> Value {
     json!({ "transport": "stdio", "command": ["srv"] })
 }
@@ -861,6 +915,51 @@ mod literal_credentials {
     fn command_env_literal_with_credential_key_is_included() {
         let commands = json!({ "c": { "argv": ["true"], "env": { "NPM_TOKEN": "npm_x" } } });
         assert_eq!(credentials_of(json!({}), commands), ["npm_x"]);
+    }
+
+    #[test]
+    fn env_display_and_credential_census_agree_across_sites() {
+        let env = json!({
+            "MODE": "read-only-ordinary-label",
+            "API_TOKEN": "fixture-env-token",
+            "UPSTREAM": "k9Fq2LzP0wXa7RtY",
+        });
+        let mut value = spec(
+            json!({ "a": agent_with(&["Bash"], json!({
+                "allow_mutations": true, "allow_network": true, "bash_env": { "set": env },
+            })) }),
+            stdio_env(env.clone()),
+        );
+        value["commands"] = json!({ "c": { "argv": ["true"], "env": env } });
+        let parsed = check(value).expect("valid spec");
+        let census = parsed.literal_credentials();
+        let display = parsed.to_plan_display_value().expect("plan display");
+
+        for (site, shown) in [
+            (
+                "agents.a.policy.bash_env.set",
+                &display["agents"]["a"]["policy"]["bash_env"]["set"],
+            ),
+            ("mcp_servers.s.env", &display["mcp_servers"]["s"]["env"]),
+            ("commands.c.env", &display["commands"]["c"]["env"]),
+        ] {
+            assert!(
+                !census.contains_key(&format!("{site}.MODE")),
+                "{site} classifies MODE as a credential"
+            );
+            assert_eq!(
+                shown["MODE"], env["MODE"],
+                "{site} obscures an ordinary env value"
+            );
+            for key in ["API_TOKEN", "UPSTREAM"] {
+                let found = census.get(&format!("{site}.{key}")).map(String::as_str);
+                assert!(
+                    found == env[key].as_str(),
+                    "{site} omits {key} from the census"
+                );
+                assert!(shown[key] == "***", "{site} exposes {key}");
+            }
+        }
     }
 
     #[test]
@@ -1826,5 +1925,310 @@ mod callback_tool {
             err.contains("not a known builtin") && err.contains("callback.<name>"),
             "{err}"
         );
+    }
+}
+
+mod custom_providers {
+    use super::*;
+    use crate::llm::ProviderDescriptor;
+    use crate::pipeline::ValidationOptions;
+
+    const BUILTIN_REJECTION: &str =
+        "agent `a`: unknown provider `mycorp`; known: openai, anthropic, ollama, openrouter";
+
+    fn with_mycorp() -> ValidationOptions {
+        ValidationOptions::default().with_provider(ProviderDescriptor::custom("mycorp"))
+    }
+
+    fn agent_on(provider: &str, model: &str, effort: Option<&str>) -> Value {
+        let mut cfg = agent(&[]);
+        cfg["provider"] = json!(provider);
+        cfg["model"] = json!(model);
+        if let Some(effort) = effort {
+            cfg["effort"] = json!(effort);
+        }
+        cfg
+    }
+
+    fn plan_on(provider: &str, model: &str, effort: Option<&str>) -> Value {
+        spec(json!({ "a": agent_on(provider, model, effort) }), json!({}))
+    }
+
+    fn check_with(value: Value, options: &ValidationOptions) -> Result<PipelineSpec, String> {
+        PipelineSpec::from_plan_value_with(value, &[], options).map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn registered_custom_provider_is_accepted_from_the_plan() {
+        let spec = check_with(plan_on("mycorp", "house-model", None), &with_mycorp())
+            .expect("a registered custom provider validates");
+
+        assert_eq!(spec.agents["a"].provider, "mycorp");
+    }
+
+    #[test]
+    fn registered_custom_provider_passes_validate_with_but_not_the_default_validate() {
+        let spec = check_with(plan_on("mycorp", "house-model", None), &with_mycorp())
+            .expect("a registered custom provider validates");
+
+        spec.validate_with(&with_mycorp())
+            .expect("the same options accept it again");
+        let err = spec
+            .validate()
+            .expect_err("default options know only the built-ins")
+            .to_string();
+        assert!(err.contains(BUILTIN_REJECTION), "{err}");
+    }
+
+    #[test]
+    fn unregistered_typo_is_rejected_listing_builtins_then_custom_names() {
+        let err = check_with(plan_on("mycrop", "house-model", None), &with_mycorp())
+            .expect_err("a typo of a registered name stays unknown");
+
+        assert!(
+            err.contains(
+                "agent `a`: unknown provider `mycrop`; known: openai, anthropic, ollama, openrouter, mycorp"
+            ),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn default_from_plan_value_still_rejects_a_custom_provider_with_the_unchanged_message() {
+        let err = rejection(plan_on("mycorp", "house-model", None));
+
+        assert!(err.contains(BUILTIN_REJECTION), "{err}");
+    }
+
+    #[test]
+    fn default_options_match_the_default_entry_points() {
+        let err = check_with(
+            plan_on("mycorp", "house-model", None),
+            &ValidationOptions::default(),
+        )
+        .expect_err("default options register nothing");
+
+        assert!(err.contains(BUILTIN_REJECTION), "{err}");
+        check_with(
+            plan_on("openai", "gpt-5", None),
+            &ValidationOptions::default(),
+        )
+        .expect("built-ins need no registration");
+    }
+
+    #[rstest]
+    #[case::max_suffix("house-model-max")]
+    #[case::none_suffix("house-model-None")]
+    fn custom_provider_never_triggers_the_legacy_effort_suffix_check(#[case] model: &str) {
+        let spec = check_with(plan_on("mycorp", model, Some("LOW")), &with_mycorp())
+            .expect("custom providers have no legacy suffixes");
+
+        assert_eq!(spec.agents["a"].model, model);
+    }
+
+    #[test]
+    fn custom_descriptor_named_like_a_builtin_keeps_the_builtin_suffix_check() {
+        let options =
+            ValidationOptions::default().with_provider(ProviderDescriptor::custom("openai"));
+
+        let err = check_with(plan_on("openai", "gpt-5-max", Some("LOW")), &options)
+            .expect_err("the built-in openai entry wins over a same-named custom one");
+
+        assert!(err.contains("model effort suffix"), "{err}");
+    }
+}
+
+#[test]
+fn u11_repeated_allowed_tool_is_rejected() {
+    let plan = spec(json!({"a":agent(&["SetState", "SetState"])}), json!({}));
+    let mut plan = plan;
+    plan["agents"]["a"]["policy"]["allow_context_writes"] = json!(true);
+    let err = rejection(plan);
+    assert!(
+        err.contains("SetState") && err.contains("allowed_tools"),
+        "{err}"
+    );
+}
+
+#[rstest]
+#[case::agent(0)]
+#[case::child(1)]
+#[case::grandchild(2)]
+fn u11_command_mounts_respect_roots_at_each_depth(#[case] hops: usize) {
+    let temp = tempfile::tempdir().expect("temporary roots");
+    let ro = temp.path().join("vendor");
+    let nested = ro.join("fixtures");
+    let sibling = temp.path().join("vendor-sibling");
+    std::fs::create_dir_all(&nested).expect("nested read-only fixture");
+    std::fs::create_dir(&sibling).expect("sibling fixture");
+    let names = ["root", "middle", "leaf"];
+    let mut agents = json!({});
+    for level in 0..=hops {
+        let tool = names
+            .get(level + 1)
+            .filter(|_| level < hops)
+            .map_or_else(|| "cmd.check".to_owned(), |next| format!("subagent.{next}"));
+        agents[names[level]] = agent_with(
+            &[&tool],
+            json!({"allow_mutations":true,"max_subagent_depth":hops-level}),
+        );
+    }
+    agents["root"]["policy"]["roots"] = json!([temp.path(), {"path":ro,"mode":"ro"}]);
+
+    let plan_for = |sandbox: Option<Value>| {
+        let mut value = spec(agents.clone(), json!({}));
+        let mut command = json!({
+            "argv":["true"],
+            "tool":{"description":"Check a fixture.","effect":"mutations"}
+        });
+        if let Some(sandbox) = sandbox {
+            command["sandbox"] = sandbox;
+        }
+        value["commands"] = json!({"check":command});
+        value
+    };
+    let closed = |mounts: &[&std::path::Path]| json!({"network":false,"rw":mounts});
+    for mounts in [&[][..], &[sibling.as_path()][..]] {
+        check(plan_for(Some(closed(mounts)))).expect("disjoint mounts are allowed");
+    }
+    for sandbox in [
+        None,
+        Some(closed(&[temp.path()])),
+        Some(closed(&[&ro])),
+        Some(closed(&[&nested])),
+    ] {
+        let err = rejection(plan_for(sandbox));
+        assert!(err.contains("cmd.check") && err.contains("vendor"), "{err}");
+    }
+}
+
+// U11 grouped repair 1 test region
+#[rstest]
+#[case::direct(0)]
+#[case::transitive(2)]
+fn repair_u11_workspace_deferral_keeps_known_overlaps(#[case] hops: usize) {
+    let temp = tempfile::tempdir().expect("roots outside the process workspace");
+    let root = temp.path().join("read-only");
+    std::fs::create_dir(&root).expect("read-only root");
+    let cwd = std::env::current_dir().expect("process workspace");
+    let names = ["root", "middle", "leaf"];
+    let mut agents = json!({});
+    for level in 0..=hops {
+        let tool = if level == hops {
+            "cmd.local".to_owned()
+        } else {
+            format!("subagent.{}", names[level + 1])
+        };
+        agents[names[level]] = agent_with(
+            &[&tool],
+            json!({"max_subagent_depth": hops - level, "allow_mutations": true}),
+        );
+    }
+    agents["root"]["policy"]["roots"] = json!([temp.path(), {"path":root, "mode":"ro"}]);
+    let mut plan = spec(agents, json!({}));
+    plan["commands"]["local"] = json!({
+        "argv": ["unused"],
+        "sandbox": {"rw": [&cwd], "network": false},
+        "tool": {"description": "Local fixture", "effect": "mutations"}
+    });
+    check(plan.clone()).expect("the initial mount does not overlap");
+    plan["commands"]["local"]["sandbox"]["rw"] = json!([cwd, root]);
+
+    let err = rejection(plan);
+    assert!(
+        err.contains("cmd.local") && err.contains("overlaps"),
+        "{err}"
+    );
+    assert!(
+        err.contains(root.to_str().expect("fixture path is UTF-8")),
+        "{err}"
+    );
+    if hops > 0 {
+        assert!(err.contains("leaf") && err.contains("root"), "{err}");
+    }
+}
+// End U11 grouped repair 1 test region
+
+#[rstest]
+#[case::selector_identity("mcp.srv.*", false)]
+#[case::selector_wire_alias("mcp_srv_*", false)]
+#[case::concrete_identity("mcp.srv.lookup", true)]
+#[case::concrete_wire_alias("mcp_srv_lookup", true)]
+fn repair2_mcp_selectors_have_no_concrete_identity(#[case] custom: &str, #[case] concrete: bool) {
+    use crate::pipeline::ValidationOptions;
+    use crate::tool::{ToolDescriptor, ToolEffects};
+
+    let selection = if concrete {
+        "mcp.srv.lookup"
+    } else {
+        "mcp.srv.*"
+    };
+    let mut tools = vec![selection];
+    if custom != selection {
+        tools.push(custom);
+    }
+    let cfg = agent_with(
+        &tools,
+        json!({"allow_mutations": true, "allow_network": true}),
+    );
+    let plan = spec(json!({"a": cfg}), json!({"srv": stdio()}));
+    let options = ValidationOptions::default().with_tool(ToolDescriptor {
+        name: custom.into(),
+        effects: ToolEffects::default(),
+        requires_jail: false,
+    });
+
+    let result = PipelineSpec::from_plan_value_with(plan, &[], &options);
+    if concrete {
+        let err = result
+            .expect_err("concrete collisions fail static validation")
+            .to_string();
+        assert!(err.contains(selection) && err.contains(custom), "{err}");
+    } else {
+        let validated = result.expect("selectors expand at discovery and have no concrete alias");
+        assert!(validated.referenced_mcp_servers().contains("srv"));
+        validated
+            .validate_with(&options)
+            .expect("explicit validation agrees");
+    }
+}
+
+#[rstest]
+#[case::direct(0)]
+#[case::transitive(2)]
+fn repair2_a_workspace_cannot_move_a_mount_out_of_the_filesystem_root(#[case] hops: usize) {
+    let cwd = std::env::current_dir().expect("a process workspace");
+    let filesystem_root = cwd.ancestors().last().expect("the filesystem root");
+    let writable = tempfile::tempdir().expect("a writable fixture");
+    let names = ["root", "middle", "leaf"];
+    let mut agents = json!({});
+    for level in 0..=hops {
+        let tool = if level == hops {
+            "cmd.local".to_owned()
+        } else {
+            format!("subagent.{}", names[level + 1])
+        };
+        agents[names[level]] = agent_with(
+            &[&tool],
+            json!({"max_subagent_depth": hops - level, "allow_mutations": true}),
+        );
+    }
+    agents["root"]["policy"]["roots"] = json!([
+        writable.path(), {"path":filesystem_root,"mode":"ro"}
+    ]);
+    let mut plan = spec(agents, json!({}));
+    plan["commands"]["local"] = json!({
+        "argv": ["unused"],
+        "sandbox": {"rw": [&cwd], "network": false},
+        "tool": {"description": "Local fixture", "effect": "mutations"}
+    });
+
+    let err = rejection(plan);
+    assert!(
+        err.contains("cmd.local") && err.contains("overlaps") && err.contains("`root`"),
+        "{err}"
+    );
+    if hops > 0 {
+        assert!(err.contains("`leaf`"), "{err}");
     }
 }

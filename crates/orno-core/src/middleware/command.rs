@@ -23,7 +23,7 @@ pub struct CommandFilterSettings {}
 /// A literal invocation in a supported output mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum CommandIdentity {
+pub(crate) enum CommandIdentity {
     CargoTest,
     GitDiff,
     GitStatus,
@@ -48,7 +48,7 @@ pub enum CommandIdentity {
 impl CommandIdentity {
     /// Identify a single unquoted command with an allowlisted argument shape.
     #[must_use]
-    pub fn identify(script: &str) -> Option<Self> {
+    pub(crate) fn identify(script: &str) -> Option<Self> {
         // Only space and tab are shell separators here. A newline could
         // terminate one simple command and introduce a second command.
         if !script
@@ -74,16 +74,15 @@ fn literal_byte(b: u8) -> bool {
 /// The process outcome, independently of any text written to either pipe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum Termination {
+pub(crate) enum Termination {
     Exit(i32),
     Signal(i32),
-    TimedOut,
     Unknown,
 }
 
 /// A byte-exact view of one captured pipe.
 #[derive(Debug)]
-pub struct CapturedOutput<'a> {
+pub(crate) struct CapturedOutput<'a> {
     pub head: &'a [u8],
     pub tail: &'a [u8],
     /// Byte range of the gap between the retained head and tail.
@@ -167,8 +166,9 @@ impl StreamLines<'_> {
 /// Render compatible output when the recovered evidence fits `model_cap`
 /// (in UTF-8 bytes) and saves space over the bounded prefix rendering.
 /// A Cargo stderr gap requires evidence from the opt-in pipe reader.
+#[cfg(test)]
 #[must_use]
-pub fn project(
+fn project(
     command: CommandIdentity,
     stdout: &CapturedOutput<'_>,
     stderr: &CapturedOutput<'_>,
@@ -449,7 +449,7 @@ mod tests {
     }
 
     #[test]
-    fn refuses_timeout_signal_and_incomplete_evidence() {
+    fn refuses_signal_failure_and_incomplete_evidence() {
         let output = format!(
             "running 50 tests\n{}test result: ok. 50 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n",
             "test synthetic::passing ... ok\n".repeat(50),
@@ -464,11 +464,7 @@ mod tests {
             )
             .is_some()
         );
-        for status in [
-            Termination::TimedOut,
-            Termination::Signal(9),
-            Termination::Exit(101),
-        ] {
+        for status in [Termination::Signal(9), Termination::Exit(101)] {
             assert!(
                 project(
                     CommandIdentity::CargoTest,

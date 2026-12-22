@@ -15,11 +15,11 @@ if (!secretRef || !types.some((node) => node.name.text === "PlanSpec")) {
   throw new Error("Orno pipeline declarations are missing required types");
 }
 
-const exports = types.map((node) => {
-  const start = node.getStart(source);
-  const docs = declarations.slice(node.getFullStart(), start);
-  return docs + "export " + node.getText(source).replaceAll('import("orno").SecretRef', "SecretRef");
+const exports = [secretRef, ...types].map((node) => {
+  const docs = ts.getJSDocCommentsAndTags(node).filter(ts.isJSDoc).map((doc) => doc.getText(source));
+  const declaration = node.getText(source).replaceAll('import("orno").SecretRef', "SecretRef");
+  return [...docs, declaration.startsWith("export ") ? declaration : "export " + declaration].join("\n");
 });
-const output = ["// Generated from crates/orno-cli/src/orno.d.ts.", secretRef.getText(source), ...exports];
+const output = ["// Generated from crates/orno-cli/src/orno.d.ts.", ...exports];
 writeFileSync(new URL("../src/pipeline-types.ts", import.meta.url), output.join("\n") + "\n");
 copyFileSync(new URL("LICENSE", project), new URL("../LICENSE", import.meta.url));

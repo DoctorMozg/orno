@@ -579,3 +579,41 @@ async fn a_subagent_call_needs_room_for_the_child_to_answer() {
     assert_eq!(result.unwrap().json, Some(good()));
     assert!(tool_result_texts(&transport.messages_seen()[1])[0].starts_with(NOT_RUN));
 }
+
+#[tokio::test]
+async fn a_correction_turn_keeps_its_reasoning_in_history_and_the_transcript() {
+    let reasoning = vec![
+        crate::llm::ReasoningPart::Text {
+            text: "answer in prose first".into(),
+        },
+        crate::llm::ReasoningPart::Signature {
+            signature: "sig-correction".into(),
+        },
+    ];
+    let mut correction = text_response("let me think");
+    correction.reasoning = reasoning.clone();
+    let transport = Arc::new(RecordingScriptedTransport::new(vec![
+        correction,
+        respond("c1", good()),
+    ]));
+    let agent = agent_with_tools(transport.clone(), Arc::new(InMemorySink::new()), Vec::new());
+
+    let run = agent.run("run_test", "n", schema_request()).await;
+
+    assert_eq!(
+        run.result
+            .expect("the retried Respond must finish the run")
+            .json,
+        Some(good())
+    );
+    let kept = |messages: &[OrnoChatMessage]| {
+        messages.iter().find_map(|m| match m {
+            OrnoChatMessage::Assistant {
+                content, reasoning, ..
+            } if content == "let me think" => Some(reasoning.clone()),
+            _ => None,
+        })
+    };
+    assert_eq!(kept(&transport.messages_seen()[1]), Some(reasoning.clone()));
+    assert_eq!(kept(&run.transcript), Some(reasoning));
+}

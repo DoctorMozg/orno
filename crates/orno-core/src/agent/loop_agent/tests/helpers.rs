@@ -5,6 +5,8 @@ use crate::error::ToolError;
 use crate::events::{EventSink, Redactor};
 use crate::llm::LlmTransport;
 use crate::llm::{Effort, LlmRequest, LlmResponse, OrnoChatMessage};
+use crate::middleware::privacy::{PiiSettings, PrivacyAction, Recognizer};
+use crate::middleware::{MiddlewareConfig, ResolvedMiddleware};
 use crate::pipeline::{AgentPolicy, OnHistoryOverflow, RetryPolicy};
 use crate::tool::ToolHandler;
 use crate::tool::net_guard::HostResolver;
@@ -142,6 +144,9 @@ impl ToolHandler for EchoTool {
     fn effect(&self) -> ToolEffect {
         self.effect
     }
+    fn gate_network_arguments(&self) -> bool {
+        self.name != "subagent.net" && self.effects().network
+    }
     async fn invoke(
         &self,
         _inv: ToolInvocation<'_>,
@@ -170,6 +175,9 @@ impl ToolHandler for DottedEchoTool {
     }
     fn effect(&self) -> ToolEffect {
         ToolEffect::ReadOnly
+    }
+    fn delegated_agent(&self) -> Option<&str> {
+        Some("child")
     }
     async fn invoke(
         &self,
@@ -394,6 +402,169 @@ impl ToolHandler for LongOutputTool {
     }
 }
 
+/// Returns its scripted outputs in call order, so each turn's result can differ.
+pub(super) struct QueuedOutputTool {
+    outputs: Mutex<VecDeque<String>>,
+}
+
+impl QueuedOutputTool {
+    pub(super) const NAME: &'static str = "QueuedOutputTool";
+
+    pub(super) fn new(outputs: Vec<String>) -> Self {
+        Self {
+            outputs: Mutex::new(outputs.into()),
+        }
+    }
+}
+
+#[async_trait]
+impl ToolHandler for QueuedOutputTool {
+    fn name(&self) -> &str {
+        Self::NAME
+    }
+    fn description(&self) -> &str {
+        "Returns the next scripted output."
+    }
+    fn schema(&self) -> serde_json::Value {
+        serde_json::json!({})
+    }
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::ReadOnly
+    }
+    async fn invoke(
+        &self,
+        _inv: ToolInvocation<'_>,
+        _args: serde_json::Value,
+    ) -> Result<String, ToolError> {
+        Ok(self
+            .outputs
+            .lock()
+            .expect("QueuedOutputTool mutex poisoned")
+            .pop_front()
+            .expect("QueuedOutputTool ran out of scripted outputs"))
+    }
+}
+
+/// Synthetic address used wherever a test needs personal data.
+pub(super) const SYNTHETIC_EMAIL: &str = "jane.doe@example.test";
+
+/// The summary's shape on the wire: no tools and no structured history.
+/// The agents using `CapturingTransport` always offer a tool, so their turns never match.
+fn looks_like_summary(req: &LlmRequest) -> bool {
+    req.tools.is_empty() && req.messages.is_empty()
+}
+
+/// Keeps every request whole; `summary_overhead_bytes` inflates only the summary's estimate.
+pub(super) struct CapturingTransport {
+    responses: Mutex<VecDeque<LlmResponse>>,
+    requests: Mutex<Vec<LlmRequest>>,
+    summary_overhead_bytes: usize,
+}
+
+impl CapturingTransport {
+    pub(super) fn new(responses: Vec<LlmResponse>) -> Self {
+        Self {
+            responses: Mutex::new(responses.into()),
+            requests: Mutex::new(Vec::new()),
+            summary_overhead_bytes: 0,
+        }
+    }
+
+    pub(super) fn with_summary_overhead(mut self, bytes: usize) -> Self {
+        self.summary_overhead_bytes = bytes;
+        self
+    }
+
+    pub(super) fn requests(&self) -> Vec<LlmRequest> {
+        self.requests
+            .lock()
+            .expect("CapturingTransport mutex poisoned")
+            .clone()
+    }
+
+    /// How many requests were sent, all of them tool-bearing turns.
+    pub(super) fn turns_sent(&self) -> usize {
+        let requests = self.requests();
+        assert!(
+            !requests.iter().any(looks_like_summary),
+            "a summary request was sent"
+        );
+        requests.len()
+    }
+
+    pub(super) fn summary_request(&self) -> LlmRequest {
+        let summaries: Vec<_> = self
+            .requests()
+            .into_iter()
+            .filter(looks_like_summary)
+            .collect();
+        assert_eq!(summaries.len(), 1, "expected exactly one summary request");
+        summaries.into_iter().next().expect("one summary")
+    }
+
+    pub(super) fn summary_prompt(&self) -> String {
+        self.summary_request().prompt.to_string()
+    }
+}
+
+#[async_trait]
+impl LlmTransport for CapturingTransport {
+    async fn complete(&self, req: LlmRequest) -> Result<LlmResponse, LlmError> {
+        self.requests
+            .lock()
+            .expect("CapturingTransport mutex poisoned")
+            .push(req);
+        self.responses
+            .lock()
+            .expect("CapturingTransport mutex poisoned")
+            .pop_front()
+            .ok_or_else(|| LlmError::Rejected("no more scripted responses".to_string()))
+    }
+
+    fn estimate_input_bytes(&self, req: &LlmRequest) -> usize {
+        let overhead = if looks_like_summary(req) {
+            self.summary_overhead_bytes
+        } else {
+            0
+        };
+        crate::middleware::budget::wire_input_bytes(req) + overhead
+    }
+}
+
+pub(super) fn email_rule() -> Recognizer {
+    Recognizer::Email {
+        id: "synthetic_email".into(),
+        action: PrivacyAction::Redact,
+    }
+}
+
+pub(super) fn regex_rule(id: &str, pattern: &str) -> Recognizer {
+    Recognizer::Regex {
+        id: id.into(),
+        action: PrivacyAction::Redact,
+        pattern: pattern.into(),
+    }
+}
+
+/// Built as a struct literal, the way an embedder can, without going through resolution.
+pub(super) fn literal_pii(recognizers: Vec<Recognizer>) -> Arc<ResolvedMiddleware> {
+    Arc::new(ResolvedMiddleware {
+        pii: Some(PiiSettings {
+            recognizers,
+            ..PiiSettings::default()
+        }),
+        ..ResolvedMiddleware::default()
+    })
+}
+
+/// Resolved through the declaration path a pipeline uses, so compilation happens where it would.
+pub(super) fn resolved_pii(recognizers: &[Recognizer]) -> Arc<ResolvedMiddleware> {
+    let config: MiddlewareConfig =
+        serde_json::from_value(serde_json::json!({"pii": {"recognizers": recognizers}}))
+            .expect("valid pii declaration");
+    Arc::new(config.resolve(None))
+}
+
 /// Resolver that answers every hostname with one fixed public address,
 /// so gate tests never touch real DNS.
 #[derive(Debug)]
@@ -436,3 +607,72 @@ pub(super) fn text_response(content: &str) -> LlmResponse {
         ..LlmResponse::default()
     }
 }
+
+// U11 grouped repair 1 test region
+/// Projects failed delegation events in sink order, checking the caller identity.
+pub(crate) fn failed_descendant_lifecycle<'a>(
+    events: &'a [crate::events::EventEnvelope],
+    expected_run: &str,
+    expected_node: &str,
+) -> Vec<(&'static str, &'a str, usize)> {
+    use crate::events::Event;
+
+    let mut observed = Vec::new();
+    for env in events {
+        let (kind, run_id, node, agent, depth) = match &env.event {
+            Event::SubagentStarted {
+                run_id,
+                parent_node_id,
+                child_agent,
+                depth,
+            } => ("start", run_id, parent_node_id, child_agent, depth),
+            Event::SubagentFailed {
+                run_id,
+                parent_node_id,
+                child_agent,
+                depth,
+                ..
+            } => ("failure", run_id, parent_node_id, child_agent, depth),
+            Event::SubagentCompleted { child_agent, .. } => panic!("{child_agent} completed"),
+            _ => continue,
+        };
+        assert_eq!(
+            (run_id.as_str(), node.as_str()),
+            (expected_run, expected_node)
+        );
+        observed.push((kind, agent.as_str(), *depth as usize));
+    }
+    observed
+}
+
+/// Checks exactly one reply per started model request at the expected caller.
+pub(crate) fn assert_paired_agent_replies(
+    events: &[crate::events::EventEnvelope],
+    expected_run: &str,
+    expected_node: &str,
+    calls: usize,
+) {
+    use crate::events::Event;
+
+    let llm: Vec<_> = events
+        .iter()
+        .filter_map(|env| {
+            let (phase, run, node) = match &env.event {
+                Event::LlmRequestStarted {
+                    run_id, node_id, ..
+                } => ("start", run_id, node_id),
+                Event::LlmResponseReceived {
+                    run_id, node_id, ..
+                } => ("response", run_id, node_id),
+                Event::LlmRequestFailed {
+                    run_id, node_id, ..
+                } => ("failure", run_id, node_id),
+                _ => return None,
+            };
+            assert_eq!((run.as_str(), node.as_str()), (expected_run, expected_node));
+            Some(phase)
+        })
+        .collect();
+    assert_eq!(llm, ["start", "response"].repeat(calls));
+}
+// End U11 grouped repair 1 test region

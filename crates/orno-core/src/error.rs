@@ -4,40 +4,6 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-#[derive(Debug, Error)]
-#[non_exhaustive]
-pub enum CoreError {
-    #[error(transparent)]
-    Pipeline(#[from] PipelineError),
-
-    #[error(transparent)]
-    Node(#[from] NodeError),
-
-    #[error(transparent)]
-    Agent(#[from] AgentError),
-
-    #[error(transparent)]
-    Llm(#[from] LlmError),
-
-    #[error(transparent)]
-    Tool(#[from] ToolError),
-
-    #[error(transparent)]
-    Mcp(#[from] McpError),
-
-    #[error(transparent)]
-    Script(#[from] ScriptError),
-
-    #[error(transparent)]
-    Tape(#[from] TapeError),
-
-    #[error(transparent)]
-    Sandbox(#[from] SandboxError),
-
-    #[error(transparent)]
-    Worktree(#[from] WorktreeError),
-}
-
 /// Why a pipeline spec cannot be used.
 #[derive(Debug, Error)]
 #[non_exhaustive]
@@ -117,6 +83,16 @@ pub enum ScriptError {
     VmUnavailable,
 }
 
+/// A host call rejected before it becomes a node.
+#[derive(Debug, Deserialize, Error, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum CallAdmissionError {
+    /// A requested or public node identity already belongs to another call.
+    #[error("the node ID is already in use")]
+    DuplicateNodeId { node_id: String },
+}
+
 /// Why a sandbox cannot be set up or applied. The first three variants stop
 /// a run before it starts; the rest surface when a call is wrapped, except
 /// `FeatureDisabled`, which can do either.
@@ -189,12 +165,11 @@ pub enum TapeError {
     DuplicateCall { path: String, node_id: String },
 }
 
+/// Failures of the node execution dispatch path.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum NodeError {
-    #[error("node `{id}` is not implemented yet (skeleton stub)")]
-    NotImplemented { id: String },
-
+    /// The executor returned an error while running the node.
     #[error("node `{id}` failed")]
     Execution {
         id: String,
@@ -270,9 +245,30 @@ pub enum MergeError {
     #[error("worktree `{name}` is queued twice")]
     DuplicateBranch { name: String },
 
-    /// The recorded base is not a commit of the branch's history.
+    /// The recorded base is missing from the source checkout's history.
     #[error("`{base_sha}` is not a commit the branch of worktree `{name}` was made from")]
     InvalidBase { name: String, base_sha: String },
+
+    /// The source commit or symbolic HEAD changed after validation.
+    #[error("source checkout for worktree `{name}` changed during merge preparation")]
+    SourceChanged { name: String },
+
+    /// This Git installation did not honor the prepared source commit guard.
+    #[error(
+        "cannot guard an automatic source commit for worktree `{name}`; commit its pending changes \
+         manually or upgrade Git to a version with the prepared reference-transaction hook"
+    )]
+    SourceCommitGuardUnavailable { name: String },
+
+    /// Git published the source commit, but the guard could not install its index.
+    #[error(
+        "source commit `{sha}` was published for worktree `{name}`, but its index was not installed ({detail})"
+    )]
+    SourceCommitIndexInstall {
+        name: String,
+        sha: String,
+        detail: String,
+    },
 
     /// Git has no author identity to commit with.
     #[error(
@@ -368,9 +364,11 @@ pub enum AgentError {
     Cancelled,
 }
 
+/// Errors surfaced from [`crate::llm::LlmTransport`] implementations.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum LlmError {
+    /// The transport refused the request before sending it to the provider.
     #[error("LLM request rejected: {0}")]
     Rejected(String),
 
@@ -453,17 +451,6 @@ pub enum McpError {
         server: String,
         tool: String,
         after_secs: u64,
-    },
-
-    /// MCP-protocol-level tool error (server returned `isError: true`).
-    /// This is data, not a transport failure — the tool ran but reported
-    /// an error payload. Distinct from `CallFailed` which is a wire/transport
-    /// failure.
-    #[error("MCP server `{server}` tool `{tool}` reported error: {message}")]
-    ToolError {
-        server: String,
-        tool: String,
-        message: String,
     },
 }
 

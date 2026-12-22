@@ -20,9 +20,9 @@ use crate::events::ToolDenialCode;
 use crate::pipeline::{Root, RootMode};
 use crate::sandbox::root_write_modes;
 
-use super::fs_util::run_blocking;
+use super::fs_util::{path_denial, run_blocking};
 
-fn denied(code: ToolDenialCode, reason: String) -> ToolError {
+pub(super) fn denied(code: ToolDenialCode, reason: String) -> ToolError {
     ToolError::Denied { code, reason }
 }
 
@@ -31,6 +31,10 @@ fn io_err(source: std::io::Error) -> ToolError {
         name: "path_guard".to_string(),
         source: Box::new(source),
     }
+}
+
+fn path_error(path: &Path, source: std::io::Error) -> ToolError {
+    path_denial(path, &source).unwrap_or_else(|| io_err(source))
 }
 
 /// Drop `.` components without touching the filesystem. `..` is NOT
@@ -68,21 +72,30 @@ pub(super) fn resolve_in_root(root: &Path, requested: &str) -> Result<PathBuf, T
     reject_malformed(requested)?;
     let req_path = Path::new(requested);
 
-    let canon_root = root.canonicalize().map_err(io_err)?;
+    let canon_root = root.canonicalize().map_err(|e| path_error(root, e))?;
     let joined = normalize_path(&canon_root.join(req_path));
 
-    // `symlink_metadata` so a dangling symlink counts as existing and
-    // fails canonicalization instead of being treated as a free slot.
-    let existing = joined
-        .ancestors()
-        .find(|a| a.symlink_metadata().is_ok())
-        .ok_or_else(|| {
-            denied(
-                ToolDenialCode::InvalidPath,
-                format!("no existing ancestor for path: {requested}"),
-            )
-        })?;
-    let canon_existing = existing.canonicalize().map_err(io_err)?;
+    // A dangling link is an existing entry and must never be treated as a free slot.
+    let mut existing = None;
+    for ancestor in joined.ancestors() {
+        match ancestor.symlink_metadata() {
+            Ok(_) => {
+                existing = Some(ancestor);
+                break;
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
+            Err(e) => return Err(path_error(ancestor, e)),
+        }
+    }
+    let existing = existing.ok_or_else(|| {
+        denied(
+            ToolDenialCode::InvalidPath,
+            format!("no existing ancestor for path: {requested}"),
+        )
+    })?;
+    let canon_existing = existing
+        .canonicalize()
+        .map_err(|e| path_error(existing, e))?;
 
     if !canon_existing.starts_with(&canon_root) {
         return Err(denied(
@@ -228,13 +241,13 @@ fn write_root_locations(root: &Root) -> Result<Vec<PathBuf>, ToolError> {
 }
 
 /// A missing or relocated `rw` root is skipped; an unlocatable `ro` root denies every write.
-fn check_writable(roots: &[Root], resolved: &Path) -> Result<(), ToolError> {
+pub(super) fn check_writable(roots: &[Root], resolved: &Path) -> Result<PathBuf, ToolError> {
     let locations = roots
         .iter()
         .map(write_root_locations)
         .collect::<Result<Vec<_>, _>>()?;
     let modes = root_write_modes(roots, &locations);
-    let mut deciding: Option<(&Root, RootMode, usize)> = None;
+    let mut deciding: Option<(&Root, RootMode, &Path)> = None;
     for ((root, root_locations), mode) in roots.iter().zip(&locations).zip(modes) {
         let Some(mode) = mode else {
             continue;
@@ -242,20 +255,21 @@ fn check_writable(roots: &[Root], resolved: &Path) -> Result<(), ToolError> {
         let deepest = root_locations
             .iter()
             .filter(|location| resolved.starts_with(location))
-            .map(|location| location.components().count())
-            .max();
-        let Some(depth) = deepest else {
+            .max_by_key(|location| location.components().count());
+        let Some(location) = deepest else {
             continue;
         };
-        let wins = deciding.is_none_or(|(_, best_mode, best_depth)| {
+        let wins = deciding.is_none_or(|(_, best_mode, best)| {
+            let depth = location.components().count();
+            let best_depth = best.components().count();
             depth > best_depth || (depth == best_depth && best_mode == RootMode::Rw)
         });
         if wins {
-            deciding = Some((root, mode, depth));
+            deciding = Some((root, mode, location));
         }
     }
     match deciding {
-        Some((_, RootMode::Rw, _)) => Ok(()),
+        Some((_, RootMode::Rw, location)) => Ok(location.to_path_buf()),
         Some((root, _, _)) => {
             tracing::debug!(
                 file.path = %resolved.display(),
@@ -353,7 +367,10 @@ pub(super) fn resolve_in_roots(
     // Every root refused the path. Name them all so the model sees the
     // full allowed set instead of only `roots[0]`.
     match failure {
-        ToolError::Denied { .. } => Err(denied(
+        ToolError::Denied {
+            code: ToolDenialCode::OutsideRoots,
+            ..
+        } => Err(denied(
             ToolDenialCode::OutsideRoots,
             format!(
                 "path `{requested}` is outside the allowed roots [{}]",
@@ -366,23 +383,35 @@ pub(super) fn resolve_in_roots(
 
 /// Reject a non-regular target before any open, since opening a FIFO blocks forever.
 /// A directory given to `Read` is the model's mistake, so it stays recoverable.
-fn ensure_regular_file(path: &Path, access: Access) -> Result<(), ToolError> {
-    match std::fs::metadata(path) {
+pub(super) fn ensure_regular_file(
+    path: &Path,
+    access: Access,
+    protected: bool,
+) -> Result<(), ToolError> {
+    match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.is_dir() && access == Access::Read => {
-            debug!(file.path = %path.display(), "read target is a directory");
+            let trace_path = (!protected).then(|| path.display());
+            debug!(
+                file.path = trace_path.map(tracing::field::display),
+                "read target is a directory"
+            );
             Err(ToolError::Recoverable {
                 name: "Read".to_string(),
                 kind: RecoverableKind::InvalidData,
                 message: format!("`{}` is a directory, not a file", path.display()),
             })
         },
+        Ok(meta) if meta.is_symlink() => Err(denied(
+            ToolDenialCode::Symlink,
+            format!("refusing to follow a symlink at `{}`", path.display()),
+        )),
         Ok(meta) if !meta.is_file() => Err(denied(
             ToolDenialCode::InvalidPath,
             format!("path `{}` is not a regular file", path.display()),
         )),
         Ok(_) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(io_err(e)),
+        Err(e) => Err(path_error(path, e)),
     }
 }
 
@@ -400,15 +429,25 @@ pub(super) async fn jail_path(
 }
 
 /// Like [`jail_path`], additionally rejecting non-regular existing targets.
+#[cfg(test)]
 pub(super) async fn jail_file(
     roots: &[Root],
     requested: &str,
     access: Access,
 ) -> Result<PathBuf, ToolError> {
+    jail_file_with_trace(roots, requested, access, false).await
+}
+
+pub(super) async fn jail_file_with_trace(
+    roots: &[Root],
+    requested: &str,
+    access: Access,
+    protected: bool,
+) -> Result<PathBuf, ToolError> {
     let (roots, requested) = (roots.to_vec(), requested.to_string());
     run_blocking("path_guard", move || {
         let resolved = resolve_in_roots(&roots, &requested, access)?;
-        ensure_regular_file(&resolved, access)?;
+        ensure_regular_file(&resolved, access, protected)?;
         Ok(resolved)
     })
     .await

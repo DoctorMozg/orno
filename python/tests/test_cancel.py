@@ -6,7 +6,7 @@ import os
 import sys
 from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
-from typing import TypeVar, cast
+from typing import TypedDict, TypeVar, Unpack, cast
 
 import pytest
 
@@ -282,6 +282,16 @@ def ready_line(**extra: JsonValue) -> bytes:
 
 
 class TestReadyCapabilities:
+    @pytest.mark.parametrize("value", [None, True, False, 1.0, "1", 0, 2])
+    def test_rejects_unsupported_protocol(self, value: JsonValue) -> None:
+        with pytest.raises(OrnoError, match="protocol 1") as failure:
+            decode_frame(ready_line(protocol=value))
+        assert failure.value.kind == "protocol"
+
+    def test_rejects_missing_protocol(self) -> None:
+        with pytest.raises(OrnoError, match="protocol 1"):
+            decode_frame(b'{"type":"ready","run_id":"run_stub","version":"3.0.0"}')
+
     def test_capabilities_are_decoded(self) -> None:
         frame = decode_frame(ready_line(capabilities=["cancel", "deltas"]))
         assert cast(Mapping[str, object], frame).get("capabilities") == [
@@ -563,10 +573,11 @@ class TerminalBatch:
         send_nowait, write, read = _Worker.send_nowait, _Worker.write, _Worker.read
         enqueue = _Worker.enqueue
 
-        async def observe_diagnostics(stderr: asyncio.StreamReader) -> str:
-            tail = b""
+        async def observe_diagnostics(
+            worker: _Worker, stderr: asyncio.StreamReader
+        ) -> None:
             async for line in stderr:
-                tail = (tail + line)[-8192:]
+                worker._stderr_tail = (worker._stderr_tail + line)[-8192:]
                 if b'"message":"callback dispatch closed"' in line:
                     self.dispatch_closed.set()
                 # Logged when the closed hub refuses a callback the agent asked for.
@@ -575,7 +586,6 @@ class TerminalBatch:
                     and b'"tool.name":"callback.lookup"' in line
                 ):
                     self.callback_attempted.set()
-            return tail.decode("utf-8", errors="replace").strip()
 
         def hold_cancel(worker: _Worker, frame: Mapping[str, object]) -> None:
             if frame["type"] == "cancel":
@@ -646,9 +656,7 @@ class TerminalBatch:
         monkeypatch.setattr(_Worker, "enqueue", record_calls)
         monkeypatch.setattr(_Worker, "write", batch_terminal)
         monkeypatch.setattr(_Worker, "read", record_order)
-        monkeypatch.setattr(
-            _Worker, "_read_diagnostics", staticmethod(observe_diagnostics)
-        )
+        monkeypatch.setattr(_Worker, "_read_diagnostics", observe_diagnostics)
         monkeypatch.setenv("RUST_LOG", "orno_core::tool::callback=debug")
 
     def hold_reply(
@@ -783,3 +791,68 @@ def test_real_worker_sends_no_tool_call_after_the_terminal_frame(
     failure = sibling.get("failure")
     assert isinstance(failure, dict) and failure.get("kind") == "executor_error"
     assert "the SDK host that serves callback tools disconnected" in str(failure)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="native Windows process teardown")
+def test_windows_native_worker_teardown(
+    required_native_worker: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spawn = asyncio.create_subprocess_exec
+    monkeypatch.setenv("ORNO_BINARY", str(required_native_worker))
+
+    class SpawnOptions(TypedDict):
+        cwd: str | os.PathLike[str] | None
+        env: dict[str, str] | None
+        start_new_session: bool
+        stdin: int
+        stdout: int
+        stderr: int
+        limit: int
+
+    async def scenario() -> None:
+        processes: list[asyncio.subprocess.Process] = []
+        command_finished = asyncio.Event()
+        callback_stopped = asyncio.Event()
+
+        async def record_spawn(
+            program: Path, *args: str, **kwargs: Unpack[SpawnOptions]
+        ) -> asyncio.subprocess.Process:
+            assert program == required_native_worker
+            process = await spawn(program, *args, **kwargs)
+            processes.append(process)
+            return process
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", record_spawn)
+
+        async def callback(ctx: RunContext) -> None:
+            result = await ctx.cmd["probe"]()
+            assert result.ok and result.stdout.strip() == "ready"
+            command_finished.set()
+            try:
+                await asyncio.Future[None]()
+            finally:
+                callback_stopped.set()
+
+        plan: PlanSpec = {
+            "budget": {"timeout_secs": 20, "max_agent_calls": 1},
+            "commands": {"probe": {"argv": [sys.executable, "-c", "print('ready')"]}},
+        }
+        task = asyncio.create_task(run(lambda _: plan, callback, timeout_secs=20))
+        try:
+            await asyncio.wait_for(command_finished.wait(), 10)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 15)
+            assert callback_stopped.is_set()
+            [worker] = processes
+            assert worker.returncode is not None
+            assert worker.stdin is not None and worker.stdin.is_closing()
+            assert worker.stdout is not None and worker.stdout.at_eof()
+            assert worker.stderr is not None and worker.stderr.at_eof()
+            await asyncio.wait_for(worker.wait(), 1)
+        finally:
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(scenario())

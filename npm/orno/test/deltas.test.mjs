@@ -523,6 +523,12 @@ describe("onDelta against the mock worker", () => {
 const streamingBinary = process.env.ORNO_STREAMING_BINARY;
 const skipReal = streamingBinary ? false : "set ORNO_STREAMING_BINARY to a worker built with --features test-transport";
 
+const realReasoning = [
+  { type: "text", text: "weigh the greeting first" },
+  { type: "signature", signature: "sig-greeting" },
+];
+const realRawBlock = { provider: "openai", model: "m", data: { type: "web_search_call", id: "ws_1", status: "completed" } };
+
 function realPlan({ outputSchema } = {}) {
   const helper = {
     model: "m",
@@ -549,13 +555,15 @@ async function streamOnRealWorker(t, plan, response, secrets = {}) {
   };
   const deltas = [];
   let text;
+  let transcript;
   process.env.ORNO_BINARY = streamingBinary;
   try {
     await run(() => plan, async (ctx) => {
       const answer = await ctx.agent.helper("Tell me the answer.", { onDelta: (delta) => deltas.push(delta) });
       text = answer.text;
+      transcript = answer.transcript;
     }, { cwd: dir, workerEnv, secrets });
-    return { deltas, text };
+    return { deltas, text, transcript };
   } finally {
     process.env.ORNO_BINARY = mockBinary;
   }
@@ -568,9 +576,15 @@ describe("onDelta against the real worker", () => {
       const response = {
         content: `Hello brave new world, the key is ${secret} and nothing else`,
         finish_reason: "stop",
+        reasoning: realReasoning,
+        raw_blocks: [realRawBlock],
         usage: { input_tokens: 1, output_tokens: 12, total_tokens: 13 },
       };
-      const { deltas, text } = await streamOnRealWorker(t, realPlan(), response, { API_TOKEN: secret });
+      const { deltas, text, transcript } = await streamOnRealWorker(t, realPlan(), response, { API_TOKEN: secret });
+      assert.deepEqual(transcript.find((message) => message.role === "assistant"), {
+        role: "assistant", content: text, reasoning: realReasoning, raw: [realRawBlock],
+      });
+      assert.ok(deltas.every((delta) => !delta.text.includes("weigh the greeting")), JSON.stringify(deltas));
       assert.ok(deltas.length > 1, `expected several deltas, got ${JSON.stringify(deltas)}`);
       for (const delta of deltas) {
         assert.equal(delta.kind, "text");

@@ -130,7 +130,7 @@ Vocabulary you will see in the docs, in the codebase, and in event logs. Terms a
 
 **Event envelope.** `{ schema_version, seq, timestamp, event }`. The wire-format wrapper around every event. `seq` is a monotonically increasing integer, and `timestamp` is RFC 3339 UTC.
 
-**`run_started` / `run_finished`.** First and last events on the log. `run_finished` carries `ok`, `failed_nodes`, and `output` or `error`, so a tail-line read summarizes the run. MCP shutdown events can follow it.
+**`run_started` / `run_finished`.** Bracket script execution and managed teardown. MCP startup can precede `run_started`. Managed runs drain MCP sessions before `run_finished`, which carries the outcome and measured usage. Replay can emit legacy shutdown events after `run_finished`.
 
 **`node_started` / `node_finished` / `node_timed_out`.** Per-call lifecycle events. `node_finished` carries `failure` populated exactly when `ok: false`.
 

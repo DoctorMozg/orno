@@ -12,7 +12,7 @@
 #![allow(clippy::print_stderr)] // skip-tracing in integration tests
 
 use orno_core::mcp::{McpClient, RmcpClient};
-use orno_core::pipeline::schema::{DeclaredEffect, McpStdioConfig};
+use orno_core::pipeline::schema::McpStdioConfig;
 
 /// Pinned so a new upstream release cannot change the server under test.
 const FILESYSTEM_SERVER_PACKAGE: &str = "@modelcontextprotocol/server-filesystem@2.4.2";
@@ -43,18 +43,12 @@ fn tool_available(bin: &str) -> bool {
 }
 
 fn filesystem_server_config(allowed_dir: &str) -> McpStdioConfig {
-    McpStdioConfig {
-        command: vec![
-            "npx".to_string(),
-            "-y".to_string(),
-            FILESYSTEM_SERVER_PACKAGE.to_string(),
-            allowed_dir.to_string(),
-        ],
-        env: std::collections::BTreeMap::new(),
-        call_timeout_secs: None,
-        startup_timeout_secs: None,
-        effect: DeclaredEffect::default(),
-    }
+    McpStdioConfig::new(vec![
+        "npx".to_string(),
+        "-y".to_string(),
+        FILESYSTEM_SERVER_PACKAGE.to_string(),
+        allowed_dir.to_string(),
+    ])
 }
 
 #[tokio::test]
@@ -69,7 +63,7 @@ async fn real_filesystem_server_initialize_returns_tools() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let cfg = filesystem_server_config(tmp.path().to_str().expect("utf8 path"));
 
-    let mut client =
+    let client =
         RmcpClient::new_stdio("filesystem".to_string(), &cfg, None).expect("client builds");
     let tools = client
         .initialize()
@@ -105,7 +99,7 @@ async fn real_filesystem_server_list_directory() {
     std::fs::write(tmp.path().join("hello.txt"), "world").expect("write test file");
 
     let cfg = filesystem_server_config(tmp.path().to_str().expect("utf8 path"));
-    let mut client =
+    let client =
         RmcpClient::new_stdio("filesystem".to_string(), &cfg, None).expect("client builds");
     let tools = client
         .initialize()

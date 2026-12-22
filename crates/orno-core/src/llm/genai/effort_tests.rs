@@ -1,27 +1,16 @@
-use super::*;
-use crate::llm::Effort;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use super::test_support::{SONNET, SONNET_PROBE, high_only_capabilities, transport_for};
+use crate::error::AgentError;
+use crate::llm::{
+    DestinationPolicy, Effort, EndpointOverride, GenAiTransport, LlmRequest, LlmTransport,
+    provider_api_key_env,
+};
+use crate::middleware::privacy::{BlockReason, Disposition};
 use serde_json::{Value, json};
 use wiremock::matchers::{body_partial_json, header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
-
-fn transport_for(provider: &str) -> GenAiTransport {
-    let config = AgentConfig {
-        model: "unused".into(),
-        provider: provider.into(),
-        effort: None,
-        system: None,
-        allowed_tools: Vec::new(),
-        output_schema: None,
-        base_url: None,
-        headers: BTreeMap::new(),
-        price: None,
-        retry: None,
-        middleware: Default::default(),
-        policy: tests::default_policy(),
-    };
-    GenAiTransport::from_agents(&BTreeMap::from([("test".into(), config)]), &BTreeMap::new())
-        .unwrap()
-}
 
 fn request(server: &MockServer, provider: &str, model: &str, effort: Option<Effort>) -> LlmRequest {
     let mut request = LlmRequest::from_prompt(provider, model, "hi");
@@ -302,12 +291,12 @@ async fn legacy_anthropic_thinking_respects_the_completion_cap() {
     assert!(undersized.get("thinking").is_none());
 }
 
-fn route_policy(pattern: &str) -> ResolvedMiddleware {
+fn route_policy(pattern: &str) -> DestinationPolicy {
     let config: crate::middleware::MiddlewareConfig = serde_json::from_value(json!({
         "pii":{"recognizers":[{"id":"route_fixture","kind":"regex","pattern":pattern,"action":"redact"}]}
     }))
     .unwrap();
-    config.resolve(None)
+    DestinationPolicy::from_middleware(Arc::new(config.resolve(None)))
 }
 
 #[rstest::rstest]
@@ -327,9 +316,8 @@ async fn checked_default_route_is_refused_without_sending(
     assert!(matches!(
         result,
         Err(AgentError::PrivacyBlocked { decision })
-            if decision.disposition == crate::middleware::privacy::Disposition::Blocked(
-                crate::middleware::privacy::BlockReason::Identity
-            ) && decision.rules.iter().any(|rule| rule.rule_id == "route_fixture")
+            if decision.disposition == Disposition::Blocked(BlockReason::Identity)
+                && decision.rules.iter().any(|rule| rule.rule_id == "route_fixture")
     ));
 }
 
@@ -428,9 +416,9 @@ async fn checked_completion_keeps_redirects_inside_the_privacy_boundary() {
 async fn resolved_effort(
     transport: &GenAiTransport,
     request: &LlmRequest,
-    middleware: &ResolvedMiddleware,
+    policy: &DestinationPolicy,
 ) -> Option<crate::llm::EffortResolution> {
-    transport.resolve_effort(request, middleware).await
+    transport.resolve_effort(request, policy).await
 }
 
 #[rstest::rstest]
@@ -451,7 +439,7 @@ async fn resolve_effort_reports_the_level_the_documented_table_selects(
     let resolution = resolved_effort(
         &transport,
         &request(&server, "openai", model, Some(requested)),
-        &ResolvedMiddleware::default(),
+        &DestinationPolicy::unrestricted(),
     )
     .await;
 
@@ -472,7 +460,7 @@ async fn resolve_effort_is_none_without_a_requested_effort() {
     let resolution = resolved_effort(
         &transport,
         &request(&server, "openai", "gpt-5", None),
-        &ResolvedMiddleware::default(),
+        &DestinationPolicy::unrestricted(),
     )
     .await;
 
@@ -509,7 +497,7 @@ async fn resolve_effort_shares_discovered_capabilities_with_the_completion() {
         Some(Effort::XHigh),
     );
 
-    let resolution = resolved_effort(&transport, &req, &ResolvedMiddleware::default()).await;
+    let resolution = resolved_effort(&transport, &req, &DestinationPolicy::unrestricted()).await;
     transport.complete(req).await.unwrap();
 
     assert_eq!(
@@ -576,4 +564,424 @@ async fn protected_resolve_effort_uses_the_prepared_discovery() {
             resolved: Some("high".into()),
         })
     );
+}
+
+async fn probes(server: &MockServer, route: &str) -> usize {
+    server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|seen| seen.url.path() == route)
+        .count()
+}
+
+fn resolution(requested: Effort, resolved: &str) -> Option<crate::llm::EffortResolution> {
+    Some(crate::llm::EffortResolution {
+        requested,
+        resolved: Some(resolved.into()),
+    })
+}
+
+/// `reply` for the first probe of the Sonnet metadata route, then the high-only capabilities.
+async fn mount_probe_then_high(server: &MockServer, reply: ResponseTemplate) {
+    Mock::given(method("GET"))
+        .and(path(SONNET_PROBE))
+        .respond_with(reply)
+        .up_to_n_times(1)
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(SONNET_PROBE))
+        .respond_with(ResponseTemplate::new(200).set_body_json(high_only_capabilities()))
+        .mount(server)
+        .await;
+}
+
+// Documented Sonnet 4.6 offers `max`; the probe offers only `high`, so each result names its source.
+#[rstest::rstest]
+#[case::unavailable_503(503)]
+#[case::rate_limited_429(429)]
+#[case::request_timeout_408(408)]
+#[case::conflict_409(409)]
+#[case::too_early_425(425)]
+#[tokio::test]
+async fn transient_probe_failure_is_not_cached_and_the_next_resolution_probes_again(
+    #[case] status: u16,
+) {
+    let server = MockServer::start().await;
+    mount_probe_then_high(&server, ResponseTemplate::new(status)).await;
+    let transport = transport_for("anthropic");
+    let req = request(&server, "anthropic", SONNET, Some(Effort::Max));
+    let unrestricted = DestinationPolicy::unrestricted();
+
+    let first = resolved_effort(&transport, &req, &unrestricted).await;
+    let second = resolved_effort(&transport, &req, &unrestricted).await;
+
+    assert_eq!(first, resolution(Effort::Max, "max"), "documented fallback");
+    assert_eq!(
+        second,
+        resolution(Effort::Max, "high"),
+        "probed capabilities"
+    );
+    assert_eq!(probes(&server, SONNET_PROBE).await, 2);
+}
+
+#[tokio::test]
+async fn transient_failure_of_a_protected_probe_is_not_cached() {
+    let server = MockServer::start().await;
+    mount_probe_then_high(&server, ResponseTemplate::new(503)).await;
+    mount_completion(
+        &server,
+        "anthropic",
+        json!({"output_config": {"effort": "max"}}),
+        1,
+    )
+    .await;
+    mount_completion(
+        &server,
+        "anthropic",
+        json!({"output_config": {"effort": "high"}}),
+        1,
+    )
+    .await;
+    let transport = transport_for("anthropic");
+    let req = request(&server, "anthropic", SONNET, Some(Effort::Max));
+    let policy = route_policy("never-matching-route-fixture");
+
+    for _ in 0..2 {
+        transport
+            .prepare_protected(req.clone(), &policy)
+            .await
+            .expect("the destinations pass the policy")
+            .await
+            .expect("the completion is answered");
+    }
+
+    assert_eq!(probes(&server, SONNET_PROBE).await, 2);
+}
+
+#[tokio::test]
+async fn concurrent_resolutions_after_a_transient_failure_share_one_probe() {
+    let server = MockServer::start().await;
+    mount_probe_then_high(&server, ResponseTemplate::new(503)).await;
+    let transport = transport_for("anthropic");
+    let req = request(&server, "anthropic", SONNET, Some(Effort::Max));
+    let unrestricted = DestinationPolicy::unrestricted();
+    resolved_effort(&transport, &req, &unrestricted).await;
+    assert_eq!(probes(&server, SONNET_PROBE).await, 1);
+
+    let (left, right) = tokio::join!(
+        resolved_effort(&transport, &req, &unrestricted),
+        resolved_effort(&transport, &req, &unrestricted),
+    );
+
+    assert_eq!(left, resolution(Effort::Max, "high"));
+    assert_eq!(right, resolution(Effort::Max, "high"));
+    assert_eq!(probes(&server, SONNET_PROBE).await, 2);
+}
+
+// A definitive miss is cached once, and the documented capabilities still apply.
+#[rstest::rstest]
+#[case::anthropic_not_found(
+    "anthropic",
+    SONNET,
+    SONNET_PROBE,
+    ResponseTemplate::new(404).set_body_json(json!({"type": "error", "error": {"type": "not_found_error"}})),
+    (Effort::Max, "max")
+)]
+#[case::anthropic_invalid_json(
+    "anthropic",
+    SONNET,
+    SONNET_PROBE,
+    ResponseTemplate::new(200).set_body_raw("not json", "application/json"),
+    (Effort::Max, "max")
+)]
+#[case::openrouter_model_absent(
+    "openrouter",
+    "openai/gpt-5",
+    "/v1/models",
+    ResponseTemplate::new(200).set_body_json(json!({"data": [{"id": "other/model"}]})),
+    (Effort::XHigh, "high")
+)]
+#[tokio::test]
+async fn definitive_probe_miss_is_cached_and_documented_capabilities_apply(
+    #[case] provider: &str,
+    #[case] model: &str,
+    #[case] route: &str,
+    #[case] reply: ResponseTemplate,
+    #[case] expected: (Effort, &str),
+) {
+    let (effort, documented) = expected;
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(route))
+        .respond_with(reply)
+        .mount(&server)
+        .await;
+    let transport = transport_for(provider);
+    let req = request(&server, provider, model, Some(effort));
+    let unrestricted = DestinationPolicy::unrestricted();
+
+    let first = resolved_effort(&transport, &req, &unrestricted).await;
+    let second = resolved_effort(&transport, &req, &unrestricted).await;
+
+    assert_eq!(first, resolution(effort, documented));
+    assert_eq!(second, first);
+    assert_eq!(probes(&server, route).await, 1);
+}
+
+#[tokio::test]
+async fn resolve_effort_under_a_pii_policy_sends_no_probe() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(SONNET_PROBE))
+        .respond_with(ResponseTemplate::new(200).set_body_json(high_only_capabilities()))
+        .mount(&server)
+        .await;
+    let transport = transport_for("anthropic");
+    let req = request(&server, "anthropic", SONNET, Some(Effort::Max));
+    let policy = route_policy("never-matching-route-fixture");
+    assert!(!policy.allows_unprepared_probe());
+
+    let resolution = resolved_effort(&transport, &req, &policy).await;
+
+    assert_eq!(resolution.map(|r| r.requested), Some(Effort::Max));
+    assert!(
+        server.received_requests().await.unwrap().is_empty(),
+        "an unprepared probe reached the provider"
+    );
+}
+
+/// A probe route that redirects to `other`, which would answer with capabilities.
+async fn mount_redirecting_probe(server: &MockServer, other: &MockServer) {
+    let destination = format!("{}{SONNET_PROBE}", other.uri());
+    Mock::given(method("GET"))
+        .and(path(SONNET_PROBE))
+        .respond_with(ResponseTemplate::new(307).insert_header("Location", destination))
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(SONNET_PROBE))
+        .respond_with(ResponseTemplate::new(200).set_body_json(high_only_capabilities()))
+        .mount(other)
+        .await;
+}
+
+#[tokio::test]
+async fn unprepared_probe_does_not_follow_a_redirect() {
+    let server = MockServer::start().await;
+    let other = MockServer::start().await;
+    mount_redirecting_probe(&server, &other).await;
+    let transport = transport_for("anthropic");
+    let req = request(&server, "anthropic", SONNET, Some(Effort::Max));
+
+    let resolved = resolved_effort(&transport, &req, &DestinationPolicy::unrestricted()).await;
+
+    assert_eq!(probes(&server, SONNET_PROBE).await, 1);
+    assert!(other.received_requests().await.unwrap().is_empty());
+    assert_eq!(
+        resolved,
+        resolution(Effort::Max, "max"),
+        "only the documented fallback may apply"
+    );
+}
+
+#[tokio::test]
+async fn protected_probe_does_not_follow_a_redirect() {
+    let server = MockServer::start().await;
+    let other = MockServer::start().await;
+    mount_redirecting_probe(&server, &other).await;
+    mount_completion(&server, "anthropic", json!({"model": SONNET}), 1).await;
+    let transport = transport_for("anthropic");
+    let req = request(&server, "anthropic", SONNET, Some(Effort::Max));
+    let policy = route_policy("never-matching-route-fixture");
+
+    let completion = transport
+        .prepare_protected(req, &policy)
+        .await
+        .expect("the destinations pass the policy");
+    completion.await.expect("the completion is answered");
+
+    assert_eq!(probes(&server, SONNET_PROBE).await, 1);
+    assert!(other.received_requests().await.unwrap().is_empty());
+}
+
+const API_VERSION: (&str, &str) = ("api-version", "2024-06-01");
+
+fn with_query(mut request: LlmRequest, base: String) -> LlmRequest {
+    Arc::make_mut(request.endpoint.as_mut().unwrap()).base_url = Some(base);
+    request
+}
+
+fn keeps_api_version(url: &reqwest::Url) -> bool {
+    url.query_pairs()
+        .any(|(name, value)| name == API_VERSION.0 && value == API_VERSION.1)
+}
+
+#[rstest::rstest]
+#[case::openai("openai", "gpt-5", "/v1", "/v1/chat/completions")]
+#[case::openrouter("openrouter", "openai/gpt-5", "/v1/", "/v1/chat/completions")]
+#[case::anthropic("anthropic", SONNET, "/v1//", "/v1/messages")]
+#[case::ollama("ollama", "local", "", "/api/chat")]
+#[tokio::test]
+async fn protected_completion_keeps_the_base_url_query(
+    #[case] provider: &str,
+    #[case] model: &str,
+    #[case] base_path: &str,
+    #[case] route: &str,
+) {
+    let server = MockServer::start().await;
+    mount_completion(&server, provider, json!({"model": model}), 1).await;
+    let secrets = provider_api_key_env(provider)
+        .map(|env| (env.to_string(), "fixture-provider-key".into()))
+        .into_iter()
+        .collect();
+    let transport = GenAiTransport::from_providers([provider], &secrets).unwrap();
+    let base = format!(
+        "{}{base_path}?{}={}",
+        server.uri(),
+        API_VERSION.0,
+        API_VERSION.1
+    );
+    let req = with_query(request(&server, provider, model, None), base);
+
+    transport
+        .prepare_protected(req, &route_policy("never-matching-route-fixture"))
+        .await
+        .expect("the destinations pass the policy")
+        .await
+        .expect("the completion is answered");
+
+    let seen = server.received_requests().await.unwrap();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert_eq!(seen[0].url.path(), route);
+    assert!(keeps_api_version(&seen[0].url), "{}", seen[0].url);
+}
+
+#[tokio::test]
+async fn protected_probe_keeps_the_base_url_query() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(SONNET_PROBE))
+        .respond_with(ResponseTemplate::new(200).set_body_json(high_only_capabilities()))
+        .mount(&server)
+        .await;
+    mount_completion(
+        &server,
+        "anthropic",
+        json!({"output_config": {"effort": "high"}}),
+        1,
+    )
+    .await;
+    let transport = transport_for("anthropic");
+    let base = format!("{}/v1?{}={}", server.uri(), API_VERSION.0, API_VERSION.1);
+    let req = with_query(
+        request(&server, "anthropic", SONNET, Some(Effort::Max)),
+        base,
+    );
+
+    transport
+        .prepare_protected(req, &route_policy("never-matching-route-fixture"))
+        .await
+        .expect("the destinations pass the policy")
+        .await
+        .expect("the completion is answered");
+
+    let seen = server.received_requests().await.unwrap();
+    let probe = seen
+        .iter()
+        .find(|seen| seen.url.path() == SONNET_PROBE)
+        .expect("the protected path probed");
+    assert!(keeps_api_version(&probe.url), "{}", probe.url);
+}
+
+/// A gateway credential sent only as an endpoint header, never put in the secrets map.
+const HEADER_CREDENTIAL: &str = "gateway-cred-4b7e9d21-c3a6-4f08-9e5b-81d2a7c4f3e6";
+
+/// The refusal of a protected completion, which is never sent.
+async fn protected_refusal(provider: &str, req: LlmRequest) -> AgentError {
+    let policy = route_policy("never-matching-route-fixture");
+    let Err(err) = transport_for(provider)
+        .prepare_protected(req, &policy)
+        .await
+    else {
+        panic!("the destination passed the policy");
+    };
+    err
+}
+
+fn blocked_reason(err: &AgentError) -> &Disposition {
+    match err {
+        AgentError::PrivacyBlocked { decision } => &decision.disposition,
+        other => panic!("expected PrivacyBlocked, got {other:?}"),
+    }
+}
+
+// A route carrying a header credential must be checked with that credential redacted, and the
+// redaction changes the route, so the identity boundary refuses it without echoing the value.
+#[rstest::rstest]
+#[case::azure_api_key("openai", "gpt-5", "api-key", HEADER_CREDENTIAL.to_string())]
+#[case::gateway_x_api_key(
+    "openrouter",
+    "openai/gpt-5",
+    "X-Api-Key",
+    HEADER_CREDENTIAL.to_string()
+)]
+#[case::bearer_authorization(
+    "openai",
+    "gpt-5",
+    "Authorization",
+    format!("Bearer {HEADER_CREDENTIAL}")
+)]
+#[tokio::test]
+async fn protected_route_carrying_a_header_credential_is_refused_without_echoing_it(
+    #[case] provider: &str,
+    #[case] model: &str,
+    #[case] credential_header: &str,
+    #[case] header_value: String,
+) {
+    let server = MockServer::start().await;
+    let mut req = request(&server, provider, model, None);
+    let endpoint = Arc::make_mut(req.endpoint.as_mut().unwrap());
+    endpoint
+        .headers
+        .insert(credential_header.into(), header_value);
+    endpoint.base_url = Some(format!("{}/v1?tenant={HEADER_CREDENTIAL}", server.uri()));
+
+    let err = protected_refusal(provider, req).await;
+
+    assert_eq!(
+        blocked_reason(&err),
+        &Disposition::Blocked(BlockReason::Identity)
+    );
+    let text = format!("{err} {err:?}");
+    assert!(!text.contains(HEADER_CREDENTIAL), "{text}");
+    assert!(
+        !text.contains(&HEADER_CREDENTIAL[..HEADER_CREDENTIAL.len() / 2]),
+        "{text}"
+    );
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[rstest::rstest]
+#[case::ftp_scheme("ftp://127.0.0.1:9/v1")]
+#[case::userinfo("http://user:pw@127.0.0.1:9/v1")]
+#[case::missing_host("http://")]
+#[tokio::test]
+async fn protected_completion_to_a_malformed_base_url_is_refused(#[case] base_url: &str) {
+    let mut req = LlmRequest::from_prompt("openai", "gpt-5", "hi");
+    req.endpoint = Some(Arc::new(EndpointOverride {
+        base_url: Some(base_url.into()),
+        headers: BTreeMap::new(),
+    }));
+
+    let err = protected_refusal("openai", req).await;
+
+    assert_eq!(
+        blocked_reason(&err),
+        &Disposition::Blocked(BlockReason::Malformed),
+        "{base_url}"
+    );
+    assert!(!format!("{err} {err:?}").contains("user:pw"), "{err:?}");
 }

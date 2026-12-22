@@ -1,8 +1,8 @@
 import {
   EVENT_TYPES, HookAbort, isEvent, isReportedUsage, OrnoError, run, version, workerInfo, type AgentConfig, type AgentResult,
-  type AssistantTurn, type BudgetKind, type ChatMessage, type ChatToolCall, type Effort, type EffortResolution,
+  type AssistantTurn, type BudgetKind, type ChatMessage, type ChatToolCall, type CmdCallOptions, type CallbackToolFn, type Effort, type EffortResolution,
   type EventEnvelope, type EventType, type HookContext, type KnownEvent, type LlmCallKind, type LoopHooks,
-  type McpDefaults, type MiddlewareConfig, type RawBlock, type ReportedUsage,
+  type McpDefaults, type MiddlewareConfig, type NodeFailureDetails, type RawBlock, type ReasoningPart, type ReportedUsage,
   type RunOptions, type RunResult, type RunUsage, type TokenUsage, type ToolDenialCode, type Plan, type PlanContext,
   type PlanSpec, type RunContext, type WorkerTimeoutDetails, type AgentCallOptions, type RunSignal,
   type SdkAgentCallOptions, type StreamDelta,
@@ -74,7 +74,15 @@ function inspectFailure(error: unknown): string | undefined {
   // @ts-expect-error Failure detail values need narrowing before use.
   const budgetKind: string = error.details.budget_kind;
   void budgetKind;
-  return tool ?? error.kind;
+  if (error.details.kind === "tool_denied") {
+    const reasonCode: ToolDenialCode = error.details.reason_code;
+    return reasonCode;
+  }
+  if (error.details.kind === "protocol") return error.details.capability;
+  if (error.details.kind === "worker") return error.details.signal ?? undefined;
+  if (error.details.kind === "exception") return error.details.stack_tail;
+  const node: string | undefined = error.node_id;
+  return tool ?? node ?? error.kind;
 }
 void inspectFailure;
 
@@ -113,7 +121,7 @@ void run(middlewarePlan, async (ctx) => {
     {
       role: "tool_calls",
       calls: [{ call_id: "c1", fn_name: "Read", fn_arguments: { path: "notes.txt" } }],
-      reasoning: [{ type: "thinking" }],
+      reasoning: [{ type: "block", data: { type: "thinking" } }],
     },
     { role: "tool_result", call_id: "c1", content: "ship on Friday" },
     { role: "assistant", content: second.text },
@@ -137,6 +145,37 @@ void run(middlewarePlan, async (ctx) => {
   const unnamed: RawBlock = { model: "claude-sonnet-4-5", data: {} };
   void unnamed;
   return third.text;
+});
+
+void run(middlewarePlan, async (ctx) => {
+  const thinking: ReasoningPart[] = [{ type: "text", text: "the notes say Friday" }, { type: "signature", signature: "sig" }];
+  const reasoned: ChatMessage[] = [
+    {
+      role: "tool_calls",
+      calls: [{ call_id: "c1", fn_name: "Read", fn_arguments: { path: "notes.txt" } }],
+      content: "Let me read the notes first.",
+      reasoning: thinking,
+    },
+    { role: "tool_result", call_id: "c1", content: "ship on Friday" },
+    { role: "assistant", content: "Friday.", reasoning: thinking },
+  ];
+  const answer = await ctx.agent.review("and then?", { history: reasoned });
+  for (const message of answer.transcript ?? []) {
+    if (message.role === "assistant") {
+      const kept: ReasoningPart[] | undefined = message.reasoning;
+      void kept;
+    } else if (message.role === "tool_calls") {
+      const prose: string | undefined = message.content;
+      void prose;
+    }
+  }
+  // @ts-expect-error A tool turn's prose is text.
+  const numeric: ChatMessage = { role: "tool_calls", calls: [], content: 42 };
+  void numeric;
+  // @ts-expect-error Only assistant and tool_calls turns carry provider reasoning.
+  const userReasoning: ChatMessage = { role: "user", content: "x", reasoning: thinking };
+  void userReasoning;
+  return answer.text;
 });
 
 void run(middlewarePlan, async (ctx) => {
@@ -424,3 +463,66 @@ const noPlanHooks: "hooks" extends keyof PlanSpec ? never : true = true;
 const noPipelineContextHooks: "hooks" extends keyof PipelineRunContext ? never : true = true;
 const noSdkContextHooks: "hooks" extends keyof RunContext ? never : true = true;
 void noPlanHooks, noPipelineContextHooks, noSdkContextHooks;
+
+const nullableOAuthPlan = {
+  budget: { max_agent_calls: 1, timeout_secs: 30, max_total_tokens: null },
+  git: null,
+  mcp_defaults: null,
+  retry: null,
+  mcp_servers: {
+    clientSecret: {
+      transport: "http",
+      url: "https://example.org/mcp",
+      auth: { kind: "oauth_client_secret", client_id: "sdk", client_secret: { $secret: "CLIENT_SECRET" }, resource: null },
+    },
+    jwt: {
+      transport: "http",
+      url: "https://example.org/mcp",
+      auth: { kind: "oauth_private_key_jwt", client_id: "sdk", private_key: { $secret: "KEY" }, algorithm: "ES256", audience: null },
+    },
+  },
+} satisfies PlanSpec;
+void nullableOAuthPlan;
+
+function inspectNodeDetails(details: NodeFailureDetails): string | undefined {
+  const id: string | undefined = details.node_id;
+  if (details.kind === "no_executor_registered") return details.node_kind;
+  if (details.kind === "cancelled") return details.reason;
+  // @ts-expect-error Other failure kinds do not carry node_kind.
+  return details.node_kind ?? id;
+}
+void inspectNodeDetails;
+
+async function callWithUndefinedOptions(ctx: PipelineRunContext): Promise<void> {
+  await ctx.agent.review("review", { input: undefined, phase: undefined, history: undefined, timeout_secs: undefined, workspace: undefined });
+  await ctx.cmd.greet([], { stdin: undefined, env: undefined, label: undefined, timeout_secs: undefined, workspace: undefined });
+  const tree = await ctx.worktree?.create({ name: "checkout", base: undefined, label: undefined });
+  if (tree) await ctx.merge?.({ into: "combined", branches: [tree], verify: undefined, message: undefined, phase: undefined });
+}
+void callWithUndefinedOptions;
+
+const omittedRunOptions: RunOptions = {
+  cwd: undefined, env: undefined, workerEnv: undefined, secrets: undefined, signal: undefined,
+  onEvent: undefined, onEventError: undefined, timeoutSecs: undefined, maxParallel: undefined,
+  excerptBytes: undefined, maxNodeOutputBytes: undefined, tools: undefined, hooks: undefined,
+};
+
+void run(() => ({ ...middlewarePlan(), commands: { greet: { argv: ["echo"] } } }), async (ctx) => {
+  const agentOptions: SdkAgentCallOptions = {
+    phase: undefined, label: undefined, timeout_secs: undefined, history: undefined,
+    input: undefined, workspace: undefined, signal: undefined, onDelta: undefined,
+  };
+  const cmdOptions: CmdCallOptions = {
+    phase: undefined, label: undefined, env: undefined, timeout_secs: undefined, workspace: undefined,
+  };
+  await ctx.agent.review("hello", agentOptions);
+  await ctx.cmd.greet([], cmdOptions);
+}, omittedRunOptions);
+
+const contextualTool: CallbackToolFn = (args, context) => {
+  // @ts-expect-error The agent node ID is supplied by the SDK.
+  context.agentNodeId = "another#1";
+  return args.name ?? context.agentNodeId;
+};
+const oneArgumentTool: CallbackToolFn = (args) => args.name ?? null;
+void contextualTool, oneArgumentTool;

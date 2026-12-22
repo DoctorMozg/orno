@@ -5,13 +5,13 @@ Every tool an agent can call routes through a `ToolHandler` impl. Each handler d
 - A canonical **name** (the string used in `allowed_tools` and the LLM's tool-call request).
 - A **description** the LLM sees.
 - A **JSON Schema** for arguments, generated from the handler's `*Args` struct via `schemars`.
-- A declared **effect class** that `LoopAgent` checks against the agent's `policy` before dispatch.
+- Required **effects** that `LoopAgent` checks against the agent's `policy` before dispatch.
 
 This page documents the eight builtin tools, the synthetic `subagent.<name>` tool, commands offered as `cmd.<name>` tools, SDK host functions offered as `callback.<name>` tools, and the wire form for MCP-advertised tools. The policy fields that gate them are in [Pipeline JS › policy](pipeline-js.md#policy).
 
-An agent only gets the tools listed in its `allowed_tools`. Omitting the field is the same as `[]`: the model is offered no tools, and any tool call ends the call with a `tool_denied` failure whose `reason_code` is `not_listed`. The one exception is `Respond`, offered whenever the agent declares `output_schema`.
+An agent only gets the tools listed in its `allowed_tools`. Each declared name and its provider alias must be unique. Omitting the field is the same as `[]`: the model is offered no tools, and any tool call ends the call with a `tool_denied` failure whose `reason_code` is `not_listed`. The one exception is `Respond`, offered whenever the agent declares `output_schema`.
 
-## Effect classes
+## Effects
 
 | Class                 | Meaning                                                                                                        | Required policy fields                          |
 | --------------------- | -------------------------------------------------------------------------------------------------------------- | ----------------------------------------------- |
@@ -21,7 +21,7 @@ An agent only gets the tools listed in its `allowed_tools`. Omitting the field i
 | `MutationsAndNetwork` | Both mutations and network. Used by `Bash` (a shell command can do anything) and by MCP tools by default.       | both `allow_mutations` and `allow_network`      |
 | `ContextSelf`         | Writes the call's own `state`, returned to the script as `AgentResult.state`. Does not imply external mutation.  | `allow_context_writes: true`                    |
 
-A tool whose effect class is not satisfied by the active `AgentPolicy` is denied **before** dispatch, so the handler's `invoke` is never called. The denial fires `Event::ToolDenied` and feeds a `denied: ...` string back to the model as the tool's result, and the loop continues. This is non-terminal by design. Strict-mode termination is reserved for a name that was not in `allowed_tools` at all: the call fails with `tool_denied` and `reason_code: not_listed`.
+A handler can require mutations, network access and context writes independently through `ToolEffects`. The legacy `ToolEffect` classes above map to those grants. The loop denies a call before invocation if a required grant is missing from the active `AgentPolicy`. The denial fires `Event::ToolDenied` and feeds a `denied: ...` string back to the model as the tool's result, and the loop continues. This is non-terminal by design. Strict-mode termination is reserved for a name that was not in `allowed_tools` at all: the call fails with `tool_denied` and `reason_code: not_listed`.
 
 ## Limits at a glance
 
@@ -183,7 +183,11 @@ The agent's `policy.search` decides which files the walk visits, for `Grep` and 
 - `hidden` (default `false`): visit hidden files and directories. Anything named `.git` below the searched path is never visited, even with `hidden` on; that covers the `.git` file of a linked worktree. The searched path itself is exempt, so a `path` that is `.git` or lies inside it is walked (minus any nested `.git`), subject to `hidden` for dotfiles.
 - `respect_ignore` (default `true`): skip what `.gitignore` and `.ignore` files exclude, even outside a git checkout.
 
-Only ignore files in the searched directory (`path`, or `roots[0]`) and below it count. Since 3.0, ignore files above it no longer apply, so a `*` rule in a parent directory does not hide the tree. When `respect_ignore` is on and the rules skipped files the call would otherwise have searched, the output ends with a line such as `(3 paths skipped by ignore rules)`. The line comes last, after `No matches found.` or the truncation note. The count covers ignored files that pass `glob`, whatever their contents, and includes hidden ones only when `hidden` is on. It stops at 10000, and the line then reads `(10000+ paths skipped by ignore rules)`. In a very large tree the count also stops after scanning 100000 files, and shows the number found so far with a `+`. With nothing skipped, or with `respect_ignore` off, there is no such line. That includes a scan that hits the 100000-file limit before finding any skipped path: it reports nothing.
+Only ignore files in the searched directory (`path`, or `roots[0]`) and below it count. Since 3.0, ignore files above it no longer apply, so a `*` rule in a parent directory does not hide the tree. When `respect_ignore` is on, the count covers ignored files that pass `glob`, whatever their contents, and includes hidden ones only when `hidden` is on. The count stops at 10,000 matches. Across all ignored subtrees, the probe also stops after 1,024 raw `read_dir` entries, including files and directories before filtering.
+
+After `Grep` finds more matches than it can show, any remaining walk for the footer allows up to 100,000 directory opens and entry reads combined, separate from the ignored-subtree probe.
+
+The footer comes last, after any matches, truncation note, or `No matches found.` An exact positive count reads `(N paths skipped by ignore rules)`. A capped positive count reads `(N+ paths skipped by ignore rules)`. If either walk budget is reached with zero skipped matches, it reads `(ignored-path count incomplete)`. Exact zero and `respect_ignore: false` omit the footer.
 
 ```json
 { "pattern": "TODO\\(", "glob": "*.rs", "path": "crates" }
@@ -198,7 +202,7 @@ List files whose path matches a glob. It is **`ReadOnly`** and jailed to `policy
 | `pattern` | string | yes      | —          | Glob matched against paths relative to `path`, such as `**/*.rs`. `*` does not cross `/`.     |
 | `path`    | string | no       | `roots[0]` | Directory to search. Relative paths resolve against `roots[0]`.                              |
 
-Returns matching file paths, one per line, sorted, with the same path display, search policy and symlink rules as `Grep`. Output is capped at 2000 paths, followed by `[truncated: showing first 2000 of <n> matches; ...]`. With no match it is `No files matched.`. The `(<n> paths skipped by ignore rules)` line works as for `Grep` and counts ignored files that match `pattern`.
+Returns matching file paths, one per line, sorted, with the same path display, search policy and symlink rules as `Grep`. Output is capped at 2000 paths, followed by `[truncated: showing first 2000 of <n> matches; ...]`. With no match it is `No files matched.`. The ignore footer counts skipped files that match `pattern`. The same 1,024-entry `read_dir` probe applies across ignored subtrees. A capped positive count reads `(N+ paths skipped by ignore rules)`. If the probe hits its budget with zero matches, it reads `(ignored-path count incomplete)`. Exact zero omits the footer.
 
 ```json
 { "pattern": "**/*.toml", "path": "crates" }
@@ -211,11 +215,11 @@ HTTP GET a URL, with effect class **`Network`**. Domain policy (`allowed_domains
 | Field          | Type    | Required | Default | Description                              |
 | -------------- | ------- | -------- | ------- | ---------------------------------------- |
 | `url`          | string  | yes      | —       | Absolute `http` or `https` URL to fetch. |
-| `timeout_secs` | integer | no       | `30`    | Per-request cap, 1 to 600. A value outside the range is a terminal `ToolError::InvalidArgs`. |
+| `timeout_secs` | integer | no       | `30`    | A single deadline of 1 to 600 seconds covers DNS resolution, all redirects and response body streaming. The invoking call's remaining deadline can shorten it. A value outside the range is a terminal `ToolError::InvalidArgs`. |
 
 Returns `status: <code>\ncontent-type: <type>\n\n<body>`. The body is capped at 1 MiB, and oversized responses get a trailing `\n[truncated at 1 MiB]` marker. A timeout is a recoverable `timeout` error. The handler does not retry and never executes JavaScript. Every request sends `User-Agent: orno/<version>`, which APIs such as GitHub's require.
 
-Redirects are followed by a manual loop of at most 5 hops. Every hop, not just the first URL, is re-checked against the scheme, the domain lists and the blocked-address ranges, and a denied hop fails the call as a terminal error. The client ignores `HTTP_PROXY` / `HTTPS_PROXY`, and DNS answers are filtered at connect time, so a name that resolves to a loopback, private, link-local or metadata address cannot be dialed even after an allowlist match.
+Redirects are followed by a manual loop of at most 5 hops. Every hop, not just the first URL, is re-checked against the scheme, the domain lists and the blocked-address ranges, and a denied hop fails the call as a terminal error. The client ignores `HTTP_PROXY` and `HTTPS_PROXY`. Any blocked address in a DNS answer denies the connection, including for allowlisted names.
 
 ```json
 { "url": "https://api.github.com/repos/anthropics/orno", "timeout_secs": 10 }
@@ -246,7 +250,7 @@ Semantics:
 
 ### `subagent.<name>`
 
-Delegate a sub-task to a child agent loop. The tool takes its effect class from the **child's** declared effects: a read-only child handler has effect `ReadOnly`, a network-capable child has `Network`, and so on. Pipeline-load enforcement guarantees the child is no more permissive than the parent on `allow_mutations` / `allow_network`, so this composition is sound.
+Delegate a sub-task to a child agent loop. The tool requires each grant enabled by the child's policy, including `allow_context_writes`. Validation requires the parent to grant every effect its child needs.
 
 | Field    | Type   | Required | Default | Description                                                                                |
 | -------- | ------ | -------- | ------- | ------------------------------------------------------------------------------------------ |
@@ -269,7 +273,7 @@ reviewer: {
 
 ### `Respond`
 
-Offered only to an agent that declares [`output_schema`](pipeline-js.md#output_schema), and never listed in `allowed_tools`. It has no effect class, so no `allow_*` flag applies. Its parameters are the schema itself. It counts toward `max_tool_calls` and fires `tool_call_recorded` like any tool.
+The loop offers its built-in `Respond` whenever an agent declares [`output_schema`](pipeline-js.md#output_schema). In that case the name is reserved and cannot appear in `allowed_tools`. The built-in needs no effect grants. Its parameters are the schema itself. It counts toward `max_tool_calls` and fires `tool_call_recorded` like any tool.
 
 A valid call ends the agent loop and its arguments become `AgentResult.json`. An invalid call returns the validation errors as the tool result, and a turn that ends in plain text gets one corrective user message. Both draw on the same budget of two corrections. The next failure ends the call with `output_schema_violation`.
 
@@ -339,7 +343,7 @@ Without [`workspace`](pipeline-js.md#workspace) the child starts in orno's worki
 
 The declared `effect` is the tool's effect class, checked by the loop like any other tool's: `mutations` needs `allow_mutations`, `network` needs `allow_network`, and the domain and blocked-address checks apply only to `args` entries that are whole `http` or `https` URLs: an entry such as `--url=https://example.com` or a bare host name is not checked. orno cannot see what the program does, so the declaration is the pipeline author's claim. `read_only` is the one effect orno enforces itself: validation requires the command's `sandbox` with `network: false` and no `rw` paths, so the program can neither write nor reach the network.
 
-The tool runs in the command's own `sandbox`, not the calling agent's. Next to an `ro` root, of the calling agent or of any agent that delegated to it, a command without a `sandbox` is denied with `read_only_root`, as `Bash` is. A sandboxed command is denied the same way when one of its `rw` paths equals, contains or lies inside such a root, once symlinks are resolved. A `read_only` command has no `rw` paths, so it always passes. For a workspace-bound call the check runs against the mounts after they move into the worktree.
+The tool uses the command's own `sandbox`. If the caller or any ancestor has an `ro` root, plan validation requires a command sandbox and rejects any `rw` mount that equals, contains or lies inside that root. Dispatch rechecks the resolved paths and denies unsafe calls with `read_only_root`. A `read_only` command has no `rw` paths, so it always passes. For a workspace-bound call the check runs against the mounts after they move into the worktree.
 
 The result:
 
@@ -397,12 +401,12 @@ For every model-emitted tool call, the loop runs this sequence:
 1. **Budget.** Charge one call against `max_tool_calls` (tree-wide). Going over budget raises `AgentError::BudgetExceeded` and terminates the node.
 2. **Name lookup.** Is the tool name in `allowed_tools`? An unknown name raises `AgentError::UnknownToolCalled`, emits `tool_denied` with `reason_code: not_listed`, and terminates the node.
 3. **Subagent depth.** A `subagent.<name>` call past `max_subagent_depth` emits `Event::SubagentDepthExceeded` and returns a denial result. The loop continues.
-4. **Effect-class gate.** Does the tool's effect class match the active `AgentPolicy`? If not, the loop emits `Event::ToolDenied` with a reason, the denial is fed back to the model, and the loop continues.
-5. **Domain check** (network-capable tools only, including MCP tools whose server's effect includes network). Do the URLs in the arguments pass the scheme, `allowed_domains`, `blocked_domains` and blocked-address checks? Failing any of them emits `Event::ToolDenied` with the reason, and the loop continues.
-6. **Invoke.** Call `ToolHandler::invoke(inv, args)`. Argument-parse failures (`ToolError::InvalidArgs`) end the node as `AgentError::ParseFailed`, except that the first `max_parse_retries` of them in an agent run are fed back to the model, and the next one terminates with `ParseFailed`. Each subagent is its own run with its own retry. Recoverable errors become `error: ...` results, and any other error terminates the node.
+4. **Effect grants.** Does the active `AgentPolicy` grant all effects the handler requires? If not, the loop emits `Event::ToolDenied` with a reason, the denial is fed back to the model, and the loop continues.
+5. **Domain check.** For handlers that gate network arguments, do the URLs pass the scheme, `allowed_domains`, `blocked_domains` and blocked-address checks? Failing any of them emits `Event::ToolDenied` with the reason, and the loop continues.
+6. **Invoke.** Call `ToolHandler::invoke_output(inv, args, model_cap)`, which wraps the plain text from `invoke` by default. Argument-parse failures (`ToolError::InvalidArgs`) end the node as `AgentError::ParseFailed`, except that the first `max_parse_retries` of them in an agent run are fed back to the model, and the next one terminates with `ParseFailed`. Each subagent is its own run with its own retry. Recoverable errors become `error: ...` results, and any other error terminates the node.
 7. **Record.** Emit `Event::ToolCallRecorded` with redacted, head-truncated excerpts. The result is then redacted and truncated to `max_tool_output_bytes` before it joins the conversation.
 
-`LoopAgent` pre-clears the effect class and domains, but handlers still enforce their own boundaries: the file tools check the root jail and root modes, `WebFetch` re-checks every redirect hop, and `Bash` confines `cwd`.
+`LoopAgent` checks effects, argument privacy and domains, but handlers still enforce their own boundaries: the file tools check the root jail and root modes, `WebFetch` re-checks every redirect hop, and `Bash` confines `cwd`.
 
 ## See also
 

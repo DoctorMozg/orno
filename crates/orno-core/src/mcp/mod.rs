@@ -5,16 +5,12 @@
 //! maps its errors into [`McpError`]. No `rmcp` types reach orno-core's
 //! public surface.
 //!
-//! The trait surface is intentionally minimal: `initialize` collapses
-//! spawn + handshake + `tools/list`; `call_tool` handles invocation;
-//! `shutdown` terminates cleanly. Lifecycle events are emitted by the
-//! run orchestration in `orno-cli/src/commands/run/mod.rs`, NOT inside the
-//! client — the client's job is protocol, not observability.
+//! The client handles the protocol. The session pool emits lifecycle events.
 
-#[cfg(feature = "mcp-auth")]
-mod oauth;
 #[cfg(feature = "mcp")]
-pub mod rmcp_client;
+mod rmcp_client;
+#[cfg(feature = "mcp")]
+mod session_pool;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -22,6 +18,8 @@ use serde_json::Value;
 
 #[cfg(feature = "mcp")]
 pub use rmcp_client::RmcpClient;
+#[cfg(feature = "mcp")]
+pub use session_pool::{McpSessionConfig, McpSessionPool, McpSessionStartError};
 
 use crate::error::McpError;
 
@@ -60,7 +58,8 @@ pub struct McpToolCallResult {
     /// `false` when the server returned `isError: true`.
     pub ok: bool,
     /// Tool content serialized as a string. Multiple text blocks from the
-    /// server are concatenated with a newline separator.
+    /// server are joined by newlines. The built-in client appends structured
+    /// content as JSON when it is distinct from the text.
     pub content: String,
 }
 
@@ -92,13 +91,8 @@ pub(crate) fn protocol_error<'a>(
     None
 }
 
-/// Protocol client seam. Dispatched as `Arc<dyn McpClient>` for tool
-/// invocations (`call_tool` takes `&self`) and as `Box<dyn McpClient>` for
-/// lifecycle management (`initialize`/`shutdown` take `&mut self`).
-///
-/// Exactly one concrete implementation exists in v0.1: `RmcpClient`, which
-/// wraps the `rmcp` crate. Swapping to a hand-rolled client requires touching
-/// only `rmcp_client.rs`.
+/// Shared MCP connection. Implementations serialize lifecycle transitions
+/// and can run concurrent tool invocations on the same connection.
 #[async_trait]
 pub trait McpClient: Send + Sync + std::fmt::Debug {
     /// Server identifier this client was constructed against. Used by
@@ -110,7 +104,7 @@ pub trait McpClient: Send + Sync + std::fmt::Debug {
     /// perform the MCP `initialize` handshake, call `tools/list`, and return
     /// the cached tool list. Called once per run before any `call_tool`
     /// dispatch; a repeat call on a connected client returns the cached list.
-    async fn initialize(&mut self) -> Result<Vec<McpTool>, McpError>;
+    async fn initialize(&self) -> Result<Vec<McpTool>, McpError>;
 
     /// Invoke `tools/call` for the named tool. `args` is a JSON object
     /// matching the tool's advertised schema. Transport failures surface as
@@ -141,8 +135,6 @@ pub trait McpClient: Send + Sync + std::fmt::Debug {
         })
     }
 
-    /// Cancel the rmcp session (closing the transport) within a bounded
-    /// timeout. For stdio, a child that outlives the timeout is left to
-    /// rmcp's drop-time kill. Idempotent — safe to call twice on a clean run.
-    async fn shutdown(&mut self) -> Result<(), McpError>;
+    /// Close the session and release resources it owns. Idempotent.
+    async fn shutdown(&self) -> Result<(), McpError>;
 }

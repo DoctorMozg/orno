@@ -6,11 +6,13 @@ use serde_json::json;
 
 use crate::error::{AgentError, LlmError};
 use crate::events::Redactor;
-use crate::llm::{LlmRequest, is_provider_auth_header};
-use crate::middleware::ResolvedMiddleware;
-use crate::middleware::privacy::{self, BlockReason, Boundary, Decision, Disposition, Payload};
+use crate::llm::{
+    DestinationPolicy, LlmRequest, check_url_shape, header_credentials, malformed_destination,
+    provider_api_key_env,
+};
+use crate::middleware::privacy::Payload;
 
-use super::convert::{map_genai_error, provider_api_key_env, request_headers};
+use super::convert::{map_genai_error, request_headers};
 use super::effort::MetadataProbe;
 use super::{GenAiTransport, chat_model};
 
@@ -40,14 +42,18 @@ impl GenAiTransport {
     pub(super) async fn prepare_routes(
         &self,
         req: &LlmRequest,
-        middleware: &ResolvedMiddleware,
+        policy: &DestinationPolicy,
     ) -> Result<PreparedRoutes, AgentError> {
+        // A malformed `base_url` is refused before a client is built for it.
+        if let Some(declared) = req.endpoint.as_ref().and_then(|e| e.base_url.as_deref()) {
+            check_url_shape(&Url::parse(declared).map_err(|_| malformed_destination())?)?;
+        }
         let client = self.client_for(req)?;
         let (model, _) = chat_model(req);
         let mut target = client
             .resolve_service_target(model)
             .await
-            .map_err(|_| unresolved_destination())?;
+            .map_err(|_| malformed_destination())?;
         let key = if target.model.adapter_kind == AdapterKind::Ollama {
             Ok(String::new())
         } else {
@@ -70,7 +76,7 @@ impl GenAiTransport {
                 .map(String::as_str),
             key.as_deref().ok(),
         );
-        let completion = check_completion_destination(req, &target, middleware, &secrets)?;
+        let completion = check_completion_destination(req, &target, policy, &secrets)?;
 
         // Materialize the same key for both sends, even when `env_key_fallback` took it from the environment.
         if let Ok(key) = &key
@@ -81,22 +87,15 @@ impl GenAiTransport {
         let probe = self
             .effort
             .plan_probe(req, &target)
-            .map_err(|()| unresolved_destination())?;
+            .map_err(|()| malformed_destination())?;
         if let Some(probe) = &probe {
-            check_url(&probe.url, middleware, &secrets)?;
+            policy.check_url(&probe.url, Some(&secrets))?;
         }
 
-        let key = key.map_err(|resolver_error| {
-            map_genai_error(
-                &req.provider,
-                model,
-                genai::Error::Resolver {
-                    model_iden: target.model.clone(),
-                    resolver_error,
-                },
-            )
-        })?;
-        let headers = completion_headers(req, target.model.adapter_kind, &key)?;
+        let key =
+            key.map_err(|resolver_error| resolver_failure(req, model, &target, resolver_error))?;
+        let headers = completion_headers(req, target.model.adapter_kind, &key)
+            .ok_or_else(malformed_destination)?;
         // GenAI replaces both adapter-generated fields with these values.
         // Its private dispatcher still builds the body and decodes the reply.
         target.auth = AuthData::RequestOverride {
@@ -110,66 +109,110 @@ impl GenAiTransport {
     }
 }
 
+/// The target for a `base_url` with a query on an adapter that concatenates its
+/// route onto the base, which would mangle the query; `None` when genai's own
+/// URL is right. The override carries the full URL and the full header set.
+pub(super) async fn query_route(
+    client: &Client,
+    req: &LlmRequest,
+) -> Result<Option<ServiceTarget>, LlmError> {
+    let has_query = req
+        .endpoint
+        .as_ref()
+        .and_then(|endpoint| endpoint.base_url.as_deref())
+        .is_some_and(|base_url| base_url.contains('?'));
+    if !has_query {
+        return Ok(None);
+    }
+    let (model, _) = chat_model(req);
+    let mut target = client
+        .resolve_service_target(model)
+        .await
+        .map_err(|err| map_genai_error(&req.provider, model, err))?;
+    let adapter = target.model.adapter_kind;
+    // The OpenAI adapter joins its route and keeps the query itself.
+    if adapter == AdapterKind::OpenAI {
+        return Ok(None);
+    }
+    let unroutable = || LlmError::ConfigError("agent `base_url` cannot be routed".into());
+    let base = Url::parse(target.endpoint.base_url()).map_err(|_| unroutable())?;
+    let url = completion_url(adapter, &base).ok_or_else(unroutable)?;
+    let key = if adapter == AdapterKind::Ollama {
+        String::new()
+    } else {
+        target
+            .auth
+            .single_key_value()
+            .map_err(|resolver_error| resolver_failure(req, model, &target, resolver_error))?
+    };
+    let headers = completion_headers(req, adapter, &key).ok_or_else(unroutable)?;
+    tracing::debug!(llm.provider = %req.provider, "completion route keeps the base_url query");
+    target.auth = AuthData::RequestOverride {
+        url: url.into(),
+        headers,
+    };
+    Ok(Some(target))
+}
+
+fn resolver_failure(
+    req: &LlmRequest,
+    model: &str,
+    target: &ServiceTarget,
+    resolver_error: genai::resolver::Error,
+) -> LlmError {
+    map_genai_error(
+        &req.provider,
+        model,
+        genai::Error::Resolver {
+            model_iden: target.model.clone(),
+            resolver_error,
+        },
+    )
+}
+
 fn check_completion_destination(
     req: &LlmRequest,
     target: &ServiceTarget,
-    middleware: &ResolvedMiddleware,
+    policy: &DestinationPolicy,
     secrets: &Redactor,
 ) -> Result<Url, AgentError> {
     let base = target.endpoint.base_url();
-    let base_url = Url::parse(base).map_err(|_| unresolved_destination())?;
+    let base_url = Url::parse(base).map_err(|_| malformed_destination())?;
     if let Some(endpoint) = &req.endpoint {
         if let Some(declared) = &endpoint.base_url {
-            check(
+            policy.check(
                 Payload::Json(&mut json!({"base_url": declared})),
-                middleware,
-                secrets,
+                Some(secrets),
             )?;
         }
         for (name, value) in &endpoint.headers {
             if name.eq_ignore_ascii_case("host") {
-                check(Payload::Text(&mut value.clone()), middleware, secrets)?;
+                policy.check(Payload::Text(&mut value.clone()), Some(secrets))?;
             }
         }
     }
-    check(
-        Payload::Json(&mut json!({"base_url": base})),
-        middleware,
-        secrets,
-    )?;
-    check_url(&base_url, middleware, secrets)?;
-    let completion = completion_url(target, &base_url)?;
-    check_url(&completion, middleware, secrets)?;
+    policy.check(Payload::Json(&mut json!({"base_url": base})), Some(secrets))?;
+    policy.check_url(&base_url, Some(secrets))?;
+    let completion =
+        completion_url(target.model.adapter_kind, &base_url).ok_or_else(malformed_destination)?;
+    policy.check_url(&completion, Some(secrets))?;
     Ok(completion)
 }
 
-fn completion_url(target: &ServiceTarget, base: &Url) -> Result<Url, AgentError> {
-    match target.model.adapter_kind {
-        AdapterKind::OpenAI => {
-            let mut url = base
-                .join("chat/completions")
-                .map_err(|_| unresolved_destination())?;
-            url.set_query(base.query());
-            Ok(url)
-        },
-        AdapterKind::Anthropic | AdapterKind::Ollama => {
-            let suffix = if target.model.adapter_kind == AdapterKind::Anthropic {
-                "messages"
-            } else {
-                "api/chat"
-            };
-            Url::parse(&format!("{}{suffix}", target.endpoint.base_url()))
-                .map_err(|_| unresolved_destination())
-        },
-        _ => Err(unresolved_destination()),
-    }
+/// The completion route joined onto `base`, keeping its query.
+fn completion_url(adapter: AdapterKind, base: &Url) -> Option<Url> {
+    let route = match adapter {
+        AdapterKind::OpenAI => "chat/completions",
+        AdapterKind::Anthropic => "messages",
+        AdapterKind::Ollama => "api/chat",
+        _ => return None,
+    };
+    let mut url = base.join(route).ok()?;
+    url.set_query(base.query());
+    Some(url)
 }
 
-fn completion_headers(
-    req: &LlmRequest,
-    adapter: AdapterKind,
-    key: &str,
-) -> Result<Headers, AgentError> {
+fn completion_headers(req: &LlmRequest, adapter: AdapterKind, key: &str) -> Option<Headers> {
     // RequestOverride owns the complete header set. Match the locked adapters'
     // defaults and use their own case-sensitive overlay after auth normalization.
     let mut headers = match adapter {
@@ -179,34 +222,23 @@ fn completion_headers(
             ("anthropic-version", ANTHROPIC_API_VERSION),
         ]),
         AdapterKind::Ollama => Headers::default(),
-        _ => return Err(unresolved_destination()),
+        _ => return None,
     };
     if let Some(endpoint) = &req.endpoint {
         headers.merge(request_headers(&req.provider, &endpoint.headers));
     }
-    Ok(headers)
+    Some(headers)
 }
 
 fn destination_secrets<'a>(
-    req: &LlmRequest,
+    req: &'a LlmRequest,
     secrets: impl Iterator<Item = &'a str>,
     key: Option<&'a str>,
 ) -> Redactor {
     let mut values: Vec<&str> = secrets.collect();
     values.extend(key);
     if let Some(endpoint) = &req.endpoint {
-        for (name, value) in &endpoint.headers {
-            if is_provider_auth_header(&req.provider, name) {
-                values.push(value);
-                if (name.eq_ignore_ascii_case("authorization")
-                    || name.eq_ignore_ascii_case("proxy-authorization"))
-                    && let Some((_, credential)) =
-                        value.split_once(|c: char| c.is_ascii_whitespace())
-                {
-                    values.push(credential.trim_ascii());
-                }
-            }
-        }
+        values.extend(header_credentials(&endpoint.headers));
     }
     let values = values
         .into_iter()
@@ -214,43 +246,4 @@ fn destination_secrets<'a>(
         .map(|(index, value)| (index.to_string(), value.to_owned()))
         .collect();
     Redactor::new(&values)
-}
-
-fn check_url(
-    url: &Url,
-    middleware: &ResolvedMiddleware,
-    secrets: &Redactor,
-) -> Result<(), AgentError> {
-    if !matches!(url.scheme(), "http" | "https")
-        || !url.username().is_empty()
-        || url.password().is_some()
-    {
-        return Err(unresolved_destination());
-    }
-    let host = url.host_str().ok_or_else(unresolved_destination)?;
-    check(Payload::Text(&mut url.to_string()), middleware, secrets)?;
-    check(Payload::Text(&mut host.to_owned()), middleware, secrets)
-}
-
-fn check(
-    payload: Payload<'_>,
-    middleware: &ResolvedMiddleware,
-    secrets: &Redactor,
-) -> Result<(), AgentError> {
-    let decision = privacy::apply(payload, Boundary::Identity, middleware, Some(secrets));
-    if let Disposition::Blocked(reason) = decision.disposition {
-        tracing::warn!(privacy.reason = ?reason, privacy.rules = ?decision.rules, "privacy policy blocked provider destination");
-        return Err(AgentError::PrivacyBlocked { decision });
-    }
-    Ok(())
-}
-
-fn unresolved_destination() -> AgentError {
-    tracing::warn!("provider destination could not be safely prepared");
-    AgentError::PrivacyBlocked {
-        decision: Decision {
-            disposition: Disposition::Blocked(BlockReason::Malformed),
-            rules: Vec::new(),
-        },
-    }
 }

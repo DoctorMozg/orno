@@ -7,6 +7,7 @@ import os
 from collections.abc import Callable
 from dataclasses import FrozenInstanceError
 from pathlib import Path
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Never, assert_type, cast, get_args
 
 import pytest
@@ -36,7 +37,7 @@ if TYPE_CHECKING:
 WAIT_SECS = 10
 Frame = dict[str, JsonValue]
 WORKER = """\
-import json, sys
+import json, sys, time
 from pathlib import Path
 
 root = Path(__file__).parent
@@ -88,6 +89,10 @@ else:
         call = expect("call")
         for hook in config.get("asks", []):
             send(hook)
+            if config.get("disconnect_during_hook"):
+                while not (root / "disconnect").exists():
+                    time.sleep(0.02)
+                sys.exit(7)
             expect("hook_result")
         answer(call, "done")
 finish = read()
@@ -546,6 +551,63 @@ class TestStubHooks:
             frame["type"] == "hook_result" for frame in worker_frames(hook_worker)
         )
 
+    @pytest.mark.parametrize("cancel", [False, True], ids=["disconnect", "cancel"])
+    def test_retired_hook_cannot_hold_up_shutdown(
+        self, hook_worker: Path, caplog: pytest.LogCaptureFixture, cancel: bool
+    ) -> None:
+        configure(
+            hook_worker,
+            asks=[ask_hook(21, "before_llm_call", llm_call="turn")],
+            disconnect_during_hook=not cancel,
+        )
+        caplog.set_level(logging.DEBUG, logger="orno._hooks")
+
+        async def scenario() -> None:
+            entered = asyncio.Event()
+            retired = asyncio.Event()
+            release = asyncio.Event()
+            finished = asyncio.Event()
+
+            async def hold(_ctx: HookContext, _kind: LlmCallKind) -> None:
+                entered.set()
+                try:
+                    await asyncio.Future[None]()
+                except asyncio.CancelledError:
+                    retired.set()
+                    try:
+                        await release.wait()
+                        if cancel:
+                            raise ValueError("late hook failure")
+                    finally:
+                        finished.set()
+
+            run_task = asyncio.create_task(
+                orno.run(lambda _: PLAN, ask, hooks={"before_llm_call": hold})
+            )
+            try:
+                await asyncio.wait_for(entered.wait(), WAIT_SECS)
+                if cancel:
+                    run_task.cancel()
+                else:
+                    (hook_worker / "disconnect").touch()
+                await asyncio.wait_for(retired.wait(), WAIT_SECS)
+                done, _ = await asyncio.wait({run_task}, timeout=1)
+                assert run_task in done
+                with pytest.raises(asyncio.CancelledError if cancel else OrnoError):
+                    await run_task
+                assert not finished.is_set()
+            finally:
+                release.set()
+                await asyncio.gather(run_task, return_exceptions=True)
+            await asyncio.wait_for(finished.wait(), WAIT_SECS)
+
+        asyncio.run(scenario())
+        assert [frame["type"] for frame in worker_frames(hook_worker)] == [
+            "start",
+            "call",
+        ]
+        assert ("Retired hook" in caplog.text) is cancel
+
     @pytest.mark.parametrize("ready", [{}, {"capabilities": ["cancel", "deltas"]}])
     def test_missing_capability_rejects_before_start(
         self, hook_worker: Path, ready: Frame
@@ -657,10 +719,13 @@ class TestStubHooks:
             "before_dispatch": capture,
             "after_result": capture,
         }
-        with pytest.raises(OrnoError, match=field):
+        with pytest.raises(OrnoError, match=field) as caught:
             asyncio.run(
                 orno.run(lambda _: PLAN, ask, hooks=hooks, timeout_secs=WAIT_SECS)
             )
+        assert caught.value.kind == "protocol"
+        assert isinstance(caught.value.details, MappingProxyType)
+        assert caught.value.details == {"kind": "protocol"}
         assert seen == []
         assert [frame["type"] for frame in worker_frames(hook_worker)] == [
             "start",
@@ -893,7 +958,7 @@ class TestRealWorkerHooks:
         asyncio.run(scenario())
 
 
-def test_real_worker_combines_hooks_and_deltas_with_nonstreamed_raw_control(
+def test_real_worker_combines_hooks_and_deltas_and_keeps_raw_blocks(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     binary = os.environ.get("ORNO_STREAMING_BINARY")
@@ -911,6 +976,7 @@ def test_real_worker_combines_hooks_and_deltas_with_nonstreamed_raw_control(
                     "content": text,
                     "finish_reason": "stop",
                     "raw_blocks": [RAW],
+                    "reasoning": [REASONING],
                     "usage": {"input_tokens": 1, "output_tokens": 4, "total_tokens": 5},
                 }
             ]
@@ -956,13 +1022,16 @@ def test_real_worker_combines_hooks_and_deltas_with_nonstreamed_raw_control(
         assert "".join(delta["text"] for delta in received) == streamed.text == text
         [assistant] = [msg for msg in streamed.transcript if msg["role"] == "assistant"]
         assert assistant["content"] == text
-        assert "raw" not in assistant
+        assert assistant.get("raw") == [RAW]
+        assert assistant.get("reasoning") == [REASONING]
+        assert all("look up the user" not in delta["text"] for delta in received)
 
         plain = await execute(None)
         assert seen == [expected_hook, expected_hook]
         assert plain.text == text
         [assistant] = [msg for msg in plain.transcript if msg["role"] == "assistant"]
-        assert assistant["raw"] == [RAW]
+        assert assistant.get("raw") == [RAW]
+        assert assistant.get("reasoning") == [REASONING]
 
     asyncio.run(scenario())
 

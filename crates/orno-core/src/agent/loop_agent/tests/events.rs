@@ -4,8 +4,8 @@ use crate::agent::{Agent, AgentOutput, AgentRequest, BudgetScope};
 use crate::error::{AgentError, LlmError};
 use crate::events::{Event, EventEnvelope, InMemorySink, LlmFailure, Redactor};
 use crate::llm::{
-    DummyTransport, Effort, EffortResolution, LlmRequest, LlmResponse, LlmTransport,
-    ScriptedTransport, Usage,
+    DestinationPolicy, DummyTransport, Effort, EffortResolution, LlmRequest, LlmResponse,
+    LlmTransport, ScriptedTransport, Usage,
 };
 use crate::middleware::ResolvedMiddleware;
 use crate::middleware::cache::{CacheTtl, PromptCacheSettings};
@@ -1085,7 +1085,7 @@ impl LlmTransport for HighEffortTransport {
     async fn resolve_effort(
         &self,
         req: &LlmRequest,
-        _middleware: &ResolvedMiddleware,
+        _policy: &DestinationPolicy,
     ) -> Option<EffortResolution> {
         req.effort.map(|requested| EffortResolution {
             requested,
@@ -1161,15 +1161,17 @@ async fn agent_output_carries_run_cumulative_cache_counts() {
         (output.cache_read_tokens, output.cache_write_tokens),
         (30, 20)
     );
-    // total_tokens is the charged count: 105 raw - 30 cache reads + ceil(30 * 0.1) = 78.
+    // total_tokens is the raw provider count; budget_tokens is what the cache price
+    // charges: 105 raw - 30 cache reads + ceil(30 * 0.1) = 78.
     assert_eq!(
         (
             output.input_tokens,
             output.output_tokens,
             output.total_tokens
         ),
-        (100, 5, 78)
+        (100, 5, 105)
     );
+    assert_eq!(output.budget_tokens, 78);
 }
 
 #[tokio::test]

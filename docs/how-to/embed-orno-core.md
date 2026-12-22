@@ -109,16 +109,89 @@ All four features are on by default. Turn them off with `default-features = fals
 
 | Feature    | Adds                                                                 | Without it                                                                                       |
 | ---------- | -------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
-| `script`   | The JS VM (`rquickjs`), `orno_core::script`, `execution::script_run` | No pipelines. The agent loop, tools and transport are unaffected.                                |
+| `script`   | The JS VM (`rquickjs`), `orno_core::script`, the runner and tape re-exports in `orno_core::execution` | No pipelines. The agent loop, tools and transport are unaffected.                                |
 | `mcp`      | `RmcpClient` (rmcp, process-wrap)                                    | `McpClient`, `McpTool` and `McpToolHandler` stay, so a custom client still works.                |
 | `mcp-auth` | OAuth client credentials for http MCP servers, pulling in `oauth2` and `chrono`. Implies `mcp`. | `RmcpClient::new_http` refuses `oauth_client_secret` and `oauth_private_key_jwt` servers with a `McpError::HandshakeFailed` that names `mcp-auth`. Bearer, basic and header auth keep working. |
-| `sandbox`  | The bubblewrap runtime. In a direct embed, pass a located `Bwrap` to `builtin_handlers` (see [tools](#register-tools-on-the-agent-allow-them-per-request)). | `SandboxSpec` still parses. A spec that declares a sandbox fails at run start, and a sandboxed `Bash` call in a direct embed is denied. With the feature on but `None` for `bwrap`, every sandboxed `Bash` call is denied too. |
+| `sandbox`  | The bubblewrap runtime. In a direct embed, pass a backend to `builtin_handlers` (see [tools](#register-tools-on-the-agent-allow-them-per-request)). | `SandboxSpec` still parses. A spec that declares a sandbox fails at run start, and a sandboxed `Bash` call in a direct embed is denied. With the feature on but no backend, every sandboxed `Bash` call is denied too. |
 
 A loop with host-owned MCP servers over stdio pipes needs only `mcp`:
 
 ```toml
 orno-core = { version = "3", default-features = false, features = ["mcp"] }
 ```
+
+## Load a JS pipeline from Tokio
+
+With the `script` feature enabled, use `ScriptVm::load_async` to read the entry and await module evaluation. If you need to verify the entry's BLAKE3 digest before evaluating it, use `ScriptEntry::read_async`, check `entry.blake3()`, then pass the same entry to `ScriptVm::load_entry_async`. The VM evaluates the bytes you checked.
+
+Call `vm.plan_async(env).await` to evaluate the plan. Once you have accepted the resulting spec and prepared its redactor, `vm.admit_console_async(&spec, &redactor).await` waits for the deferred console records to flush. `ScriptRunner::run` also handles console admission. Dropping a VM inside a Tokio runtime signals shutdown and joins the VM thread on the blocking pool.
+
+Synchronous callers can continue using `ScriptEntry::read`, `ScriptVm::load`, `ScriptVm::load_entry`, `vm.plan`, and `vm.admit_console`.
+
+### Register a workspace provider for live JS runs
+
+Register a `WorktreeExecutor` under the `"worktree"` node kind so `ctx.worktree.create` can create checkouts. Register the same executor with `NodeRegistry::register_workspace_provider` to enable workspace binding and run-end cleanup.
+
+```rust
+use std::sync::Arc;
+
+use orno_core::node::{NodeRegistry, WorktreeExecutor};
+
+let mut registry = NodeRegistry::new();
+let worktrees = Arc::new(WorktreeExecutor::new(repo, sink));
+registry.register("worktree", worktrees.clone());
+registry.register_workspace_provider(worktrees);
+```
+
+A custom `orno_core::node::WorkspaceProvider` can resolve handles and return the paths kept after a run independently of the node executors. A live call with a workspace and no provider rejects with `executor_error`. Strict replay uses recorded answers and skips both provider hooks.
+
+### Run a custom Rust executor
+
+With the `script` feature enabled, register a trusted in-process `NodeExecutor` under a custom name. It receives a `NodeRequest::Custom` with a bare name and an opaque JSON payload and returns its JSON in `NodeResponse.output`. Use `ScriptRunner::run_with` and an external event channel to submit the call. In this example, `score_executor` implements `NodeExecutor`, and `inputs` contains the admitted `ScriptRunInputs`, including a resolved spec and run budget.
+
+```rust
+use std::num::NonZeroU64;
+use std::sync::Arc;
+use std::time::Duration;
+
+use orno_core::execution::{RunnerConfig, ScriptRunner};
+use orno_core::node::{CustomNodeRequest, NodeRegistry};
+use orno_core::script::{HostCall, ScriptEvent, ScriptRun};
+use serde_json::json;
+use tokio::sync::mpsc;
+
+let mut registry = NodeRegistry::new();
+registry.register_custom("score", score_executor)?;
+let runner = ScriptRunner::new(sink, Arc::new(registry), redactor, RunnerConfig::default());
+let (events, incoming) = mpsc::unbounded_channel();
+let (reply_tx, mut replies) = mpsc::unbounded_channel();
+
+let call_id = NonZeroU64::MIN;
+let call = HostCall::external_custom(
+    call_id,
+    CustomNodeRequest { name: "score".into(), payload: json!({ "score": 17 }) },
+    1,
+    Some(Duration::from_secs(2)),
+    reply_tx,
+)?;
+events.send(ScriptEvent::Call(call))?;
+
+let (outcome, reply) = tokio::join!(
+    runner.run_with(inputs, |_| Ok(ScriptRun::external(incoming))),
+    async move {
+        let reply = replies.recv().await;
+        if let Some(answer) = &reply {
+            assert_eq!(answer.id, call_id);
+            let _ = events.send(ScriptEvent::Finished(Ok(None)));
+        }
+        reply
+    },
+);
+```
+
+Names start with an ASCII letter and may contain ASCII letters, digits, `_` and `-`. Each registration must use a unique name outside the built-in names and keys. An agent or command declared as `custom/score` takes priority over the custom executor named `score`. Use a positive sequence per name to give each call a unique node ID, such as `custom/score#1`. JS and SDK callers can use agent, command, worktree and merge operations.
+
+Custom calls share `max_cmd_calls` and `max_parallel_calls` with commands. The effective timeout is the earlier of the call's optional timeout and the remaining run time. A call timeout rejects the reply. A run timeout records the active call's failure and closes the run's event channel. `RunnerConfig.max_node_output_bytes` limits each serialized JSON input and result, including the protected form. The run's privacy middleware and redactor check the name and protect the JSON. A tape stores protected answers, and strict replay can serve them without invoking the executor.
 
 ## Build the transport
 
@@ -144,7 +217,36 @@ let transport = GenAiTransport::from_providers_with_options(
 
 **Pass keys in the secrets map.** The map is keyed by env var name, and `provider_api_key_env("anthropic")` returns `Some("ANTHROPIC_API_KEY")`. With `env_key_fallback = true`, each registered provider's key is read from the environment once, at construction, and added to the transport's redactor. A key exported later is not used on `base_url` requests, while the provider's default client may still read it from the environment, and that late key is not redacted. With `env_key_fallback = false`, a default-endpoint request whose key is missing from the map fails with `LlmError::ConfigError`, and a `base_url` request sends an empty key.
 
-Error text from the transport is redacted for every secrets-map value and every env key read at construction. The body of a 2xx reply to a streamed request that is not server-sent events is dropped rather than echoed.
+Error text from the transport is redacted for every secrets-map value, every env key read at construction, and the credential headers (`authorization`, `proxy-authorization`, `x-api-key`, `api-key`) of the request that failed. The body of a 2xx reply to a streamed request that is not server-sent events is dropped rather than echoed.
+
+**`base_url` overrides.** The path is normalized to end in one `/`, so `/v1`, `/v1/` and `/v1//` are the same base, and a query string such as `?api-version=2024-06-01` is kept on the completion route and on effort probes. A `base_url` that is not http(s), carries a user name or password, or has no host is refused before anything is sent.
+
+The four built-in providers are described by `ProviderDescriptor::builtins()`, and `KNOWN_PROVIDERS` lists their names. `ProviderDescriptor::builtin("anthropic")` gives a provider's protocol (`ProviderProtocol::Anthropic`) and its key env var.
+
+### Serve your own provider
+
+A custom `LlmTransport` can serve a provider name orno does not know. Validation rejects unknown names, so register each one through `ValidationOptions`:
+
+```rust
+use orno_core::llm::ProviderDescriptor;
+use orno_core::pipeline::{PipelineSpec, ValidationOptions};
+
+let options = ValidationOptions::default().with_provider(ProviderDescriptor::custom("acme"));
+spec.validate_with(&options)?;
+// or, for a plan value: PipelineSpec::from_plan_value_with(value, declared, &options)
+```
+
+`validate` and `from_plan_value` accept only the built-in providers. A custom name that repeats a built-in one is ignored, and the built-in descriptor wins.
+
+Three trait methods have defaults written for in-process transports. A transport that talks to a network service should override them:
+
+- **`prepare_protected(req, policy)`** runs before the loop records a request start on a privacy-protected call. Check every URL the transport will reach with `policy.check_destination(url)`; it returns `AgentError::PrivacyBlocked` for a refused destination. `DestinationPolicy::unrestricted()` only checks the URL shape, and `DestinationPolicy::from_middleware(middleware)` also applies the agent's `pii` rules.
+- **`resolve_effort(req, policy)`** reports the effort level sent for `req`. Probe an endpoint you did not prepare only when `policy.allows_unprepared_probe()` is true, which is the case without `pii`.
+- **`estimate_input_bytes(req)`** sizes a request for the context budget. The default is `middleware::budget::wire_input_bytes`, the OpenAI-compatible wire shape. Override it when your wire format is much larger or smaller, so history eviction and the final estimate use the same number. `GenAiTransport` uses the Anthropic shape for `anthropic` and the default for the others.
+
+To show a validated plan in an inspector, use `PipelineSpec::to_plan_display_value`.
+If your host knows the declared values, pass them and the declared names to
+`to_plan_display_value_with` so credentials in free text are masked too.
 
 ## Build the agent and the request
 
@@ -153,13 +255,14 @@ Error text from the transport is redacted for every secrets-map value and every 
 `LoopAgentConfig.tools` is every handler the agent can dispatch to. `AgentRequest.allowed_tools` is the subset this call exposes to the model.
 
 ```rust
-use orno_core::sandbox::Bwrap;
+use orno_core::sandbox::{Bwrap, SandboxBackend};
 use orno_core::tool::{ToolHandler, builtin_handlers};
 
 let redactor = Arc::new(Redactor::new(&secrets));
-// Without a Bwrap, every sandboxed Bash call is denied.
-let bwrap = Bwrap::locate().ok().map(Arc::new);
-let mut tools: Vec<Arc<dyn ToolHandler>> = builtin_handlers(&redactor, 2048, bwrap);
+let backend = Bwrap::locate()
+    .ok()
+    .map(|backend| Arc::new(backend) as Arc<dyn SandboxBackend>);
+let mut tools: Vec<Arc<dyn ToolHandler>> = builtin_handlers(&redactor, 2048, backend);
 tools.push(Arc::new(ApproveRender { approvals: approvals_tx }));   // defined below
 
 let agent = LoopAgent::new(LoopAgentConfig {
@@ -173,7 +276,7 @@ let agent = LoopAgent::new(LoopAgentConfig {
 req.allowed_tools = vec!["Read".into(), "approve_render".into()];
 ```
 
-`Bwrap::locate()` looks for `bwrap` on `PATH` and returns a `SandboxError` without the `sandbox` feature, off Linux, or when `bwrap` is missing. With `None` in its place, every `Bash` call under a `policy.sandbox` is denied, even with the feature on.
+`Bwrap::locate()` looks for `bwrap` on `PATH` and returns a `SandboxError` without the `sandbox` feature, off Linux, or when `bwrap` is missing. Embedders can supply their own `SandboxBackend`. Every `Bash` call under a `policy.sandbox` requires an available backend and the `sandbox` feature.
 
 The call fails before any model request when the request is inconsistent:
 
@@ -229,7 +332,7 @@ A pipeline runs the plan-time checks in `pipeline/checks.rs` before any call. A 
 - **Roots.** No root may contain `..`, because the jail check is lexical and lets `/work/../etc` through. `roots[0]` must be `rw`, since relative paths and the Bash cwd resolve against it.
 - **Budgets.** `max_total_tokens` above 0, `max_tool_calls` above 0 whenever tools are allowed, `max_message_history_bytes` set when `on_history_overflow` is `summarize`, and `max_output_tokens` above 0 and below the context budget's `window_tokens`.
 - **Cost.** `max_cost_usd` must be finite and above 0, and every price field finite and at least 0. Without `AgentRequest.price`, the `max_cost_usd` cap is not enforced: the loop logs a `tracing` warning per response and carries on. Give a price to the agent and to every subagent it can reach.
-- **Model and endpoint.** `effort` must not be combined with a legacy effort suffix on the model name, and the provider must be a known one. To check an endpoint override, call `pipeline::checks::check_endpoint(agent, base_url, headers)`, which is `pub`.
+- **Model and endpoint.** `effort` must not be combined with a legacy effort suffix on the model name, and the provider must be a built-in one or one registered through `ValidationOptions` (see [Serve your own provider](#serve-your-own-provider)). To check an endpoint override, call `pipeline::checks::check_endpoint(agent, base_url, headers)`, which is `pub`.
 - **Middleware.** The `middleware` settings are not validated.
 - **Subagents.** A child's `max_subagent_depth` must be at most the parent's minus one. A child with `allow_mutations` or `allow_network` beyond its parent's is still caught at run time: its subagent tool carries the child's effect, so the parent's policy denies each call to it. Only an `allow_context_writes` beyond the parent's goes unchecked. A child's roots and its shell beside an ancestor's `ro` root are still checked on each call.
 - **Warnings.** `pipeline::checks::warnings` (domain lists under `allow_network: false`, MCP tools next to roots or domains) never runs. It is `pub`, so call it with your agents as a `BTreeMap<String, AgentConfig>`.
@@ -280,13 +383,13 @@ let site = SandboxSite {
     spec: policy.sandbox.as_mut().expect("set above"),
     roots: Some(policy.roots.as_slice()),
 };
-let bwrap = prepare([site], Path::new("/srv/renders"), Bwrap::locate)?;
-let tools = builtin_handlers(&redactor, 2048, bwrap);
+let backend = prepare([site], Path::new("/srv/renders"), Bwrap::locate)?;
+let tools = builtin_handlers(&redactor, 2048, backend);
 ```
 
 - `SandboxSpec::check(at, &mut errors)` reports shape problems without touching the file system. `at` prefixes each message.
 - `SandboxSpec::rw_within(&roots)` is `true` when every `rw` path is absolute and lexically inside one of `roots`.
-- `sandbox::prepare(sites, base, locate)` is the run-start step of a pipeline. It finds `bwrap` through `locate`, resolves relative paths against `base`, canonicalizes them, and rechecks `rw` against the roots once symlinks are followed. It fails with `SandboxError::FeatureDisabled` without the `sandbox` feature, and with a `SandboxError` when `bwrap` is missing or a path does not resolve. If you skip it, the paths stay unresolved and `rw` is never checked against the real directories. Either way the shell does not run unconfined: without a `Bwrap`, every sandboxed `Bash` call is denied.
+- `sandbox::prepare(sites, base, locate)` is the run-start step of a pipeline. It obtains a backend through `locate`, resolves relative paths against `base`, canonicalizes them, and rechecks `rw` against the roots once symlinks are followed. It fails with `SandboxError::FeatureDisabled` without the `sandbox` feature, and with a `SandboxError` when `bwrap` is missing or a path does not resolve. Call it before running the pipeline so mounts are checked against the real directories. A sandboxed `Bash` call requires a backend.
 
 ## Carry history across calls
 
@@ -322,7 +425,7 @@ Two constants in `orno_core::agent` mark synthetic results:
 
 ## Gate the loop with hooks
 
-`LoopHooks` gives you three awaited callbacks. Each defaults to `Ok(())`, so implement only the ones you need. This one keeps a credit ledger and journals each finished tool call:
+`LoopHooks` provides five awaited callbacks. Each defaults to `Ok(())`. This ledger uses three of them to track model calls and journal finished tool calls.
 
 ```rust
 use std::sync::Mutex;
@@ -380,9 +483,12 @@ let agent = LoopAgent::new(config).with_hooks(Arc::new(ledger));
 | Hook              | Fires                                                                                          | An abort                      |
 | ----------------- | ---------------------------------------------------------------------------------------------- | ----------------------------- |
 | `before_llm_call` | Before every paid model request, `LlmCallKind::Turn` or `LlmCallKind::Summary` (compaction).    | Sends nothing.                |
+| `before_llm_request` | After `before_llm_call`, with the protected provider request. | Sends nothing. |
+| `after_llm_call` | After model usage is charged and response middleware protects the reply. | Stops before the reply enters history or dispatch. |
 | `before_dispatch` | Before a turn's tool calls run, with arguments as the model sent them and reasoning verbatim.  | Runs none of the calls.       |
 | `after_result`    | After each tool result, with the exact `ToolResult` message history and transcript receive.    | Skips the turn's later calls. |
 
+- The request observer receives the provider copy without the endpoint override, which can carry credentials. The response observer sees protected tool arguments in a copy of the reply. Under `pii` both observers omit reasoning changed by the privacy policy.
 - `before_dispatch` sees tool arguments and reasoning as the model sent them, without `pii` filtering or secret redaction.
 - When `pii` is enabled, the response privacy check covers the turn text, tool names and IDs, and readable data in provider blocks in `raw`. Opaque raw fields pass through.
 - `after_result` sees the call and result prepared for core history and the transcript. Apply your application's data policy before storing hook inputs. Read the transcript for `INTERRUPTED_TOOL_RESULT` closures, which skip the hook.
@@ -398,13 +504,92 @@ name.
   sending another model request, running a tool, or accepting `Respond`.
   An allow from `after_result` for an already accepted `Respond` lets the call
   succeed with the answer it has.
-- For subagents at depth 1 and deeper, the parent polls cancellation before
-  the subagent tool future and drops that future if cancelled. The subagent
-  runs the same hooks with its own `agent_name`, `depth`, and `iteration`.
-  Its abort ends the root call once root dispatch receives the typed `HookAborted`.
-  Cancellation can still win while the child failure event is being published.
+- Subagents use the root cancellation signal and run the same hooks with their
+  own `agent_name`, `depth`, and `iteration`. Cancellation takes precedence in
+  a child hook and lets started child requests publish their terminal events.
+  A child abort ends the run once it reaches root dispatch. Cancellation can
+  still win while the child failure event is being published.
 
 Make hook side effects idempotent or atomic. Put waits for human input in a tool.
+
+## Add a middleware stage
+
+A hook can only allow or abort a call. A `MiddlewareStage` can also rewrite it.
+Register stages with `LoopAgent::with_middleware_stage`. Each stage sees
+the provider copy of every model request, including the compaction summary, and
+every reply. Stages run in the order you register them. Subagent loops driven by
+the agent run them too.
+
+```rust
+use async_trait::async_trait;
+use orno_core::middleware::{MiddlewareStage, StageOutcome, StageRequest, StageResponse};
+
+struct HouseStyle;
+
+#[async_trait]
+impl MiddlewareStage for HouseStyle {
+    fn name(&self) -> &str {
+        "house_style"
+    }
+
+    async fn on_request(&self, stage: StageRequest<'_>) -> StageOutcome {
+        let system = stage.request.system.as_deref().unwrap_or_default();
+        stage.request.system = Some(format!("{system}\nAnswer in British English.").into());
+        StageOutcome::Continue
+    }
+
+    async fn on_response(&self, stage: StageResponse<'_>) -> StageOutcome {
+        if stage.response.content.contains("DRAFT") {
+            return StageOutcome::Abort { reason: "draft reply".into() };
+        }
+        StageOutcome::Continue
+    }
+}
+
+let agent = LoopAgent::new(config).with_middleware_stage(Arc::new(HouseStyle));
+```
+
+Stages are trusted embedder code: they see what the built-in checks let through, and
+the checks run around the whole chain, not between stages. A later stage sees an
+earlier stage's edits before any check has looked at them.
+
+Built-in middleware still applies around the chain:
+
+- Before the chain, requests pass the identity and input privacy checks, so a
+  stage never sees raw data that `pii` removes. The checks scan the provider and
+  model names, non-credential endpoint headers, the prompt, the system prompt,
+  message text, raw blocks, tool-call names, ids and arguments, tool-result ids
+  and text, and tool declarations. Provider reasoning in earlier assistant
+  messages is not scanned: it goes back verbatim, since the provider wrote it
+  and may have signed it.
+- After the request chain, existing messages must be unchanged and any
+  appended messages must be plain user text. A violation ends the call with
+  `AgentError::HookAborted` (`middleware.request`) before the transport is called.
+  Input privacy checks changed system text, changed prompts and appended text.
+- Stages may change the system prompt on conversation turns and the separate
+  prompt on unseeded turns. They may set or lower a positive completion cap,
+  and set or move a deadline earlier. Summary requests allow only tighter
+  limits. The loop restores other fields, including the retry policy, from the
+  protected request entering the chain and logs their names.
+- Appended text applies to that provider request alone. Context fitting keeps
+  it as fixed input while evicting whole units of existing history, retaining
+  the newest unit and pinned task. If the protected input cannot fit, the
+  call fails with `AgentError::ContextOverflow` before dispatch.
+- Before the reply chain, response privacy checks the text, finish reason,
+  tool-call names and ids, and raw blocks. Stages may edit reply text only.
+  Leave tool-call arguments as received. The loop compares them by JSON value.
+  Other edits end the call with `AgentError::HookAborted` (`middleware.response`)
+  after the transport call. The reply stays out of the output and transcript.
+  Validation and final egress precede the public `before_dispatch` hook and
+  tool dispatch.
+- `StageOutcome::Abort { reason }` ends the call with
+  `AgentError::HookAborted { hook, reason }`, where `hook` is the stage's
+  `name()`. Later stages do not run. An abort on a request sends nothing. An
+  abort on a reply keeps it out of the returned call and the transcript only.
+  By then the `llm_response_received` event's excerpt already carries the reply
+  as the response check left it, and a turn streamed without `pii` has already
+  sent its text deltas; neither is taken back. Keep personal data out of
+  `reason`; only its length is logged.
 
 ## Cancel and resume
 
@@ -435,7 +620,7 @@ if matches!(run.result, Err(AgentError::Cancelled)) {
 The timer needs tokio's `time` feature.
 
 - `cancel()` is idempotent and stays in force: it cancels every call holding a signal of the pair, now and later. Create a fresh pair for each call. Dropping the handle cancels nothing.
-- A cancel can drop an LLM request, a tool future, a whole subagent loop, or a [pending hook](#gate-the-loop-with-hooks). No model request follows it.
+- Cancellation stops pending LLM requests, tool calls and [hooks](#gate-the-loop-with-hooks). Subagents observe the same signal and publish terminal events for started requests and child calls.
 - When the call returns `AgentError::Cancelled`, the transcript closes every open call with `INTERRUPTED_TOOL_RESULT`, so `history ++ transcript` is a valid history.
 - To resume, pass that history with a new `initial_prompt`, or with an empty one to let the model continue.
 
@@ -488,6 +673,17 @@ impl ToolHandler for ApproveRender {
 
 This needs tokio's `sync` feature.
 
+The loop dispatches through `invoke_output`, which wraps the text from `invoke`
+by default. To invoke a handler directly, build its context with
+`ToolInvocation::new(run_id, node_id, call_id, &bash_env)` and set any optional
+fields it needs.
+
+For plan validation with custom handlers, pass
+`ValidationOptions::default().with_tool(handler.descriptor())` to
+`PipelineSpec::validate_with` or `PipelineSpec::from_plan_value_with`. Register the
+same handler with `LoopAgentConfig.tools` for dispatch. Override `effects()`
+to combine the mutation, network and context-write grants independently.
+
 **A restart loses the call in progress.** The recipes in this guide store a call's transcript only after `agent.run` returns. If your process restarts while the gate waits, the call's transcript is never returned, so the whole call is lost, including tool calls in it that already ran. An agent resumed from the last stored history may run them again.
 
 To narrow that, make side-effecting tools idempotent on an application key the handler checks itself, such as a domain job id, or the tool name plus its canonical arguments. Do not key on `call_id`: a resumed agent repeats its calls under new provider `call_id`s, so an id check never matches. Recording finished calls from `after_result`, as the ledger's `journal` does, still gives you an audit log, but not a dedup key: a call still running at the restart never reaches it, and the ledger skips subagent calls.
@@ -518,11 +714,12 @@ req.stream = Some(Arc::new(ToUi(tx)));
 - Deltas are raw, unredacted model text. The reply in `AgentOutput.content` and the transcript stays authoritative.
 - Only conversation turns stream. Compaction summaries, subagents, and any request under the `pii` middleware do not.
 - Deltas are not events: nothing reaches the `EventSink` for them.
-- A streamed turn carries no raw blocks (next section).
+- Reasoning arrives as `StreamDelta::Reasoning`, apart from the reply text; the `if let` above skips it.
+- A streamed turn keeps the raw blocks whose stream completed (next section).
 
 ## Keep raw blocks and send images
 
-**Raw blocks.** Provider content orno does not model, such as Anthropic's `server_tool_use`, comes back as `RawBlock { provider, model, data }` on `OrnoChatMessage::Assistant { raw, .. }` and `ToolCalls { raw, .. }`. Store them with the history. They are sent back only on requests to the same `provider`, and only non-streamed replies carry them, so leave `stream` unset for agents that depend on them.
+**Raw blocks.** Provider content orno does not model, such as Anthropic's `server_tool_use`, comes back as `RawBlock { provider, model, data }` on `OrnoChatMessage::Assistant { raw, .. }` and `ToolCalls { raw, .. }`. Store them with the history. They are sent back only on requests to the same `provider`. A streamed reply carries the blocks that finished streaming, rebuilt for Anthropic only: at most 64 blocks and 4 MiB of block data per attempt, so blocks past either bound are left out, as is a block still open when the stream ends.
 
 **Images in a user turn.** `initial_prompt` is text only. To send an image with the task, put a `User` message with images last in the history and leave the prompt empty. That pushed message is not in `run.transcript`, so store it yourself, before you call `agent.run`:
 
@@ -618,11 +815,11 @@ let mut child = Command::new("video-mcp-server")
 let stdout = child.stdout.take().expect("stdout is piped");
 let stdin = child.stdin.take().expect("stdin is piped");
 
-let mut client = RmcpClient::from_pipes("video".to_string(), stdout, stdin)
+let client = RmcpClient::from_pipes("video".to_string(), stdout, stdin)
     .with_call_timeout(None)?                              // renders take as long as they take
     .with_startup_timeout(Some(Duration::from_secs(10)))?;
-let advertised = client.initialize().await?;
 let client: Arc<dyn McpClient> = Arc::new(client);
+let advertised = client.initialize().await?;
 
 let mcp_tools: Vec<Arc<dyn ToolHandler>> = advertised
     .into_iter()
@@ -658,7 +855,39 @@ This needs tokio's `process` feature. Add the handlers to `LoopAgentConfig.tools
 
 A call that runs out of time returns `McpError::CallTimedOut`, which the model sees as a tool error, and the loop continues. If startup runs out of time, `initialize` fails with `McpError::HandshakeFailed`, whose source is an `McpStartupTimeout`. When that limit is under a second, `McpStartupTimeout.limit_secs` reports it rounded up to whole seconds.
 
-**Lifecycle.** The pipes serve one `initialize` attempt. `shutdown` takes `&mut self` and only closes orno's ends of the pipes: call it through `Arc::get_mut` once the agent and the handlers are dropped, then stop the child yourself.
+**Lifecycle.** The pipes serve one initialize attempt. Call `client.shutdown().await?` through the shared `Arc<dyn McpClient>` to close orno's ends of the pipes, then stop the child yourself. The same connection supports overlapping tool calls from separate agents.
+
+For a complete script run, use `execution::RunBuilder` with a validated `PipelineSpec`, an event sink and a shared redactor. Register custom provider and tool descriptors through the builder, then call `preflight` before creating the optional tape. Build the redactor with `Redactor::for_pipeline` if the host supplies the environment lookup.
+
+```rust,ignore
+use orno_core::agent::cancel_pair;
+use orno_core::execution::{RunBindings, RunBuilder, ScriptTape, new_run_id};
+
+let preparation = RunBuilder::new(spec, sink, redactor)
+    .with_transport(transport)
+    .preflight(&secrets)?;
+let (cancel, signal) = cancel_pair();
+let run = preparation.start(
+    RunBindings {
+        run_id: new_run_id(),
+        env,
+        clock_ms: 0.0,
+        started_at: tokio::time::Instant::now(),
+        tape: ScriptTape::default(),
+    },
+    signal.cancelled(),
+).await?;
+let completion = run.run(&vm, &signal).await;
+if let Some(error) = completion.recording_error {
+    return Err(error.into());
+}
+```
+
+Call `cancel.cancel()` from the host to stop dispatch and settle outstanding calls. `PreparedRun` drains MCP sessions, finishes worktree cleanup, and awaits durable recording synchronization before emitting a terminal event. The outcome commits at the end of MCP drain. A cancellation during cleanup or tape sync leaves that outcome in force. When recording, pass the same downstream sink to the builder and to `TapeRecorder`. `ScriptRunner::run` also works for callers who manage their own executors and lifecycle.
+
+For servers declared in a `PipelineSpec`, start a `McpSessionPool` with the run's event sink, redactor and cancellation future. It starts referenced servers, discovers tools and expands the plan's wildcards. Add the result of `take_tool_handlers()` to the agent's tools and call `pool.shutdown().await` at run end. The pool drains initialized sessions if startup fails or the cancellation future resolves. Enable `mcp-auth` for OAuth servers.
+
+For a run with a privacy policy, set `McpSessionConfig.metadata_only` and disable the `rmcp` target and its descendants in the host's tracing subscriber (for example, `rmcp=off` in an `EnvFilter`). The pool omits stdio stderr contents and suppresses inline startup tracing for both transports. The pinned rmcp release spawns its service and HTTP workers on Tokio, where they use the global subscriber and can trace full protocol messages, including tool replies. Apply the filter before starting the pool and keep it active through shutdown.
 
 **Without the `mcp` feature**, implement `McpClient` and wrap it in the same `McpToolHandler`:
 
@@ -674,7 +903,7 @@ impl McpClient for InProcessRenderer {
     fn server_name(&self) -> &str {
         "video"
     }
-    async fn initialize(&mut self) -> Result<Vec<McpTool>, McpError> {
+    async fn initialize(&self) -> Result<Vec<McpTool>, McpError> {
         Ok(vec![McpTool {
             name: "render".into(),
             description: "Render a storyboard shot.".into(),
@@ -684,7 +913,7 @@ impl McpClient for InProcessRenderer {
     async fn call_tool(&self, tool: &str, args: Value) -> Result<McpToolCallResult, McpError> {
         Ok(McpToolCallResult { ok: true, content: format!("{tool} queued: {args}") })
     }
-    async fn shutdown(&mut self) -> Result<(), McpError> {
+    async fn shutdown(&self) -> Result<(), McpError> {
         Ok(())
     }
 }

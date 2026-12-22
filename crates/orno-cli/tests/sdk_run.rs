@@ -105,6 +105,34 @@ fn names_option_and_value(stderr: &str, option: &str, value: &str) -> bool {
 }
 
 #[test]
+fn sdk_v1_parser_refuses_custom_kinds() {
+    for kind in ["custom", "custom/fixture"] {
+        let call = json!({
+            "type": "call", "id": 41, "kind": kind, "name": "fixture", "payload": {}
+        });
+        let output = assert_cmd::Command::from_std(sdk_command())
+            .timeout(Duration::from_secs(5))
+            .write_stdin(format!("{call}\n"))
+            .output()
+            .expect("run SDK worker");
+        let stdout = String::from_utf8(output.stdout).expect("UTF-8 SDK stdout");
+        let stderr = String::from_utf8(output.stderr).expect("UTF-8 SDK stderr");
+        assert_eq!(output.status.code(), Some(1), "{kind}: {stderr}");
+
+        let mut lines = stdout.lines();
+        let ready: Value = serde_json::from_str(lines.next().expect("SDK ready frame"))
+            .expect("SDK ready frame JSON");
+        assert_eq!(ready["type"], "ready");
+        assert!(lines.next().is_none(), "{kind}: {stdout}");
+        assert!(stderr.contains("invalid SDK run request"), "{stderr}");
+        assert!(
+            stderr.contains("call") && stderr.contains("kind") && !stderr.contains(kind),
+            "{stderr}"
+        );
+    }
+}
+
+#[test]
 fn drives_orno_from_callbacks_without_a_pipeline_file() {
     let mut child = sdk();
     let mut stdin = child.stdin.take().expect("SDK stdin");
@@ -154,10 +182,12 @@ fn drives_orno_from_callbacks_without_a_pipeline_file() {
     let final_message = read_past_events(&mut stdout, &mut events);
     assert_eq!(final_message["type"], "finished");
     assert_eq!(final_message["ok"], true);
-    assert_eq!(final_message["output"], json!({"ran": true}));
+    assert!(final_message.get("output").is_none());
     assert!(events.iter().any(|event| event["node_id"] == "git#1"));
     assert_eq!(events.first().expect("start event")["type"], "run_started");
-    assert_eq!(events.last().expect("finish event")["type"], "run_finished");
+    let run_finished = events.last().expect("finish event");
+    assert_eq!(run_finished["type"], "run_finished");
+    assert_eq!(run_finished["output"], json!({"ran": true}));
     assert!(child.wait().expect("wait for Orno").success());
 }
 
@@ -206,6 +236,186 @@ fn refuses_an_invalid_plan_before_starting_the_callback() {
     assert!(!child.wait().expect("wait for Orno").success());
 }
 
+#[test]
+fn sdk_redacts_declared_secret_values_from_plan_setup_errors() {
+    let canary = "fixture-sdk-secret-scheme";
+    let mut plan = small_budget();
+    plan["mcp_servers"]["fixture"] = json!({
+        "transport": "http",
+        "url": format!("{canary}://example.invalid"),
+    });
+    let start = start_frame(&plan, &json!({"SDK_TEST_TOKEN": canary}));
+    let output = assert_cmd::Command::from_std(sdk_command())
+        .timeout(Duration::from_secs(5))
+        .write_stdin(format!("{start}\n"))
+        .output()
+        .expect("run SDK worker");
+    assert_eq!(output.status.code(), Some(1), "worker refused the setup");
+
+    let stdout = String::from_utf8(output.stdout).expect("UTF-8 SDK stdout");
+    let mut lines = stdout.lines();
+    let ready: Value =
+        serde_json::from_str(lines.next().expect("SDK ready frame")).expect("SDK ready frame JSON");
+    assert_eq!(ready["type"], "ready");
+    assert!(
+        lines.next().is_none(),
+        "setup failed before the run started"
+    );
+    let stderr = String::from_utf8(output.stderr).expect("UTF-8 SDK stderr");
+    assert!(
+        !stderr.contains(canary),
+        "SDK startup diagnostics exposed a declared secret value"
+    );
+    assert!(stderr.contains("validating the SDK pipeline plan"));
+    assert!(stderr.contains("url scheme"));
+    assert!(stderr.contains("use https or http://localhost"));
+}
+
+#[test]
+fn sdk_masks_auth_metadata_and_prefix_in_post_resolution_setup_errors() {
+    let mut plan = small_budget();
+    plan["mcp_servers"]["fixture"] = json!({
+        "transport": "http",
+        "url": "https://mcp.example.invalid/rpc",
+        "auth": { "kind": "oauth_client_secret", "client_id": "fixture-sdk-client-id",
+                  "client_secret": { "$secret": "SDK_TEST_TOKEN", "prefix": "fixture-sdk-prefix" } }
+    });
+    plan["git"] = json!({
+        "repo": "missing-fixture-sdk-client-id-fixture-sdk-prefix-fixture-sdk-token",
+        "max_worktrees": 1,
+        "merge_into": []
+    });
+    let refusal = refused_start(&start_frame(
+        &plan,
+        &json!({"SDK_TEST_TOKEN": "fixture-sdk-token"}),
+    ));
+    assert!(
+        refusal.stderr.contains("the run needs a git repository"),
+        "{}",
+        refusal.stderr
+    );
+    for marker in [
+        "fixture-sdk-client-id",
+        "fixture-sdk-prefix",
+        "fixture-sdk-token",
+    ] {
+        assert!(!refusal.stderr.contains(marker), "SDK setup emits {marker}");
+    }
+}
+
+#[cfg(all(unix, feature = "test-transport"))]
+const OAUTH_STARTUP_FAILURE_MCP: &str = r#"
+import json
+import sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from threading import Thread
+
+class Handler(BaseHTTPRequestHandler):
+    def reply(self, status, value=None):
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        if value is not None:
+            self.wfile.write(json.dumps(value).encode())
+
+    def do_GET(self):
+        if self.path != "/.well-known/oauth-authorization-server":
+            return self.reply(405)
+        self.reply(200, {
+            "issuer": base, "authorization_endpoint": base + "/authorize",
+            "token_endpoint": base + "/token", "response_types_supported": ["code"],
+            "token_endpoint_auth_methods_supported": ["client_secret_post"],
+        })
+
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers["Content-Length"]))
+        if self.path == "/token":
+            return self.reply(200, {"access_token": token, "token_type": "Bearer", "expires_in": 60})
+        if self.headers.get("Authorization") != "Bearer " + token:
+            return self.reply(401)
+        request = json.loads(body)
+        method = request["method"]
+        if method == "initialize":
+            result = {
+                "protocolVersion": request["params"]["protocolVersion"],
+                "capabilities": {"tools": {}}, "serverInfo": {"name": "fixture", "version": "1"},
+            }
+            return self.reply(200, {"jsonrpc": "2.0", "id": request["id"], "result": result})
+        if method == "tools/list":
+            error = {"code": -32603, "message": f"listing failed for {token} and {client_id}"}
+            return self.reply(200, {"jsonrpc": "2.0", "id": request["id"], "error": error})
+        self.reply(202)
+
+token, client_id = sys.argv[1:]
+with HTTPServer(("127.0.0.1", 0), Handler) as server:
+    base = f"http://127.0.0.1:{server.server_port}"
+    print(base, flush=True)
+    Thread(target=server.serve_forever, daemon=True).start()
+    sys.stdin.read()
+"#;
+
+#[cfg(all(unix, feature = "test-transport"))]
+#[test]
+fn run_modes_redact_late_oauth_tokens_from_startup_errors() {
+    const TOKEN: &str = "fixture-mcp-access-token";
+    const CLIENT_ID: &str = "fixture-mcp-client-id";
+    let mut server = Command::new("python3")
+        .args(["-c", OAUTH_STARTUP_FAILURE_MCP, TOKEN, CLIENT_ID])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("start OAuth fixture");
+    let mut base = String::new();
+    BufReader::new(server.stdout.take().expect("fixture stdout"))
+        .read_line(&mut base)
+        .expect("read fixture address");
+    assert!(!base.is_empty(), "OAuth fixture exited before it was ready");
+
+    let mut plan = small_budget();
+    plan["agents"]["user"] = json!({
+        "model": "m", "provider": "openai", "allowed_tools": ["mcp.fixture.*"],
+        "policy": {"max_iterations": 1, "max_total_tokens": 1000, "max_tool_calls": 1,
+                   "max_subagent_depth": 0, "allow_mutations": true, "allow_network": true,
+                   "max_parse_retries": 0},
+    });
+    plan["mcp_servers"]["fixture"] = json!({
+        "transport": "http", "url": format!("{}/mcp", base.trim()),
+        "auth": {"kind": "oauth_client_secret", "client_id": CLIENT_ID,
+                 "client_secret": "fixture-mcp-client-secret"},
+    });
+    let root = tempfile::tempdir().expect("pipeline directory");
+    let path = root.path().join("pipeline.js");
+    std::fs::write(
+        &path,
+        format!("export function plan() {{ return {plan}; }} export async function run() {{}}"),
+    )
+    .expect("write pipeline");
+    let cli = assert_cmd::Command::cargo_bin("orno")
+        .expect("orno binary")
+        .args(["run"])
+        .arg(path)
+        .env("ORNO_TEST_LLM_TRANSPORT", "dummy")
+        .timeout(Duration::from_secs(15))
+        .output()
+        .expect("run CLI");
+    let sdk = refused_start(&start_frame(&plan, &json!({})));
+    drop(server.stdin.take());
+    assert!(server.wait().expect("reap OAuth fixture").success());
+
+    assert_eq!(cli.status.code(), Some(1));
+    for (mode, stderr) in [
+        ("CLI", String::from_utf8(cli.stderr).expect("CLI stderr")),
+        ("SDK", sdk.stderr),
+    ] {
+        let error = stderr.lines().find(|line| line.starts_with("error: "));
+        assert!(
+            error.is_some_and(|line| line.contains("listing failed for *** and ***")),
+            "{mode} did not mask both startup secrets in its final error: {stderr}"
+        );
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn closing_the_client_during_mcp_startup_stops_the_run() {
@@ -214,6 +424,8 @@ fn closing_the_client_during_mcp_startup_stops_the_run() {
 
     let dir = tempfile::tempdir().expect("MCP fixture directory");
     let started = dir.path().join("started");
+    let first = dir.path().join("first.py");
+    write_mcp_discovery_fixture(&first);
     let mut child = sdk();
     let mut stdin = child.stdin.take().expect("SDK stdin");
     let mut stdout = BufReader::new(child.stdout.take().expect("SDK stdout"));
@@ -225,13 +437,15 @@ fn closing_the_client_during_mcp_startup_stops_the_run() {
             "plan": {
                 "budget": {"max_agent_calls": 1, "timeout_secs": 20},
                 "agents": {"user": {
-                    "model": "m", "provider": "openai", "allowed_tools": ["mcp.slow.*"],
+                    "model": "m", "provider": "openai", "allowed_tools": ["mcp.first.*", "mcp.slow.*"],
                     "policy": {"max_iterations": 1, "max_total_tokens": 1000,
                         "max_tool_calls": 1, "max_subagent_depth": 0,
                         "allow_mutations": true, "allow_network": true,
                         "max_parse_retries": 0}
                 }},
-                "mcp_servers": {"slow": {
+                "mcp_servers": {
+                    "first": {"transport":"stdio","command":["python3",first]},
+                    "slow": {
                     "transport": "stdio",
                     "command": ["sh", "-c", "touch \"$1\"; exec sleep 15", "mcp", started]
                 }}
@@ -251,6 +465,7 @@ fn closing_the_client_during_mcp_startup_stops_the_run() {
         if let Some(status) = child.try_wait().expect("try waiting for Orno") {
             assert!(server_started, "MCP fixture did not start");
             assert!(!status.success());
+            assert_mcp_startup_drain(&mut stdout);
             return;
         }
         sleep(Duration::from_millis(10));
@@ -258,6 +473,249 @@ fn closing_the_client_during_mcp_startup_stops_the_run() {
     child.kill().expect("stop unresponsive Orno");
     child.wait().expect("reap Orno");
     panic!("Orno kept waiting for the MCP server after the SDK disconnected");
+}
+
+#[cfg(unix)]
+#[test]
+fn sigint_during_failed_mcp_startup_drain_wins() {
+    assert_host_signal_during_failed_mcp_startup_drain("-INT", 130);
+}
+
+#[cfg(unix)]
+#[test]
+fn sigterm_during_failed_mcp_startup_drain_wins() {
+    assert_host_signal_during_failed_mcp_startup_drain("-TERM", 143);
+}
+
+#[cfg(unix)]
+#[test]
+fn stalled_file_stdout_keeps_startup_failure_exit() {
+    assert_stalled_file_startup_exit(None, 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn stalled_file_stdout_keeps_sigint_exit() {
+    assert_stalled_file_startup_exit(Some("-INT"), 130);
+}
+
+#[cfg(unix)]
+#[test]
+fn stalled_file_stdout_keeps_sigterm_exit() {
+    assert_stalled_file_startup_exit(Some("-TERM"), 143);
+}
+
+#[cfg(unix)]
+fn assert_stalled_file_startup_exit(signal: Option<&str>, expected: i32) {
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+
+    let dir = tempfile::tempdir().unwrap();
+    let entered = dir.path().join("entered");
+    let release = dir.path().join("release");
+    let mut plan = failed_mcp_startup_plan(&entered, &release);
+    plan["mcp_servers"]["first"]["command"] = json!([
+        "sh",
+        "-c",
+        "read -r line && touch \"$1\"; while [ ! -e \"$2\" ]; do sleep 0.02; done",
+        "fixture",
+        entered,
+        release,
+    ]);
+    let path = dir.path().join("pipeline.js");
+    std::fs::write(
+        &path,
+        format!("export function plan() {{ return {plan}; }} export async function run() {{}}"),
+    )
+    .unwrap();
+    let (_unread, mut writer) = UnixStream::pair().unwrap();
+    let stdout = Stdio::from(OwnedFd::from(writer.try_clone().unwrap()));
+    let mut child = Command::new(env!("CARGO_BIN_EXE_orno"))
+        .arg("run")
+        .arg(path)
+        .env("ORNO_TEST_LLM_TRANSPORT", "dummy")
+        .stdout(stdout)
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    stall_stdout_during_mcp_handshake(&mut child, &entered, &mut writer);
+    if let Some(signal) = signal {
+        assert!(
+            Command::new("kill")
+                .args([signal, &child.id().to_string()])
+                .status()
+                .unwrap()
+                .success()
+        );
+    } else {
+        std::fs::write(release, "").unwrap();
+    }
+    let status = exit_within(&mut child, Duration::from_secs(12))
+        .expect("Orno must exit while stdout stays full and open");
+    assert_eq!(status.code(), Some(expected));
+    if signal.is_none() {
+        let mut stderr = String::new();
+        child
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut stderr)
+            .unwrap();
+        assert!(
+            stderr.contains("MCP server `first` failed to initialize"),
+            "{stderr}"
+        );
+    }
+}
+
+#[cfg(unix)]
+fn stall_stdout_during_mcp_handshake(
+    child: &mut Child,
+    entered: &std::path::Path,
+    writer: &mut std::os::unix::net::UnixStream,
+) {
+    let deadline = Instant::now() + FRAME_WAIT;
+    while !entered.exists() {
+        if let Some(status) = child.try_wait().unwrap() {
+            panic!("Orno exited before the MCP handshake: {status}");
+        }
+        if Instant::now() >= deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("MCP handshake did not start");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // Fill the still-open stdout socket while the server holds its initialize reply.
+    writer.set_nonblocking(true).unwrap();
+    let padding = [b' '; 8192];
+    loop {
+        match writer.write(&padding) {
+            Ok(n) => assert!(n > 0),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(error) => panic!("could not fill stdout: {error}"),
+        }
+    }
+    writer.set_nonblocking(false).unwrap();
+}
+
+#[cfg(unix)]
+fn assert_host_signal_during_failed_mcp_startup_drain(signal: &str, code: i32) {
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("first.py");
+    write_mcp_discovery_fixture(&first);
+    let release = dir.path().join("release");
+    let fixture = std::fs::read_to_string(&first).unwrap();
+    std::fs::write(
+        &first,
+        fixture + "\nimport pathlib, time\nwhile not pathlib.Path(sys.argv[1]).exists():\n    time.sleep(0.01)\n",
+    ).unwrap();
+    let mut child = sdk();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    assert_eq!(read_message(&mut stdout)["type"], "ready");
+    let plan = failed_mcp_startup_plan(&first, &release);
+    send(&mut stdin, &start_frame(&plan, &json!({})));
+    let frames = Frames::read(stdout);
+    let deadline = Instant::now() + FRAME_WAIT;
+    loop {
+        let frame = frames.next_until(deadline).expect("partial cleanup starts");
+        let event = &frame["event"]["event"];
+        if event["type"] == "mcp_server_shutting_down" && event["server"] == "first" {
+            break;
+        }
+    }
+    assert!(
+        Command::new("kill")
+            .args([signal, &child.id().to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    std::fs::write(release, "").unwrap();
+    let status = exit_within(&mut child, Duration::from_secs(7)).expect("bounded shutdown");
+    let rest = frames.rest(Instant::now() + FRAME_WAIT).unwrap();
+    assert_eq!(status.code(), Some(code), "{rest:?}");
+    let events: Vec<_> = rest
+        .iter()
+        .filter(|frame| frame["type"] == "event")
+        .map(|frame| &frame["event"]["event"])
+        .collect();
+    assert!(
+        events
+            .iter()
+            .any(|event| event["type"] == "mcp_server_exited" && event["server"] == "first"),
+        "{events:?}"
+    );
+    let last = events.last().unwrap();
+    assert_eq!(last["type"], "run_finished");
+    assert_eq!(last["ok"], false);
+    assert_eq!(last["failed_nodes"], json!(["<interrupted>"]));
+    assert!(last["error"].is_null());
+}
+
+#[cfg(unix)]
+fn failed_mcp_startup_plan(first: &std::path::Path, release: &std::path::Path) -> Value {
+    json!({
+            "budget":{"max_agent_calls":1,"timeout_secs":20},
+            "agents":{"a":{
+                "provider":"openai","model":"fixture","allowed_tools":["mcp.first.*","mcp.later.*"],
+                "policy":{"max_iterations":1,"max_total_tokens":1000,"max_tool_calls":1,
+                          "max_subagent_depth":0,"allow_mutations":false,"allow_network":false}
+            }},
+            "mcp_servers":{
+                "first":{"transport":"stdio","effect":"read_only","command":["python3",first,release]},
+                "later":{"transport":"stdio","effect":"read_only","command":["false"]}
+            }
+    })
+}
+
+#[cfg(unix)]
+fn write_mcp_discovery_fixture(path: &std::path::Path) {
+    std::fs::write(
+        path,
+        r#"
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg["method"] == "initialize":
+        result = {"protocolVersion":"2024-11-05","capabilities":{"tools":{}},
+                  "serverInfo":{"name":"first","version":"1"}}
+    elif msg["method"] == "tools/list":
+        result = {"tools":[]}
+    else:
+        continue
+    print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":result}), flush=True)
+"#,
+    )
+    .unwrap();
+}
+
+#[cfg(unix)]
+fn assert_mcp_startup_drain(stdout: &mut impl Read) {
+    let mut remaining = String::new();
+    stdout
+        .read_to_string(&mut remaining)
+        .expect("read MCP lifecycle");
+    let stages: Vec<String> = remaining
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter_map(|frame| {
+            let event = &frame["event"]["event"];
+            (event["server"] == "first").then(|| event["type"].as_str().unwrap().to_owned())
+        })
+        .collect();
+    assert_eq!(
+        stages,
+        [
+            "mcp_server_starting",
+            "mcp_server_handshaked",
+            "mcp_server_shutting_down",
+            "mcp_server_exited"
+        ],
+        "{remaining}"
+    );
 }
 
 #[test]
@@ -377,63 +835,57 @@ fn secrets_arrive_by_value_and_stay_out_of_every_frame() {
 }
 
 #[test]
-fn malformed_secrets_are_refused_naming_the_name_never_the_value() {
-    // (secrets, env, text the error must contain, value that must never appear)
-    let cases = [
+fn invalid_secret_names_are_refused_without_echoing_keys_or_values() {
+    for (secrets, markers) in [
         (
             json!({"": "canary-empty-1"}),
-            json!({}),
-            "",
-            "canary-empty-1",
+            ["canary-empty-1", "canary-equals-2"],
         ),
         (
             json!({"API=TOKEN": "canary-equals-2"}),
-            json!({}),
-            "API=TOKEN",
-            "canary-equals-2",
+            ["API=TOKEN", "canary-equals-2"],
         ),
+    ] {
+        let output = raw_sdk_input(&[start_frame(&small_budget(), &secrets)]);
+        assert_sdk_decode_refusal(&output, "start", "secrets", markers);
+    }
+}
+
+#[test]
+fn malformed_secrets_are_refused_without_echoing_map_entries() {
+    for (secrets, markers) in [
         (
             json!({"API_TOKEN": 271_828_182_845_u64}),
-            json!({}),
-            "API_TOKEN",
-            "271828182845",
+            ["API_TOKEN", "271828182845"],
         ),
         (
             json!({"API_TOKEN": {"nested": "canary-object-3"}}),
-            json!({}),
-            "API_TOKEN",
-            "canary-object-3",
+            ["API_TOKEN", "canary-object-3"],
         ),
-        (
-            json!({"API_TOKEN": "canary-in-env-4"}),
-            json!({"API_TOKEN": "plain"}),
-            "cannot also appear in env",
-            "canary-in-env-4",
-        ),
-    ];
-    for (secrets, env, named, value) in cases {
-        let mut start = start_frame(&small_budget(), &secrets);
-        start["env"] = env;
-
-        let refusal = refused_start(&start);
-
-        let stderr = &refusal.stderr;
-        if named.is_empty() {
-            assert!(
-                stderr.contains("empty") || stderr.contains("\"\""),
-                "an empty secret name must be reported as empty: {stderr}"
-            );
-        } else {
-            assert!(stderr.contains(named), "{secrets}: {stderr}");
-        }
-        assert!(
-            !stderr.contains(value),
-            "{secrets} leaked its value: {stderr}"
-        );
-        for frame in &refusal.frames {
-            assert!(!frame.to_string().contains(value), "{frame}");
-        }
+    ] {
+        let output = raw_sdk_input(&[start_frame(&small_budget(), &secrets)]);
+        assert_sdk_decode_refusal(&output, "start", "secrets", markers);
     }
+}
+
+#[test]
+fn a_secret_cannot_also_appear_in_env() {
+    let value = "canary-in-env-4";
+    let mut start = start_frame(&small_budget(), &json!({"API_TOKEN": value}));
+    start["env"] = json!({"API_TOKEN":"plain"});
+    let refusal = refused_start(&start);
+    assert!(
+        refusal.stderr.contains("cannot also appear in env"),
+        "{}",
+        refusal.stderr
+    );
+    assert!(!refusal.stderr.contains(value), "{}", refusal.stderr);
+    assert!(
+        refusal
+            .frames
+            .iter()
+            .all(|frame| !frame.to_string().contains(value))
+    );
 }
 
 #[test]
@@ -620,6 +1072,37 @@ fn sdk_stream_plain_text_is_opt_in() {
 }
 
 #[test]
+fn sdk_worker_reports_weighted_cache_hit_usage() {
+    // 15k raw tokens under a 10k run budget; the 9k cache reads at a tenth of the
+    // input price weigh 900, so the call spends 6.9k and is admitted.
+    let mut plan = stream_plan();
+    plan["budget"]["max_total_tokens"] = json!(10_000);
+    plan["agents"]["helper"]["price"] = json!({
+        "input_usd_per_mtok": 10.0, "output_usd_per_mtok": 20.0, "cache_read_usd_per_mtok": 1.0,
+    });
+    let response = json!({"content": "A cached reply", "finish_reason": "stop", "usage": {
+        "input_tokens": 12_000, "output_tokens": 3_000, "total_tokens": 15_000,
+        "cache_read_tokens": 9_000,
+    }});
+
+    let timeline = sdk_stream_call(&plan, &response, &json!({}), false);
+
+    let reply = timeline
+        .iter()
+        .find(|frame| frame["type"] == "reply")
+        .expect("the call is answered");
+    assert_eq!(reply["ok"], true, "the call is admitted: {reply}");
+    assert_eq!(reply["value"]["usage"]["total_tokens"], 6_900, "{reply}");
+    let finished = timeline
+        .iter()
+        .map(|frame| &frame["event"]["event"])
+        .find(|event| event["type"] == "run_finished")
+        .expect("run_finished frame");
+    assert_eq!(finished["ok"], true, "{finished}");
+    assert_eq!(finished["usage"]["total_tokens"], 6_900, "{finished}");
+}
+
+#[test]
 fn sdk_stream_does_not_open_a_gate_for_a_nonstreaming_call() {
     let dir = tempfile::tempdir().expect("fixture directory");
     let response = json!({"content": "No stream", "finish_reason": "stop"});
@@ -656,9 +1139,9 @@ fn sdk_stream_structured_output_only_streams_the_model_text() {
 #[test]
 fn sdk_stream_structured_reply_preserves_resolved_pii_policy() {
     let response = json!({"content": "Here it is", "finish_reason": "tool_calls", "tool_calls": [
-        {"call_id": "respond", "fn_name": "Respond", "fn_arguments": {"answer": "fixturetail"}}
+        {"call_id": "respond", "fn_name": "Respond", "fn_arguments": {"answer": "fixturetail", "note": "public-note"}}
     ]});
-    let answer = json!({"answer": "fixturetail"});
+    let answer = json!({"answer": "fixturetail", "note": "public-note"});
     let field = json!({"fields": [{"id": "mask-text", "pointer": "/text", "action": "redact"}]});
     let recognizer = json!({"recognizers": [{"id": "mask-serialized-answer", "kind": "regex",
         "pattern": r#""answer":"fixturetail""#, "action": "redact"}]});
@@ -668,17 +1151,24 @@ fn sdk_stream_structured_reply_preserves_resolved_pii_policy() {
     for (default, override_, pii_active, expected) in [
         (field.clone(), Some(json!(false)), false, Some(answer)),
         (
-            answer_field,
+            answer_field.clone(),
             None,
             true,
-            Some(json!({"answer": "[REDACTED:FIELD]"})),
+            Some(json!({"answer": "[REDACTED:FIELD]", "note": "public-note"})),
+        ),
+        (
+            field.clone(),
+            Some(answer_field),
+            true,
+            Some(json!({"answer": "[REDACTED:FIELD]", "note": "public-note"})),
         ),
         (field, None, true, None),
         (json!(false), Some(recognizer), true, None),
     ] {
         let mut plan = stream_plan();
         plan["agents"]["helper"]["output_schema"] = json!({"type": "object",
-            "properties": {"answer": {"type": "string"}}, "required": ["answer"]});
+            "properties": {"answer": {"type": "string"}, "note": {"type": "string"}},
+            "required": ["answer", "note"]});
         plan["middleware"] = json!({"pii": default});
         if let Some(pii) = override_ {
             plan["agents"]["helper"]["middleware"] = json!({"pii": pii});
@@ -2588,10 +3078,8 @@ fn exit_within_while(
 // Most stdout-writer tests below are unix-only: they rely on EPIPE from a closed pipe, `sh` and `kill`.
 
 /// The worker's stderr, read on a thread so a chatty worker never blocks on a full pipe.
-#[cfg(unix)]
 struct StderrReader(std::sync::mpsc::Receiver<String>);
 
-#[cfg(unix)]
 impl StderrReader {
     fn start(child: &mut Child) -> Self {
         let mut stderr = child.stderr.take().expect("SDK stderr");
@@ -4717,8 +5205,1030 @@ fn sdk_hooks_refuse_an_unknown_name_before_starting_the_run() {
     start["hooks"] = json!(["before_dinner"]);
     let refused = refused_start(&start);
     assert!(
-        refused.stderr.contains("unknown") && refused.stderr.contains("before_dinner"),
+        refused.stderr.contains("start")
+            && refused.stderr.contains("hooks")
+            && !refused.stderr.contains("before_dinner"),
         "{}",
         refused.stderr
+    );
+}
+
+#[cfg(unix)]
+struct ReapedCommandWorker {
+    child: Option<Child>,
+    stdin: Option<ChildStdin>,
+}
+
+#[cfg(unix)]
+impl ReapedCommandWorker {
+    fn start() -> (Self, Frames) {
+        let mut worker = Self {
+            child: Some(sdk()),
+            stdin: None,
+        };
+        let child = worker.child.as_mut().expect("SDK worker");
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take().expect("SDK output");
+        worker.stdin = stdin;
+        (worker, Frames::read(BufReader::new(stdout)))
+    }
+
+    fn send(&mut self, frame: &Value) {
+        send(self.stdin.as_mut().expect("SDK input"), frame);
+    }
+
+    fn wait(&mut self, until: Instant) -> std::process::ExitStatus {
+        let status = reap_command_worker(self.child.as_mut().expect("SDK worker"), until)
+            .expect("wait for SDK worker")
+            .expect("SDK worker exited");
+        drop(self.child.take());
+        status
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ReapedCommandWorker {
+    fn drop(&mut self) {
+        drop(self.stdin.take());
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        let graceful = reap_command_worker(&mut child, Instant::now() + Duration::from_secs(2));
+        if matches!(graceful, Ok(Some(_))) {
+            return;
+        }
+        let kill = child.kill();
+        let forced = reap_command_worker(&mut child, Instant::now() + FRAME_WAIT);
+        if !matches!((&graceful, &kill, &forced), (Ok(None), Ok(()), Ok(Some(_)))) {
+            let error = format!(
+                "SDK worker {} cleanup failed: graceful reap {graceful:?}, kill {kill:?}, forced reap {forced:?}",
+                child.id()
+            );
+            if std::thread::panicking() {
+                // Fallible output keeps an existing panic from becoming a double panic.
+                drop(writeln!(std::io::stderr(), "{error}"));
+            } else {
+                panic!("{error}");
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn reap_command_worker(
+    child: &mut Child,
+    until: Instant,
+) -> std::io::Result<Option<std::process::ExitStatus>> {
+    loop {
+        let status = child.try_wait()?;
+        let remaining = until.saturating_duration_since(Instant::now());
+        if status.is_some() || remaining.is_zero() {
+            return Ok(status);
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(10)));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn sdk_command_reply_keeps_the_signal_separate_from_exit_code_and_timeout() {
+    let (mut worker, frames) = ReapedCommandWorker::start();
+    let until = Instant::now() + FRAME_WAIT;
+    assert_eq!(frames.next_until(until).expect("ready")["type"], "ready");
+    let mut plan = small_budget();
+    plan["commands"]["signal"] = json!({
+        "argv": ["sh", "-c", "printf before; printf diagnostic >&2; kill -TERM $$"]
+    });
+    worker.send(&start_frame(&plan, &json!({})));
+    assert_eq!(
+        frames.next_until(until).expect("started")["type"],
+        "started"
+    );
+    worker.send(&json!({
+        "type": "call", "id": 91, "kind": "cmd", "name": "signal", "payload": {}
+    }));
+    let mut terminal = None;
+    let reply = loop {
+        let frame = frames.next_until(until).expect("command reply or event");
+        if frame["type"] == "reply" {
+            break frame;
+        }
+        let event_type = &frame["event"]["event"]["type"];
+        assert_ne!(event_type, "node_timed_out", "{frame}");
+        if event_type == "node_finished" {
+            assert!(terminal.replace(frame).is_none(), "one terminal event");
+        }
+    };
+    assert_eq!(reply["id"], 91);
+    assert_eq!(reply["ok"], true);
+    assert_eq!(reply["value"]["ok"], false);
+    assert_eq!(reply["value"]["stdout"], "before");
+    assert_eq!(reply["value"]["stderr"], "diagnostic");
+    assert_eq!(reply["value"].get("exit_code"), Some(&Value::Null));
+    assert_eq!(reply["value"]["signal"], 15);
+    assert_eq!(reply["value"]["timed_out"], false);
+    let node = &terminal.expect("terminal event precedes reply")["event"]["event"];
+    assert_eq!(node["node_id"], "signal#1");
+    assert_eq!(node["node_kind"], "cmd");
+    assert_eq!(node["ok"], false);
+    let failure = &node["failure"];
+    assert_eq!(failure["kind"], "node_payload_failure");
+    assert_eq!(failure.get("exit_code"), Some(&Value::Null));
+    assert_eq!(failure["signal"], 15);
+    assert_eq!(failure["stderr_tail"], "diagnostic");
+
+    worker.send(&finish_frame());
+    let rest = frames.rest(until).expect("final SDK frames");
+    assert_signal_command_summary(&rest);
+    assert!(worker.wait(Instant::now() + FRAME_WAIT).success());
+}
+
+#[cfg(unix)]
+fn assert_signal_command_summary(rest: &[Value]) {
+    assert!(
+        rest.iter().all(|frame| {
+            let event = &frame["event"]["event"];
+            !(matches!(
+                event["type"].as_str(),
+                Some("node_finished" | "node_timed_out")
+            ) && event["node_id"] == "signal#1"
+                || frame["type"] == "reply" && frame["id"] == 91)
+        }),
+        "late duplicate command settlement: {rest:?}"
+    );
+    let summary = rest
+        .iter()
+        .find(|frame| frame["event"]["event"]["type"] == "run_finished")
+        .expect("run summary");
+    assert_eq!(
+        summary["event"]["event"]["failed_nodes"],
+        json!(["signal#1"])
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn sdk_command_timeout_preserves_the_reply_and_ordered_failure_events() {
+    const LIMIT_SECS: u64 = 1;
+    const COMMAND_WAIT: Duration = Duration::from_secs(30);
+
+    let (mut worker, frames) = ReapedCommandWorker::start();
+    // Dropping the directory releases the command before worker teardown, even on unwind.
+    let fixture = tempfile::tempdir().expect("command timeout fixture");
+    let helper = fixture.path().join("wait-for-release.sh");
+    let ready = fixture.path().join("command-ready");
+    let gate = fixture.path().join("hold-command");
+    std::fs::write(&gate, "").expect("hold command gate");
+    // The fallback outlasts the host's command wait and bounds an abandoned helper.
+    std::fs::write(
+        &helper,
+        r#"[ "$#" -eq 2 ] && [ -f "$2" ] || exit 1
+printf '%s\n' "$$" > "$1" || exit 1
+remaining=60
+while [ -f "$2" ] && [ "$remaining" -gt 0 ]; do
+    sleep 1 || exit 1
+    remaining=$((remaining - 1))
+done
+"#,
+    )
+    .expect("write dedicated command helper");
+
+    let until = Instant::now() + FRAME_WAIT;
+    assert_eq!(frames.next_until(until).expect("ready")["type"], "ready");
+    let mut plan = small_budget();
+    plan["budget"]["timeout_secs"] = json!(60);
+    plan["commands"]["slow"] = json!({
+        "argv": ["sh", helper, ready, gate],
+        "timeout_secs": LIMIT_SECS,
+    });
+    worker.send(&start_frame(&plan, &json!({})));
+    assert_eq!(
+        frames.next_until(until).expect("started")["type"],
+        "started"
+    );
+
+    let until = Instant::now() + COMMAND_WAIT;
+    worker.send(&json!({"type": "call", "id": 92, "kind": "cmd", "name": "slow", "payload": {}}));
+    let pid = wait_for_sdk_timeout_command(&ready, Instant::now() + FRAME_WAIT);
+    let mut timeline = Vec::new();
+    loop {
+        let frame = frames.next_until(until).expect("command reply or event");
+        let replied = frame["type"] == "reply";
+        timeline.push(frame);
+        if replied {
+            break;
+        }
+    }
+    assert!(gate.is_file(), "command gate is still held");
+    assert_eq!(
+        rustix::process::test_kill_process(pid),
+        Err(rustix::io::Errno::SRCH),
+        "command {pid} must be gone before the gate is released or the worker finishes"
+    );
+
+    worker.send(&finish_frame());
+    let until = Instant::now() + FRAME_WAIT;
+    timeline.extend(frames.rest(until).expect("final SDK frames"));
+    assert!(worker.wait(until).success());
+
+    assert_sdk_command_timeout(&timeline, LIMIT_SECS);
+}
+
+#[cfg(unix)]
+fn wait_for_sdk_timeout_command(ready: &std::path::Path, until: Instant) -> rustix::process::Pid {
+    loop {
+        match std::fs::read_to_string(ready) {
+            Ok(marker) => {
+                if let Some(pid) = marker.strip_suffix('\n') {
+                    let pid = pid.parse().expect("command PID in readiness marker");
+                    assert!(pid > 0, "invalid command PID {pid}");
+                    return rustix::process::Pid::from_raw(pid).expect("positive command PID");
+                }
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+            Err(error) => panic!("read command readiness marker: {error}"),
+        }
+        let remaining = until.saturating_duration_since(Instant::now());
+        assert!(!remaining.is_zero(), "command never entered its gate");
+        std::thread::sleep(remaining.min(Duration::from_millis(10)));
+    }
+}
+
+#[cfg(unix)]
+fn assert_sdk_command_timeout(timeline: &[Value], limit_secs: u64) {
+    let (timeout_at, timeout) = only_sdk_frame(timeline, "node_timed_out", true);
+    let (finished_at, node) = only_sdk_frame(timeline, "node_finished", true);
+    let (reply_at, reply) = only_sdk_frame(timeline, "reply", false);
+    assert!(
+        timeout_at < finished_at && finished_at < reply_at,
+        "{timeline:?}"
+    );
+    assert_eq!(timeout["node_id"], "slow#1");
+    assert_eq!(timeout["limit_secs"], limit_secs);
+    assert_eq!(node["node_id"], "slow#1");
+    assert_eq!(node["node_kind"], "cmd");
+    assert_eq!(node["ok"], false);
+    assert_eq!(
+        node["failure"],
+        json!({"kind": "timed_out", "limit_secs": limit_secs, "stderr_tail": ""})
+    );
+    assert_eq!(reply["id"], 92);
+    assert_eq!(reply["ok"], true);
+    assert_eq!(
+        reply["value"],
+        json!({
+            "ok": false,
+            "exit_code": null,
+            "signal": null,
+            "timed_out": true,
+            "stdout": "",
+            "stderr": "",
+        })
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn sdk_drain_keeps_measured_usage_and_worktree_until_the_outcome_commits() {
+    for signal in [
+        None,
+        Some(("-INT", "SIGINT received", 130)),
+        Some(("-TERM", "SIGTERM received", 143)),
+    ] {
+        assert_sdk_drain(signal);
+    }
+}
+
+#[cfg(unix)]
+fn sdk_drain_plan(dir: &std::path::Path) -> Value {
+    for args in [
+        vec!["init", "--quiet"],
+        vec!["commit", "--quiet", "--allow-empty", "-m", "fixture"],
+    ] {
+        let output = Command::new("git")
+            .current_dir(dir)
+            .args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.test",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+    let fixture = dir.join("server.py");
+    let release = dir.join("release");
+    let entered = dir.join("drained-stdin");
+    write_mcp_discovery_fixture(&fixture);
+    {
+        let source = std::fs::read_to_string(&fixture).unwrap();
+        std::fs::write(&fixture, format!(
+            "import signal, time, pathlib\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\n{source}\n{}",
+            r"
+pathlib.Path(sys.argv[1]).touch()
+while not pathlib.Path(sys.argv[2]).exists():
+    time.sleep(0.005)
+"
+        )).unwrap();
+    }
+    let tape = dir.join("responses.json");
+    std::fs::write(
+        &tape,
+        json!([{
+            "content": "paid", "finish_reason": "stop",
+            "usage": {"prompt_tokens": 4, "completion_tokens": 3, "total_tokens": 7},
+        }])
+        .to_string(),
+    )
+    .unwrap();
+    json!({
+        "budget": {"max_agent_calls": 1, "timeout_secs": 30},
+        "git": {"repo": ".", "max_worktrees": 1},
+        "agents": {"worker": {
+            "model": "fixture", "provider": "openai", "allowed_tools": ["mcp.fixture.*"],
+            "policy": {"max_iterations": 1, "max_total_tokens": 1000, "max_tool_calls": 1,
+                       "max_subagent_depth": 0, "allow_mutations": false, "allow_network": false}
+        }},
+        "mcp_servers": {"fixture": {
+            "transport": "stdio", "effect": "read_only",
+            "command": ["python3", fixture, entered, release],
+        }},
+    })
+}
+
+#[cfg(unix)]
+fn sdk_work_until_drain(
+    stdin: &mut ChildStdin,
+    frames: &Frames,
+    plan: &Value,
+    deadline: Instant,
+) -> (std::path::PathBuf, Vec<Value>) {
+    assert_eq!(frames.next_until(deadline).unwrap()["type"], "ready");
+    send(stdin, &start_frame(plan, &json!({})));
+    let mut events = Vec::new();
+    assert_eq!(
+        frames
+            .next_past_events_until(&mut events, deadline)
+            .unwrap()["type"],
+        "started"
+    );
+    send(
+        stdin,
+        &json!({
+            "type": "call", "id": 1, "kind": "worktree", "name": "worktree",
+            "payload": {"name": "candidate"},
+        }),
+    );
+    let reply = frames
+        .next_past_events_until(&mut events, deadline)
+        .unwrap();
+    assert_eq!(reply["ok"], true, "{reply}");
+    let worktree = std::path::PathBuf::from(reply["value"]["path"].as_str().unwrap());
+    send(
+        stdin,
+        &json!({
+            "type": "call", "id": 2, "kind": "agent", "name": "worker",
+            "payload": {"prompt": "charge usage"},
+        }),
+    );
+    assert_eq!(
+        frames
+            .next_past_events_until(&mut events, deadline)
+            .unwrap()["ok"],
+        true
+    );
+    send(stdin, &finish_frame());
+    loop {
+        let frame = frames.next_until(deadline).unwrap();
+        assert_eq!(frame["type"], "event", "{frame}");
+        let event = frame["event"]["event"].clone();
+        assert_ne!(
+            event["type"], "run_finished",
+            "terminal event overtook MCP drain"
+        );
+        let draining = event["type"] == "mcp_server_shutting_down";
+        events.push(event);
+        if draining {
+            break;
+        }
+    }
+    (worktree, events)
+}
+
+#[cfg(unix)]
+fn signal_sdk_drain(
+    child: &Child,
+    diagnostics: &std::sync::mpsc::Receiver<String>,
+    signal: Option<(&str, &str, i32)>,
+    deadline: Instant,
+) -> i32 {
+    if let Some((signal, marker, code)) = signal {
+        assert!(
+            Command::new("kill")
+                .args([signal, &child.id().to_string()])
+                .status()
+                .unwrap()
+                .success()
+        );
+        loop {
+            let line = diagnostics
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap();
+            if line.contains(marker) {
+                break;
+            }
+        }
+        code
+    } else {
+        0
+    }
+}
+
+#[cfg(unix)]
+fn assert_sdk_drain_terminal(
+    events: &[Value],
+    rest: &[Value],
+    worktree: &std::path::Path,
+    interrupted: bool,
+) {
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event["type"] == "run_finished")
+            .count(),
+        1
+    );
+    let tail: Vec<_> = events
+        .iter()
+        .rev()
+        .take(3)
+        .map(|event| event["type"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        tail,
+        [
+            "run_finished",
+            "mcp_server_exited",
+            "mcp_server_shutting_down"
+        ]
+    );
+    let terminal = events.last().unwrap();
+    assert_eq!(terminal["usage"]["total_tokens"], 7);
+    assert_eq!(terminal["ok"], !interrupted);
+    assert_eq!(worktree.exists(), interrupted);
+    if interrupted {
+        assert_eq!(terminal["kept_worktrees"], json!([worktree]));
+        assert_eq!(terminal["failed_nodes"], json!(["<interrupted>"]));
+        assert!(terminal.get("output").is_none() && terminal.get("error").is_none());
+    } else {
+        assert!(terminal.get("kept_worktrees").is_none());
+        assert_eq!(rest.last().unwrap()["type"], "finished");
+    }
+}
+
+#[cfg(unix)]
+fn assert_sdk_drain(signal: Option<(&str, &str, i32)>) {
+    let dir = tempfile::tempdir().unwrap();
+    let plan = sdk_drain_plan(dir.path());
+    let entered = dir.path().join("drained-stdin");
+    let release = dir.path().join("release");
+    let tape = dir.path().join("responses.json");
+    let mut child = sdk_command()
+        .current_dir(dir.path())
+        .env("ORNO_TEST_LLM_TRANSPORT", "scripted")
+        .env("ORNO_TEST_SCRIPTED_TAPE", &tape)
+        .env("RUST_LOG", "info")
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start SDK");
+    let mut stdin = child.stdin.take().unwrap();
+    let frames = Frames::read(BufReader::new(child.stdout.take().unwrap()));
+    let (logged, diagnostics) = std::sync::mpsc::channel();
+    let stderr = child.stderr.take().unwrap();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            if logged.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let deadline = Instant::now() + FRAME_WAIT;
+    let (worktree, mut events) = sdk_work_until_drain(&mut stdin, &frames, &plan, deadline);
+    while !entered.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "MCP fixture never reached its drain gate"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(worktree.is_dir());
+    let code = signal_sdk_drain(&child, &diagnostics, signal, deadline);
+    std::fs::write(release, "").unwrap();
+    let rest = frames
+        .rest(deadline)
+        .unwrap_or_else(|err| stop_worker(&mut child, err));
+    assert_eq!(
+        exit_within(&mut child, FRAME_WAIT).unwrap().code(),
+        Some(code)
+    );
+    events.extend(
+        rest.iter()
+            .filter(|frame| frame["type"] == "event")
+            .map(|frame| frame["event"]["event"].clone()),
+    );
+    assert_sdk_drain_terminal(&events, &rest, &worktree, signal.is_some());
+}
+
+fn raw_sdk_input(frames: &[Value]) -> std::process::Output {
+    let mut input = Vec::new();
+    for frame in frames {
+        writeln!(input, "{frame}").expect("encode client frame");
+    }
+    assert_cmd::Command::from_std(sdk_command())
+        .timeout(Duration::from_secs(6))
+        .write_stdin(input)
+        .output()
+        .expect("run raw SDK worker")
+}
+
+const U20_START_MARKERS: [&str; 2] = [
+    "synthetic-start-key-placeholder",
+    "synthetic-start-value-placeholder",
+];
+#[cfg(unix)]
+const U20_CALL_MARKERS: [&str; 2] = [
+    "synthetic-call-key-placeholder",
+    "synthetic-call-value-placeholder",
+];
+
+#[test]
+fn u20_sdk_rejects_unknown_start_fields_without_echoing_them() {
+    let mut frame = start_frame(&small_budget(), &json!({}));
+    frame[U20_START_MARKERS[0]] = json!(true);
+    let output = u20_live_sdk_input(&frame, None, &finish_frame());
+    u20_assert_bad_start(&output);
+}
+
+#[test]
+fn u20_sdk_rejects_wrong_start_scalar_types_without_echoing_them() {
+    let mut frame = start_frame(&small_budget(), &json!({}));
+    frame["max_parallel"] = json!(U20_START_MARKERS[1]);
+    let output = raw_sdk_input(&[frame, finish_frame()]);
+    u20_assert_bad_start(&output);
+}
+
+fn u20_assert_bad_start(output: &std::process::Output) {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(!stdout.contains("\"started\""), "{stdout}");
+    assert_sdk_decode_refusal(output, "start", "plan", U20_START_MARKERS);
+}
+
+fn u20_live_sdk_input(start: &Value, call: Option<&Value>, finish: &Value) -> std::process::Output {
+    let mut child = sdk_command()
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("launch Orno");
+    let mut stdin = child.stdin.take().expect("SDK stdin");
+    let stderr = StderrReader::start(&mut child);
+    let raw = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let captured = raw.clone();
+    let frames = Frames::read_with(
+        BufReader::new(child.stdout.take().expect("SDK stdout")),
+        move |line| {
+            writeln!(captured.lock().expect("SDK capture"), "{line}").expect("capture SDK frame");
+        },
+    );
+    let deadline = Instant::now() + FRAME_WAIT;
+    let ready = frames
+        .next_until(deadline)
+        .unwrap_or_else(|error| stop_worker(&mut child, format!("waiting for ready: {error}")));
+    assert_eq!(ready["type"], "ready", "{ready}");
+    send(&mut stdin, start);
+    match frames.next_until(deadline) {
+        Ok(started) => {
+            assert_eq!(started["type"], "started", "{started}");
+            if let Some(call) = call {
+                send(&mut stdin, call);
+            }
+            if call.is_none() || u20_call_replied(&frames, &mut child, deadline) {
+                send(&mut stdin, finish);
+            }
+            frames
+                .rest(deadline)
+                .unwrap_or_else(|error| stop_worker(&mut child, error));
+        },
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {},
+        Err(error) => stop_worker(&mut child, format!("waiting for startup outcome: {error}")),
+    }
+    let status = wait_for_worker(&mut child, deadline);
+    let stdout = std::mem::take(&mut *raw.lock().expect("SDK capture"));
+    std::process::Output {
+        status,
+        stdout,
+        stderr: stderr.text().into_bytes(),
+    }
+}
+
+fn u20_call_replied(frames: &Frames, child: &mut Child, deadline: Instant) -> bool {
+    loop {
+        let frame = frames.next_until(deadline).unwrap_or_else(|error| {
+            stop_worker(child, format!("waiting for call outcome: {error}"))
+        });
+        match frame["type"].as_str() {
+            Some("reply") => return true,
+            Some("finished") => return false,
+            _ => {},
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn u20_sdk_rejects_unknown_post_start_fields_without_echoing_them() {
+    let mut call = u20_fixture_call();
+    call[U20_CALL_MARKERS[0]] = json!(true);
+    u20_assert_bad_call(&call).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn u20_sdk_rejects_wrong_post_start_scalar_types_without_echoing_them() {
+    let mut call = u20_fixture_call();
+    call["stream"] = json!(U20_CALL_MARKERS[1]);
+    u20_assert_bad_call(&call).await;
+}
+
+#[cfg(unix)]
+fn u20_fixture_call() -> Value {
+    json!({"type":"call", "id":7, "kind":"cmd", "name":"fixture", "payload":{}})
+}
+
+#[cfg(unix)]
+const U20_DIAGNOSTIC_LIMIT: usize = 8 * 1024;
+
+#[cfg(unix)]
+async fn u20_read_handshake(
+    stdout: &mut (impl tokio::io::AsyncBufRead + Unpin),
+    captured: &mut Vec<u8>,
+    expected: &str,
+) -> anyhow::Result<()> {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+
+    let offset = captured.len();
+    let available = (U20_DIAGNOSTIC_LIMIT - offset) as u64;
+    stdout.take(available).read_until(b'\n', captured).await?;
+    let line = &captured[offset..];
+    anyhow::ensure!(line.ends_with(b"\n"), "incomplete SDK {expected} frame");
+    let frame = serde_json::from_slice::<Value>(line)
+        .map_err(|_| anyhow::anyhow!("malformed SDK {expected} frame"))?;
+    anyhow::ensure!(frame["type"] == expected, "expected SDK {expected} frame");
+    Ok(())
+}
+
+#[cfg(unix)]
+struct U20Diagnostics {
+    total: usize,
+    captured: Vec<u8>,
+}
+
+#[cfg(unix)]
+async fn u20_drain_diagnostics(
+    mut reader: impl tokio::io::AsyncRead + Unpin,
+    mut captured: Vec<u8>,
+) -> anyhow::Result<U20Diagnostics> {
+    use tokio::io::AsyncReadExt;
+
+    let mut total = captured.len();
+    let mut chunk = [0; 4096];
+    loop {
+        let count = reader.read(&mut chunk).await?;
+        if count == 0 {
+            break;
+        }
+        total += count;
+        let remaining = U20_DIAGNOSTIC_LIMIT - captured.len();
+        captured.extend_from_slice(&chunk[..count.min(remaining)]);
+    }
+    Ok(U20Diagnostics { total, captured })
+}
+
+#[cfg(unix)]
+async fn u20_started_sdk_input(frame: &Value) -> std::process::Output {
+    use tokio::io::AsyncWriteExt;
+
+    let mut child = tokio::process::Command::from(sdk_command())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("launch Orno");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    let mut stdin = child.stdin.take().expect("SDK stdin");
+    let mut stdout = tokio::io::BufReader::new(child.stdout.take().expect("SDK stdout"));
+    let stderr = child.stderr.take().expect("SDK stderr");
+
+    let exchange = async {
+        let mut captured = Vec::new();
+        u20_read_handshake(&mut stdout, &mut captured, "ready").await?;
+        let start = start_frame(&small_budget(), &json!({}));
+        stdin.write_all(format!("{start}\n").as_bytes()).await?;
+        u20_read_handshake(&mut stdout, &mut captured, "started").await?;
+        stdin
+            .write_all(format!("{frame}\n{}\n", finish_frame()).as_bytes())
+            .await?;
+        u20_drain_diagnostics(stdout, captured).await
+    };
+    let result = tokio::time::timeout_at(deadline, async {
+        tokio::try_join!(exchange, u20_drain_diagnostics(stderr, Vec::new()), async {
+            Ok(child.wait().await?)
+        })
+    })
+    .await;
+    let (stdout, stderr, status) = match result
+        .map_err(anyhow::Error::from)
+        .and_then(|result| result)
+    {
+        Ok(output) => output,
+        Err(error) => {
+            drop(stdin);
+            child.kill().await.expect("stop and reap the SDK worker");
+            panic!("SDK worker did not exit with both streams captured: {error}");
+        },
+    };
+    assert!(
+        stdout.total < U20_DIAGNOSTIC_LIMIT,
+        "oversized SDK stdout ({} bytes)",
+        stdout.total
+    );
+    assert!(
+        stderr.total < U20_DIAGNOSTIC_LIMIT,
+        "oversized SDK stderr ({} bytes)",
+        stderr.total
+    );
+    std::process::Output {
+        status,
+        stdout: stdout.captured,
+        stderr: stderr.captured,
+    }
+}
+
+#[cfg(unix)]
+async fn u20_assert_bad_call(frame: &Value) {
+    let output = u20_started_sdk_input(frame).await;
+    assert_sdk_decode_refusal(&output, "call", "payload", U20_CALL_MARKERS);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(!stdout.contains("\"reply\""), "{stdout}");
+}
+
+fn assert_sdk_decode_refusal(
+    output: &std::process::Output,
+    frame_kind: &str,
+    expected_field: &str,
+    markers: [&str; 2],
+) {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stdout}\n{stderr}");
+    assert!(output.stdout.len() < 8 * 1024, "oversized SDK stdout");
+    assert!(output.stderr.len() < 8 * 1024, "oversized SDK stderr");
+    for marker in markers {
+        assert!(!stdout.contains(marker), "raw marker appeared in stdout");
+        assert!(!stderr.contains(marker), "raw marker appeared in stderr");
+    }
+    let diagnostic = format!("{stdout}\n{stderr}").to_ascii_lowercase();
+    for part in [
+        "invalid",
+        "data",
+        frame_kind,
+        expected_field,
+        "line",
+        "column",
+    ] {
+        assert!(diagnostic.contains(part), "missing {part}: {diagnostic}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn u20_sdk_v1_rejects_zero_and_malformed_correlation_ids() {
+    let mut calls = [
+        json!(0),
+        json!(-1),
+        json!(1.5),
+        json!("7"),
+        json!(null),
+        serde_json::from_str("18446744073709551616").expect("parse out-of-range JSON number"),
+    ]
+    .map(|id| json!({"type":"call", "id":id, "kind":"cmd", "name":"fixture", "payload":{}}))
+    .to_vec();
+    calls.extend([
+        json!({"type":"cancel", "id":0}),
+        json!({"type":"tool_result", "id":0, "ok":true, "content":"fixture"}),
+        json!({"type":"hook_result", "id":0}),
+    ]);
+    for call in calls {
+        let output = u20_started_sdk_input(&call).await;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success(),
+            "accepted {call}: {stdout}\n{stderr}"
+        );
+        assert!(!stdout.contains("\"type\":\"reply\""), "{stdout}");
+        assert!(
+            format!("{stdout}\n{stderr}").contains("invalid"),
+            "{stdout}\n{stderr}"
+        );
+    }
+}
+
+#[test]
+fn u20_sdk_v1_finish_output_appears_only_as_a_non_null_run_finished_member() {
+    let start = start_frame(&small_budget(), &json!({}));
+    let object = json!({"kept":[1, false, "fixture"]});
+    for (finish, expected) in [
+        (json!({"type":"finish"}), None),
+        (json!({"type":"finish", "output":null}), None),
+        (json!({"type":"finish", "output":object}), Some(&object)),
+    ] {
+        let output = u20_live_sdk_input(&start, None, &finish);
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).expect("UTF-8 frames");
+        let timeline: Vec<Value> = stdout
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("one SDK frame per line"))
+            .collect();
+        let [ready, started, run_started, run_finished, finished] = timeline.as_slice() else {
+            panic!("expected exactly five frames: {timeline:?}");
+        };
+        assert_eq!(ready["type"], "ready");
+        assert_eq!(ready["protocol"], 1);
+        assert_eq!(ready["capabilities"], json!(["cancel", "deltas", "hooks"]));
+        assert!(ready["run_id"].is_string() && ready["version"].is_string());
+        assert_eq!(started["type"], "started");
+        for (frame, kind) in [(run_started, "run_started"), (run_finished, "run_finished")] {
+            assert_eq!(frame["type"], "event");
+            let envelope = &frame["event"];
+            assert_eq!(envelope["event"]["type"], kind);
+            assert!(envelope["schema_version"].is_u64() && envelope["seq"].is_u64());
+            OffsetDateTime::parse(envelope["timestamp"].as_str().expect("timestamp"), &Rfc3339)
+                .expect("RFC3339 timestamp");
+        }
+        let first = run_started["event"]["seq"]
+            .as_u64()
+            .expect("start sequence");
+        assert_eq!(run_finished["event"]["seq"], first + 1);
+        assert_eq!(run_finished["event"]["event"]["ok"], true);
+        assert_eq!(run_finished["event"]["event"].get("output"), expected);
+        assert_eq!(*finished, json!({"type":"finished", "ok":true}));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn u20_raw_sdk_rejects_non_object_shell_env_before_dispatch() {
+    sdk_shell_payload_case(&json!({"env": []}), 7, Err("env"));
+}
+
+#[cfg(unix)]
+#[test]
+fn u20_raw_sdk_rejects_non_string_shell_env_value_before_dispatch() {
+    sdk_shell_payload_case(&json!({"env": {"ORNO_TEST_PAYLOAD": 5}}), 7, Err("env"));
+}
+
+#[cfg(unix)]
+#[test]
+fn u20_raw_sdk_shell_payload_is_validated_before_command_dispatch() {
+    for (payload, option) in [
+        (json!({"env": {"": "fixture"}}), "env"),
+        (json!({"env": {"ORNO=FIXTURE": "fixture"}}), "env"),
+        (json!({"env": {"ORNO\0FIXTURE": "fixture"}}), "env"),
+        (json!({"stdin": 5}), "stdin"),
+        (json!({"args": "argument"}), "args"),
+        (json!({"args": ["argument", 5]}), "args"),
+        (json!({"timeout_secs": 0}), "timeout_secs"),
+    ] {
+        sdk_shell_payload_case(&payload, 7, Err(option));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn u20_raw_sdk_shell_payload_preserves_defaults_and_valid_overrides() {
+    let wide_id = u64::from(u32::MAX) + 1;
+    for (payload, id, expected) in [
+        (json!({}), 7, "configured"),
+        (
+            json!({"env":null, "stdin":null, "args":null}),
+            7,
+            "configured",
+        ),
+        (
+            json!({"env":{"ORNO_TEST_PAYLOAD":"override"}, "timeout_secs":3}),
+            7,
+            "override",
+        ),
+        (
+            json!({"env":{"ORNO_TEST_PAYLOAD":"override"}, "stdin":"input", "args":["argument"]}),
+            wide_id,
+            "override",
+        ),
+    ] {
+        sdk_shell_payload_case(&payload, id, Ok(expected));
+    }
+}
+
+#[cfg(unix)]
+fn sdk_shell_payload_case(payload: &Value, id: u64, expected: Result<&str, &str>) {
+    let dir = tempfile::tempdir().expect("fixture directory");
+    let sentinel = dir.path().join("dispatched");
+    let (mut worker, frames) = ReapedCommandWorker::start();
+    let until = Instant::now() + FRAME_WAIT;
+    assert_eq!(frames.next_until(until).expect("ready")["type"], "ready");
+    worker.send(&sdk_shell_start(&sentinel));
+    assert_eq!(
+        frames.next_until(until).expect("started")["type"],
+        "started"
+    );
+    worker.send(&json!({
+        "type":"call", "id":id, "kind":"cmd", "name":"probe", "payload":payload,
+        "phase":"validate", "label":"Shell fixture"
+    }));
+    let mut timeline = Vec::new();
+    loop {
+        let frame = frames.next_until(until).expect("shell reply");
+        assert_ne!(
+            frame["type"], "finished",
+            "session rejected call {id}: {frame}"
+        );
+        let is_reply = frame["type"] == "reply";
+        timeline.push(frame);
+        if is_reply {
+            break;
+        }
+    }
+    let (reply_at, reply) = only_sdk_frame(&timeline, "reply", false);
+    assert_eq!(reply["id"], id);
+    let (node_at, node) = only_sdk_frame(&timeline, "node_finished", true);
+    assert!(node_at < reply_at);
+    assert_eq!(node["node_id"], "probe#1");
+    let (_, started) = only_sdk_frame(&timeline, "node_started", true);
+    assert_eq!(started["phase"], "validate");
+    assert_eq!(started["label"], "Shell fixture");
+    match expected {
+        Ok(value) => {
+            assert_eq!(reply["ok"], true, "{reply}");
+            assert_eq!(reply["value"]["stdout"], value);
+            assert!(sentinel.is_file(), "command was never dispatched");
+        },
+        Err(option) => {
+            assert!(
+                !sentinel.exists(),
+                "{option} reached the command: {payload}"
+            );
+            assert_eq!(reply["ok"], false, "{reply}");
+            assert_eq!(reply["value"]["kind"], "executor_error");
+            assert_eq!(node["failure"]["kind"], "executor_error");
+            assert!(reply["value"].to_string().contains(option), "{reply}");
+        },
+    }
+    worker.send(&json!({"type":"finish"}));
+    assert!(worker.wait(until).success());
+}
+
+#[cfg(unix)]
+fn sdk_shell_start(sentinel: &std::path::Path) -> Value {
+    let mut plan = small_budget();
+    plan["commands"]["probe"] = json!({
+        "argv": ["sh", "-c", "printf dispatched > \"$1\"; printf '%s' \"$ORNO_TEST_PAYLOAD\"", "fixture", sentinel],
+        "env": {"ORNO_TEST_PAYLOAD":"configured"}
+    });
+    start_frame(&plan, &json!({}))
+}
+
+#[cfg(unix)]
+#[test]
+fn u20_raw_sdk_non_object_shell_payload_never_reaches_the_command() {
+    let dir = tempfile::tempdir().expect("fixture directory");
+    let sentinel = dir.path().join("dispatched");
+    let call = json!({"type":"call", "id":7, "kind":"cmd", "name":"probe", "payload":[]});
+    let output = u20_live_sdk_input(&sdk_shell_start(&sentinel), Some(&call), &finish_frame());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("\"type\":\"started\""), "{stdout}");
+    assert!(!sentinel.exists(), "non-object payload reached the command");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success() || stdout.contains("\"ok\":false"),
+        "{stdout}\n{stderr}"
+    );
+    let diagnostic = format!("{stdout}\n{stderr}");
+    assert!(
+        diagnostic.contains("payload") && diagnostic.contains("object"),
+        "{diagnostic}"
     );
 }

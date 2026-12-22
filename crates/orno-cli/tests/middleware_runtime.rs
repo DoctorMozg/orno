@@ -4,13 +4,10 @@ use std::collections::{BTreeMap, VecDeque};
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
-use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
 use assert_cmd::Command;
-use orno_core::llm::{EndpointOverride, GenAiTransport, LlmRequest, LlmTransport as _};
-use orno_core::middleware::budget::{ContextBudgetSettings, fit};
 use serde_json::{Value, json};
 
 const MODEL: &str = "gpt-5-mini";
@@ -428,79 +425,10 @@ fn assert_provider_cap(request: &Value, expected: u64, window: u64) {
     assert!(model_input_tokens(request) + cap <= window);
 }
 
-fn absent_cap_control() {
-    let upstream = Upstream::start();
-    let url = upstream.url.clone();
-    let (stop, done) = std::sync::mpsc::channel();
-    let server = thread::spawn(move || upstream.serve(vec![text("ok", 4, 2)], &done));
-    let child = Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--ignored",
-            "--exact",
-            "send_fitted_request_without_preexisting_cap",
-        ])
-        .env("ORNO_U8_TEST_ABSENT_CAP_LOOPBACK", url)
-        .env("NO_PROXY", "127.0.0.1")
-        .env("no_proxy", "127.0.0.1")
-        .env_remove("OPENAI_API_KEY")
-        .timeout(SHORT_TIMEOUT)
-        .output();
-    drop(stop);
-    let seen = server.join().unwrap();
-    let child = child.unwrap();
-    assert!(
-        child.status.success(),
-        "absent-cap child stdout: {}; stderr: {}",
-        String::from_utf8_lossy(&child.stdout),
-        String::from_utf8_lossy(&child.stderr),
-    );
-    assert_eq!(seen.len(), 1);
-    let request = serde_json::from_str(&seen[0].body).expect("provider request is JSON");
-    assert_provider_cap(&request, 31, 100);
-}
-
-#[test]
-#[ignore = "spawned by absent_cap_control with isolated proxy settings"]
-fn send_fitted_request_without_preexisting_cap() {
-    let Ok(loopback) = std::env::var("ORNO_U8_TEST_ABSENT_CAP_LOOPBACK") else {
-        absent_cap_control();
-        return;
-    };
-    let port: u16 = loopback
-        .strip_prefix("http://127.0.0.1:")
-        .and_then(|url| url.strip_suffix("/v1"))
-        .expect("fixture endpoint is loopback")
-        .parse()
-        .unwrap();
-    let mut req = LlmRequest::from_prompt("openai", MODEL, "no initial cap");
-    req.endpoint = Some(Arc::new(EndpointOverride {
-        base_url: Some(format!("http://127.0.0.1:{port}/v1")),
-        headers: BTreeMap::from([("authorization".into(), format!("Bearer {PROVIDER_KEY}"))]),
-    }));
-    assert!(req.max_tokens.is_none());
-    let settings = ContextBudgetSettings {
-        window_tokens: 100,
-        completion_reserve: 31,
-        tools: None,
-    };
-    let fitted = fit(&req, &settings, &[], false).expect("request fits with no pre-fit cap");
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let transport = GenAiTransport::from_providers(["openai"], &BTreeMap::new()).unwrap();
-    let response = runtime
-        .block_on(async {
-            tokio::time::timeout(Duration::from_secs(5), transport.complete(fitted)).await
-        })
-        .expect("loopback transport responds within fixture timeout");
-    assert_eq!(response.unwrap().content, "ok");
-}
-
 #[test]
 fn runtime_applies_reserved_completion_and_keeps_any_tighter_spend_cap() {
-    absent_cap_control();
-    for (spend, expected) in [(23, 23), (8192, 41)] {
+    // A budget above the spend-derived ceiling leaves no cap before fitting; the reserve sets it.
+    for (spend, expected) in [(23, 23), (8192, 41), (100_000, 41)] {
         let dir = tempfile::tempdir().unwrap();
         let upstream = Upstream::start();
         let mut plan = spec(&upstream.url, &[]);
@@ -1799,6 +1727,10 @@ from pathlib import Path
 import sys
 
 path, mode = Path(sys.argv[1]), sys.argv[2]
+if mode == "stderr_invalid":
+    sys.stderr.buffer.write(b"bad \xff line\n" + b"x" * (1024 * 1024) +
+                            b"OVERSIZED_STDERR_TAIL\nSTDERR_AFTER_INVALID\n")
+    sys.stderr.buffer.flush()
 print("server-stderr-canary@example.test", file=sys.stderr, flush=True)
 for line in sys.stdin:
     msg = json.loads(line)
@@ -1914,6 +1846,26 @@ for line in sys.stdin:
             if mode == "field_copies":
                 result["structuredContent"] = {"private_id":"MCP_SYNTHETIC_DISTINCT_STRUCTURED_ID",
                                                "label":"distinct structured neighbor"}
+        if mode in ("layout_ambiguous", "layout_precision", "layout_equal", "layout_redacted", "layout_true_copy", "layout_compact"):
+            blocks, structured = {
+                "layout_ambiguous": (['{"x":1,"x":2}', '{"a":1}'], {"a":1}),
+                "layout_precision": (['{"amount":1.00000000000000001}'], {"amount":1.0}),
+                "layout_equal": (['{"amount":1.00}'], {"amount":1.0}),
+                "layout_redacted": (['{"id":"A"}'], {"id":"B"}),
+                "layout_true_copy": (['{"id":"A"}'], {"id":"A"}),
+                "layout_compact": (['{\n'
+                                    '  "amount": 1.00000000000000001,\n'
+                                    '  "nested" : { "keep" : [ 1, 2 ] },\n'
+                                    r'  "label": "\u000aMCP_SYNTHETIC_RENDER_MARKER"' '\n}',
+                                    '{\n  "other" : 42\n}'], None),
+            }[mode]
+            result = {"content":[{"type":"text","text":block} for block in blocks]}
+            if structured is not None:
+                result["structuredContent"] = structured
+        if mode in ("layout_distinct", "layout_copy"):
+            result = {"content":[{"type":"text","text":"  preserved prose  "},
+                                 {"type":"text","text":' { "b": 2, "a": 1 }  '}],
+                      "structuredContent":{"a":1,"b":2} if mode == "layout_copy" else {"a":3}}
     else:
         continue
     print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":result}), flush=True)
@@ -1928,6 +1880,172 @@ fn mcp_plan(url: &str, dir: &Path, mode: &str) -> Value {
         "fake":{"transport":"stdio","command":["python3",script,dir.join("mcp.jsonl"),mode]}
     });
     plan
+}
+
+#[test]
+#[cfg(unix)]
+fn mcp_stderr_drains_invalid_and_oversized_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = Upstream::start();
+    let mut plan = mcp_plan(&upstream.url, dir.path(), "stderr_invalid");
+    plan["mcp_servers"]["fake"]["startup_timeout_secs"] = json!(3);
+    let result = run(
+        upstream,
+        &plan,
+        vec![
+            tool("stderr", "mcp_fake_echo", &json!({"message":"hi"})),
+            text("done", 4, 2),
+        ],
+        dir.path(),
+    );
+    result.require_success();
+    assert!(result.stderr.contains("bad � line"));
+    assert!(result.stderr.contains("STDERR_AFTER_INVALID"));
+    assert!(!result.stderr.contains("OVERSIZED_STDERR_TAIL"));
+    assert!(result.stderr.lines().all(|line| line.len() < 16 * 1024));
+    assert_eq!(result.events("mcp_server_exited").len(), 1);
+}
+
+#[test]
+#[cfg(unix)]
+fn mcp_structured_result_keeps_layout_with_and_without_privacy() {
+    for (mode, expected) in [
+        (
+            "layout_copy",
+            "  preserved prose  \n { \"b\": 2, \"a\": 1 }  ",
+        ),
+        (
+            "layout_distinct",
+            "  preserved prose  \n { \"b\": 2, \"a\": 1 }  \n{\"a\":3}",
+        ),
+    ] {
+        for private in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let upstream = Upstream::start();
+            let mut plan = mcp_plan(&upstream.url, dir.path(), mode);
+            if private {
+                plan["middleware"] = json!({"pii":{"recognizers":[
+                    {"id":"email","kind":"email","action":"redact"}
+                ]}});
+            }
+            let result = run(
+                upstream,
+                &plan,
+                vec![
+                    tool("layout", "mcp_fake_echo", &json!({"message":"hi"})),
+                    text("done", 4, 2),
+                ],
+                dir.path(),
+            );
+            result.require_success();
+            assert_eq!(
+                result.events("mcp_tool_call_completed")[0]["output_excerpt"],
+                expected,
+                "{mode}, privacy = {private}"
+            );
+        }
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn mcp_reply_regression_ambiguous() {
+    assert_mcp_reply_layout(
+        "layout_ambiguous",
+        false,
+        Some("{\"x\":1,\"x\":2}\n{\"a\":1}"),
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn mcp_reply_regression_ambiguous_private() {
+    assert_mcp_reply_layout("layout_ambiguous", true, None);
+}
+
+#[test]
+#[cfg(unix)]
+fn mcp_reply_regression_precise_plain() {
+    assert_mcp_reply_layout(
+        "layout_precision",
+        false,
+        Some("{\"amount\":1.00000000000000001}\n{\"amount\":1.0}"),
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn mcp_reply_regression_precise_private() {
+    assert_mcp_reply_layout(
+        "layout_precision",
+        true,
+        Some("{\"amount\":1.00000000000000001}\n{\"amount\":1.0}"),
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn mcp_reply_regression_equal_plain() {
+    assert_mcp_reply_layout("layout_equal", false, Some(r#"{"amount":1.00}"#));
+}
+
+#[test]
+#[cfg(unix)]
+fn mcp_reply_regression_equal_private() {
+    assert_mcp_reply_layout("layout_equal", true, Some(r#"{"amount":1.00}"#));
+}
+
+#[test]
+#[cfg(unix)]
+fn mcp_reply_regression_redacted() {
+    assert_mcp_reply_layout(
+        "layout_redacted",
+        true,
+        Some("{\"id\":\"[REDACTED:FIELD]\"}\n{\"id\":\"[REDACTED:FIELD]\"}"),
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn mcp_reply_regression_true_copy() {
+    assert_mcp_reply_layout(
+        "layout_true_copy",
+        true,
+        Some(r#"{"id":"[REDACTED:FIELD]"}"#),
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn mcp_reply_regression_compact() {
+    assert_mcp_reply_layout(
+        "layout_compact",
+        true,
+        Some(
+            "{\n  \"amount\": 1.00000000000000001,\n  \"nested\" : { \"keep\" : [ 1, 2 ] },\n  \"label\": \"[REDACTED:REGEX]\"\n}\n{\n  \"other\" : 42\n}",
+        ),
+    );
+}
+
+#[cfg(unix)]
+fn assert_mcp_reply_layout(mode: &str, private: bool, expected: Option<&str>) {
+    let pii = private.then(|| {
+        json!({
+            "fields":[{"id":"fixture_id","pointer":"/id","action":"redact"}],
+            "recognizers":[{
+                "id":"fixture_escape","kind":"regex","action":"redact",
+                "pattern":r"\\nMCP_SYNTHETIC_RENDER_MARKER"
+            }]
+        })
+    });
+    let (result, _) = excerpted_mcp_run_with_cap(mode, None, pii, false, 512);
+    if let Some(expected) = expected {
+        result.require_success();
+        assert_eq!(tool_result(&result.requests[1], "mcp-call"), expected);
+    } else {
+        result.require_privacy_failure();
+        assert_eq!(result.requests.len(), 1);
+    }
 }
 
 #[test]
@@ -2836,9 +2954,6 @@ fn assert_incomplete_older_turns_fit(full: &Value, prefix_len: usize, reserve: u
 #[test]
 #[cfg(unix)]
 fn paid_summary_keeps_compressible_read_result_verbatim() {
-    use orno_core::llm::OrnoChatMessage;
-    use orno_core::middleware::compress::{CompressionSettings, apply};
-
     const WINDOW: u64 = 1500;
     const RESERVE: u64 = 29;
     let dir = tempfile::tempdir().unwrap();
@@ -2846,14 +2961,6 @@ fn paid_summary_keeps_compressible_read_result_verbatim() {
     let newest = "newer local evidence\n".repeat(18);
     std::fs::write(dir.path().join("read-history.log"), &raw).unwrap();
     std::fs::write(dir.path().join("read-current.txt"), &newest).unwrap();
-
-    // Prove these exact bytes can be compressed when Read's identity is missing.
-    let mut anonymous = LlmRequest::from_prompt("openai", MODEL, "control");
-    anonymous.messages = Arc::new(vec![OrnoChatMessage::tool_result(
-        "older-read",
-        raw.clone(),
-    )]);
-    assert_eq!(apply(&mut anonymous, CompressionSettings {}, 0), 1);
 
     let upstream = Upstream::start();
     let mut plan = spec(&upstream.url, &["Read"]);
@@ -3756,9 +3863,9 @@ fn external_args_must_still_satisfy_schema_after_privacy_transform() {
 #[cfg(unix)]
 fn mcp_refuses_a_schema_valid_privacy_mutation_of_a_nested_destination() {
     const CANARY: &str = "NESTED_DESTINATION_CANARY";
-    // The fixture records this documentation address as data. A literal
-    // skips DNS in the effect gate, and the stdio server never dials it.
-    const FIXTURE_URL: &str = "https://[3fff::42]/echo";
+    // A permitted literal avoids DNS and reaches the mock stdio server,
+    // which records the URL without connecting to it.
+    const FIXTURE_URL: &str = "https://[2600::42]/echo";
     for (protect, sensitive, deny_domain) in [
         (false, true, false),
         (true, false, false),
@@ -3774,7 +3881,7 @@ fn mcp_refuses_a_schema_valid_privacy_mutation_of_a_nested_destination() {
             }]});
         }
         if deny_domain {
-            plan["agents"]["a"]["policy"]["blocked_domains"] = json!(["[3fff::42]"]);
+            plan["agents"]["a"]["policy"]["blocked_domains"] = json!(["[2600::42]"]);
         }
         let endpoint = if sensitive {
             format!("{FIXTURE_URL}?synthetic={CANARY}")
@@ -3828,10 +3935,10 @@ fn assert_mcp_destination_domain_denied(result: &Run, received: &Path) {
     assert!(result.events("mcp_tool_call_completed").is_empty());
     let [denied]: [&Value; 1] = result.events("tool_denied").try_into().unwrap();
     assert_eq!(denied["tool_name"], "mcp.fake.echo");
-    assert_eq!(denied["reason"], "blocked_domains contains `[3fff::42]`");
+    assert_eq!(denied["reason"], "blocked_domains contains `[2600::42]`");
     assert_eq!(
         tool_result(&result.requests[1], "nested-destination"),
-        "denied: tool `mcp.fake.echo` blocked by blocked_domains contains `[3fff::42]`"
+        "denied: tool `mcp.fake.echo` blocked by blocked_domains contains `[2600::42]`"
     );
 }
 
@@ -5484,7 +5591,7 @@ fn assert_mcp_reply_fields_blocked(mode: &str) {
 
 #[test]
 #[cfg(unix)]
-fn mcp_reply_fields_privacy_off_keeps_legacy_joined_text() {
+fn mcp_reply_fields_privacy_off_keeps_joined_text_and_distinct_structured_value() {
     let result = run_mcp_reply_fields("field_copies", None);
     result.require_success();
     assert_eq!(result.requests.len(), 2);
@@ -5495,6 +5602,8 @@ fn mcp_reply_fields_privacy_off_keeps_legacy_joined_text() {
         r#"{"private_id": "MCP_SYNTHETIC_COPY_ID", "label": "distinct text copy neighbor"}"#,
         "\n",
         r#"{"private_id": "MCP_SYNTHETIC_TEXT_ID", "label": "text neighbor"}"#,
+        "\n",
+        r#"{"private_id":"MCP_SYNTHETIC_DISTINCT_STRUCTURED_ID","label":"distinct structured neighbor"}"#,
     );
     let [completed]: [&Value; 1] = result.events("mcp_tool_call_completed").try_into().unwrap();
     assert_eq!(completed["ok"], true);

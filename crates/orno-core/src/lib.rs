@@ -13,32 +13,66 @@
 pub mod agent;
 pub mod error;
 pub mod events;
+#[cfg_attr(
+    feature = "script",
+    expect(
+        irrefutable_let_patterns,
+        reason = "unowned script_run callers still match removed NodeError::NotImplemented"
+    )
+)]
 pub mod execution;
 pub mod llm;
 pub mod mcp;
 pub mod middleware;
+#[cfg_attr(
+    test,
+    expect(
+        unreachable_patterns,
+        reason = "unowned node tests still match removed NodeError::NotImplemented"
+    )
+)]
 pub mod node;
 pub mod pipeline;
+#[cfg_attr(
+    all(test, feature = "sandbox", target_os = "linux"),
+    expect(
+        irrefutable_let_patterns,
+        reason = "unowned sandbox tests still match removed NodeError::NotImplemented"
+    )
+)]
 pub mod sandbox;
 #[cfg(feature = "script")]
 pub mod script;
+#[expect(
+    unreachable_patterns,
+    reason = "unowned tool::command still matches removed NodeError::NotImplemented"
+)]
 pub mod tool;
-pub mod util;
+#[cfg_attr(
+    not(feature = "script"),
+    expect(
+        dead_code,
+        unused_imports,
+        reason = "util::tape and util::canonical_json only serve script_run"
+    )
+)]
+pub(crate) mod util;
 
 pub use error::{
-    AgentError, CoreError, LlmError, McpAuthFailure, McpError, McpStartupTimeout, MergeError,
-    NodeError, PipelineError, RecoverableKind, SandboxError, ScriptError, TapeError, ToolError,
-    WorktreeError,
+    AgentError, LlmError, McpAuthFailure, McpError, McpStartupTimeout, MergeError, NodeError,
+    PipelineError, RecoverableKind, SandboxError, ScriptError, TapeError, ToolError, WorktreeError,
 };
 
 /// Render the JSON Schema of the `PipelineSpec` a pipeline's `plan()` returns
 /// as a pretty-printed string. Used by the `orno schema` subcommand.
+#[must_use = "rendered JSON schema string must be handled"]
 pub fn pipeline_json_schema_string() -> Result<String, serde_json::Error> {
     sorted_pretty(schemars::schema_for!(pipeline::PipelineSpec))
 }
 
 /// Render the JSON Schema of the `EventEnvelope` lines `orno run` writes to
 /// stdout. Describes serialized output, so always-written fields are required.
+#[must_use = "rendered JSON schema string must be handled"]
 pub fn events_json_schema_string() -> Result<String, serde_json::Error> {
     sorted_pretty(events::json_schema())
 }

@@ -10,8 +10,8 @@ use serde::Deserialize;
 use serde_json::Value;
 use tracing::{debug, instrument};
 
-use super::fs_util::{MAX_FILE_BYTES, atomic_write, open_nofollow, run_blocking};
-use super::{ToolEffect, ToolHandler, ToolInvocation, jail_mutation_target};
+use super::fs_util::{CommitIdentity, MAX_FILE_BYTES, Mutation, mutate_file};
+use super::{ToolEffect, ToolHandler, ToolInvocation};
 use crate::error::{RecoverableKind, ToolError};
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -47,8 +47,31 @@ impl ToolHandler for EditHandler {
         true
     }
 
+    fn protected_argument_pointers(&self, _args: &Value) -> Vec<String> {
+        vec!["/path".into()]
+    }
+
     #[instrument(skip(self, args), fields(tool.name = "Edit", tool.call_id = %inv.call_id))]
     async fn invoke(&self, inv: ToolInvocation<'_>, args: Value) -> Result<String, ToolError> {
+        Self::edit(&inv, args, CommitIdentity::Observed).await
+    }
+}
+
+impl EditHandler {
+    #[cfg(all(test, unix))]
+    async fn invoke_with_identity_mismatch(
+        &self,
+        inv: ToolInvocation<'_>,
+        args: Value,
+    ) -> Result<String, ToolError> {
+        Self::edit(&inv, args, CommitIdentity::Mismatch).await
+    }
+
+    async fn edit(
+        inv: &ToolInvocation<'_>,
+        args: Value,
+        identity: CommitIdentity,
+    ) -> Result<String, ToolError> {
         let EditArgs {
             path,
             old_string,
@@ -58,10 +81,9 @@ impl ToolHandler for EditHandler {
             message: e.to_string(),
         })?;
 
-        let target = jail_mutation_target(&inv, &path).await?;
-        let target_name = target.display().to_string();
-        run_blocking("Edit", move || {
-            let original = read_for_edit(&target)?;
+        let target = mutate_file(inv, path, Mutation::Edit, identity, move |file, target| {
+            let file = file.expect("Edit opens the original before transforming it");
+            let original = read_for_edit(file, target)?;
 
             let occurrences = original.matches(&old_string).count();
             if occurrences == 0 {
@@ -82,21 +104,19 @@ impl ToolHandler for EditHandler {
                 });
             }
 
-            let updated = original.replacen(&old_string, &new_string, 1);
-            atomic_write("Edit", &target, updated.as_bytes())
+            Ok(original.replacen(&old_string, &new_string, 1).into_bytes())
         })
         .await?;
 
+        let target_name = target.display();
         debug!(file.path = %target_name, tool.call_id = %inv.call_id, "edited file");
         Ok(format!("Edited {target_name} (replaced 1 occurrence)"))
     }
 }
 
-/// Load the file to edit, refusing a final-component symlink and anything
-/// over `MAX_FILE_BYTES` so the edit never holds an unbounded file in memory.
-fn read_for_edit(path: &Path) -> Result<String, ToolError> {
+/// Bound the read even if the opened file grows during the edit.
+fn read_for_edit(mut file: std::fs::File, path: &Path) -> Result<String, ToolError> {
     let io_failure = |e: std::io::Error| ToolError::from_io("Edit", &path.display().to_string(), e);
-    let mut file = open_nofollow("Edit", path)?;
     let too_large = |len: u64| ToolError::Recoverable {
         name: "Edit".to_string(),
         kind: RecoverableKind::InvalidData,
@@ -109,8 +129,6 @@ fn read_for_edit(path: &Path) -> Result<String, ToolError> {
     if len > MAX_FILE_BYTES {
         return Err(too_large(len));
     }
-    // The file can grow (or be a FIFO reporting size 0) after the metadata
-    // check, so the read itself is bounded too.
     let mut content = String::new();
     file.by_ref()
         .take(MAX_FILE_BYTES + 1)
@@ -337,27 +355,6 @@ mod tests {
         assert!(matches!(err, ToolError::Denied { .. }), "got {err:?}");
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn edit_refuses_symlink_swapped_after_jail() {
-        // Simulates a swap between jail_file and the open: the jailed path
-        // is now a symlink pointing outside the root.
-        let tmp = TempDir::new().expect("create tempdir");
-        let root = tmp.path().join("root");
-        std::fs::create_dir(&root).expect("create root");
-        let outside = tmp.path().join("outside.txt");
-        std::fs::write(&outside, "outside secret").expect("seed outside");
-        std::os::unix::fs::symlink(&outside, root.join("link")).expect("symlink");
-
-        let err = read_for_edit(&root.join("link")).expect_err("symlink must not be followed");
-
-        assert!(matches!(err, ToolError::Denied { .. }), "got {err:?}");
-        assert_eq!(
-            std::fs::read_to_string(&outside).expect("read outside"),
-            "outside secret"
-        );
-    }
-
     #[tokio::test]
     async fn edit_rejects_file_over_cap() {
         let tmp = TempDir::new().expect("create tempdir");
@@ -502,4 +499,188 @@ mod tests {
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "hello world");
     }
+
+    // File boundary regression tests
+    #[cfg(unix)]
+    #[rstest::rstest]
+    #[case::dangling("missing")]
+    #[case::cyclic("link")]
+    #[tokio::test]
+    async fn jailed_edit_denies_static_symlinks(#[case] target: &str) {
+        use std::path::Path as LinkPath;
+        let tmp = TempDir::new().unwrap();
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(target, &link).unwrap();
+        let roots = [Root::rw(tmp.path())];
+
+        let err = EditHandler
+            .invoke(
+                ToolInvocation::for_test_with_roots("call-1", &roots),
+                json!({ "path": "link", "old_string": "original", "new_string": "updated" }),
+            )
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(
+                err,
+                ToolError::Denied {
+                    code: ToolDenialCode::Symlink,
+                    ..
+                }
+            ),
+            "got {err:?}"
+        );
+        assert_eq!(std::fs::read_link(link).unwrap(), LinkPath::new(target));
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn jailed_edit_rejects_regular_file_as_directory() {
+        let tmp = TempDir::new().unwrap();
+        let file = tmp.path().join("ordinary.txt");
+        std::fs::write(&file, "original").unwrap();
+        let roots = [Root::rw(tmp.path())];
+
+        let err = EditHandler
+            .invoke(
+                ToolInvocation::for_test_with_roots("call-1", &roots),
+                json!({ "path": "ordinary.txt/child.txt", "old_string": "original", "new_string": "updated" }),
+            )
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(
+                err,
+                ToolError::Denied {
+                    code: ToolDenialCode::InvalidPath,
+                    ..
+                }
+            ),
+            "got {err:?}"
+        );
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "original");
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn jailed_edit_missing_parent_returns_recoverable_not_found() {
+        let tmp = TempDir::new().unwrap();
+        let roots = [Root::rw(tmp.path())];
+
+        let err = EditHandler
+            .invoke(
+                ToolInvocation::for_test_with_roots("call-1", &roots),
+                json!({ "path": "missing/child.txt", "old_string": "original", "new_string": "updated" }),
+            )
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(
+                err,
+                ToolError::Recoverable {
+                    kind: RecoverableKind::NotFound,
+                    ..
+                }
+            ),
+            "got {err:?}"
+        );
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn edit_unix_commit_identity_refuses_mismatch_and_commits_matching_target() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let source = root.join("source.txt");
+        let outside = tmp.path().join("sentinel.txt");
+        std::fs::write(&source, "original").unwrap();
+        std::fs::write(&outside, "sentinel").unwrap();
+        let roots = [Root::rw(&root)];
+        let inv = ToolInvocation::for_test_with_roots("call-1", &roots);
+        let args =
+            json!({ "path": "source.txt", "old_string": "original", "new_string": "updated" });
+
+        let err = EditHandler
+            .invoke_with_identity_mismatch(inv.clone(), args.clone())
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, ToolError::Denied { .. }), "got {err:?}");
+        assert_eq!(std::fs::read_to_string(&source).unwrap(), "original");
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "sentinel");
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+
+        EditHandler.invoke(inv, args).await.unwrap();
+        assert_eq!(std::fs::read_to_string(&source).unwrap(), "updated");
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "sentinel");
+        assert_eq!(std::fs::read_dir(root).unwrap().count(), 1);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn edit_windows_file_mutations_commit_in_rw_and_preserve_ro_sentinel() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("root");
+        let ro = root.join("vendor");
+        std::fs::create_dir_all(&ro).unwrap();
+        let file = root.join("ordinary.txt");
+        let sentinel = ro.join("sentinel.txt");
+        let outside = tmp.path().join("outside.txt");
+        std::fs::write(&file, "before original after\n").unwrap();
+        std::fs::write(&sentinel, "original").unwrap();
+        std::fs::write(&outside, "outside original sentinel").unwrap();
+        let roots = [Root::rw(&root), Root::ro(&ro)];
+        let inv = ToolInvocation::for_test_with_roots("call-1", &roots);
+
+        let err = EditHandler
+            .invoke(inv.clone(), json!({ "path": "vendor/sentinel.txt", "old_string": "original", "new_string": "updated" }))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ToolError::Denied {
+                    code: ToolDenialCode::ReadOnlyRoot,
+                    ..
+                }
+            ),
+            "got {err:?}"
+        );
+        let err = EditHandler
+            .invoke(inv.clone(), json!({ "path": outside.to_str().unwrap(), "old_string": "original", "new_string": "updated" }))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ToolError::Denied {
+                    code: ToolDenialCode::OutsideRoots,
+                    ..
+                }
+            ),
+            "got {err:?}"
+        );
+        EditHandler
+            .invoke(inv, json!({ "path": "ordinary.txt", "old_string": "original", "new_string": "updated" }))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(file).unwrap(),
+            "before updated after\n"
+        );
+        assert_eq!(std::fs::read_to_string(sentinel).unwrap(), "original");
+        assert_eq!(
+            std::fs::read_to_string(outside).unwrap(),
+            "outside original sentinel"
+        );
+        assert_eq!(std::fs::read_dir(root).unwrap().count(), 2);
+        assert_eq!(std::fs::read_dir(ro).unwrap().count(), 1);
+    }
+    // End file boundary regression tests
 }

@@ -175,6 +175,86 @@ fn derived_worktree_identity_is_checked_before_git_mutation() {
 }
 
 #[test]
+fn merge_step_omits_private_verify_stderr_on_the_cli() {
+    const DIAGNOSTIC: &str = "cli-merge-private@example.invalid";
+    let fx = Fixture::new("");
+    std::fs::write(fx.repo.path().join("verify.txt"), DIAGNOSTIC).expect("write diagnostic");
+    git(fx.repo.path(), &["add", "verify.txt"]);
+    git(fx.repo.path(), &["commit", "-qm", "add verify fixture"]);
+    let original = git(fx.repo.path(), &["rev-parse", "HEAD"]);
+    git(fx.repo.path(), &["branch", "orno/integrate", &original]);
+    std::fs::write(
+        fx.script(),
+        r#"
+export function plan() {
+  return {
+    budget: { max_agent_calls: 1, max_cmd_calls: 1, timeout_secs: 30 },
+    git: { repo: ".", max_worktrees: 1, merge_into: ["orno/*"] },
+    middleware: { pii: { recognizers: [{ kind: "email", id: "contact", action: "redact" }] } },
+    commands: {
+      stage: { argv: ["sh", "-c", "printf staged > staged.txt"] },
+      verify: { argv: ["sh", "-c", `
+        test -f staged.txt &&
+        test "$(git rev-parse --abbrev-ref HEAD)" = HEAD &&
+        test -s verify.txt && cat verify.txt >&2 &&
+        printf emitted > "$(git rev-parse --git-common-dir)/verify-emitted"
+        exit 1
+      `] },
+    },
+  };
+}
+export async function run(ctx) {
+  const branch = await ctx.worktree.create({ name: "change" });
+  const staged = await ctx.cmd.stage([], { workspace: branch });
+  if (!staged.ok) throw new Error(staged.stderr);
+  return await ctx.merge({ into: "orno/integrate", branches: [branch], verify: "verify" });
+}
+"#,
+    )
+    .expect("write pipeline");
+
+    let run = orno(fx.repo.path())
+        .timeout(std::time::Duration::from_secs(45))
+        .env_remove("RUST_LOG")
+        .args(["run", "--verbose"])
+        .arg(fx.script())
+        .assert()
+        .success();
+    assert_eq!(
+        std::fs::read_to_string(fx.git_dir().join("verify-emitted"))
+            .expect("verifier emitted text"),
+        "emitted"
+    );
+    assert_eq!(
+        git(fx.repo.path(), &["rev-parse", "refs/heads/orno/integrate"]),
+        original
+    );
+    let stdout = &run.get_output().stdout;
+    let stream = events(stdout);
+    let steps: Vec<_> = stream
+        .iter()
+        .map(|row| &row["event"])
+        .filter(|event| event["type"] == "merge_step")
+        .collect();
+    let [step] = steps.as_slice() else {
+        panic!("expected one merge step: {steps:?}");
+    };
+    assert_eq!(step["node_id"], "merge#1");
+    assert_eq!(step["status"], "verify_failed");
+    assert_eq!(
+        step["stderr_tail"],
+        "[output omitted: incomplete git diagnostic]"
+    );
+    assert!(
+        !std::str::from_utf8(stdout)
+            .expect("NDJSON")
+            .contains(DIAGNOSTIC)
+    );
+    let stderr = std::str::from_utf8(&run.get_output().stderr).expect("tracing stderr");
+    assert!(!stderr.contains(DIAGNOSTIC));
+}
+
+#[test]
 fn a_successful_run_leaves_no_worktree_behind() {
     let fx = Fixture::new("return (await ctx.worktree.create({ name: \"t1\" })).branch;");
 
@@ -375,4 +455,154 @@ fn parallel_worktrees_example_merges_every_branch_and_spares_the_checkout() {
     assert_eq!(git(repo.path(), &["branch", "--show-current"]), "main");
     assert_eq!(git(repo.path(), &["status", "--porcelain"]), "");
     assert!(!repo.path().join("docs").exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cli_workspace_command_leaves_a_read_only_tracked_file_unchanged() {
+    let fx = Fixture::new("");
+    std::fs::write(
+        fx.script(),
+        r#"
+export function plan() {
+  return {
+    budget: { max_agent_calls: 1, max_cmd_calls: 2, timeout_secs: 30 },
+    git: { repo: ".", max_worktrees: 1 },
+    commands: {
+      check: {
+        argv: ["sh", "-c", "test \"$(cat a.txt)\" = one || exit 2; (printf changed > a.txt) 2>/dev/null && echo wrote || echo refused"],
+        sandbox: { ro: [], rw: [], network: false },
+      },
+      read: { argv: ["cat", "a.txt"] },
+    },
+  };
+}
+export async function run(ctx) {
+  const workspace = await ctx.worktree.create({ name: "read-only" });
+  const check = await ctx.cmd.check([], { workspace });
+  const read = await ctx.cmd.read([], { workspace });
+  return [check.exit_code, check.stdout, read.stdout];
+}
+"#,
+    )
+    .expect("write probe");
+
+    let output = orno(fx.repo.path())
+        .arg("run")
+        .arg(fx.script())
+        .output()
+        .expect("run");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let events = events(&output.stdout);
+    assert_eq!(
+        events.last().expect("run_finished")["event"]["output"],
+        serde_json::json!([0, "refused\n", "one\n"])
+    );
+    assert_eq!(
+        std::fs::read_to_string(fx.repo.path().join("a.txt")).expect("checkout sentinel"),
+        "one\n"
+    );
+}
+
+fn missing_target_verify_fixture(diagnostic: &str) -> (Fixture, String, String) {
+    let fx = Fixture::new("");
+
+    let repo = fx.repo.path();
+    std::fs::write(repo.join("verify.txt"), diagnostic).expect("write diagnostic fixture");
+    git(repo, &["add", "verify.txt"]);
+    git(repo, &["commit", "-qm", "workspace diagnostic"]);
+    git(repo, &["branch", "workspace-base"]);
+    let base = git(repo, &["rev-parse", "workspace-base"]);
+    git(
+        repo,
+        &["commit", "-q", "--allow-empty", "-m", "checkout-only"],
+    );
+    let checkout = git(repo, &["rev-parse", "HEAD"]);
+    assert_ne!(base, checkout);
+    std::fs::write(
+        fx.script(),
+        r#"
+export function plan() {
+  return {
+    budget: { max_agent_calls: 1, timeout_secs: 30 },
+    git: { repo: ".", max_worktrees: 1, merge_into: ["orno/*"] },
+    middleware: { pii: { recognizers: [{ kind: "email", id: "contact", action: "redact" }] } },
+    commands: {
+      edit: { argv: ["sh", "-c", "echo change > change.txt"] },
+      verify: { argv: ["sh", "-c", `
+        test -e change.txt &&
+        test "$(git rev-parse --abbrev-ref HEAD)" = HEAD &&
+        test -s verify.txt && cat verify.txt >&2 &&
+        echo emitted > "$(git rev-parse --git-common-dir)/verify-emitted"
+        exit 1
+      `] },
+    },
+  };
+}
+export async function run(ctx) {
+  const workspace = await ctx.worktree.create({ name: "topic", base: "workspace-base" });
+  const edit = await ctx.cmd.edit([], { workspace });
+  if (!edit.ok) throw new Error(edit.stderr);
+  return await ctx.merge({ into: "orno/land", branches: [workspace], verify: "verify" });
+}
+"#,
+    )
+    .expect("write pipeline");
+    (fx, base, checkout)
+}
+
+#[test]
+fn merge_verify_failure_leaves_a_missing_target_absent_in_cli_events_and_git() {
+    const PRIVATE_CONTACT: &str = "merge-cli-fixture@example.invalid";
+    const PROTECTED_DIAGNOSTIC: &str = "[output omitted: incomplete git diagnostic]";
+
+    let (fx, base, checkout) = missing_target_verify_fixture(PRIVATE_CONTACT);
+    let repo = fx.repo.path();
+    let output = orno(repo)
+        .timeout(std::time::Duration::from_secs(45))
+        .env_remove("RUST_LOG")
+        .args(["run", "--verbose"])
+        .arg(fx.script())
+        .output()
+        .expect("run pipeline");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(fx.git_dir().join("verify-emitted"))
+            .expect("verifier acknowledgement"),
+        "emitted\n"
+    );
+    let stream = events(&output.stdout);
+    let step = &stream
+        .iter()
+        .find(|envelope| envelope["event"]["type"] == "merge_step")
+        .expect("merge step")["event"];
+    assert_eq!(step["node_id"], "merge#1");
+    assert_eq!(step["status"], "verify_failed");
+    assert_eq!(step["stderr_tail"], PROTECTED_DIAGNOSTIC);
+    let finished = &stream.last().expect("run finished")["event"];
+    assert_eq!(finished["type"], "run_finished");
+    assert_eq!(finished["ok"], true);
+    assert_eq!(finished["output"]["head_sha"], base);
+    assert_eq!(
+        finished["output"]["results"][0]["stderr_tail"],
+        PROTECTED_DIAGNOSTIC
+    );
+    assert!(
+        !String::from_utf8_lossy(&output.stdout).contains(PRIVATE_CONTACT),
+        "the unreleased diagnostic reached the event stream"
+    );
+    assert!(
+        !String::from_utf8_lossy(&output.stderr).contains(PRIVATE_CONTACT),
+        "the unreleased diagnostic reached tracing stderr"
+    );
+    assert_eq!(git(repo, &["branch", "--list", "orno/land"]), "");
+    assert_eq!(git(repo, &["rev-parse", "HEAD"]), checkout);
 }

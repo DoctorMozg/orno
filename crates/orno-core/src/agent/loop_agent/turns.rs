@@ -18,6 +18,8 @@ use super::run::RunState;
 /// One tool-call turn while its calls run. Every exit closes it into the
 /// transcript, so the caller's next history never holds an unanswered call.
 pub(super) struct OpenBatch {
+    /// Text the model wrote alongside the calls, already protected.
+    content: String,
     /// The provider's reasoning, sent back verbatim through the history.
     reasoning: Vec<ReasoningPart>,
     /// The transcript copy, without reasoning the privacy policy would change; see
@@ -31,12 +33,14 @@ pub(super) struct OpenBatch {
 
 impl OpenBatch {
     pub(super) fn new(
+        content: String,
         reasoning: Vec<ReasoningPart>,
         transcript_reasoning: Vec<ReasoningPart>,
         raw: Vec<RawBlock>,
         capacity: usize,
     ) -> Self {
         Self {
+            content,
             reasoning,
             transcript_reasoning,
             raw,
@@ -55,6 +59,7 @@ impl OpenBatch {
     pub(super) fn into_transcript(self) -> impl Iterator<Item = OrnoChatMessage> {
         std::iter::once(OrnoChatMessage::ToolCalls {
             calls: self.calls,
+            content: self.content,
             reasoning: self.transcript_reasoning,
             raw: self.raw,
         })
@@ -70,10 +75,32 @@ impl RunState<'_> {
         self.history.push(msg);
     }
 
+    /// Pushes a reply without calls: verbatim reasoning to the history, the
+    /// checked copy to the transcript.
+    pub(super) fn push_reply(
+        &mut self,
+        content: String,
+        reasoning: Vec<ReasoningPart>,
+        transcript_reasoning: Vec<ReasoningPart>,
+        raw: Vec<RawBlock>,
+    ) {
+        self.transcript.push(OrnoChatMessage::Assistant {
+            content: content.clone(),
+            reasoning: transcript_reasoning,
+            raw: raw.clone(),
+        });
+        self.history.push(OrnoChatMessage::Assistant {
+            content,
+            reasoning,
+            raw,
+        });
+    }
+
     /// Pushes a finished turn: verbatim reasoning to the history, the checked
     /// copy to the transcript.
     pub(super) fn push_batch(&mut self, batch: OpenBatch) {
         let OpenBatch {
+            content,
             reasoning,
             transcript_reasoning,
             raw,
@@ -82,11 +109,13 @@ impl RunState<'_> {
         } = batch;
         self.transcript.push(OrnoChatMessage::ToolCalls {
             calls: calls.clone(),
+            content: content.clone(),
             reasoning: transcript_reasoning,
             raw: raw.clone(),
         });
         self.history.push(OrnoChatMessage::ToolCalls {
             calls,
+            content,
             reasoning,
             raw,
         });

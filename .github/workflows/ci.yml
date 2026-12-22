@@ -2,7 +2,10 @@ name: ci
 
 on:
   push:
-    branches: [main, master]
+    branches:
+      - main
+      - master
+      - orchestrate/2026_12_12_orchestrate-plan_code_review_fixes/aggregate-verification
   pull_request:
 
 permissions:
@@ -184,7 +187,7 @@ jobs:
       - working-directory: npm/orno
         run: |
           npm ci --omit=optional --ignore-scripts
-          npm test
+          ORNO_BINARY="$GITHUB_WORKSPACE/target/debug/orno" npm test
           npm run build:examples
           ORNO_BINARY="$GITHUB_WORKSPACE/target/debug/orno" npm run test:middleware
 
@@ -209,11 +212,11 @@ jobs:
       - run: python -m ruff check python scripts
       - run: python -m ruff format --check python scripts
       - run: python -m mypy --strict --disallow-any-explicit python/src python/tests python/examples scripts
-      - name: SDK event types drift gate
-        # The SDK event types are generated from schemas/events.schema.json.
+      - name: SDK types drift gate
         run: |
-          python scripts/generate_event_types.py
-          git diff --exit-code -- python/src/orno/_events.py npm/orno/src/events.ts
+          python scripts/generate_pipeline_types.py --check
+          python scripts/generate_event_types.py --check
+      - run: python -m pytest -q scripts/test_generate_pipeline_types.py
       - run: cargo build --locked -p orno
       - run: ORNO_BINARY="$GITHUB_WORKSPACE/target/debug/orno" python -m pytest -q python/tests
 
@@ -246,6 +249,50 @@ jobs:
         with:
           files: lcov.info
           fail_ci_if_error: false
+
+  windows-runtime:
+    name: windows-runtime
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+        if: github.event_name == 'pull_request'
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+      - uses: actions/checkout@v7
+        if: github.event_name != 'pull_request'
+      - uses: dtolnay/rust-toolchain@7b25afce168f9439cf99dd4cfba0408820bf4d63 # 1.98.1
+        with:
+          toolchain: '1.98.1'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+      - name: Exercise Windows file mutations
+        shell: bash
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD
+          cargo test -p orno-core --all-features --lib --locked windows_file_mutations | tee windows-runtime.log
+          grep -Eq '^test .*::write_windows_file_mutations_commit_in_rw_and_preserve_ro_sentinel \.\.\. ok$' windows-runtime.log
+          grep -Eq '^test .*::edit_windows_file_mutations_commit_in_rw_and_preserve_ro_sentinel \.\.\. ok$' windows-runtime.log
+          grep -Eq '^test result: ok\. 2 passed;' windows-runtime.log
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+      - run: python -m pip install pytest==9.0.3
+      - run: cargo build -p orno --locked
+      - name: Exercise Windows Python worker teardown
+        shell: pwsh
+        run: |
+          $env:ORNO_BINARY = Join-Path $env:GITHUB_WORKSPACE 'target/debug/orno.exe'
+          $env:PYTHONPATH = 'python/src'
+          python -m pytest -v --junitxml=windows-python.xml python/tests/test_cli.py::test_windows_keyboard_interrupt_waits_for_worker python/tests/test_cancel.py::test_windows_native_worker_teardown
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          [xml]$report = Get-Content -Raw windows-python.xml
+          $suite = $report.testsuites.testsuite
+          if ($suite.tests -ne '2' -or $suite.skipped -ne '0') {
+            throw 'Expected both Windows Python worker tests to run'
+          }
 
   build-matrix:
     name: build (${{ matrix.os }})

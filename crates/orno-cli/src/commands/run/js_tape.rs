@@ -16,20 +16,20 @@ use super::RunFlags;
 
 /// The recording `--resume` names, loaded so a bad file fails the run
 /// before any side effect.
-pub(super) fn open_resume(flags: &RunFlags) -> Result<Option<ReplayTape>> {
-    flags
-        .resume
-        .as_deref()
-        .map(|path| {
-            ReplayTape::load(path, OnMiss::GoLive)
-                .with_context(|| format!("loading recording `{}`", path.display()))
-        })
-        .transpose()
+pub(super) async fn open_resume(flags: &RunFlags) -> Result<Option<ReplayTape>> {
+    let Some(path) = &flags.resume else {
+        return Ok(None);
+    };
+    let tape = ReplayTape::load_async(path, OnMiss::GoLive)
+        .await
+        .with_context(|| format!("loading recording `{}`", path.display()))?;
+    Ok(Some(tape))
 }
 
 /// What `--record` writes the header from.
 pub(super) struct HeaderInputs<'a> {
     pub script: &'a Path,
+    pub entry_blake3: &'a str,
     pub run_id: &'a str,
     pub clock_ms: f64,
     pub env: &'a BTreeMap<String, String>,
@@ -37,7 +37,7 @@ pub(super) struct HeaderInputs<'a> {
 }
 
 /// Create the `--record` file, if asked for, over `inner`.
-pub(super) fn start_recording(
+pub(super) async fn start_recording(
     flags: &RunFlags,
     inputs: &HeaderInputs<'_>,
     inner: Arc<dyn EventSink>,
@@ -45,15 +45,24 @@ pub(super) fn start_recording(
     let Some(path) = &flags.record else {
         return Ok(None);
     };
+    let script = inputs.script.to_path_buf();
+    let recording = path.clone();
+    let digest = inputs.entry_blake3.to_owned();
+    let script = tokio::task::spawn_blocking(move || {
+        ScriptRef::for_recording_with_digest(&script, &recording, digest)
+    })
+    .await
+    .context("resolving the recording's script path")??;
     let header = TapeHeader {
         format_version: TAPE_FORMAT_VERSION,
-        script: ScriptRef::for_recording(inputs.script, path)?,
+        script,
         run_id: inputs.run_id.to_string(),
         clock_ms: inputs.clock_ms,
         env: inputs.env.clone(),
         policy_digest: inputs.policy_digest.clone(),
     };
     let recorder = TapeRecorder::create(path, header, inner)
+        .await
         .with_context(|| format!("creating recording `{}`", path.display()))?;
     Ok(Some(recorder))
 }

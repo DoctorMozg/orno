@@ -1,12 +1,14 @@
-//! Global publication order for configured strict replay.
+//! Global publication order for strict replay.
 
 use std::collections::VecDeque;
 
 use crate::events::{Event, NodeFailure};
 use crate::script::HostCall;
+#[cfg(all(test, unix))]
+use crate::util::tape::{REPLAY_LOAD_PROBE, ReplayLoadCheckpoint};
 
-use super::super::{CallOutput, Driver, End, Running};
-use super::{CallEntry, CallResult, Decision};
+use super::super::{CallOutput, Driver, End, Running, TerminalOutcome};
+use super::{CallEntry, CallLine, CallResult, Decision};
 
 #[derive(Debug, Clone, Copy)]
 enum Action {
@@ -22,13 +24,26 @@ pub(crate) struct Publication {
 }
 
 impl Publication {
+    /// Identify the recorded call without advancing the publication order.
+    pub(in crate::execution::script_run) fn start_node_id(&self) -> Option<&str> {
+        matches!(self.action, Action::Start).then_some(self.node_id.as_str())
+    }
+
+    pub(super) fn is_start(&self) -> bool {
+        matches!(self.action, Action::Start)
+    }
+
+    pub(super) fn finish_node_id(&self) -> Option<&str> {
+        matches!(self.action, Action::Finish).then_some(self.node_id.as_str())
+    }
+
     pub(super) fn collect(
         schedule: &mut Vec<(u64, Self)>,
         node_id: &str,
         events: usize,
         positions: Vec<u64>,
     ) -> bool {
-        if positions.len() != events + 2 || !positions.is_sorted() {
+        if positions.len() != events + 2 || positions.windows(2).any(|pair| pair[0] >= pair[1]) {
             return false;
         }
         let actions = std::iter::once(Action::Start)
@@ -62,10 +77,14 @@ impl Publication {
         {
             return VecDeque::new();
         }
-        positions
+        let publications: VecDeque<_> = positions
             .into_iter()
             .map(|(_, publication)| publication)
-            .collect()
+            .collect();
+        #[cfg(all(test, unix))]
+        let _ = REPLAY_LOAD_PROBE
+            .try_with(|probe| probe(ReplayLoadCheckpoint::Scheduled(publications.len())));
+        publications
     }
 }
 
@@ -73,24 +92,40 @@ pub(crate) struct OrderedCall {
     call: HostCall,
     running: Running,
     events: VecDeque<Event>,
-    entry: Box<CallEntry>,
+    line: Box<CallLine>,
 }
 
 impl Driver<'_> {
+    pub(in crate::execution::script_run) fn ordered_cutoff_pending(&self) -> bool {
+        !self.publications.is_empty()
+            && self.replay.as_ref().is_some_and(|tape| {
+                tape.has_after_script_queue() && tape.reached_after_script_queue()
+            })
+            && self
+                .ordered_calls
+                .values()
+                .all(|call| !call.line.entry.result.has_reply())
+    }
+
     pub(in crate::execution::script_run) async fn replay_ready(&mut self) -> Option<End> {
         while let Some(next) = self.publications.front() {
-            if matches!(next.action, Action::Start) && self.pending.is_empty() {
+            // Leave the terminal cutoff pending until both the FIFO and VM finish are proved.
+            if self.ordered_cutoff_pending()
+                || (matches!(next.action, Action::Start) && self.pending.is_empty())
+            {
                 return None;
             }
-            let next = self.publications.pop_front()?;
+            let next = next.clone();
             match next.action {
                 Action::Start => {
-                    let call = self.pending.pop_front()?;
-                    let start = match self.prepare_call(&call, Some(&next.node_id)) {
+                    let pending = self.pending.pop_front()?;
+                    let call = pending.call;
+                    let start = match self.prepare_call(&call, pending.admission, &next.node_id) {
                         Ok(start) => start,
                         Err(miss) => return Some(End::ReplayMiss(miss)),
                     };
-                    let Decision::Replay(mut entry) = start.decision else {
+                    self.publications.pop_front();
+                    let Decision::Replay(mut line) = start.decision else {
                         return Some(End::Internal("ordered replay has no recorded call".into()));
                     };
                     self.start_node(&start.running).await;
@@ -99,24 +134,30 @@ impl Driver<'_> {
                         OrderedCall {
                             call,
                             running: start.running,
-                            events: std::mem::take(&mut entry.events).into(),
-                            entry,
+                            events: std::mem::take(&mut line.entry.events).into(),
+                            line,
                         },
                     );
                 },
                 Action::Event => {
+                    self.publications.pop_front();
                     let Some(event) = self
                         .ordered_calls
                         .get_mut(&next.node_id)
                         .and_then(|call| call.events.pop_front())
                     else {
-                        return Some(End::Internal("ordered replay has no recorded event".into()));
+                        return Some(
+                            self.ordered_schedule_fault("ordered replay has no recorded event"),
+                        );
                     };
                     self.runner.sink.record(event).await;
                 },
                 Action::Finish => {
+                    self.publications.pop_front();
                     let Some(call) = self.ordered_calls.remove(&next.node_id) else {
-                        return Some(End::Internal("ordered replay has no pending call".into()));
+                        return Some(
+                            self.ordered_schedule_fault("ordered replay has no pending call"),
+                        );
                     };
                     if let Some(end) = self.replay_finish(call).await {
                         return Some(end);
@@ -127,13 +168,39 @@ impl Driver<'_> {
         None
     }
 
-    async fn replay_finish(&mut self, call: OrderedCall) -> Option<End> {
-        if let Some(output) = CallOutput::from_entry(&call.entry) {
-            self.env.replay_charge(output.usage);
-            return self.settle(&call.running, call.call, output).await;
+    fn ordered_schedule_fault(&self, message: &str) -> End {
+        if self
+            .replay
+            .as_ref()
+            .is_some_and(super::ReplayTape::has_after_script_queue)
+        {
+            End::ReplayMiss(super::super::ReplayMiss {
+                node_id: "<run>".to_owned(),
+                reason: super::ReplayTape::INSUFFICIENT_TIMELINE.to_owned(),
+            })
+        } else {
+            End::Internal(message.into())
         }
-        let end = match call.entry.result {
-            CallResult::BudgetExceeded { budget_kind } => Some(End::Breach(budget_kind)),
+    }
+
+    async fn replay_finish(&mut self, call: OrderedCall) -> Option<End> {
+        if let Some(output) = CallOutput::from_entry(&call.line.entry) {
+            self.env.replay_charge(output.usage);
+            return self
+                .settle(
+                    &call.running,
+                    call.call,
+                    output,
+                    call.line.terminal_succeeded,
+                )
+                .await;
+        }
+        let end = match call.line.entry.result {
+            CallResult::BudgetExceeded { budget_kind }
+                if !self.replays_during_script_interruption() =>
+            {
+                Some(End::Breach(budget_kind))
+            },
             _ => None,
         };
         self.replay_unsettled(call).await;
@@ -146,21 +213,30 @@ impl Driver<'_> {
             failure,
             usage,
             ..
-        } = *call.entry;
+        } = call.line.entry;
         self.env.replay_charge(usage);
-        self.finish_unsettled(&call.running, failure.as_ref(), result, usage)
+        let outcome = TerminalOutcome {
+            failure: failure.as_ref(),
+            succeeded_before_refusal: call.line.terminal_succeeded,
+        };
+        self.finish_unsettled(&call.running, outcome, result, usage)
             .await;
     }
 
-    pub(in crate::execution::script_run) async fn cancel_ordered(&mut self, reason: &str) {
+    pub(in crate::execution::script_run) async fn cancel_ordered(
+        &mut self,
+        reason: &str,
+        replay_unsettled: bool,
+    ) {
         let failure = NodeFailure::Cancelled {
             reason: reason.to_string(),
         };
         while let Some(publication) = self.publications.pop_front() {
             match publication.action {
                 Action::Event => {
-                    if let Some(call) = self.ordered_calls.get_mut(&publication.node_id)
-                        && matches!(call.entry.result, CallResult::Unsettled)
+                    if replay_unsettled
+                        && let Some(call) = self.ordered_calls.get_mut(&publication.node_id)
+                        && matches!(call.line.entry.result, CallResult::Unsettled)
                         && let Some(event) = call.events.pop_front()
                     {
                         self.runner.sink.record(event).await;
@@ -168,15 +244,21 @@ impl Driver<'_> {
                 },
                 Action::Finish => {
                     if let Some(call) = self.ordered_calls.remove(&publication.node_id) {
-                        if matches!(call.entry.result, CallResult::Unsettled) {
+                        if replay_unsettled
+                            && matches!(call.line.entry.result, CallResult::Unsettled)
+                        {
                             self.replay_unsettled(call).await;
                         } else {
-                            self.finish_node(&call.running, Some(&failure)).await;
+                            self.finish_node(&call.running, Some(&failure), false).await;
                         }
                     }
                 },
                 Action::Start => {},
             }
+        }
+        let remaining: Vec<_> = self.ordered_calls.drain().collect();
+        for (_, call) in remaining {
+            self.finish_node(&call.running, Some(&failure), false).await;
         }
     }
 }

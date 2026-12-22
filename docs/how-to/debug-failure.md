@@ -26,7 +26,7 @@ A run that already finished without capture can be re-run, but a model may fail 
 | `1`  | `run()` threw, a run budget broke, or the run never started (load, `plan()`, validation, secrets, sandbox, MCP handshake). |
 | `130`, `143` | SIGINT, SIGTERM.                                                                                  |
 
-If stdout is empty, the run never started. Skip to [step 7](#step-7-failures-before-the-run-starts). Otherwise find the `run_finished` line. MCP shutdown events can follow it, so don't use the last line:
+If stdout is empty, the run never started. Skip to [step 7](#step-7-failures-before-the-run-starts). Otherwise find the `run_finished` line. Managed runs drain MCP servers before emitting it. A replay of a legacy recording can emit shutdown events afterward.
 
 ```bash
 jq -c 'select(.event.type == "run_finished")' events.ndjson

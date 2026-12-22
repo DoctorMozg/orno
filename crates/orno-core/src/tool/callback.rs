@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::Value;
@@ -129,7 +129,10 @@ impl Publications {
 
 /// Keeps the SDK bridge open until a classified refusal's root call is settled.
 #[cfg(feature = "script")]
-pub(crate) struct CutoffPublication(watch::Sender<Publications>);
+pub(crate) struct CutoffPublication {
+    publications: watch::Sender<Publications>,
+    subagent_failures: Vec<(Arc<dyn EventSink>, Event)>,
+}
 
 #[cfg(feature = "script")]
 impl CutoffPublication {
@@ -144,14 +147,30 @@ impl CutoffPublication {
                 state.active += 1;
                 true
             })
-            .then(|| Self(publications.clone()))
+            .then(|| Self {
+                publications: publications.clone(),
+                subagent_failures: Vec::new(),
+            })
+    }
+
+    /// Publishes descendant failures after release, with the ticket held for the root.
+    pub(crate) async fn publish_failures(&mut self) {
+        drop(
+            self.publications
+                .subscribe()
+                .wait_for(|state| state.released)
+                .await,
+        );
+        for (sink, event) in std::mem::take(&mut self.subagent_failures) {
+            sink.record(event).await;
+        }
     }
 }
 
 #[cfg(feature = "script")]
 impl Drop for CutoffPublication {
     fn drop(&mut self) {
-        self.0.send_modify(|state| state.active -= 1);
+        self.publications.send_modify(|state| state.active -= 1);
     }
 }
 
@@ -208,26 +227,27 @@ impl CutOffCause {
         self.subagent_failures.push((sink, event));
     }
 
-    /// Defers child events until cutoff release, then hands the ticket to the root result.
     #[cfg(feature = "script")]
+    pub(crate) fn take_publication(&mut self) -> Option<CutoffPublication> {
+        let mut publication = self.publication.take()?;
+        publication.subagent_failures = std::mem::take(&mut self.subagent_failures);
+        Some(publication)
+    }
+
+    #[cfg(feature = "script")]
+    pub(crate) fn take_subagent_failures(&mut self) -> Vec<(Arc<dyn EventSink>, Event)> {
+        std::mem::take(&mut self.subagent_failures)
+    }
+
+    #[cfg(all(test, feature = "script"))]
     pub(crate) fn defer_publication(&mut self) -> impl Future<Output = CutoffPublication> + use<> {
-        let publication = self.publication.take();
-        let failures = std::mem::take(&mut self.subagent_failures);
+        let publication = self.take_publication();
         async move {
-            let Some(publication) = publication else {
+            let Some(mut publication) = publication else {
                 // A refusal after the seal belongs to run teardown.
                 return std::future::pending().await;
             };
-            drop(
-                publication
-                    .0
-                    .subscribe()
-                    .wait_for(|state| state.released)
-                    .await,
-            );
-            for (sink, event) in failures {
-                sink.record(event).await;
-            }
+            publication.publish_failures().await;
             publication
         }
     }
@@ -464,21 +484,6 @@ impl CallbackToolHandler {
         }
     }
 
-    /// The tool's own `timeout_secs`, capped by what is left of the calling agent's call.
-    fn time_limit(&self, deadline: Option<Instant>) -> Result<Option<Duration>, ToolError> {
-        let left = deadline.map(|end| end.saturating_duration_since(Instant::now()));
-        if left == Some(Duration::ZERO) {
-            return Err(self.recoverable(
-                RecoverableKind::Timeout,
-                "not started: the calling agent's deadline has passed".to_string(),
-            ));
-        }
-        Ok(match (self.timeout, left) {
-            (Some(own), Some(left)) => Some(own.min(left)),
-            (own, left) => own.or(left),
-        })
-    }
-
     fn recoverable(&self, kind: RecoverableKind, message: String) -> ToolError {
         ToolError::Recoverable {
             name: self.tool_name.clone(),
@@ -547,7 +552,7 @@ impl ToolHandler for CallbackToolHandler {
                 message: "arguments must be a JSON object".to_string(),
             });
         }
-        let limit = self.time_limit(inv.deadline)?;
+        let limit = inv.effective_timeout(&self.tool_name, self.timeout)?;
         let call = CallbackCall {
             id: 0,
             tool: self.bare_name.clone(),

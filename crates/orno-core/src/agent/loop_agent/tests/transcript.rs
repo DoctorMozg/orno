@@ -2,8 +2,9 @@
 //! the conversation, on success and on failure.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
+use async_trait::async_trait;
 use rstest::rstest;
 use serde_json::{Value, json};
 
@@ -18,9 +19,9 @@ use crate::agent::{Agent, AgentRequest, INTERRUPTED_TOOL_RESULT, RESPOND_ACCEPTE
 use crate::error::{AgentError, LlmError};
 use crate::events::{BudgetKind, Event, InMemorySink, Redactor};
 use crate::llm::{LlmResponse, LlmTransport, OrnoChatMessage, OrnoChatToolCall, ReasoningPart};
-use crate::middleware::ResolvedMiddleware;
-use crate::middleware::budget::{ContextBudgetError, ContextBudgetSettings};
+use crate::middleware::budget::{ContextBudgetError, ContextBudgetSettings, wire_input_bytes};
 use crate::middleware::privacy::{PiiSettings, PrivacyAction, Recognizer};
+use crate::middleware::{MiddlewareStage, ResolvedMiddleware, StageOutcome, StageRequest};
 use crate::pipeline::OnHistoryOverflow;
 use crate::tool::{ToolEffect, ToolHandler};
 
@@ -544,23 +545,175 @@ fn budgeted_pinned_task_request() -> AgentRequest {
     req
 }
 
+/// Puts a note between the seed and the task of every request.
+struct NoteBeforeTaskStage;
+
+#[async_trait]
+impl MiddlewareStage for NoteBeforeTaskStage {
+    fn name(&self) -> &'static str {
+        "task_note"
+    }
+
+    async fn on_request(&self, stage: StageRequest<'_>) -> StageOutcome {
+        Arc::make_mut(&mut stage.request.messages).insert(1, OrnoChatMessage::user("note"));
+        StageOutcome::Continue
+    }
+}
+
+/// The pin survives fitting, and editing its prefix is refused before fitting.
+#[rstest]
+#[case::no_stage(false)]
+#[case::stage_inserts_before_the_task(true)]
 #[tokio::test]
-async fn pinned_task_survives_context_budget_fitting() {
+async fn pinned_task_survives_context_budget_fitting(#[case] staged: bool) {
     // ~3600 tokens of output: the second turn overflows and evicts the seed,
     // and the task plus the turn still fit at ~9_700. Margins absorb estimator drift.
     const OUTPUT: usize = 14_400;
     let transport = scripted(vec![long_call("c1"), text_response("done")]);
-    let agent = long_output_agent(transport.clone(), OUTPUT);
+    let mut agent = long_output_agent(transport.clone(), OUTPUT);
+    if staged {
+        agent = agent.with_middleware_stage(Arc::new(NoteBeforeTaskStage));
+    }
 
     let run = agent
         .run("run_test", "n", budgeted_pinned_task_request())
         .await;
 
+    if staged {
+        assert!(
+            matches!(&run.result, Err(AgentError::HookAborted { hook, .. })
+            if hook == "middleware.request"),
+            "{:?}",
+            run.result
+        );
+        assert!(transport.messages_seen().is_empty());
+        return;
+    }
     run.result.expect("the run must finish");
     assert_eq!(
         turns(&transport.messages_seen()[1]),
         pinned_task_then_turn(&"p".repeat(BUDGET_TASK_LEN), &"a".repeat(OUTPUT)),
     );
+}
+
+const MARKERS: [&str; 2] = ["first workflow marker", "second workflow marker"];
+
+#[derive(Default)]
+struct AppendNotesStage(Mutex<Vec<Arc<Vec<OrnoChatMessage>>>>);
+
+#[async_trait]
+impl MiddlewareStage for AppendNotesStage {
+    fn name(&self) -> &'static str {
+        "append_task_notes"
+    }
+
+    async fn on_request(&self, stage: StageRequest<'_>) -> StageOutcome {
+        let mut seen = self.0.lock().unwrap();
+        seen.push(stage.request.messages.clone());
+        // The next turn has room again, so only the saved cut keeps old messages out.
+        if seen.len() == 3 {
+            stage.request.system = Some("s".repeat(10_400).into());
+        }
+        Arc::make_mut(&mut stage.request.messages).extend(MARKERS.map(OrnoChatMessage::user));
+        StageOutcome::Continue
+    }
+}
+
+#[tokio::test]
+async fn markers_stay_after_the_newest_batch_when_the_cut_crosses_the_pin() {
+    const OUTPUT: usize = 2_000;
+    let transport = scripted(vec![
+        long_call("c1"),
+        long_call("c2"),
+        long_call("c3"),
+        text_response("done"),
+    ]);
+    let stage = Arc::new(AppendNotesStage::default());
+    let agent = long_output_agent(transport.clone(), OUTPUT).with_middleware_stage(stage.clone());
+    let mut req = budgeted_pinned_task_request();
+    req.policy.max_iterations = 4;
+    req.policy.max_tool_calls = 3;
+    let task = OrnoChatMessage::user(req.initial_prompt.to_string());
+
+    let run = agent.run("run_test", "n", req).await;
+
+    run.result.expect("every turn fits");
+    let sent = transport.messages_seen();
+    assert_eq!(sent.len(), 4);
+    let markers = MARKERS.map(OrnoChatMessage::user);
+    let batch = |id: &str| {
+        [
+            OrnoChatMessage::tool_calls(long_call(id).tool_calls, Vec::new()),
+            OrnoChatMessage::tool_result(id, "a".repeat(OUTPUT)),
+        ]
+    };
+    let older = batch("c1");
+    assert!(sent[1].ends_with(&[older.clone(), markers.clone()].concat()));
+    assert_eq!(
+        sent[2],
+        [vec![task.clone()], batch("c2").to_vec(), markers.to_vec()].concat()
+    );
+    assert_eq!(
+        sent[3],
+        [
+            vec![task],
+            batch("c2").to_vec(),
+            batch("c3").to_vec(),
+            markers.to_vec()
+        ]
+        .concat()
+    );
+    let live = stage.0.lock().unwrap();
+    assert_eq!(sent[0], [live[0].as_slice(), markers.as_slice()].concat());
+    assert!(
+        live[2].contains(&older[0]),
+        "the old batch is still in live history"
+    );
+    assert!(!sent[2].contains(&older[0]), "the older batch was evicted");
+    assert!(
+        !sent[3].contains(&older[0]),
+        "the older batch must stay evicted"
+    );
+    for messages in live
+        .iter()
+        .map(AsRef::as_ref)
+        .chain(std::iter::once(&run.transcript))
+    {
+        assert!(markers.iter().all(|marker| !messages.contains(marker)));
+    }
+}
+
+struct EditSeededPrompt;
+
+#[async_trait]
+impl MiddlewareStage for EditSeededPrompt {
+    fn name(&self) -> &'static str {
+        "edit_seeded_prompt"
+    }
+
+    async fn on_request(&self, stage: StageRequest<'_>) -> StageOutcome {
+        stage.request.prompt = Arc::from("out of order");
+        StageOutcome::Continue
+    }
+}
+
+#[tokio::test]
+async fn a_seeded_prompt_edit_is_reset_without_moving_the_task() {
+    let transport = scripted(vec![text_response("done")]);
+    let history = vec![
+        OrnoChatMessage::user("seed"),
+        OrnoChatMessage::assistant("earlier reply"),
+    ];
+    let req = seeded_request(history.clone());
+    let task = OrnoChatMessage::user(req.initial_prompt.to_string());
+    let run = agent_with_tools(transport.clone(), Arc::new(InMemorySink::new()), Vec::new())
+        .with_middleware_stage(Arc::new(EditSeededPrompt))
+        .run("run_test", "n", req)
+        .await;
+
+    run.result.expect("the original prompt is sent");
+    assert_eq!(transport.prompts_seen(), [""]);
+    assert_eq!(transport.messages_seen()[0], [history, vec![task]].concat());
 }
 
 #[tokio::test]
@@ -1355,4 +1508,449 @@ async fn context_budget_fitting_keeps_seeded_tool_pairs() {
         turns(&seen[1]),
         pinned_task_then_turn(&"p".repeat(BUDGET_TASK_LEN), &"a".repeat(OUTPUT)),
     );
+}
+
+/// Provider, prompt and messages of one request.
+type SeenRequest = (String, String, Vec<OrnoChatMessage>);
+
+/// An embedder's transport serving only its own provider name.
+#[derive(Default)]
+struct MycorpTransport {
+    seen: Mutex<Vec<SeenRequest>>,
+}
+
+#[async_trait::async_trait]
+impl LlmTransport for MycorpTransport {
+    async fn complete(&self, req: crate::llm::LlmRequest) -> Result<LlmResponse, LlmError> {
+        if &*req.provider != "mycorp" {
+            return Err(LlmError::ConfigError(format!(
+                "mycorp transport got `{}`",
+                req.provider
+            )));
+        }
+        self.seen.lock().unwrap().push((
+            req.provider.to_string(),
+            req.prompt.to_string(),
+            (*req.messages).clone(),
+        ));
+        Ok(text_response("done"))
+    }
+}
+
+#[tokio::test]
+async fn seeded_history_reaches_a_custom_provider_transport_with_one_new_user_turn() {
+    let transport = Arc::new(MycorpTransport::default());
+    let agent = echo_agent(transport.clone(), Arc::new(InMemorySink::new()));
+    let mut req = seeded_request(vec![
+        OrnoChatMessage::user("a"),
+        OrnoChatMessage::assistant("b"),
+    ]);
+    req.provider = Arc::from("mycorp");
+    req.model = Arc::from("house-model");
+
+    let run = agent.run("run_test", "n", req).await;
+
+    run.result.expect("the run must finish");
+    let seen = transport.seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1);
+    let (provider, prompt, messages) = &seen[0];
+    assert_eq!(provider, "mycorp");
+    assert_eq!(prompt, "");
+    assert_eq!(turns(messages), ["user: a", "assistant: b", "user: say hi"]);
+    assert_eq!(turns(&run.transcript), ["user: say hi", "assistant: done"]);
+}
+
+/// A transport whose wire format costs `surcharge` extra bytes per message.
+struct SurchargedTransport {
+    surcharge: usize,
+    seen: Mutex<Vec<Vec<OrnoChatMessage>>>,
+}
+
+#[async_trait::async_trait]
+impl LlmTransport for SurchargedTransport {
+    async fn complete(&self, req: crate::llm::LlmRequest) -> Result<LlmResponse, LlmError> {
+        self.seen.lock().unwrap().push((*req.messages).clone());
+        Ok(text_response("done"))
+    }
+
+    fn estimate_input_bytes(&self, req: &crate::llm::LlmRequest) -> usize {
+        wire_input_bytes(req) + self.surcharge * req.messages.len()
+    }
+}
+
+/// The messages of the first request a transport with this per-message surcharge receives.
+async fn first_request_under_budget(surcharge: usize) -> Vec<String> {
+    let transport = Arc::new(SurchargedTransport {
+        surcharge,
+        seen: Mutex::new(Vec::new()),
+    });
+    let agent = echo_agent(transport.clone(), Arc::new(InMemorySink::new()));
+    let mut req = seeded_request(
+        ["s0", "s1", "s2", "s3"]
+            .iter()
+            .enumerate()
+            .map(|(at, text)| {
+                if at % 2 == 0 {
+                    OrnoChatMessage::user(*text)
+                } else {
+                    OrnoChatMessage::assistant(*text)
+                }
+            })
+            .collect(),
+    );
+    req.policy.max_total_tokens = 1_000_000;
+    req.middleware = Arc::new(ResolvedMiddleware {
+        context_budget: Some(ContextBudgetSettings {
+            window_tokens: 13_000,
+            completion_reserve: 1_000,
+            tools: None,
+        }),
+        ..ResolvedMiddleware::default()
+    });
+
+    agent
+        .run("run_test", "n", req)
+        .await
+        .result
+        .expect("the run must finish");
+    let seen = transport.seen.lock().unwrap();
+    turns(&seen[0])
+}
+
+// Five messages at 11_000 surcharged bytes each exceed the 12_000-token input budget, while the
+// generic estimate of the same messages is tiny; only the transport's estimate can evict.
+#[tokio::test]
+async fn context_budget_measures_with_the_transport_estimate() {
+    const SURCHARGE: usize = 11_000;
+
+    let generic = first_request_under_budget(0).await;
+    let surcharged = first_request_under_budget(SURCHARGE).await;
+
+    assert_eq!(
+        generic,
+        [
+            "user: s0",
+            "assistant: s1",
+            "user: s2",
+            "assistant: s3",
+            "user: say hi"
+        ]
+    );
+    assert!(
+        !surcharged.contains(&"user: s0".to_string()),
+        "the oldest seeded turn was kept: {surcharged:?}"
+    );
+    assert_eq!(surcharged.last().map(String::as_str), Some("user: say hi"));
+}
+
+const PROSE: &str = "Let me check the notes first.";
+const ANSWER: &str = "Готово ✓ — ship on Friday";
+const FOLLOW_UP: &str = "And the week after?";
+
+fn tool_reasoning() -> Vec<ReasoningPart> {
+    vec![thought("I should open the notes"), signature("sig-tool")]
+}
+
+fn final_reasoning() -> Vec<ReasoningPart> {
+    vec![thought("the notes say Friday"), signature("sig-final")]
+}
+
+fn anthropic_block(data: Value) -> crate::llm::RawBlock {
+    crate::llm::RawBlock {
+        provider: "anthropic".into(),
+        model: "claude-sonnet-4-6".into(),
+        data,
+    }
+}
+
+fn search_call_block() -> crate::llm::RawBlock {
+    anthropic_block(json!({
+        "type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": {"query": "q"},
+    }))
+}
+
+fn search_result_block() -> crate::llm::RawBlock {
+    anthropic_block(
+        json!({"type": "web_search_tool_result", "tool_use_id": "srvtoolu_1", "content": []}),
+    )
+}
+
+/// A tool turn with prose, reasoning and a raw block, then a reasoned UTF-8 answer.
+fn conversation_script() -> Vec<LlmResponse> {
+    let mut tool = tool_calls_response(&[echo("c1")]);
+    tool.content = PROSE.into();
+    tool.reasoning = tool_reasoning();
+    tool.raw_blocks = vec![search_call_block()];
+    let mut answer = text_response(ANSWER);
+    answer.reasoning = final_reasoning();
+    answer.raw_blocks = vec![search_result_block()];
+    vec![tool, answer]
+}
+
+fn expected_transcript() -> Value {
+    json!([
+        {"role": "user", "content": "say hi"},
+        {
+            "role": "tool_calls",
+            "calls": [{"call_id": "c1", "fn_name": "EchoTool", "fn_arguments": {}}],
+            "content": PROSE,
+            "reasoning": tool_reasoning(),
+            "raw": [search_call_block()],
+        },
+        {"role": "tool_result", "call_id": "c1", "content": "echoed"},
+        {
+            "role": "assistant",
+            "content": ANSWER,
+            "reasoning": final_reasoning(),
+            "raw": [search_result_block()],
+        },
+    ])
+}
+
+/// An embedder's own transport: `complete` only, so `stream` is the trait default.
+struct HouseTransport(crate::llm::ScriptedTransport);
+
+#[async_trait::async_trait]
+impl LlmTransport for HouseTransport {
+    async fn complete(&self, req: crate::llm::LlmRequest) -> Result<LlmResponse, LlmError> {
+        self.0.complete(req).await
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Provider {
+    Scripted,
+    House,
+}
+
+/// The transport and the directory its request sink writes to.
+fn content_transport(
+    provider: Provider,
+    script: Vec<LlmResponse>,
+) -> (Arc<dyn LlmTransport>, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let scripted = crate::llm::ScriptedTransport::new(script)
+        .with_request_sink(dir.path().join("requests.jsonl"));
+    let transport: Arc<dyn LlmTransport> = match provider {
+        Provider::Scripted => Arc::new(scripted),
+        Provider::House => Arc::new(HouseTransport(scripted)),
+    };
+    (transport, dir)
+}
+
+/// Every request the transport received, in order.
+fn seen_requests(dir: &tempfile::TempDir) -> Vec<crate::llm::LlmRequest> {
+    std::fs::read_to_string(dir.path().join("requests.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+fn content_request(provider: Provider) -> AgentRequest {
+    let mut req = echo_request(3, 1);
+    if matches!(provider, Provider::House) {
+        req.provider = Arc::from("mycorp");
+        req.model = Arc::from("house-model");
+    }
+    req
+}
+
+fn observe(req: &mut AgentRequest) -> Arc<crate::llm::stream::tests::RecordingObserver> {
+    let observer = Arc::new(crate::llm::stream::tests::RecordingObserver::default());
+    let as_dyn: Arc<dyn crate::llm::StreamObserver> = observer.clone();
+    req.stream = Some(as_dyn);
+    observer
+}
+
+#[rstest]
+#[tokio::test]
+async fn transcript_keeps_reasoning_tool_turn_prose_and_raw_blocks(
+    #[values(Provider::Scripted, Provider::House)] provider: Provider,
+    #[values(false, true)] streamed: bool,
+) {
+    let (transport, sink) = content_transport(provider, conversation_script());
+    let agent = echo_agent(transport, Arc::new(InMemorySink::new()));
+    let mut req = content_request(provider);
+    let observer = streamed.then(|| observe(&mut req));
+
+    let run = agent.run("run_test", "n", req).await;
+
+    assert_eq!(run.result.expect("the run must finish").content, ANSWER);
+    assert_eq!(
+        serde_json::to_value(&run.transcript).unwrap(),
+        expected_transcript()
+    );
+    let seen = seen_requests(&sink);
+    assert_eq!(
+        serde_json::to_value(&seen[1].messages[0]).unwrap(),
+        expected_transcript()[1],
+        "the next request carries the tool turn's prose, reasoning and raw blocks"
+    );
+    if let (Some(observer), Provider::Scripted) = (observer, provider) {
+        assert_eq!(observer.texts().concat(), format!("{PROSE}{ANSWER}"));
+        assert_eq!(
+            observer.reasoning().concat(),
+            "I should open the notesthe notes say Friday"
+        );
+    }
+}
+
+#[rstest]
+#[tokio::test]
+async fn resumed_call_sends_history_then_one_new_user_turn(
+    #[values(Provider::Scripted, Provider::House)] provider: Provider,
+    #[values(false, true)] streamed: bool,
+) {
+    let mut script = conversation_script();
+    script.push(text_response("Ok, noted."));
+    let (transport, sink) = content_transport(provider, script);
+    let agent = echo_agent(transport, Arc::new(InMemorySink::new()));
+    let mut first_req = content_request(provider);
+    let mut second_req = content_request(provider);
+    if streamed {
+        observe(&mut first_req);
+        observe(&mut second_req);
+    }
+
+    let first = agent.run("run_test", "n", first_req).await;
+    first.result.expect("the first call must finish");
+    assert_eq!(
+        serde_json::to_value(&first.transcript).unwrap(),
+        expected_transcript()
+    );
+    second_req.history = first.transcript.clone();
+    second_req.initial_prompt = Arc::from(FOLLOW_UP);
+    let second = agent.run("run_test", "n", second_req).await;
+
+    second.result.expect("the resumed call must finish");
+    let seen = seen_requests(&sink);
+    assert_eq!(seen.len(), 3, "two turns, then one resumed request");
+    let (prompt, messages) = (&*seen[2].prompt, &*seen[2].messages);
+    assert_eq!(
+        prompt, "",
+        "the new turn travels in messages when history is supplied"
+    );
+    let mut expected = serde_json::to_value(&first.transcript).unwrap();
+    expected
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role": "user", "content": FOLLOW_UP}));
+    assert_eq!(serde_json::to_value(messages).unwrap(), expected);
+    let follow_ups = messages
+        .iter()
+        .filter(|m| matches!(m, OrnoChatMessage::User { content, .. } if content == FOLLOW_UP))
+        .count();
+    assert_eq!(follow_ups, 1);
+    assert_eq!(
+        serde_json::to_value(&second.transcript).unwrap(),
+        json!([
+            {"role": "user", "content": FOLLOW_UP},
+            {"role": "assistant", "content": "Ok, noted."},
+        ])
+    );
+}
+
+fn final_reasoning_in(transcript: &[OrnoChatMessage]) -> Vec<ReasoningPart> {
+    transcript
+        .iter()
+        .find_map(|m| match m {
+            OrnoChatMessage::Assistant { reasoning, .. } => Some(reasoning.clone()),
+            _ => None,
+        })
+        .expect("the transcript must record the answer")
+}
+
+fn tool_turn_prose_in(messages: &[OrnoChatMessage]) -> String {
+    messages
+        .iter()
+        .find_map(|m| match m {
+            OrnoChatMessage::ToolCalls { content, .. } => Some(content.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no tool-call turn in {messages:?}"))
+}
+
+#[rstest]
+#[case::redact(PrivacyAction::Redact)]
+#[case::block(PrivacyAction::Block)]
+#[tokio::test]
+async fn final_reasoning_changed_by_privacy_is_dropped_from_the_transcript(
+    #[case] action: PrivacyAction,
+) {
+    let transport = scripted(vec![with_email_reasoning(text_response("done"))]);
+    let agent = echo_agent(transport, Arc::new(InMemorySink::new()));
+    let mut req = request();
+    req.middleware = email_privacy(action);
+
+    let run = agent.run("run_test", "n", req).await;
+
+    run.result
+        .expect("reasoning the policy would change must not fail the run");
+    assert_eq!(
+        final_reasoning_in(&run.transcript),
+        reasoning_without_email()
+    );
+}
+
+#[tokio::test]
+async fn tool_turn_prose_is_redacted_in_the_transcript_and_the_next_request() {
+    let mut tool = tool_calls_response(&[echo("c1")]);
+    tool.content = "mail bob@example.com first".into();
+    let transport = scripted(vec![tool, text_response("done")]);
+    let agent = echo_agent(transport.clone(), Arc::new(InMemorySink::new()));
+    let mut req = echo_request(2, 1);
+    req.middleware = email_privacy(PrivacyAction::Redact);
+
+    let run = agent.run("run_test", "n", req).await;
+
+    run.result.expect("redacted prose must not fail the run");
+    assert_eq!(
+        tool_turn_prose_in(&run.transcript),
+        "mail [REDACTED:EMAIL] first"
+    );
+    assert_eq!(
+        tool_turn_prose_in(&transport.messages_seen()[1]),
+        "mail [REDACTED:EMAIL] first"
+    );
+}
+
+#[rstest]
+#[case::redact(PrivacyAction::Redact)]
+#[case::block(PrivacyAction::Block)]
+#[tokio::test]
+async fn seeded_tool_turn_prose_is_protected_on_the_provider_copy(#[case] action: PrivacyAction) {
+    let transport = scripted(vec![text_response("done")]);
+    let agent = echo_agent(transport.clone(), Arc::new(InMemorySink::new()));
+    let mut req = seeded_request(vec![
+        OrnoChatMessage::user("task"),
+        OrnoChatMessage::ToolCalls {
+            calls: vec![echo_call("c1")],
+            content: "mail bob@example.com".into(),
+            reasoning: Vec::new(),
+            raw: Vec::new(),
+        },
+        OrnoChatMessage::tool_result("c1", "echoed"),
+    ]);
+    req.middleware = email_privacy(action);
+
+    let run = agent.run("run_test", "n", req).await;
+
+    match action {
+        PrivacyAction::Redact => {
+            run.result.expect("redacted prose must not fail the run");
+            assert_eq!(
+                tool_turn_prose_in(&transport.messages_seen()[0]),
+                "mail [REDACTED:EMAIL]"
+            );
+        },
+        PrivacyAction::Block => {
+            assert!(
+                matches!(run.result, Err(AgentError::PrivacyBlocked { .. })),
+                "{:?}",
+                run.result
+            );
+            assert!(transport.messages_seen().is_empty());
+        },
+    }
 }

@@ -30,17 +30,22 @@ use process_wrap::tokio::{ChildWrapper, CommandWrap, KillOnDrop};
 use reqwest::header::{HeaderName, HeaderValue};
 use rmcp::ServiceExt as _;
 use rmcp::model::{CallToolRequestParams, ContentBlock};
-use rmcp::service::{Peer, RoleClient, RunningService};
+use rmcp::service::{RoleClient, RunningService};
 #[cfg(feature = "mcp-auth")]
 use rmcp::transport::auth::ClientCredentialsConfig;
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use rmcp::transport::{StreamableHttpClientTransport, Transport};
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt as _, AsyncRead, AsyncWrite, BufReader};
+use tokio::sync::Mutex as AsyncMutex;
+use tokio::task::JoinHandle;
 use tracing::instrument;
+use tracing::instrument::WithSubscriber as _;
 
 #[cfg(feature = "mcp-auth")]
-use super::oauth::{self, Authorized, RenewalTask};
+mod oauth;
+#[cfg(feature = "mcp-auth")]
+use self::oauth::RenewalTask;
 use crate::error::{McpError, McpStartupTimeout};
 use crate::events::Redactor;
 use crate::pipeline::schema::{McpAuthConfig, McpDefaults, McpHttpConfig, McpStdioConfig};
@@ -75,6 +80,8 @@ const DEFAULT_CALL_TIMEOUT_SECS: u64 = 30;
 /// How long a stdio server may take to exit on its own once its stdin
 /// closes, and again after `SIGTERM`, before its group gets `SIGKILL`.
 const STDIO_EXIT_GRACE: Duration = Duration::from_secs(1);
+const STDERR_DRAIN_GRACE: Duration = Duration::from_millis(250);
+const STDERR_PREFIX_BYTES: usize = 4096;
 
 struct StdioConfig {
     command: Vec<String>,
@@ -118,19 +125,15 @@ fn expose_all(
 }
 
 enum State {
-    Pending(Config),
+    Pending,
     Connected {
-        /// Cloned from `RunningService` at initialize time; `call_tool` uses it.
-        peer: Peer<RoleClient>,
         /// `tools/list` result, returned again if `initialize` is repeated.
         tools: Vec<McpTool>,
-        /// Held so `shutdown` can call `cancel()`. Taken on first shutdown.
-        service: Option<RunningService<RoleClient, ()>>,
+        service: Box<RunningService<RoleClient, ()>>,
         /// The stdio server's process; `None` for HTTP.
         process: Option<ServerProcess>,
         /// Keeps an `OAuth` token fresh; `None` without `OAuth`.
         #[cfg(feature = "mcp-auth")]
-        #[expect(dead_code, reason = "held so dropping the state stops renewal")]
         renewal: Option<RenewalTask>,
     },
     Disconnected,
@@ -140,7 +143,6 @@ enum Config {
     Stdio(StdioConfig),
     Http(HttpConfig),
     /// A host-owned server's stdout and stdin; the first `initialize` takes them.
-    /// The mutex is never locked: it only makes the `Send`-only pipes `Sync`.
     Pipes(Mutex<Option<HostPipes>>),
 }
 
@@ -161,7 +163,11 @@ pub struct RmcpClient {
     run_deadline: Option<Instant>,
     /// `None` leaves the startup unbounded.
     startup_timeout: Option<Duration>,
-    state: State,
+    metadata_only_tracing: bool,
+    config: Config,
+    // Tool calls only take the state lock while cloning the connected peer.
+    lifecycle: AsyncMutex<()>,
+    state: Mutex<State>,
 }
 
 /// Debug-prints a limit as a bare duration (`2s`), or `off` when switched off.
@@ -178,25 +184,28 @@ impl std::fmt::Debug for Limit {
 
 impl std::fmt::Debug for RmcpClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let (transport_label, connected) = match &self.state {
-            State::Pending(Config::Stdio(_)) => ("stdio", false),
-            State::Pending(Config::Http(_)) => ("http", false),
-            State::Pending(Config::Pipes(_)) => ("pipes", false),
-            State::Connected { .. } => ("connected", true),
-            State::Disconnected => ("disconnected", false),
+        let transport = match &self.config {
+            Config::Stdio(_) => "stdio",
+            Config::Http(_) => "http",
+            Config::Pipes(_) => "pipes",
         };
+        let connected = matches!(*self.lock_state(), State::Connected { .. });
         f.debug_struct("RmcpClient")
             .field("server", &self.server)
-            .field("transport", &transport_label)
+            .field("transport", &transport)
             .field("call_timeout", &Limit(self.call_timeout))
             .field("run_deadline", &self.run_deadline)
             .field("startup_timeout", &Limit(self.startup_timeout))
             .field("connected", &connected)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
 impl RmcpClient {
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Construct for a stdio-transport server. Spawning is deferred to `initialize`.
     /// The call timeout is the server's `call_timeout_secs`, else the plan's
     /// `defaults`, else 30s.
@@ -214,11 +223,14 @@ impl RmcpClient {
             call_timeout: Some(call_timeout(cfg.call_timeout_secs, defaults)),
             run_deadline: None,
             startup_timeout: Some(startup_timeout(cfg.startup_timeout_secs)),
-            state: State::Pending(Config::Stdio(StdioConfig {
+            metadata_only_tracing: false,
+            config: Config::Stdio(StdioConfig {
                 command: cfg.command.clone(),
                 env,
                 stderr_policy: StderrPolicy::default(),
-            })),
+            }),
+            lifecycle: AsyncMutex::new(()),
+            state: Mutex::new(State::Pending),
         })
     }
 
@@ -239,10 +251,13 @@ impl RmcpClient {
             call_timeout: Some(Duration::from_secs(DEFAULT_CALL_TIMEOUT_SECS)),
             run_deadline: None,
             startup_timeout: Some(Duration::from_secs(DEFAULT_STARTUP_TIMEOUT_SECS)),
-            state: State::Pending(Config::Pipes(Mutex::new(Some(HostPipes {
+            metadata_only_tracing: false,
+            config: Config::Pipes(Mutex::new(Some(HostPipes {
                 reader: Box::new(reader),
                 writer: Box::new(writer),
-            })))),
+            }))),
+            lifecycle: AsyncMutex::new(()),
+            state: Mutex::new(State::Pending),
         }
     }
 
@@ -270,12 +285,17 @@ impl RmcpClient {
     /// Configure diagnostics for a shared stdio server before starting it.
     #[must_use]
     pub fn with_stderr_policy(mut self, redactor: Arc<Redactor>, metadata_only: bool) -> Self {
-        if let State::Pending(Config::Stdio(config)) = &mut self.state {
+        if let Config::Stdio(config) = &mut self.config {
             config.stderr_policy = StderrPolicy {
                 redactor: Some(redactor),
                 metadata_only,
             };
         }
+        self
+    }
+
+    pub(crate) fn with_metadata_only_tracing(mut self, enabled: bool) -> Self {
+        self.metadata_only_tracing = enabled;
         self
     }
 
@@ -291,7 +311,7 @@ impl RmcpClient {
     /// Without the `mcp-auth` feature there are no such tokens, so it does nothing.
     #[must_use]
     pub fn with_redactor(mut self, redactor: Arc<Redactor>) -> Self {
-        if let State::Pending(Config::Http(config)) = &mut self.state {
+        if let Config::Http(config) = &mut self.config {
             config.redactor = Some(redactor);
         }
         self
@@ -349,14 +369,17 @@ impl RmcpClient {
             call_timeout: Some(call_timeout(cfg.call_timeout_secs, defaults)),
             run_deadline: None,
             startup_timeout: Some(startup_timeout(cfg.startup_timeout_secs)),
-            state: State::Pending(Config::Http(HttpConfig {
+            metadata_only_tracing: false,
+            config: Config::Http(HttpConfig {
                 url: cfg.url.clone(),
                 bearer,
                 #[cfg(feature = "mcp-auth")]
                 oauth,
                 redactor: None,
                 headers,
-            })),
+            }),
+            lifecycle: AsyncMutex::new(()),
+            state: Mutex::new(State::Pending),
         })
     }
 
@@ -385,9 +408,10 @@ impl McpClient for RmcpClient {
     }
 
     #[instrument(skip(self), fields(mcp.server = %self.server))]
-    async fn initialize(&mut self) -> Result<Vec<McpTool>, McpError> {
-        let config = match &mut self.state {
-            State::Pending(cfg) => cfg,
+    async fn initialize(&self) -> Result<Vec<McpTool>, McpError> {
+        let _lifecycle = self.lifecycle.lock().await;
+        match &*self.lock_state() {
+            State::Pending => {},
             State::Connected { tools, .. } => {
                 tracing::warn!("initialize called on already-connected client");
                 return Ok(tools.clone());
@@ -400,55 +424,64 @@ impl McpClient for RmcpClient {
                     )),
                 });
             },
-        };
+        }
 
-        // Dropping the startup on timeout drops the half-started process,
-        // which kills its group.
-        let start = start_server(&self.server, config);
-        let started =
-            match self.startup_timeout {
-                Some(limit) => tokio::time::timeout(limit, start).await.map_err(|_| {
-                    McpError::HandshakeFailed {
+        #[cfg(feature = "mcp-auth")]
+        let mut renewal = None;
+        let start = start_server(
+            &self.server,
+            &self.config,
+            #[cfg(feature = "mcp-auth")]
+            &mut renewal,
+        );
+        let start = async {
+            if self.metadata_only_tracing {
+                // rmcp's spawned tasks still use the host's global subscriber.
+                start.with_subscriber(tracing::Dispatch::none()).await
+            } else {
+                start.await
+            }
+        };
+        let started = match self.startup_timeout {
+            Some(limit) => tokio::time::timeout(limit, start)
+                .await
+                .unwrap_or_else(|_| {
+                    Err(McpError::HandshakeFailed {
                         server: self.server.clone(),
                         source: Box::new(McpStartupTimeout {
                             server: self.server.clone(),
                             limit_secs: whole_secs_rounded_up(limit),
                             limit: "startup_timeout_secs",
                         }),
-                    }
-                })?,
-                None => start.await,
-            }?;
-        let peer = started.service.peer().clone();
+                    })
+                }),
+            None => start.await,
+        };
+        #[cfg(feature = "mcp-auth")]
+        if started.is_err()
+            && let Some(renewal) = &mut renewal
+        {
+            renewal.stop().await;
+        }
+        let started = started?;
+        #[cfg(feature = "mcp-auth")]
+        let _history = started.oauth_history;
 
-        let mcp_tools: Vec<McpTool> = started
-            .tools
-            .into_iter()
-            .map(|t| McpTool {
-                name: t.name.to_string(),
-                description: t.description.as_deref().unwrap_or("").to_string(),
-                schema: Value::Object((*t.input_schema).clone()),
-            })
-            .collect();
-
+        let mcp_tools = started.tools;
         tracing::debug!(tool_count = mcp_tools.len(), "mcp server initialized");
-        self.state = State::Connected {
-            peer,
+        *self.lock_state() = State::Connected {
             tools: mcp_tools.clone(),
-            service: Some(started.service),
+            service: Box::new(started.service),
             process: started.process,
             #[cfg(feature = "mcp-auth")]
-            renewal: started.renewal,
+            renewal,
         };
         Ok(mcp_tools)
     }
 
     async fn call_tool(&self, tool: &str, args: Value) -> Result<McpToolCallResult, McpError> {
         let reply = self.call_tool_with_content(tool, args).await?;
-        Ok(McpToolCallResult {
-            ok: reply.ok,
-            content: reply.text_blocks.join("\n"),
-        })
+        Ok(crate::tool::mcp_handler::flatten_reply(reply))
     }
 
     #[instrument(name = "call_tool", skip(self, args), fields(mcp.server = %self.server, mcp.tool = %tool))]
@@ -457,14 +490,35 @@ impl McpClient for RmcpClient {
         tool: &str,
         args: Value,
     ) -> Result<McpToolReply, McpError> {
-        let State::Connected { peer, .. } = &self.state else {
-            return Err(McpError::CallFailed {
-                server: self.server.clone(),
-                tool: tool.to_string(),
-                source: Box::new(std::io::Error::other(
-                    "client is not connected — call initialize() first",
-                )),
-            });
+        #[cfg(feature = "mcp-auth")]
+        let oauth;
+        let peer = {
+            let state = self.lock_state();
+            let State::Connected {
+                service,
+                #[cfg(feature = "mcp-auth")]
+                renewal,
+                ..
+            } = &*state
+            else {
+                return Err(McpError::CallFailed {
+                    server: self.server.clone(),
+                    tool: tool.to_string(),
+                    source: Box::new(std::io::Error::other(
+                        "client is not connected — call initialize() first",
+                    )),
+                });
+            };
+            #[cfg(feature = "mcp-auth")]
+            {
+                oauth = renewal.as_ref().map(|renewal| {
+                    (
+                        Arc::clone(&renewal.redactor),
+                        renewal.redactor.protect_oauth_history(),
+                    )
+                });
+            }
+            service.peer().clone()
         };
 
         let mut param = CallToolRequestParams::new(tool.to_owned());
@@ -500,6 +554,8 @@ impl McpClient for RmcpClient {
 
         // Dropping the in-flight call on timeout makes rmcp send
         // `notifications/cancelled` to the server.
+        #[cfg(feature = "mcp-auth")]
+        let oauth_redactor = oauth.as_ref().map(|(redactor, _)| redactor.as_ref());
         let call = peer.call_tool(param);
         let result = match limit {
             Some(limit) => {
@@ -513,52 +569,85 @@ impl McpClient for RmcpClient {
             },
             None => call.await,
         }
-        .map_err(|e| McpError::CallFailed {
-            server: self.server.clone(),
-            tool: tool.to_string(),
-            source: Box::new(e),
+        .map_err(|e| {
+            let error = McpError::CallFailed {
+                server: self.server.clone(),
+                tool: tool.to_string(),
+                source: Box::new(e),
+            };
+            #[cfg(feature = "mcp-auth")]
+            let error = if let Some(redactor) = oauth_redactor {
+                oauth::protect_failure(error, redactor)
+            } else {
+                error
+            };
+            error
         })?;
 
-        Ok(McpToolReply {
+        let reply = McpToolReply {
             ok: !result.is_error.unwrap_or(false),
             text_blocks: result.content.into_iter().map(content_text).collect(),
             structured_content: result.structured_content,
-        })
+        };
+        #[cfg(feature = "mcp-auth")]
+        let reply = if let Some(redactor) = oauth_redactor {
+            oauth::protect_reply(reply, redactor)
+        } else {
+            reply
+        };
+        Ok(reply)
     }
 
     #[instrument(skip(self), fields(mcp.server = %self.server))]
-    async fn shutdown(&mut self) -> Result<(), McpError> {
-        let (service, process) = match std::mem::replace(&mut self.state, State::Disconnected) {
-            State::Connected {
-                service, process, ..
-            } => (service, process),
-            State::Pending(_) | State::Disconnected => return Ok(()),
+    async fn shutdown(&self) -> Result<(), McpError> {
+        let _lifecycle = self.lifecycle.lock().await;
+        if let Config::Pipes(pipes) = &self.config {
+            pipes.lock().unwrap_or_else(PoisonError::into_inner).take();
+        }
+        let State::Connected {
+            service,
+            process,
+            #[cfg(feature = "mcp-auth")]
+            mut renewal,
+            ..
+        } = std::mem::replace(&mut *self.lock_state(), State::Disconnected)
+        else {
+            return Ok(());
+        };
+        #[cfg(feature = "mcp-auth")]
+        let _history = if let Some(renewal) = &mut renewal {
+            let history = renewal.redactor.protect_oauth_history();
+            renewal.stop().await;
+            Some(history)
+        } else {
+            None
         };
 
-        if let Some(svc) = service {
-            // cancel() consumes the service; a JoinError means the task
-            // panicked. Treat as a crash but don't propagate — shutdown
-            // is best-effort. The bounded timeout protects against a
-            // wedged child task that never returns from `cancel()`.
-            match tokio::time::timeout(Duration::from_secs(MCP_CANCEL_TIMEOUT_SECS), svc.cancel())
-                .await
-            {
-                Ok(Err(error)) => {
-                    tracing::warn!(
-                        mcp.server = %self.server,
-                        cancelled = error.is_cancelled(),
-                        "mcp shutdown task did not finish normally"
-                    );
-                },
-                Err(_) => {
-                    tracing::error!(
-                        mcp.server = %self.server,
-                        timeout_secs = MCP_CANCEL_TIMEOUT_SECS,
-                        "MCP shutdown timed out; stopping the server process",
-                    );
-                },
-                Ok(Ok(_quit_reason)) => {},
-            }
+        // cancel() consumes the service; a JoinError means the task
+        // panicked. Treat as a crash but don't propagate — shutdown
+        // is best-effort. The bounded timeout protects against a
+        // wedged child task that never returns from `cancel()`.
+        match tokio::time::timeout(
+            Duration::from_secs(MCP_CANCEL_TIMEOUT_SECS),
+            service.cancel(),
+        )
+        .await
+        {
+            Ok(Err(error)) => {
+                tracing::warn!(
+                    mcp.server = %self.server,
+                    cancelled = error.is_cancelled(),
+                    "mcp shutdown task did not finish normally"
+                );
+            },
+            Err(_) => {
+                tracing::error!(
+                    mcp.server = %self.server,
+                    timeout_secs = MCP_CANCEL_TIMEOUT_SECS,
+                    "MCP shutdown timed out; stopping the server process",
+                );
+            },
+            Ok(Ok(_quit_reason)) => {},
         }
         if let Some(process) = process {
             process.stop(&self.server).await;
@@ -575,13 +664,14 @@ impl McpClient for RmcpClient {
 #[derive(Debug)]
 struct ServerProcess {
     child: Option<Box<dyn ChildWrapper>>,
+    stderr: Option<StderrReader>,
 }
 
 impl ServerProcess {
     /// Give the server [`STDIO_EXIT_GRACE`] to exit on its own, then again
     /// after `SIGTERM`, then `SIGKILL` the group and reap the leader.
     async fn stop(mut self, server: &str) {
-        let Some(mut child) = self.child.take() else {
+        let Some(child) = self.child.as_mut() else {
             return;
         };
         if !exited_within(child.as_mut(), STDIO_EXIT_GRACE).await {
@@ -599,6 +689,10 @@ impl ServerProcess {
                 tracing::warn!(mcp.server = %server, error = %e, "reaping mcp server failed");
             },
             Err(_) => tracing::warn!(mcp.server = %server, "mcp server not reaped after SIGKILL"),
+        }
+        self.child = None;
+        if let Some(stderr) = self.stderr.take() {
+            stderr.join().await;
         }
     }
 }
@@ -663,8 +757,8 @@ struct Started {
     service: RunningService<RoleClient, ()>,
     process: Option<ServerProcess>,
     #[cfg(feature = "mcp-auth")]
-    renewal: Option<RenewalTask>,
-    tools: Vec<rmcp::model::Tool>,
+    oauth_history: Option<Arc<()>>,
+    tools: Vec<McpTool>,
 }
 
 impl Started {
@@ -674,24 +768,76 @@ impl Started {
             service,
             process,
             #[cfg(feature = "mcp-auth")]
-            renewal: None,
+            oauth_history: None,
             tools: Vec::new(),
         }
+    }
+
+    async fn list_tools(
+        &mut self,
+        server_name: &str,
+        #[cfg(feature = "mcp-auth")] redactor: Option<&Redactor>,
+    ) -> Result<(), McpError> {
+        let tools: Vec<McpTool> = self
+            .service
+            .peer()
+            .list_all_tools()
+            .await
+            .map_err(|e| {
+                let error = McpError::HandshakeFailed {
+                    server: server_name.to_string(),
+                    source: Box::new(e),
+                };
+                #[cfg(feature = "mcp-auth")]
+                let error = if let Some(redactor) = redactor {
+                    oauth::protect_failure(error, redactor)
+                } else {
+                    error
+                };
+                error
+            })?
+            .into_iter()
+            .map(|tool| McpTool {
+                name: tool.name.to_string(),
+                description: tool.description.as_deref().unwrap_or("").to_string(),
+                schema: Value::Object((*tool.input_schema).clone()),
+            })
+            .collect();
+        #[cfg(feature = "mcp-auth")]
+        let tools = if let Some(redactor) = redactor {
+            oauth::protect_tools(tools, server_name, redactor)?
+        } else {
+            tools
+        };
+        self.tools = tools;
+        Ok(())
     }
 }
 
 /// Spawn or connect, complete the handshake and list the tools. Unbounded:
 /// the caller times the whole startup.
-async fn start_server(server_name: &str, config: &mut Config) -> Result<Started, McpError> {
+async fn start_server(
+    server_name: &str,
+    config: &Config,
+    #[cfg(feature = "mcp-auth")] renewal: &mut Option<RenewalTask>,
+) -> Result<Started, McpError> {
     let mut started = match config {
         Config::Stdio(stdio) => {
             let (service, process) = spawn_stdio_client(server_name, stdio).await?;
             Started::new(service, Some(process))
         },
-        Config::Http(http) => connect_http_client(server_name, http).await?,
+        Config::Http(http) => {
+            connect_http_client(
+                server_name,
+                http,
+                #[cfg(feature = "mcp-auth")]
+                renewal,
+            )
+            .await?
+        },
         Config::Pipes(pipes) => {
             let pipes = pipes
-                .get_mut()
+                .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .take()
                 .ok_or_else(|| McpError::SpawnFailed {
@@ -711,16 +857,13 @@ async fn start_server(server_name: &str, config: &mut Config) -> Result<Started,
             Started::new(service, None)
         },
     };
-    started.tools =
-        started
-            .service
-            .peer()
-            .list_all_tools()
-            .await
-            .map_err(|e| McpError::HandshakeFailed {
-                server: server_name.to_string(),
-                source: Box::new(e),
-            })?;
+    started
+        .list_tools(
+            server_name,
+            #[cfg(feature = "mcp-auth")]
+            renewal.as_ref().map(|task| task.redactor.as_ref()),
+        )
+        .await?;
     Ok(started)
 }
 
@@ -752,14 +895,16 @@ async fn spawn_stdio_client(
         child.stdout().take(),
         child.stderr().take(),
     );
-    let process = ServerProcess { child: Some(child) };
-    if let Some(stderr) = stderr {
-        tokio::spawn(forward_stderr(
-            server_name.to_string(),
-            stderr,
-            cfg.stderr_policy.clone(),
-        ));
-    }
+    let process = ServerProcess {
+        child: Some(child),
+        stderr: stderr.map(|stderr| {
+            StderrReader(tokio::spawn(forward_stderr(
+                server_name.to_string(),
+                stderr,
+                cfg.stderr_policy.clone(),
+            )))
+        }),
+    };
     let (Some(stdin), Some(stdout)) = (stdin, stdout) else {
         return Err(McpError::SpawnFailed {
             server: server_name.to_string(),
@@ -808,32 +953,31 @@ fn server_command(cfg: &StdioConfig) -> tokio::process::Command {
     cmd
 }
 
-async fn forward_stderr(server: String, stderr: tokio::process::ChildStderr, policy: StderrPolicy) {
-    if policy.metadata_only {
-        return forward_stderr_metadata(&server, stderr).await;
-    }
-    let mut lines = BufReader::new(stderr).lines();
-    loop {
-        match lines.next_line().await {
-            Ok(Some(line)) => {
-                let line = policy.redactor.as_ref().map_or_else(
-                    || std::borrow::Cow::Borrowed(line.as_str()),
-                    |redactor| redactor.redact(&line),
-                );
-                tracing::debug!(mcp.server = %server, line = %line, "mcp server stderr");
-            },
-            Ok(None) => break,
-            Err(e) => {
-                tracing::debug!(mcp.server = %server, error = %e, "mcp stderr read failed");
-                break;
-            },
+#[derive(Debug)]
+struct StderrReader(JoinHandle<()>);
+
+impl StderrReader {
+    async fn join(mut self) {
+        if tokio::time::timeout(STDERR_DRAIN_GRACE, &mut self.0)
+            .await
+            .is_err()
+        {
+            self.0.abort();
+            drop((&mut self.0).await);
         }
     }
 }
 
-async fn forward_stderr_metadata(server: &str, stderr: tokio::process::ChildStderr) {
+impl Drop for StderrReader {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+async fn forward_stderr(server: String, stderr: tokio::process::ChildStderr, policy: StderrPolicy) {
     let mut reader = BufReader::new(stderr);
-    let mut partial = 0usize;
+    let mut prefix = Vec::new();
+    let mut bytes = 0usize;
     loop {
         let buffer = match reader.fill_buf().await {
             Ok(buffer) => buffer,
@@ -843,20 +987,53 @@ async fn forward_stderr_metadata(server: &str, stderr: tokio::process::ChildStde
             },
         };
         if buffer.is_empty() {
-            if partial > 0 {
-                tracing::debug!(mcp.server = %server, stderr.bytes = partial, "mcp server stderr");
+            if bytes > 0 {
+                log_stderr_line(&server, &policy, &prefix, bytes, false);
             }
             break;
         }
         let newline = buffer.iter().position(|byte| *byte == b'\n');
-        let consumed = newline.map_or(buffer.len(), |offset| offset + 1);
-        partial = partial.saturating_add(consumed);
+        let length = newline.unwrap_or(buffer.len());
+        if !policy.metadata_only {
+            let keep = length.min(STDERR_PREFIX_BYTES - prefix.len());
+            prefix.extend_from_slice(&buffer[..keep]);
+        }
+        let consumed = length + usize::from(newline.is_some());
+        bytes = bytes.saturating_add(consumed);
         reader.consume(consumed);
         if newline.is_some() {
-            tracing::debug!(mcp.server = %server, stderr.bytes = partial, "mcp server stderr");
-            partial = 0;
+            log_stderr_line(&server, &policy, &prefix, bytes, true);
+            prefix.clear();
+            bytes = 0;
         }
     }
+}
+
+fn log_stderr_line(
+    server: &str,
+    policy: &StderrPolicy,
+    prefix: &[u8],
+    bytes: usize,
+    newline: bool,
+) {
+    let truncated = bytes - usize::from(newline) > prefix.len();
+    // A clipped secret can evade matching against the full value.
+    if policy.metadata_only || (truncated && policy.redactor.as_ref().is_some_and(|r| !r.is_noop()))
+    {
+        tracing::debug!(mcp.server = %server, stderr.bytes = bytes, "mcp server stderr");
+        return;
+    }
+    let prefix = if newline && !truncated {
+        prefix.strip_suffix(b"\r").unwrap_or(prefix)
+    } else {
+        prefix
+    };
+    let line = String::from_utf8_lossy(prefix);
+    let line = policy.redactor.as_ref().map_or_else(
+        || std::borrow::Cow::Borrowed(line.as_ref()),
+        |redactor| redactor.redact(&line),
+    );
+    tracing::debug!(mcp.server = %server, stderr.bytes = bytes, stderr.truncated = truncated, %line, "mcp server stderr");
 }
 
 fn call_timeout(server_secs: Option<u64>, defaults: Option<&McpDefaults>) -> Duration {
@@ -931,7 +1108,11 @@ fn content_text(block: ContentBlock) -> String {
 /// MCP handshake. Bearer tokens are passed as the rmcp transport's
 /// `auth_header` (rmcp prepends `Bearer ` itself); `cfg.headers`, basic
 /// auth included, are forwarded as `custom_headers` on every request.
-async fn connect_http_client(server_name: &str, cfg: &HttpConfig) -> Result<Started, McpError> {
+async fn connect_http_client(
+    server_name: &str,
+    cfg: &HttpConfig,
+    #[cfg(feature = "mcp-auth")] renewal: &mut Option<RenewalTask>,
+) -> Result<Started, McpError> {
     let mut transport_cfg = StreamableHttpClientTransportConfig::with_uri(cfg.url.as_str());
 
     if let Some(token) = &cfg.bearer {
@@ -945,17 +1126,23 @@ async fn connect_http_client(server_name: &str, cfg: &HttpConfig) -> Result<Star
 
     #[cfg(feature = "mcp-auth")]
     if let Some(credentials) = &cfg.oauth {
-        // A failed handshake drops `renewal` with this frame, which stops the task.
-        let Authorized { client, renewal } = oauth::authorize(
+        let redactor = cfg.redactor.clone().unwrap_or_default();
+        let client = oauth::authorize(
             server_name,
             &cfg.url,
             credentials.clone(),
-            cfg.redactor.clone(),
+            Arc::clone(&redactor),
+            renewal,
         )
         .await?;
+        // Before the first transport request, only live leases need to stay registered.
+        let history = redactor.protect_oauth_history();
         let transport = StreamableHttpClientTransport::with_client(client, transport_cfg);
-        let mut started = Started::new(serve_transport(server_name, transport).await?, None);
-        started.renewal = Some(renewal);
+        let service = serve_transport(server_name, transport)
+            .await
+            .map_err(|error| oauth::protect_failure(error, &redactor))?;
+        let mut started = Started::new(service, None);
+        started.oauth_history = Some(history);
         return Ok(started);
     }
     let service = serve_transport(server_name, build_http_transport(transport_cfg)).await?;
@@ -1014,7 +1201,30 @@ fn build_http_transport(
 
 #[cfg(test)]
 mod tests {
-    use super::missing_mcp_auth_message;
+    use super::{StderrReader, missing_mcp_auth_message};
+
+    #[tokio::test]
+    async fn shutdown_joins_or_aborts_stderr_reader() {
+        for hung in [false, true] {
+            let (entered, started) = tokio::sync::oneshot::channel();
+            let (finished, mut dropped) = tokio::sync::oneshot::channel::<()>();
+            let task = tokio::spawn(async move {
+                let _finish_on_drop = finished;
+                entered.send(()).unwrap();
+                if hung {
+                    std::future::pending::<()>().await;
+                }
+            });
+            started.await.unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(2), StderrReader(task).join())
+                .await
+                .expect("reader teardown is bounded");
+            assert!(matches!(
+                dropped.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+            ));
+        }
+    }
 
     // Runs in the default build, where the refusal itself is compiled out.
     #[rstest::rstest]

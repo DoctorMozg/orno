@@ -6,9 +6,9 @@ use std::path::{Path, PathBuf};
 
 use tokio::process::Command;
 
+use super::child_env;
 use super::child_guard::{ChildGuard, Finished};
 use crate::error::WorktreeError;
-use crate::node::shell::SAFE_ENV_VARS;
 
 /// Enough for any git message these calls produce.
 const CAPTURE_BYTES: usize = 1024 * 1024;
@@ -31,6 +31,8 @@ pub(crate) enum At<'a> {
     /// A worktree orno made, addressed by its administrative directory so a
     /// `.git` file the work tree's writer replaced is never followed.
     Tree(&'a Tree),
+    /// A pinned worktree with an invocation-scoped, Orno-owned index.
+    TreeWithIndex(&'a Tree, &'a Path),
 }
 
 impl<'a> From<&'a Path> for At<'a> {
@@ -66,17 +68,21 @@ pub(crate) struct Tree {
 /// Errors: `std::io::Error` when `git` cannot be started or supervised.
 pub(crate) async fn run(at: impl Into<At<'_>>, args: &[&str]) -> std::io::Result<GitOutput> {
     let mut cmd = Command::new("git");
-    match at.into() {
+    let at = at.into();
+    match at {
         At::Repo(dir) => {
             cmd.arg("-C").arg(dir);
         },
-        At::Tree(tree) => {
+        At::Tree(tree) | At::TreeWithIndex(tree, _) => {
             cmd.current_dir(&tree.work)
                 .arg("--git-dir")
                 .arg(&tree.admin)
                 .arg("--work-tree")
                 .arg(&tree.work);
         },
+    }
+    if matches!(at, At::TreeWithIndex(..)) {
+        cmd.args(["-c", "core.splitIndex=false"]);
     }
     // Worktrees hold files an agent wrote, so nothing in them may make git run
     // a program: hooks (a relative `core.hooksPath` points into the tree), an
@@ -85,14 +91,11 @@ pub(crate) async fn run(at: impl Into<At<'_>>, args: &[&str]) -> std::io::Result
     cmd.args(["-c", "core.hooksPath=/dev/null"])
         .args(["-c", "core.fsmonitor=false"])
         .args(["-c", "diff.ignoreSubmodules=dirty"])
-        .args(args)
-        .env_clear();
-    // `GIT_DIR` and friends from an outer hook would redirect git, so the
-    // environment is rebuilt from the same allowlist commands get.
-    for name in SAFE_ENV_VARS {
-        if let Ok(value) = std::env::var(name) {
-            cmd.env(name, value);
-        }
+        .args(args);
+    // `GIT_DIR` and friends from an outer hook would redirect git.
+    child_env::scrub(&mut cmd, false);
+    if let At::TreeWithIndex(_, index) = at {
+        cmd.env("GIT_INDEX_FILE", index);
     }
     let finished = ChildGuard::spawn(&mut cmd, None)?
         .run_capped_within(CAPTURE_BYTES, None)
@@ -131,6 +134,17 @@ pub(crate) async fn checked(at: impl Into<At<'_>>, args: &[&str]) -> Result<Stri
         });
     }
     Ok(out.stdout.trim().to_string())
+}
+
+/// Restore staging without updating its current branch if verification attached HEAD.
+pub(crate) async fn restore_detached(tree: &Tree, sha: &str) -> Result<(), WorktreeError> {
+    checked(
+        tree,
+        &["checkout", "--detach", "--force", "--quiet", sha, "--"],
+    )
+    .await?;
+    checked(tree, &["clean", "-fdq"]).await?;
+    Ok(())
 }
 
 /// A scratch repository with one commit, for tests that run real git.

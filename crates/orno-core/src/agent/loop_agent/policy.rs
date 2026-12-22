@@ -3,8 +3,13 @@
 //! Effect-based denials are non-terminal: the denial string goes back
 //! to the model as a `ToolResult` and the loop continues.
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use jsonschema::Validator;
 use serde_json::Value;
 
+use crate::agent::AgentPublications;
 use crate::error::{AgentError, RecoverableKind, ToolError};
 use crate::events::redactor::Keep;
 use crate::events::{Event, ToolDenialCode};
@@ -12,13 +17,13 @@ use crate::llm::{ImagePart, OrnoChatToolCall};
 use crate::middleware::ResolvedMiddleware;
 use crate::middleware::privacy::{BlockReason, Boundary, Decision, Disposition, Payload};
 use crate::pipeline::{AgentPolicy, DenialRecovery};
-use crate::tool::mcp_handler::{check_json_cap, check_rendered_json};
-use crate::tool::net_guard::{DomainRules, DomainVerdict, is_blocked_ip, literal_ip};
+use crate::tool::net_guard::{first_blocked_ip, is_blocked_ip, literal_ip};
 use crate::tool::{
-    JAILED_BUILTINS, ToolEffect, ToolHandler, ToolInvocation, ToolOutput, WebFetchHandler,
+    DomainRules, DomainVerdict, ToolEffects, ToolHandler, ToolInvocation, ToolOutput,
+    check_json_cap, check_rendered_json, request_timed_out,
 };
 
-use super::{LoopAgent, SUBAGENT_PREFIX};
+use super::LoopAgent;
 
 /// Argument names tools conventionally use for their destination. A
 /// value under one of them is gated whatever its scheme, so `file://`
@@ -71,6 +76,36 @@ pub(super) struct ToolCall<'a> {
     pub(super) policy: &'a AgentPolicy,
     pub(super) middleware: &'a ResolvedMiddleware,
     pub(super) model_cap: usize,
+    pub(super) validators: &'a ArgumentValidators,
+}
+
+/// Each tool's argument validator, built on its first checked call and kept for the run.
+#[derive(Default)]
+pub(super) struct ArgumentValidators(Mutex<HashMap<String, Arc<Validator>>>);
+
+impl ArgumentValidators {
+    fn for_tool(&self, handler: &dyn ToolHandler) -> Option<Arc<Validator>> {
+        let name = handler.name();
+        if let Some(validator) = self.cached(name) {
+            return Some(validator);
+        }
+        #[cfg(test)]
+        crate::middleware::pipeline::counters::record(|c| c.validator_compiles += 1);
+        let validator = Arc::new(jsonschema::validator_for(&handler.schema()).ok()?);
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(name.to_owned(), Arc::clone(&validator));
+        Some(validator)
+    }
+
+    fn cached(&self, name: &str) -> Option<Arc<Validator>> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(name)
+            .cloned()
+    }
 }
 
 /// One refused call, as the `ToolDenied` event reports it.
@@ -105,24 +140,9 @@ impl ToolFeedback {
 }
 
 fn protected_arguments(handler: &dyn ToolHandler, args: &Value) -> Vec<String> {
-    let name = handler.name();
-    let fields: &[&str] = match name {
-        "Bash" => &["/command", "/cwd"],
-        "SetState" => &["/key"],
-        "Glob" => &["/path", "/pattern"],
-        "Grep" => &["/path", "/glob"],
-        name if JAILED_BUILTINS.contains(&name) => &["/path"],
-        _ => &[],
-    };
-    let mut pointers = fields.iter().map(ToString::to_string).collect::<Vec<_>>();
-    // Each `cmd.*` argv entry is executable input, like Bash's `command`: never substitute one.
-    if name.starts_with("cmd.")
-        && let Some(items) = args.get("args").and_then(Value::as_array)
-    {
-        pointers.extend((0..items.len()).map(|index| format!("/args/{index}")));
-    }
-    let network = handler.effect().requires_network() && !name.starts_with(SUBAGENT_PREFIX);
-    let remote_paths = name.starts_with("mcp.");
+    let mut pointers = handler.protected_argument_pointers(args);
+    let network = handler.gate_network_arguments();
+    let remote_paths = handler.protect_target_paths();
     if network || remote_paths {
         collect_targets(args, "", None, (network, remote_paths), &mut pointers);
     }
@@ -192,19 +212,23 @@ fn privacy_refusal(reason: BlockReason) -> AgentError {
 }
 
 /// Why the policy flags forbid `effect`, or `None` when it may run.
-fn effect_denial(effect: ToolEffect, policy: &AgentPolicy) -> Option<&'static str> {
-    match effect {
-        ToolEffect::Mutations | ToolEffect::MutationsAndNetwork if !policy.allow_mutations => {
-            Some("allow_mutations=false")
-        },
-        ToolEffect::Network | ToolEffect::MutationsAndNetwork if !policy.allow_network => {
-            Some("allow_network=false")
-        },
-        ToolEffect::ContextSelf if !policy.allow_context_writes => {
-            Some("allow_context_writes=false")
-        },
-        _ => None,
-    }
+fn effect_denial(effect: ToolEffects, policy: &AgentPolicy) -> Option<&'static str> {
+    [
+        (
+            effect.mutations && !policy.allow_mutations,
+            "allow_mutations=false",
+        ),
+        (
+            effect.network && !policy.allow_network,
+            "allow_network=false",
+        ),
+        (
+            effect.context_self && !policy.allow_context_writes,
+            "allow_context_writes=false",
+        ),
+    ]
+    .into_iter()
+    .find_map(|(denied, reason)| denied.then_some(reason))
 }
 
 /// Why `tool`'s images cannot reach the model, or `None` when all of them may.
@@ -283,7 +307,7 @@ impl LoopAgent {
             other => format!("error: {other}"),
         };
         if call.middleware.pii.is_some()
-            && tool.starts_with("mcp.")
+            && call.handler.structured_output()
             && let ToolError::Recoverable {
                 kind: RecoverableKind::ToolReported,
                 message,
@@ -305,7 +329,7 @@ impl LoopAgent {
                     check_json_cap(message, capped.strip_prefix(prefix).unwrap_or_default())
                         .map_err(|decision| AgentError::PrivacyBlocked { decision })?;
                     let bounded =
-                        self.bound_mcp_feedback(call.middleware, &feedback, call.model_cap)?;
+                        self.bound_structured_feedback(call.middleware, &feedback, call.model_cap)?;
                     check_rendered_json(
                         message,
                         bounded.strip_prefix(prefix).unwrap_or_default(),
@@ -360,25 +384,40 @@ impl LoopAgent {
     async fn gate_network_urls(
         &self,
         call: &ToolCall<'_>,
+        inv: &mut ToolInvocation<'_>,
         args: &Value,
-    ) -> Option<(ToolDenialCode, String)> {
+    ) -> Result<Option<(ToolDenialCode, String)>, ToolError> {
         let name = call.handler.name();
-        // A subagent's arguments describe a task. Its own loop gates its effects.
-        if !call.handler.effect().requires_network() || name.starts_with(SUBAGENT_PREFIX) {
-            return None;
-        }
-        if call.policy.allowed_domains.is_empty() {
-            tracing::warn!(
-                tool.name = %name,
-                "allow_network=true but allowed_domains is empty; every non-blocked domain is reachable",
-            );
-        }
-        for url in extract_network_urls(args) {
-            if let Some(denial) = self.url_denial(&url, call).await {
-                return Some(denial);
+        let network_check = async {
+            if !call.handler.gate_network_arguments() {
+                return None;
             }
+            if call.policy.allowed_domains.is_empty() {
+                tracing::warn!(
+                    tool.name = %name,
+                    "allow_network=true but allowed_domains is empty; every non-blocked domain is reachable",
+                );
+            }
+            for url in extract_network_urls(args) {
+                if let Some(denial) = self.url_denial(&url, call).await {
+                    return Some(denial);
+                }
+            }
+            None
+        };
+        let deadline = call
+            .handler
+            .request_timeout(args)
+            .and_then(|timeout| inv.cap_deadline(timeout));
+        if let Some(deadline) = deadline {
+            tokio::select! {
+                biased;
+                () = tokio::time::sleep_until(deadline.into()) => Err(request_timed_out(name)),
+                denial = network_check => Ok(denial),
+            }
+        } else {
+            Ok(network_check.await)
         }
-        None
     }
 
     /// Why `url` must not be requested under `policy`, or `None` when it
@@ -431,7 +470,7 @@ impl LoopAgent {
         if literal.is_some() {
             return None;
         }
-        self.resolved_denial(host, verdict, call).await
+        self.resolved_denial(host, verdict).await
     }
 
     /// Pre-resolve so the denial names the offending address. Open
@@ -442,27 +481,24 @@ impl LoopAgent {
         &self,
         host: &str,
         verdict: DomainVerdict,
-        call: &ToolCall<'_>,
     ) -> Option<(ToolDenialCode, String)> {
         match self.resolver.resolve(host).await {
-            Ok(addrs) => addrs.iter().find(|ip| is_blocked_ip(**ip)).map(|ip| {
+            Ok(addrs) => first_blocked_ip(&addrs, is_blocked_ip).map(|ip| {
                 (
                     ToolDenialCode::BlockedAddress,
                     format!("host `{host}` resolved to blocked IP `{ip}`"),
                 )
             }),
-            Err(e) if verdict == DomainVerdict::Allowlisted => {
+            Err(_) if verdict == DomainVerdict::Allowlisted => {
                 tracing::warn!(
-                    net.host = %self.safe_diagnostic(call.middleware, host),
-                    error = %self.safe_diagnostic(call.middleware, &e.to_string()),
+                    net.outcome = "allowlisted_dns_failed",
                     "DNS resolution failed for allowlisted host; allowing request",
                 );
                 None
             },
             Err(e) => {
                 tracing::warn!(
-                    net.host = %self.safe_diagnostic(call.middleware, host),
-                    error = %self.safe_diagnostic(call.middleware, &e.to_string()),
+                    net.outcome = "dns_failed",
                     "DNS resolution failed; denying request",
                 );
                 Some((
@@ -488,12 +524,8 @@ impl LoopAgent {
     }
 
     fn prepare_arguments(&self, call: &ToolCall<'_>, args: &mut Value) -> Result<(), AgentError> {
-        let name = call.handler.name();
-        let mcp = name.starts_with("mcp.");
         let pii = call.middleware.pii.is_some();
-        // Legacy Bash needs the original executable text and cwd. Its
-        // recorded arguments and diagnostics still use the credential redactor.
-        if !pii && name == "Bash" {
+        if !pii && call.handler.preserve_arguments_without_pii() {
             return Ok(());
         }
 
@@ -511,8 +543,10 @@ impl LoopAgent {
         // The handler's full declaration is authoritative even if tool selection
         // omitted it from the provider request.
         let wire_name = &call.tool_call.fn_name;
-        let validator = jsonschema::validator_for(&call.handler.schema())
-            .map_err(|_| args_schema_error(wire_name, "tool has an invalid argument schema"))?;
+        let validator = call
+            .validators
+            .for_tool(call.handler)
+            .ok_or_else(|| args_schema_error(wire_name, "tool has an invalid argument schema"))?;
         let protected = protected_arguments(call.handler, args);
         let is_valid = |value: &Value| validator.is_valid(value);
         if pii {
@@ -546,7 +580,7 @@ impl LoopAgent {
             return Err(privacy_refusal(BlockReason::Identity));
         }
 
-        if mcp && !is_valid(args) {
+        if call.handler.validate_protected_arguments() && !is_valid(args) {
             return Err(args_schema_error(
                 wire_name,
                 "arguments do not match the tool schema",
@@ -559,25 +593,29 @@ impl LoopAgent {
     async fn check_policy_and_invoke(
         &self,
         call: &ToolCall<'_>,
-        inv: ToolInvocation<'_>,
+        mut inv: ToolInvocation<'_>,
         args: &mut Value,
     ) -> Result<(ToolOutput, Option<ToolDenialCode>), AgentError> {
         let name = call.handler.name();
-        if let Some(reason) = effect_denial(call.handler.effect(), call.policy) {
+        if let Some(reason) = effect_denial(call.handler.effects(), call.policy) {
             self.protect_denied_arguments(call.middleware, args);
             let code = ToolDenialCode::EffectDisallowed;
             let denied = self.deny(&inv, name, code, reason).await;
             return Ok((denied.into(), Some(code)));
         }
-        if name == "WebFetch"
-            && let Some(url) = args.get("url").and_then(Value::as_str)
-        {
-            WebFetchHandler::check_target_privacy(url, &inv)
-                .map_err(|decision| AgentError::PrivacyBlocked { decision })?;
-        }
+        call.handler
+            .check_argument_target(&inv, args)
+            .map_err(|decision| AgentError::PrivacyBlocked { decision })?;
         self.prepare_arguments(call, args)?;
 
-        if let Some((code, reason)) = self.gate_network_urls(call, args).await {
+        let denial = match self.gate_network_urls(call, &mut inv, args).await {
+            Ok(denial) => denial,
+            Err(error) => {
+                let feedback = self.recoverable_feedback(call, &error)?;
+                return Ok((feedback.into(), None));
+            },
+        };
+        if let Some((code, reason)) = denial {
             let safe = self.safe_diagnostic(call.middleware, &reason);
             let reason = if safe.is_empty() {
                 "network policy"
@@ -587,6 +625,9 @@ impl LoopAgent {
             return Ok((self.deny(&inv, name, code, reason).await.into(), Some(code)));
         }
 
+        if AgentPublications::cancel_requested(inv.cancel.as_ref()) {
+            return Err(AgentError::Cancelled);
+        }
         let ids = (inv.run_id, inv.node_id);
         let output = match call
             .handler

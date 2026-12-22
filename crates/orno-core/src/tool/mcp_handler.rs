@@ -5,7 +5,7 @@
 //! The effect class is the one the pipeline declares for the server (default
 //! `MutationsAndNetwork`): orno cannot inspect an MCP server's internals.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -13,6 +13,7 @@ use async_trait::async_trait;
 use serde::de::{
     Deserialize, DeserializeOwned, Error as _, IgnoredAny, MapAccess, SeqAccess, Visitor,
 };
+use serde_json::value::RawValue;
 use serde_json::{Deserializer, Value};
 use tracing::instrument;
 
@@ -90,8 +91,12 @@ impl McpToolHandler {
             middleware,
             Some(&self.config.redactor),
         );
-        if matches!(decision.disposition, Disposition::Blocked(_)) {
-            tracing::warn!(?decision, "MCP payload blocked by privacy policy");
+        if let Disposition::Blocked(reason) = decision.disposition {
+            tracing::warn!(
+                privacy.reason = ?reason,
+                privacy.rule_count = decision.rules.len(),
+                "MCP payload blocked by privacy policy"
+            );
             return Err(ToolError::PrivacyBlocked { decision });
         }
         Ok(())
@@ -142,10 +147,13 @@ impl McpToolHandler {
             return Err(self.malformed_payload(middleware));
         }
         let mut has_structured_copy = false;
+        let mut canonical = content.clone();
         for (before, protected) in documents.iter().zip(protected_documents).rev() {
-            let value = self.protect_document(&before.value, protected.value, middleware)?;
-            has_structured_copy |= original_structured.as_ref() == Some(&before.value)
-                || reply.structured_content.as_ref() == Some(&value);
+            let value =
+                self.protect_document(&before.value, protected.value.clone(), middleware)?;
+            has_structured_copy |= original_structured.as_ref().is_some_and(|structured| {
+                matches_structured_copy(&original[before.range.clone()], structured)
+            });
             if before.value.is_number() {
                 // A finite number can round during Value decoding. Preserve
                 // the checked text token instead of serializing that Value.
@@ -156,15 +164,23 @@ impl McpToolHandler {
                 }
                 continue;
             }
-            content.replace_range(protected.range, &value.to_string());
+            let serialized = value.to_string();
+            canonical.replace_range(protected.range.clone(), &serialized);
+            if value != protected.value {
+                content.replace_range(protected.range, &serialized);
+            }
         }
         if let Some(value) = reply.structured_content
             && !has_structured_copy
         {
-            if !reply.text_blocks.is_empty() {
-                content.push('\n');
-            }
-            content.push_str(&value.to_string());
+            let serialized = value.to_string();
+            let has_text = !reply.text_blocks.is_empty();
+            append_structured(&mut content, &serialized, has_text);
+            append_structured(&mut canonical, &serialized, has_text);
+        }
+
+        if canonical != content {
+            self.protect_compact_reply(&mut content, &canonical, middleware)?;
         }
 
         // A recognizer may first match after serialization or across
@@ -177,6 +193,28 @@ impl McpToolHandler {
             ok: reply.ok,
             content,
         })
+    }
+
+    fn protect_compact_reply(
+        &self,
+        content: &mut String,
+        canonical: &str,
+        middleware: &ResolvedMiddleware,
+    ) -> Result<(), ToolError> {
+        // Text rules can match only after downstream serialization.
+        let mut checked = canonical.to_owned();
+        self.protect_payload(Payload::Text(&mut checked), middleware)?;
+        if checked != canonical {
+            check_rendered_json(canonical, &checked, middleware, &self.config.redactor)
+                .map_err(|decision| ToolError::PrivacyBlocked { decision })?;
+            let patched = apply_compact_edits(content, canonical, &checked)
+                .map_err(|decision| ToolError::PrivacyBlocked { decision })?;
+            // Only the mapper may retain source layout in a rewritten document.
+            verify_rendered_json(content, &patched, middleware, &self.config.redactor, false)
+                .map_err(|decision| ToolError::PrivacyBlocked { decision })?;
+            *content = patched;
+        }
+        Ok(())
     }
 
     fn protect_error(
@@ -223,20 +261,6 @@ impl McpToolHandler {
             McpError::CallTimedOut { server, tool, .. } => {
                 protect(server);
                 protect(tool);
-            },
-            McpError::ToolError {
-                server,
-                tool,
-                message,
-            } => {
-                protect(server);
-                protect(tool);
-                let reply = McpToolReply {
-                    ok: false,
-                    text_blocks: vec![std::mem::take(message)],
-                    structured_content: None,
-                };
-                *message = self.protect_reply(reply, middleware)?.content;
             },
         }
         Ok(if metadata_only {
@@ -304,12 +328,210 @@ impl McpToolHandler {
     }
 }
 
+fn append_structured(content: &mut String, serialized: &str, has_text: bool) {
+    if has_text {
+        content.push('\n');
+    }
+    content.push_str(serialized);
+}
+
+pub(crate) fn flatten_reply(reply: McpToolReply) -> McpToolCallResult {
+    let mut content = reply.text_blocks.join("\n");
+    if let Some(value) = reply.structured_content
+        && !reply
+            .text_blocks
+            .iter()
+            .any(|block| contains_structured_copy(block, &value))
+        && !(reply.text_blocks.len() > 1 && contains_structured_copy(&content, &value))
+    {
+        append_structured(
+            &mut content,
+            &value.to_string(),
+            !reply.text_blocks.is_empty(),
+        );
+    }
+    McpToolCallResult {
+        ok: reply.ok,
+        content,
+    }
+}
+
+fn contains_structured_copy(text: &str, structured: &Value) -> bool {
+    scan_json_documents(text, false, |document| {
+        matches_structured_copy(&text[document.range], structured)
+    })
+    .unwrap_or(false)
+}
+
+fn matches_structured_copy(text: &str, structured: &Value) -> bool {
+    match structured {
+        Value::Object(object) => serde_json::from_str::<BTreeMap<String, &RawValue>>(text)
+            .is_ok_and(|raw| {
+                raw.len() == object.len()
+                    && object.iter().all(|(key, value)| {
+                        raw.get(key)
+                            .is_some_and(|raw| matches_structured_copy(raw.get(), value))
+                    })
+            }),
+        Value::Array(array) => serde_json::from_str::<Vec<&RawValue>>(text).is_ok_and(|raw| {
+            raw.len() == array.len()
+                && raw
+                    .iter()
+                    .zip(array)
+                    .all(|(raw, value)| matches_structured_copy(raw.get(), value))
+        }),
+        Value::Number(number) => {
+            let rendered = number.to_string();
+            text == rendered
+                || exact_decimal(text)
+                    .is_some_and(|decimal| exact_decimal(&rendered).as_ref() == Some(&decimal))
+        },
+        _ => serde_json::from_str::<Value>(text).is_ok_and(|raw| raw == *structured),
+    }
+}
+
+fn exact_decimal(text: &str) -> Option<(bool, String, i64)> {
+    // Compare coefficient and scale before Value decoding can round the wire digits.
+    let (negative, unsigned) = text
+        .strip_prefix('-')
+        .map_or((false, text), |rest| (true, rest));
+    let (mantissa, exponent) = match unsigned.split_once(['e', 'E']) {
+        Some((mantissa, exponent)) => (mantissa, exponent.parse::<i64>().ok()?),
+        None => (unsigned, 0),
+    };
+    let (integer, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    if integer.is_empty()
+        || !integer
+            .bytes()
+            .chain(fraction.bytes())
+            .all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let digits = format!("{integer}{fraction}");
+    let significant = digits.trim_start_matches('0').trim_end_matches('0');
+    if significant.is_empty() {
+        return Some((false, String::new(), 0));
+    }
+    let trailing = i64::try_from(digits.len() - digits.trim_end_matches('0').len()).ok()?;
+    let scale = exponent
+        .checked_sub(i64::try_from(fraction.len()).ok()?)?
+        .checked_add(trailing)?;
+    Some((negative, significant.to_owned(), scale))
+}
+
+fn apply_compact_edits(content: &str, compact: &str, checked: &str) -> Result<String, Decision> {
+    let documents = json_documents(content)?;
+    let compact_docs = json_documents(compact)?;
+    let checked_docs = json_documents(checked)?;
+    if documents.len() != compact_docs.len() || compact_docs.len() != checked_docs.len() {
+        return Err(malformed());
+    }
+
+    let mut result = content.to_owned();
+    let (mut content_end, mut compact_end, mut checked_end) =
+        (content.len(), compact.len(), checked.len());
+    for ((original, compact_doc), checked_doc) in documents
+        .into_iter()
+        .zip(compact_docs)
+        .zip(checked_docs)
+        .rev()
+    {
+        let gap = &compact[compact_doc.range.end..compact_end];
+        if content[original.range.end..content_end] != *gap
+            || checked[checked_doc.range.end..checked_end] != *gap
+        {
+            return Err(malformed());
+        }
+        (content_end, compact_end, checked_end) = (
+            original.range.start,
+            compact_doc.range.start,
+            checked_doc.range.start,
+        );
+        if compact[compact_doc.range] != checked[checked_doc.range.clone()] {
+            if original.value != compact_doc.value
+                || !same_json_shape(&compact_doc.value, &checked_doc.value)
+            {
+                return Err(malformed());
+            }
+            let source = &content[original.range.clone()];
+            let mut edits = Vec::new();
+            collect_compact_edits(source, &compact_doc.value, &checked_doc.value, &mut edits)?;
+            let base = source.as_ptr() as usize;
+            let mut edits: Vec<_> = edits
+                .into_iter()
+                .map(|(leaf, replacement)| {
+                    let start = original.range.start + (leaf.as_ptr() as usize - base);
+                    (start..start + leaf.len(), replacement)
+                })
+                .collect();
+            edits.sort_unstable_by_key(|(range, _)| std::cmp::Reverse(range.start));
+            for (range, replacement) in edits {
+                result.replace_range(range, &replacement);
+            }
+        }
+    }
+    if content[..content_end] != compact[..compact_end]
+        || checked[..checked_end] != compact[..compact_end]
+    {
+        return Err(malformed());
+    }
+    Ok(result)
+}
+
+fn collect_compact_edits<'a>(
+    source: &'a str,
+    before: &Value,
+    after: &Value,
+    edits: &mut Vec<(&'a str, String)>,
+) -> Result<(), Decision> {
+    if before == after {
+        return Ok(());
+    }
+
+    // RawValue borrows the exact wire span, including any original escapes.
+    match (before, after) {
+        (Value::Object(before), Value::Object(after)) => {
+            let members: BTreeMap<String, &RawValue> =
+                serde_json::from_str(source).map_err(|_| malformed())?;
+            for (key, raw) in members {
+                let before = before.get(&key).ok_or_else(malformed)?;
+                let after = after.get(&key).ok_or_else(malformed)?;
+                collect_compact_edits(raw.get(), before, after, edits)?;
+            }
+        },
+        (Value::Array(before), Value::Array(after)) => {
+            let elements: Vec<&RawValue> = serde_json::from_str(source).map_err(|_| malformed())?;
+            for ((raw, before), after) in elements.into_iter().zip(before).zip(after) {
+                collect_compact_edits(raw.get(), before, after, edits)?;
+            }
+        },
+        _ => {
+            if before.is_number() && !matches_structured_copy(source, before) {
+                return Err(malformed());
+            }
+            edits.push((source, after.to_string()));
+        },
+    }
+    Ok(())
+}
+
 /// Validate the JSON documents in rewritten or bounded MCP feedback.
 pub(crate) fn check_rendered_json(
     rendered: &str,
     protected: &str,
     middleware: &ResolvedMiddleware,
     redactor: &Redactor,
+) -> Result<(), Decision> {
+    verify_rendered_json(rendered, protected, middleware, redactor, true)
+}
+
+fn verify_rendered_json(
+    rendered: &str,
+    protected: &str,
+    middleware: &ResolvedMiddleware,
+    redactor: &Redactor,
+    require_canonical: bool,
 ) -> Result<(), Decision> {
     if rendered == protected {
         return Ok(());
@@ -338,7 +560,9 @@ pub(crate) fn check_rendered_json(
             return Err(decision);
         }
         let canonical = value.to_string();
-        if decision.disposition == Disposition::Redacted || canonical != candidate {
+        if decision.disposition == Disposition::Redacted
+            || (require_canonical && canonical != candidate)
+        {
             decision.disposition = Disposition::Blocked(BlockReason::Unstable);
             return Err(decision);
         }
@@ -376,6 +600,21 @@ fn malformed() -> Decision {
 
 fn json_documents(text: &str) -> Result<Vec<JsonDocument>, Decision> {
     let mut documents = Vec::new();
+    scan_json_documents(text, true, |document| {
+        documents.push(document);
+        false
+    })?;
+    Ok(documents)
+}
+
+fn scan_json_documents(
+    text: &str,
+    strict: bool,
+    mut visit: impl FnMut(JsonDocument) -> bool,
+) -> Result<bool, Decision> {
+    let mut visit_unique = |range: Range<usize>, value| {
+        visit_unique_document(text, JsonDocument { range, value }, strict, &mut visit)
+    };
     let mut offset = 0;
     // Charge bytes read by both decoders, including failed attempts at
     // overlapping openers. Line checks and successful spans are disjoint.
@@ -391,16 +630,18 @@ fn json_documents(text: &str) -> Result<Vec<JsonDocument>, Decision> {
                 Ok(value) => {
                     let start =
                         offset + (line.len() - body.len()) + (body.len() - body.trim_start().len());
-                    check_unique_keys(candidate, &value)?;
-                    documents.push(JsonDocument {
-                        range: start..start + candidate.len(),
-                        value,
-                    });
+                    if visit_unique(start..start + candidate.len(), value)? {
+                        return Ok(true);
+                    }
                     offset += line.len() + 1;
                     continue;
                 },
                 Err(_) if serde_json::from_str::<IgnoredAny>(candidate).is_ok() => {
-                    return Err(malformed());
+                    if strict {
+                        return Err(malformed());
+                    }
+                    offset += line.len() + 1;
+                    continue;
                 },
                 Err(_) => {},
             }
@@ -418,22 +659,34 @@ fn json_documents(text: &str) -> Result<Vec<JsonDocument>, Decision> {
         let remaining = &text[offset..];
         if let Some((value, length)) = scan_prefix::<Value>(remaining, &mut scan_bytes)? {
             let end = offset + length;
-            check_unique_keys(&text[offset..end], &value)?;
-            documents.push(JsonDocument {
-                range: offset..end,
-                value,
-            });
+            if visit_unique(offset..end, value)? {
+                return Ok(true);
+            }
             offset = end;
-        } else {
-            // Syntax can be valid even when Value cannot represent a number
-            // or nested shape. Such a document cannot safely use text rules alone.
-            if scan_prefix::<IgnoredAny>(remaining, &mut scan_bytes)?.is_some() {
+        } else if let Some((_, length)) = scan_prefix::<IgnoredAny>(remaining, &mut scan_bytes)? {
+            // A document outside Value's range cannot safely use text rules alone.
+            if strict {
                 return Err(malformed());
             }
+            offset += length;
+        } else {
             offset += 1;
         }
     }
-    Ok(documents)
+    Ok(false)
+}
+
+fn visit_unique_document(
+    text: &str,
+    document: JsonDocument,
+    strict: bool,
+    visit: &mut impl FnMut(JsonDocument) -> bool,
+) -> Result<bool, Decision> {
+    match check_unique_keys(&text[document.range.clone()], &document.value) {
+        Ok(()) => Ok(visit(document)),
+        Err(decision) if strict => Err(decision),
+        Err(_) => Ok(false),
+    }
 }
 
 fn scan_prefix<T: DeserializeOwned>(
@@ -576,6 +829,18 @@ impl ToolHandler for McpToolHandler {
         self.config.effect
     }
 
+    fn protect_target_paths(&self) -> bool {
+        true
+    }
+
+    fn structured_output(&self) -> bool {
+        true
+    }
+
+    fn validate_protected_arguments(&self) -> bool {
+        true
+    }
+
     #[instrument(
         skip(self, args),
         fields(
@@ -611,7 +876,10 @@ impl ToolHandler for McpToolHandler {
                 .await
                 .map(|reply| self.protect_reply(reply, middleware))
         } else {
-            self.client.call_tool(&self.config.tool, args).await.map(Ok)
+            self.client
+                .call_tool_with_content(&self.config.tool, args)
+                .await
+                .map(|reply| Ok(flatten_reply(reply)))
         };
 
         match result {
@@ -677,6 +945,46 @@ mod tests {
     use crate::events::InMemorySink;
     use crate::mcp::{McpTool, McpToolCallResult};
 
+    #[rstest::rstest]
+    #[case::copy_before_stalled_scan(true)]
+    #[case::copy_after_stalled_scan(false)]
+    fn plain_reply_deduplicates_across_scan_limits(#[case] copy_first: bool) {
+        let copy = r#"{"a":1}"#.to_owned();
+        let malformed = "[".repeat(4096);
+        let mut text_blocks = vec![copy, malformed];
+        if !copy_first {
+            text_blocks.reverse();
+        }
+        let expected = text_blocks.join("\n");
+        let reply = flatten_reply(McpToolReply {
+            ok: true,
+            text_blocks,
+            structured_content: Some(json!({"a": 1})),
+        });
+        assert!(reply.content == expected, "structured copy was appended");
+    }
+
+    #[test]
+    fn plain_reply_deduplicates_before_a_scan_limit_in_the_same_block() {
+        let expected = format!("copy {{\"a\":1}} {}", "[".repeat(4096));
+        let reply = flatten_reply(McpToolReply {
+            ok: true,
+            text_blocks: vec![expected.clone()],
+            structured_content: Some(json!({"a": 1})),
+        });
+        assert!(reply.content == expected, "structured copy was appended");
+    }
+
+    #[test]
+    fn plain_reply_deduplicates_a_document_split_across_blocks() {
+        let reply = flatten_reply(McpToolReply {
+            ok: true,
+            text_blocks: vec!["{".into(), "  \"a\": 1".into(), "}".into()],
+            structured_content: Some(json!({"a": 1})),
+        });
+        assert_eq!(reply.content, "{\n  \"a\": 1\n}");
+    }
+
     #[test]
     fn failed_value_and_syntax_checks_share_the_same_read_budget() {
         let incomplete = r#"{"label":"unfinished"#;
@@ -718,7 +1026,7 @@ mod tests {
         fn server_name(&self) -> &str {
             &self.server_name
         }
-        async fn initialize(&mut self) -> Result<Vec<McpTool>, McpError> {
+        async fn initialize(&self) -> Result<Vec<McpTool>, McpError> {
             Ok(vec![])
         }
         async fn call_tool(
@@ -731,16 +1039,13 @@ mod tests {
                 content: "hello from mcp".to_string(),
             })
         }
-        async fn shutdown(&mut self) -> Result<(), McpError> {
+        async fn shutdown(&self) -> Result<(), McpError> {
             Ok(())
         }
     }
 
-    const LEGACY_ERROR_JSON: &str = r#"{ "label" : "legacy-synthetic-json" }"#;
-
     struct AlwaysErrClient {
         server_name: String,
-        tool_reported: bool,
     }
 
     impl std::fmt::Debug for AlwaysErrClient {
@@ -754,7 +1059,7 @@ mod tests {
         fn server_name(&self) -> &str {
             &self.server_name
         }
-        async fn initialize(&mut self) -> Result<Vec<McpTool>, McpError> {
+        async fn initialize(&self) -> Result<Vec<McpTool>, McpError> {
             Ok(vec![])
         }
         async fn call_tool(
@@ -762,20 +1067,13 @@ mod tests {
             _tool: &str,
             _args: Value,
         ) -> Result<McpToolCallResult, McpError> {
-            if self.tool_reported {
-                return Err(McpError::ToolError {
-                    server: self.server_name.clone(),
-                    tool: "read_file".to_owned(),
-                    message: LEGACY_ERROR_JSON.to_owned(),
-                });
-            }
             Err(McpError::CallFailed {
                 server: "fs".to_string(),
                 tool: "read_file".to_string(),
                 source: Box::new(std::io::Error::other("connection refused")),
             })
         }
-        async fn shutdown(&mut self) -> Result<(), McpError> {
+        async fn shutdown(&self) -> Result<(), McpError> {
             Ok(())
         }
     }
@@ -793,7 +1091,7 @@ mod tests {
         fn server_name(&self) -> &str {
             "fs"
         }
-        async fn initialize(&mut self) -> Result<Vec<McpTool>, McpError> {
+        async fn initialize(&self) -> Result<Vec<McpTool>, McpError> {
             Ok(vec![])
         }
         async fn call_tool(
@@ -806,7 +1104,7 @@ mod tests {
                 content: "no such directory".to_string(),
             })
         }
-        async fn shutdown(&mut self) -> Result<(), McpError> {
+        async fn shutdown(&self) -> Result<(), McpError> {
             Ok(())
         }
     }
@@ -867,7 +1165,6 @@ mod tests {
     async fn transport_error_emits_completed_ok_false_and_returns_tool_error() {
         let client: Arc<dyn McpClient> = Arc::new(AlwaysErrClient {
             server_name: "fs".to_string(),
-            tool_reported: false,
         });
         let (handler, sink) = make_handler(client);
 
@@ -885,64 +1182,6 @@ mod tests {
             events[1].event,
             Event::McpToolCallCompleted { ok: false, .. }
         ));
-    }
-
-    #[tokio::test]
-    async fn legacy_json_tool_error_keeps_the_typed_privacy_refusal() {
-        let middleware = ResolvedMiddleware {
-            pii: Some(serde_json::from_value(json!({"recognizers":[{
-                "id":"fixture_legacy_json","kind":"regex","action":"redact","pattern":r#""label" :"#
-            }]})).unwrap()),
-            ..ResolvedMiddleware::default()
-        };
-        for pii in [None, Some(&middleware)] {
-            let (handler, sink) = make_handler(Arc::new(AlwaysErrClient {
-                server_name: "fs".to_string(),
-                tool_reported: true,
-            }));
-            let err = handler
-                .invoke(
-                    ToolInvocation {
-                        middleware: pii,
-                        ..ToolInvocation::for_test("legacy-json")
-                    },
-                    json!({}),
-                )
-                .await
-                .unwrap_err();
-            let events = sink.snapshot();
-            assert_eq!(events.len(), 2);
-            let Event::McpToolCallCompleted {
-                ok,
-                output_excerpt,
-                call_id,
-                ..
-            } = &events[1].event
-            else {
-                panic!("expected failed completion");
-            };
-            assert!(!ok);
-            assert_eq!(call_id, "legacy-json");
-            if pii.is_some() {
-                assert!(matches!(err, ToolError::PrivacyBlocked { .. }), "{err:?}");
-                assert!(!format!("{err:?}").contains("legacy-synthetic-json"));
-                assert!(output_excerpt.is_empty());
-            } else {
-                let ToolError::Invocation { source, .. } = err else {
-                    panic!("expected the legacy invocation error");
-                };
-                let source = source.downcast_ref::<McpError>().unwrap();
-                assert!(
-                    matches!(source, McpError::ToolError { message, .. } if message == LEGACY_ERROR_JSON)
-                );
-                assert_eq!(
-                    output_excerpt,
-                    &format!(
-                        "MCP server `fs` tool `read_file` reported error: {LEGACY_ERROR_JSON}"
-                    )
-                );
-            }
-        }
     }
 
     #[tokio::test]
@@ -970,8 +1209,7 @@ mod tests {
 
     #[tokio::test]
     async fn event_excerpts_are_redacted() {
-        let secrets =
-            std::collections::BTreeMap::from([("t".to_string(), "tok-abcdef123".to_string())]);
+        let secrets = BTreeMap::from([("t".to_string(), "tok-abcdef123".to_string())]);
         let sink = Arc::new(InMemorySink::new());
         let handler = McpToolHandler::new(
             McpToolHandlerConfig {
@@ -986,7 +1224,6 @@ mod tests {
             },
             Arc::new(AlwaysErrClient {
                 server_name: "fs".to_string(),
-                tool_reported: false,
             }),
             sink.clone(),
         );
@@ -1046,7 +1283,7 @@ mod tests {
         fn server_name(&self) -> &str {
             "fs"
         }
-        async fn initialize(&mut self) -> Result<Vec<McpTool>, McpError> {
+        async fn initialize(&self) -> Result<Vec<McpTool>, McpError> {
             Ok(vec![])
         }
         async fn has_time_left(&self) -> bool {
@@ -1063,7 +1300,7 @@ mod tests {
                 after_secs: self.after_secs,
             })
         }
-        async fn shutdown(&mut self) -> Result<(), McpError> {
+        async fn shutdown(&self) -> Result<(), McpError> {
             Ok(())
         }
     }
@@ -1145,7 +1382,6 @@ mod tests {
     async fn mcp_transport_failure_stays_a_terminal_invocation_error() {
         let (handler, _sink) = make_handler(Arc::new(AlwaysErrClient {
             server_name: "fs".to_string(),
-            tool_reported: false,
         }));
 
         let err = handler

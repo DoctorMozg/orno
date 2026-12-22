@@ -48,7 +48,7 @@ pub(crate) fn build_transport<'a>(
 /// tape) surfaces as a structured anyhow error rather than a panic so
 /// the integration harness can assert on a clean message.
 #[cfg(any(test, feature = "test-transport"))]
-fn try_test_transport() -> Result<Option<Arc<dyn LlmTransport>>> {
+pub(super) fn try_test_transport() -> Result<Option<Arc<dyn LlmTransport>>> {
     let Ok(val) = std::env::var(TEST_TRANSPORT_ENV) else {
         return Ok(None);
     };
@@ -68,6 +68,9 @@ fn try_test_transport() -> Result<Option<Arc<dyn LlmTransport>>> {
             if let Ok(gate) = std::env::var("ORNO_TEST_SCRIPTED_STREAM_GATE") {
                 transport = transport.with_stream_gate(gate);
             }
+            if let Some(path) = std::env::var_os("ORNO_TEST_SCRIPTED_REQUESTS") {
+                transport = transport.with_request_sink(path.into());
+            }
             Ok(Some(Arc::new(transport)))
         },
         _ => Ok(None),
@@ -78,6 +81,6 @@ fn try_test_transport() -> Result<Option<Arc<dyn LlmTransport>>> {
 /// Always returns `None` so the live `GenAiTransport` is the only
 /// transport path a stock `cargo install` build can reach.
 #[cfg(not(any(test, feature = "test-transport")))]
-fn try_test_transport() -> Result<Option<Arc<dyn LlmTransport>>> {
+pub(super) fn try_test_transport() -> Result<Option<Arc<dyn LlmTransport>>> {
     Ok(None)
 }

@@ -5,12 +5,13 @@ import re
 import sys
 import time
 from collections.abc import Mapping
+from dataclasses import FrozenInstanceError
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 import pytest
 
-from orno import AgentResult, JsonValue, PlanSpec, RunContext, run
+from orno import AgentResult, CallbackToolContext, JsonValue, PlanSpec, RunContext, run
 from orno.testing import FakeLlm
 
 if TYPE_CHECKING:
@@ -141,6 +142,36 @@ def test_callback_tool_result_reaches_the_model(tmp_path: Path) -> None:
     assert result.text == "done"
     assert len(requests) == 2
     assert "admin-since-2019" in tool_result_text(requests[1])
+
+
+@pytest.mark.parametrize("raises", [False, True], ids=["result", "handler-type-error"])
+def test_callable_tool_receives_frozen_node_context(
+    tmp_path: Path, raises: bool
+) -> None:
+    seen: list[tuple[dict[str, JsonValue], CallbackToolContext]] = []
+
+    class Handler:
+        def __call__(
+            self, args: dict[str, JsonValue], context: CallbackToolContext
+        ) -> JsonValue:
+            seen.append((args, context))
+            if raises:
+                raise TypeError("failure inside callback")
+            return "context confirmed"
+
+    async def scenario() -> str:
+        async with FakeLlm() as fake:
+            await ask_with_tools(
+                fake, callback_plan(fake.base_url), {"lookup": Handler()}, tmp_path
+            )
+            return tool_result_text(fake.requests[1])
+
+    assert asyncio.run(scenario()) == (
+        "error: TypeError: failure inside callback" if raises else "context confirmed"
+    )
+    assert seen == [(ROLE, CallbackToolContext("helper#1"))]
+    with pytest.raises(FrozenInstanceError):
+        setattr(seen[0][1], "agent_node_id", "different#1")
 
 
 def test_callback_tool_may_be_a_plain_function(tmp_path: Path) -> None:

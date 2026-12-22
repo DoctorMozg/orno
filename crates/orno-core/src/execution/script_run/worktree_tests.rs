@@ -499,3 +499,41 @@ async fn replay_answers_from_the_recording_without_git_or_a_repository() {
     assert_eq!(replayed.events, recorded.events);
     assert!(!Path::new(&repo).exists(), "replay created nothing");
 }
+
+#[rstest]
+#[case::detached(&["checkout", "--detach"], "")]
+#[case::local(&["checkout", "-b", "local/topic"], "local/topic")]
+#[tokio::test]
+async fn successful_run_keeps_a_switched_workspace_with_unintegrated_commits(
+    #[case] checkout: &[&str],
+    #[case] branch: &str,
+) {
+    let fx = Fixture::new();
+    let setup = json!(checkout);
+    let script = Fixture::script(
+        1,
+        &format!(
+            r#"const a = await ctx.worktree.create({{ name: "a" }});
+               const git = (args) => ctx.cmd.git(args, {{ workspace: a }});
+               for (const args of [{setup}, ["mv", "a.txt", "topic.txt"], ["commit", "-qm", "topic"]]) {{
+                   const result = await git(args);
+                   if (!result.ok) throw new Error(result.stderr);
+               }}
+               return a;"#
+        ),
+    );
+
+    let done = fx.run(&script).await;
+
+    assert!(done.outcome.ok, "{:?}", done.outcome);
+    let out = done.outcome.output.expect("workspace output");
+    let work = out["path"].as_str().expect("workspace path");
+    assert_eq!(done.outcome.kept_worktrees, [work]);
+    let work = Path::new(work);
+    assert_eq!(test_repo::git(work, &["branch", "--show-current"]), branch);
+    assert_eq!(test_repo::git(work, &["show", "HEAD:topic.txt"]), "one");
+    assert_eq!(test_repo::git(work, &["status", "--porcelain"]), "");
+    let base = fx.git(&["rev-parse", "refs/heads/orno/run_test/a"]);
+    assert_ne!(test_repo::git(work, &["rev-parse", "HEAD"]), base);
+    assert_eq!(test_repo::git(work, &["rev-parse", "HEAD^"]), base);
+}

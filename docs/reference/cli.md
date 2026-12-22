@@ -32,7 +32,7 @@ orno run <PIPELINE> [OPTIONS]
 | Flag                              | Value     | Description                                                                                                                                                              |
 | --------------------------------- | --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `-e`, `--env <KEY=VAL>`           | `KEY=VAL` | Value for a name in the script's `export const env`. Repeatable, and the last flag wins. Refused for names in `export const secrets`, because argv leaks into shell history. A name the script does not declare is an error. |
-| `--env-file <PATH>`               | path      | Dotenv file with values for the declared `env` names. Repeatable, and later files shadow earlier ones. A binding whose name is declared in `secrets` is routed there instead. Any other undeclared key is ignored with a warning on stderr. |
+| `--env-file <PATH>`               | path      | Dotenv file with values for the declared `env` names. Repeatable, and later files shadow earlier ones. A private file may also supply bindings declared in `secrets`. Any other undeclared key is ignored with a warning on stderr. |
 | `--secrets-file <PATH>`           | path      | Dotenv file with values for the declared secrets. Repeatable, and later files shadow earlier ones. A key that is not declared in `secrets` is an error.                       |
 | `-v`, `--verbose`                 | flag      | Bumps tracing to `debug` (unless `RUST_LOG` is set) and lifts the default `--stderr-tail-bytes` from 2 KB to 64 KB.                                                      |
 | `--stderr-tail-bytes <BYTES>`     | integer   | Cap on captured stderr in failure diagnostics, and on similar bounded excerpts (event excerpts, `SetState` payloads, error text). Default `2048`, `65536` with `--verbose`. An explicit value always wins. |
@@ -42,9 +42,9 @@ orno run <PIPELINE> [OPTIONS]
 | `--record <PATH>`                 | path      | Write every agent and command call to this file for `orno replay` and `--resume`. Fails if the file exists. The file is created with mode 0600.                          |
 | `--resume <PATH>`                 | path      | Answer calls using the [recording's matching rules](pipeline-js.md#recording-replay-and-resume), then run live from the first miss. Keeps the recorded run id and clock. Add `--record` to save the combined run. |
 
-Dotenv files (`--env-file`, `--secrets-file`) must not be readable by group or others on Unix: use `chmod 600`. The dialect is `KEY=VAL` lines, `#` comments, an optional `export ` prefix, and single or double quotes with no escape processing and no `$VAR` expansion.
+Each dotenv file is limited to 1 MiB. On Unix, use mode `0600` for `--secrets-file` and any `--env-file` that contains a declared secret. A file with mode `0644` can supply declared environment values. The dialect supports `KEY=VAL` lines, `#` comments, an optional `export ` prefix, and multiline single or double quotes. Single-quoted values are literal. In double quotes, `\n` represents a newline. Orno does not expand variables.
 
-Order of work: load and `plan()`, validate, resolve secrets, check agent endpoints, prepare sandboxes (needs `bwrap`), check that `git.repo` lies in a git work tree (only with a [`git` block](pipeline-js.md#git), and it needs `git` on `PATH`), open `--resume` and create `--record`, build the LLM transport, start MCP servers, run. A failure up to the MCP step emits no events: stdout stays empty and the error goes to stderr. After that the run emits `run_started` ... `run_finished`.
+Order of work: load and `plan()`, validate, resolve secrets, check agent endpoints, prepare sandboxes (needs `bwrap`), and check that `git.repo` lies in a git work tree (only with a [`git` block](pipeline-js.md#git), and it needs `git` on `PATH`). Resume inputs are opened before runtime preflight. The LLM transport is prepared before creating `--record` and starting MCP servers. A failure up to the MCP step emits no events: stdout stays empty and the error goes to stderr. The run emits `run_finished` after settling calls, draining MCP servers, finishing worktree cleanup and synchronizing its recording.
 
 ### Streams
 
@@ -81,7 +81,7 @@ orno replay <RECORDING> [--script <PATH>] [--progress]
 | `--script <PATH>` | no       | The pipeline file, when it is not at the path the recording names (resolved from the recording's directory). Its BLAKE3 hash must equal the recorded one. |
 | `--progress`     | no       | Show replayed calls and counts by phase on stderr. |
 
-The recorded `env` values are used, secrets are masked, and the recorded run id and clock are reused. A call the recording cannot answer ends the run with `run_finished.error.kind: "replay_miss"` and exit `1`. Replay never falls back to a live call. See [Recording, replay and resume](pipeline-js.md#recording-replay-and-resume).
+The recorded `env` values are used, secrets are masked, and the recorded run id and clock are reused. A call the recording cannot answer ends the run with `run_finished.error.kind: "replay_miss"` and exit `1`. A recording closed by graceful cancellation replays to its recorded interruption boundary and also exits `1`. See [Recording, replay and resume](pipeline-js.md#recording-replay-and-resume).
 
 ```bash
 orno replay run.ndjson

@@ -12,6 +12,7 @@
 //! buffer (the overflow is drained to `/dev/null`). This is the only
 //! built-in defense against a node that prints unbounded output.
 
+#[cfg(all(test, unix))]
 use std::path::Path;
 use std::sync::Arc;
 
@@ -22,8 +23,15 @@ use tracing::{instrument, warn};
 
 use crate::error::{NodeError, SandboxError};
 use crate::events::{Event, EventSink, Redactor};
-use crate::sandbox::{Bwrap, SandboxSpec, missing_bwrap};
-use crate::util::child_guard::{CaptureOptions, ChildGuard, Collected, Finished, StreamCapture};
+#[cfg(all(test, unix, not(feature = "sandbox")))]
+use crate::sandbox::Bwrap;
+#[cfg(test)]
+use crate::sandbox::probe_test::Probe;
+use crate::sandbox::{SandboxBackend, SandboxSpec, probe_fs, require_prepared};
+use crate::util::child_env;
+use crate::util::child_guard::{
+    CaptureOptions, ChildGuard, Collected, Finished, StreamCapture, signal_from_status,
+};
 
 use super::{NodeExecutor, NodeRequest, NodeResponse, ShellNodeRequest};
 
@@ -31,11 +39,20 @@ use super::{NodeExecutor, NodeRequest, NodeResponse, ShellNodeRequest};
 /// `ShellExecutor` built without a config matches a configured run.
 pub const DEFAULT_MAX_NODE_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 
-/// Allowlist of environment variable names propagated from the orno
-/// process into a shell node child. Everything else is stripped by
-/// `env_clear()` to prevent API keys and MCP bearer tokens from leaking.
-pub(crate) const SAFE_ENV_VARS: &[&str] =
-    &["PATH", "HOME", "USER", "TMPDIR", "LANG", "LC_ALL", "TERM"];
+/// Captured streams and termination status of a shell request.
+#[derive(Debug)]
+pub struct ShellOutput {
+    /// Captured standard output.
+    pub stdout: String,
+    /// Captured standard error.
+    pub stderr: String,
+    /// Exit code when the command exited normally.
+    pub exit_code: Option<i64>,
+    /// The signal that ended the command, when reported by the platform.
+    pub signal: Option<i32>,
+    /// Whether the shell request reached its timeout.
+    pub timed_out: bool,
+}
 
 /// [`NodeExecutor`] for shell calls: runs the command with a
 /// scrubbed environment and captures each output stream up to a cap.
@@ -58,7 +75,7 @@ pub struct ShellExecutor {
     private_capture: bool,
     /// Wraps requests that carry a `sandbox`. `None`, or a build without the
     /// `sandbox` feature, makes such a request fail instead of running unconfined.
-    bwrap: Option<Arc<Bwrap>>,
+    backend: Option<Arc<dyn SandboxBackend>>,
 }
 
 impl std::fmt::Debug for ShellExecutor {
@@ -79,7 +96,7 @@ impl Default for ShellExecutor {
             sink: Arc::new(crate::events::InMemorySink::new()),
             redactor: Arc::new(Redactor::default()),
             private_capture: false,
-            bwrap: None,
+            backend: None,
         }
     }
 }
@@ -95,14 +112,14 @@ impl ShellExecutor {
             sink,
             redactor,
             private_capture: false,
-            bwrap: None,
+            backend: None,
         }
     }
 
-    /// Let requests that carry a `sandbox` run through `bwrap`.
+    /// Let requests that carry a `sandbox` run through this backend.
     #[must_use]
-    pub fn with_sandbox(mut self, bwrap: Option<Arc<Bwrap>>) -> Self {
-        self.bwrap = bwrap;
+    pub fn with_sandbox(mut self, backend: Option<Arc<dyn SandboxBackend>>) -> Self {
+        self.backend = backend;
         self
     }
 
@@ -136,28 +153,38 @@ impl ShellExecutor {
         }
     }
 
-    /// The command wrapped in `bwrap`, starting in `cwd` or else the
-    /// process's working directory, which must be inside a mounted path.
-    fn sandboxed_command(
+    /// A sandboxed child starts in its declared cwd or the process's cwd.
+    async fn sandboxed_command(
         &self,
         id: &str,
-        spec: &SandboxSpec,
-        launch: Launch<'_>,
+        spec: SandboxSpec,
+        launch: Launch,
     ) -> Result<Command, NodeError> {
         let fail = |source: SandboxError| NodeError::Execution {
             id: id.to_string(),
             source: Box::new(source),
         };
-        let bwrap = self.bwrap.as_ref().ok_or_else(|| fail(missing_bwrap()))?;
-        let Launch { command, args, cwd } = launch;
-        let cwd = match cwd {
-            Some(dir) => dir.to_path_buf(),
-            None => std::env::current_dir().map_err(|e| NodeError::Execution {
-                id: id.to_string(),
-                source: Box::new(e),
-            })?,
-        };
-        bwrap.wrap(spec, &cwd, command, args).map_err(fail)
+        let backend = require_prepared(self.backend.as_ref()).map_err(fail)?;
+        tokio::task::spawn_blocking(move || {
+            let cwd = match launch.cwd {
+                Some(dir) => dir,
+                None => {
+                    probe_fs!(Probe::ShellCwdFallback, in Some(&spec), std::env::current_dir())?
+                },
+            };
+            backend
+                .wrap(&spec, &cwd, &launch.command, &launch.args)
+                .map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>)
+        })
+        .await
+        .map_err(|source| NodeError::Execution {
+            id: id.to_string(),
+            source: Box::new(source),
+        })?
+        .map_err(|source| NodeError::Execution {
+            id: id.to_string(),
+            source,
+        })
     }
 
     /// Warn and emit one `NodeOutputTruncated` for an overflowed pipe.
@@ -184,35 +211,27 @@ impl ShellExecutor {
 }
 
 /// What a sandboxed child runs, and where it starts.
-#[derive(Clone, Copy)]
-struct Launch<'a> {
-    command: &'a str,
-    args: &'a [String],
-    cwd: Option<&'a Path>,
+struct Launch {
+    command: String,
+    args: Vec<String>,
+    cwd: Option<std::path::PathBuf>,
+}
+
+pub(crate) struct PreparedShell {
+    cmd: Command,
+    stdin: Option<String>,
+    pub(crate) timeout: Option<std::time::Duration>,
 }
 
 #[async_trait]
 impl NodeExecutor for ShellExecutor {
-    #[instrument(
-        skip(self, req),
-        fields(node.id = %id, node.kind = "shell", pipeline.run_id = %run_id),
-    )]
     async fn execute(
         &self,
         run_id: &str,
         id: &str,
         req: NodeRequest,
     ) -> Result<NodeResponse, NodeError> {
-        let NodeRequest::Shell(ShellNodeRequest {
-            command,
-            args,
-            stdin,
-            env,
-            timeout,
-            sandbox,
-            cwd,
-        }) = req
-        else {
+        let NodeRequest::Shell(req) = req else {
             return Err(NodeError::Execution {
                 id: id.to_string(),
                 source: std::io::Error::new(
@@ -223,23 +242,69 @@ impl NodeExecutor for ShellExecutor {
             });
         };
 
-        // stdin is null unless the node declares a payload, so a child
-        // reading stdin cannot hang the pipeline in CI. `ChildGuard` owns
-        // process-group cleanup and the output readers.
-        let to_node_err = |e: std::io::Error| NodeError::Execution {
-            id: id.to_string(),
-            source: Box::new(e),
-        };
-        let mut cmd = if let Some(spec) = &sandbox {
-            self.sandboxed_command(
-                id,
-                spec,
-                Launch {
-                    command: &command,
-                    args: &args,
-                    cwd: cwd.as_deref(),
-                },
-            )?
+        let result = self.run_shell(run_id, id, req).await?;
+        let mut output = json!({
+            "stdout": result.stdout,
+            "stderr": result.stderr,
+            "exit_code": result.exit_code,
+            "signal": result.signal,
+        });
+        if result.timed_out {
+            output["timed_out"] = json!(true);
+        }
+        Ok(NodeResponse {
+            node_id: id.to_string(),
+            output,
+        })
+    }
+
+    async fn run_shell(
+        &self,
+        run_id: &str,
+        id: &str,
+        req: ShellNodeRequest,
+    ) -> Result<ShellOutput, NodeError> {
+        Self::run_shell(self, run_id, id, req).await
+    }
+}
+
+impl ShellExecutor {
+    /// Run a shell request, keeping captured output on exit, signal or timeout.
+    ///
+    /// Errors: [`NodeError::Execution`] when the command cannot be launched or captured.
+    #[instrument(
+        name = "execute",
+        skip(self, req),
+        fields(node.id = %id, node.kind = "shell", pipeline.run_id = %run_id),
+    )]
+    pub async fn run_shell(
+        &self,
+        run_id: &str,
+        id: &str,
+        req: ShellNodeRequest,
+    ) -> Result<ShellOutput, NodeError> {
+        let prepared = self.prepare(id, req).await?;
+        self.run_prepared(run_id, id, prepared).await
+    }
+
+    pub(crate) async fn prepare(
+        &self,
+        id: &str,
+        req: ShellNodeRequest,
+    ) -> Result<PreparedShell, NodeError> {
+        let ShellNodeRequest {
+            command,
+            args,
+            stdin,
+            env,
+            timeout,
+            sandbox,
+            cwd,
+        } = req;
+        let sandboxed = sandbox.is_some();
+        let mut cmd = if let Some(spec) = sandbox {
+            self.sandboxed_command(id, spec, Launch { command, args, cwd })
+                .await?
         } else {
             let mut plain = Command::new(&command);
             plain.args(&args);
@@ -249,24 +314,35 @@ impl NodeExecutor for ShellExecutor {
             plain
         };
 
-        // Defense against secret leakage: a child inheriting the orno
-        // process's full environment can see API keys, MCP bearer
-        // tokens, and any other credential the runner pulled in. Clear
-        // it, restore a small allowlist of variables a generic shell
-        // node legitimately needs (PATH for binaries, HOME / USER for
-        // tools that read them, locale and TERM for output), then
-        // apply per-node overrides on top so a node can shadow any of
-        // those values without being exposed to the rest.
-        cmd.env_clear();
-        for name in SAFE_ENV_VARS {
-            if let Ok(val) = std::env::var(name) {
-                cmd.env(name, val);
-            }
-        }
+        child_env::scrub(&mut cmd, sandboxed);
         for (k, v) in &env {
             cmd.env(k, v);
         }
 
+        Ok(PreparedShell {
+            cmd,
+            stdin,
+            timeout,
+        })
+    }
+
+    pub(crate) async fn run_prepared(
+        &self,
+        run_id: &str,
+        id: &str,
+        PreparedShell {
+            mut cmd,
+            stdin,
+            timeout,
+        }: PreparedShell,
+    ) -> Result<ShellOutput, NodeError> {
+        // stdin is null unless the node declares a payload, so a child
+        // reading stdin cannot hang the pipeline in CI. `ChildGuard` owns
+        // process-group cleanup and the output readers.
+        let to_node_err = |e: std::io::Error| NodeError::Execution {
+            id: id.to_string(),
+            source: Box::new(e),
+        };
         let cap = self.cap;
         // Capture past the cap by the longest secret pattern so a secret
         // starting before the cap is seen whole when the stream is redacted.
@@ -304,78 +380,30 @@ impl NodeExecutor for ShellExecutor {
             },
             Finished::TimedOut { stdout, stderr } => (None, stdout, stderr),
         };
-        let stdout_total = stdout.prefix.total;
-        let stderr_total = stderr.prefix.total;
-
-        // Emit one envelope per truncated stream. The cap is reported
-        // alongside the captured total so a downstream tool can
-        // surface "captured / cap" without a follow-up query.
-        if stdout_total > cap {
-            self.emit_truncation(run_id, id, "stdout", stdout_total)
-                .await;
-        }
-        if stderr_total > cap {
-            self.emit_truncation(run_id, id, "stderr", stderr_total)
-                .await;
+        for (stream, captured) in [("stdout", &stdout), ("stderr", &stderr)] {
+            let total = captured.prefix.total;
+            if total > cap {
+                self.emit_truncation(run_id, id, stream, total).await;
+            }
         }
 
-        let stdout = self.finish_stream(&stdout);
-        let stderr = self.finish_stream(&stderr);
-        // exit_code is `None` exactly when the child was killed by a
-        // signal on Unix; the matching `signal` value is populated
-        // on the same path. The two fields are mutually exclusive in
-        // practice — at most one is `Some` per terminated process —
-        // but the JSON emits both keys uniformly so scripts
-        // can pattern-match without a presence check.
-        let Some(status) = status else {
-            // The script runner turns `timed_out` into `NodeTimedOut`; the
-            // captured prefix still lands in the context.
+        let timed_out = status.is_none();
+        if timed_out {
+            // The runner reports the timeout while keeping the captured output.
             warn!(node.id = %id, "shell node timed out; returning captured output");
-            return Ok(NodeResponse {
-                node_id: id.to_string(),
-                output: json!({
-                    "stdout": stdout,
-                    "stderr": stderr,
-                    "exit_code": null,
-                    "signal": null,
-                    "timed_out": true,
-                }),
-            });
-        };
-        let exit_code: Option<i64> = status.code().map(i64::from);
-        let signal: Option<i32> = signal_from_status(status);
-
-        Ok(NodeResponse {
-            node_id: id.to_string(),
-            output: json!({
-                "stdout": stdout,
-                "stderr": stderr,
-                "exit_code": exit_code,
-                "signal": signal,
-            }),
+        }
+        Ok(ShellOutput {
+            stdout: self.finish_stream(&stdout),
+            stderr: self.finish_stream(&stderr),
+            exit_code: status.and_then(|status| status.code()).map(i64::from),
+            signal: status.and_then(signal_from_status),
+            timed_out,
         })
     }
 }
 
-/// Extract the terminating signal number from a child process exit
-/// status. Returns `None` on non-Unix targets and on Unix when the
-/// child exited normally (with a code, not a signal). Mirrors the
-/// `signal: Option<i32>` field on
-/// [`crate::events::NodeFailure::NodePayloadFailure`] so the JSON
-/// `"signal"` key and the wire envelope agree.
-#[cfg(unix)]
-fn signal_from_status(status: std::process::ExitStatus) -> Option<i32> {
-    use std::os::unix::process::ExitStatusExt as _;
-    status.signal()
-}
-
-#[cfg(not(unix))]
-fn signal_from_status(_status: std::process::ExitStatus) -> Option<i32> {
-    None
-}
-
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     use std::collections::BTreeMap;
@@ -937,6 +965,230 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    pub(crate) const SHELL_DEADLINE_FIXTURE: &str = r#"
+echo partial-out
+echo partial-err >&2
+: > "$1/ready" || exit 1
+remaining=1000
+while [ ! -f "$1/probe" ] && [ "$remaining" -gt 0 ]; do
+    sleep 0.1 || exit 1
+    remaining=$((remaining - 1))
+done
+[ -f "$1/probe" ] && : > "$1/alive" && exec sleep 100
+"#;
+
+    #[cfg(unix)]
+    fn watch_shell_deadline_markers(
+        markers: [(std::path::PathBuf, tokio::sync::oneshot::Sender<()>); 2],
+        wait_for_finish: &std::sync::mpsc::Receiver<()>,
+    ) {
+        use std::sync::mpsc::RecvTimeoutError;
+        use std::time::{Duration, Instant};
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        for (marker, notify) in markers {
+            while !marker.is_file() {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                assert!(!remaining.is_zero(), "shell never wrote {marker:?}");
+                if wait_for_finish.recv_timeout(remaining.min(Duration::from_millis(10)))
+                    != Err(RecvTimeoutError::Timeout)
+                {
+                    return;
+                }
+            }
+            if notify.send(()).is_err() {
+                return;
+            }
+        }
+        assert_ne!(
+            wait_for_finish.recv_timeout(deadline.saturating_duration_since(Instant::now())),
+            Err(RecvTimeoutError::Timeout),
+            "shell timeout did not settle"
+        );
+    }
+
+    #[cfg(unix)]
+    pub(crate) async fn run_past_shell_deadline<T>(
+        fixture: &Path,
+        limit: std::time::Duration,
+        run: impl Future<Output = T>,
+    ) -> T {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        const TICK: Duration = Duration::from_millis(1);
+
+        let (ready, wait_for_ready) = tokio::sync::oneshot::channel();
+        let (alive, wait_for_alive) = tokio::sync::oneshot::channel();
+        let (finished, wait_for_finish) = mpsc::channel::<()>();
+        let markers = [
+            (fixture.join("ready"), ready),
+            (fixture.join("alive"), alive),
+        ];
+        // Keep automatic advances disabled until the real shell and VM have settled.
+        let mut watchdog = tokio::task::spawn_blocking(move || {
+            watch_shell_deadline_markers(markers, &wait_for_finish);
+        });
+
+        let cutoff = tokio::time::Instant::now() + limit;
+        let run_at_cutoff = async {
+            tokio::pin!(run);
+            let probe = async {
+                wait_for_ready.await.expect("shell wrote both streams");
+                let before_cutoff = cutoff - TICK;
+                // The checkpoint forces the timer driver to process the advance.
+                let checkpoint = tokio::time::sleep_until(before_cutoff - TICK);
+                let before_limit = limit.checked_sub(TICK).expect("deadline exceeds one tick");
+                tokio::join!(checkpoint, tokio::time::advance(before_limit));
+                tokio::task::yield_now().await;
+                std::fs::write(fixture.join("probe"), "").expect("probe the running shell");
+                wait_for_alive.await.expect("shell acknowledged the probe");
+                assert_eq!(tokio::time::Instant::now(), before_cutoff);
+            };
+            tokio::select! {
+                biased;
+                _ = &mut run => panic!("shell settled before its deadline"),
+                () = probe => {},
+            }
+            tokio::time::advance(TICK * 2).await;
+            let result = run.await;
+            assert_eq!(tokio::time::Instant::now(), cutoff + TICK);
+            result
+        };
+        let result = tokio::select! {
+            biased;
+            status = &mut watchdog => panic!("shell fixture watchdog ended early: {status:?}"),
+            result = run_at_cutoff => result,
+        };
+        drop(finished);
+        watchdog.await.expect("shell fixture watchdog stopped");
+        result
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn request_timeout_serializes_both_streams_and_explicit_null_status_fields() {
+        let dir = tempfile::tempdir().expect("timeout fixture");
+        let limit = std::time::Duration::from_secs(1);
+        let NodeRequest::Shell(mut request) = sh_node(SHELL_DEADLINE_FIXTURE.into()) else {
+            unreachable!("shell fixture");
+        };
+        request
+            .args
+            .extend(["sh".into(), dir.path().display().to_string()]);
+        request.timeout = Some(limit);
+        let exec = ShellExecutor::default();
+        let response = run_past_shell_deadline(
+            dir.path(),
+            limit,
+            exec.execute("run_test", "wire-timeout", NodeRequest::Shell(request)),
+        )
+        .await
+        .expect("timed-out shell returns captured output");
+
+        assert_eq!(
+            response.output,
+            json!({
+                "stdout": "partial-out\n",
+                "stderr": "partial-err\n",
+                "exit_code": null,
+                "signal": null,
+                "timed_out": true,
+            })
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn typed_shell_timeout_preserves_captured_output_and_missing_status() {
+        let dir = tempfile::tempdir().expect("timeout fixture");
+        let limit = std::time::Duration::from_secs(1);
+        let NodeRequest::Shell(mut request) = sh_node(SHELL_DEADLINE_FIXTURE.into()) else {
+            unreachable!("shell fixture");
+        };
+        request
+            .args
+            .extend(["sh".into(), dir.path().display().to_string()]);
+        request.timeout = Some(limit);
+        let exec = ShellExecutor::default();
+        let output = run_past_shell_deadline(
+            dir.path(),
+            limit,
+            exec.run_shell("run_test", "typed-timeout", request),
+        )
+        .await
+        .expect("timed-out shell returns captured output");
+
+        assert_eq!(output.stdout, "partial-out\n");
+        assert_eq!(output.stderr, "partial-err\n");
+        assert_eq!(output.exit_code, None);
+        assert_eq!(output.signal, None);
+        assert!(output.timed_out);
+    }
+
+    #[cfg(unix)]
+    #[rstest::rstest]
+    #[case::ordinary_exit("exit 7", Some(7), None)]
+    #[case::signaled("kill -TERM $$", None, Some(15))]
+    #[tokio::test]
+    async fn generic_shell_completions_keep_the_exact_wire_shape(
+        #[case] command: &str,
+        #[case] exit_code: Option<i64>,
+        #[case] signal: Option<i32>,
+    ) {
+        let request = sh_node(format!("printf out; printf err >&2; {command}"));
+        let exec = ShellExecutor::default();
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            exec.execute("run_test", "wire-completion", request),
+        )
+        .await
+        .expect("shell completed")
+        .expect("valid command");
+
+        assert_eq!(
+            response.output,
+            json!({
+                "stdout": "out",
+                "stderr": "err",
+                "exit_code": exit_code,
+                "signal": signal,
+            })
+        );
+    }
+
+    #[cfg(unix)]
+    #[rstest::rstest]
+    #[case::ordinary_exit("exit 7", Some(7), None)]
+    #[case::signaled("kill -TERM $$", None, Some(15))]
+    #[tokio::test]
+    async fn typed_shell_results_distinguish_an_exit_from_a_signal(
+        #[case] command: &str,
+        #[case] exit_code: Option<i64>,
+        #[case] signal: Option<i32>,
+    ) {
+        let NodeRequest::Shell(request) = sh_node(format!("printf out; printf err >&2; {command}"))
+        else {
+            unreachable!("shell fixture");
+        };
+        let exec = ShellExecutor::default();
+
+        let output = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            exec.run_shell("run_test", "typed", request),
+        )
+        .await
+        .expect("shell result")
+        .expect("valid command");
+
+        assert_eq!(output.stdout, "out");
+        assert_eq!(output.stderr, "err");
+        assert_eq!(output.exit_code, exit_code);
+        assert_eq!(output.signal, signal);
+        assert!(!output.timed_out);
+    }
+
     // A sandbox-less build must refuse a sandboxed command, with or without a `Bwrap`, never run it open.
     #[cfg(all(unix, not(feature = "sandbox")))]
     #[rstest::rstest]
@@ -946,7 +1198,9 @@ mod tests {
     async fn without_the_feature_a_sandboxed_command_is_refused(#[case] has_bwrap: bool) {
         let dir = tempfile::tempdir().unwrap();
         let marker = dir.path().join("ran");
-        let bwrap = has_bwrap.then(|| Arc::new(Bwrap::for_test(Path::new("/nonexistent/bwrap"))));
+        let bwrap: Option<Arc<dyn SandboxBackend>> = has_bwrap.then(|| {
+            Arc::new(Bwrap::for_test(Path::new("/nonexistent/bwrap"))) as Arc<dyn SandboxBackend>
+        });
         let exec = ShellExecutor::default().with_sandbox(bwrap);
         let req = NodeRequest::Shell(ShellNodeRequest {
             command: "touch".into(),

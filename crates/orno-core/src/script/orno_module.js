@@ -3,93 +3,121 @@
 const host = globalThis.__orno_host;
 delete globalThis.__orno_host;
 
-const readJson = (rel) => {
+const BuiltinObject = Object;
+const {
+  freeze: objectFreeze,
+  assign: objectAssign,
+  keys: objectKeys,
+  create: objectCreate,
+  entries: objectEntries,
+  getPrototypeOf: objectGetPrototypeOf,
+  hasOwn: objectHasOwn,
+  prototype: objectPrototype,
+} = BuiltinObject;
+const jsonParse = JSON.parse;
+const jsonStringify = JSON.stringify;
+const arrayIsArray = Array.isArray;
+const BuiltinTypeError = TypeError;
+const BuiltinError = Error;
+
+const readJson = objectFreeze((rel) => {
   try {
-    return JSON.parse(host.readFile(rel));
+    return jsonParse(host.readFile(rel));
   } catch (e) {
-    throw new Error(`file.json(${JSON.stringify(rel)}): ${e.message}`);
+    throw new BuiltinError(`file.json(${jsonStringify(rel)}): ${e.message}`);
   }
-};
+});
 
-export const file = Object.assign((rel) => host.readFile(rel), { json: readJson });
+export const file = objectFreeze(objectAssign((rel) => host.readFile(rel), { json: readJson }));
 
-export const secret = (name, options = {}) => {
+export const secret = objectFreeze((name, options = {}) => {
   host.checkSecret(name);
   const { prefix, ...rest } = options;
-  const unknown = Object.keys(rest);
+  const unknown = objectKeys(rest);
   if (unknown.length > 0) {
-    throw new TypeError(`secret(${JSON.stringify(name)}): unknown option \`${unknown[0]}\`; only \`prefix\` is accepted`);
+    throw new BuiltinTypeError(`secret(${jsonStringify(name)}): unknown option \`${unknown[0]}\`; only \`prefix\` is accepted`);
   }
   if (prefix === undefined) {
-    return Object.freeze({ $secret: name });
+    return objectFreeze({ $secret: name });
   }
   if (typeof prefix !== "string") {
-    throw new TypeError(`secret(${JSON.stringify(name)}): \`prefix\` must be a string`);
+    throw new BuiltinTypeError(`secret(${jsonStringify(name)}): \`prefix\` must be a string`);
   }
-  return Object.freeze({ $secret: name, prefix });
-};
+  return objectFreeze({ $secret: name, prefix });
+});
 
-export const fence = (text) => host.fence(text);
+export const fence = objectFreeze((text) => host.fence(text));
 
 const optionalField = Symbol("optionalField");
 
 const isPlainObject = (value) => {
   if (value === null || typeof value !== "object") return false;
-  const prototype = Object.getPrototypeOf(value);
-  return prototype === Object.prototype || prototype === null;
+  const prototype = objectGetPrototypeOf(value);
+  return prototype === objectPrototype || prototype === null;
 };
 
-const isOptional = (value) => isPlainObject(value) && Object.hasOwn(value, optionalField);
+const isOptional = (value) => isPlainObject(value) && objectHasOwn(value, optionalField);
 
 const requireFragment = (value, where) => {
   if (isOptional(value)) {
-    throw new TypeError(where + ": schema.optional() is only for object fields");
+    throw new BuiltinTypeError(where + ": schema.optional() is only for object fields");
   }
   if (typeof value !== "boolean" && !isPlainObject(value)) {
-    throw new TypeError(where + ": expected a JSON Schema object or boolean");
+    throw new BuiltinTypeError(where + ": expected a JSON Schema object or boolean");
   }
   return value;
 };
 
-export const schema = Object.freeze({
-  string: () => ({ type: "string" }),
-  number: () => ({ type: "number" }),
-  integer: () => ({ type: "integer" }),
-  boolean: () => ({ type: "boolean" }),
-  null: () => ({ type: "null" }),
-  enum(values) {
-    if (!Array.isArray(values) || values.length === 0) {
-      throw new TypeError("schema.enum(): expected a non-empty array of strings");
+export const schema = objectFreeze({
+  string: objectFreeze(() => ({ type: "string" })),
+  number: objectFreeze(() => ({ type: "number" })),
+  integer: objectFreeze(() => ({ type: "integer" })),
+  boolean: objectFreeze(() => ({ type: "boolean" })),
+  null: objectFreeze(() => ({ type: "null" })),
+  enum: objectFreeze((values) => {
+    if (!arrayIsArray(values) || values.length === 0) {
+      throw new BuiltinTypeError("schema.enum(): expected a non-empty array of strings");
     }
-    const choices = Array.from(values);
-    if (!choices.every((value) => typeof value === "string")) {
-      throw new TypeError("schema.enum(): expected an array of strings");
-    }
-    if (new Set(choices).size !== choices.length) {
-      throw new TypeError("schema.enum(): values must be unique");
+    const len = values.length;
+    const choices = [];
+    const seen = objectCreate(null);
+    for (let i = 0; i < len; i++) {
+      const value = values[i];
+      if (typeof value !== "string") {
+        throw new BuiltinTypeError("schema.enum(): expected an array of strings");
+      }
+      if (objectHasOwn(seen, value)) {
+        throw new BuiltinTypeError("schema.enum(): values must be unique");
+      }
+      seen[value] = true;
+      choices[i] = value;
     }
     return { type: "string", enum: choices };
-  },
-  array(items) {
+  }),
+  array: objectFreeze((items) => {
     return { type: "array", items: requireFragment(items, "schema.array()") };
-  },
-  optional(field) {
-    return Object.freeze({ [optionalField]: requireFragment(field, "schema.optional()") });
-  },
-  object(fields) {
+  }),
+  optional: objectFreeze((field) => {
+    return objectFreeze({ [optionalField]: requireFragment(field, "schema.optional()") });
+  }),
+  object: objectFreeze((fields) => {
     if (!isPlainObject(fields) || isOptional(fields)) {
-      throw new TypeError("schema.object(): expected an object of field schemas");
+      throw new BuiltinTypeError("schema.object(): expected an object of field schemas");
     }
-    const properties = Object.create(null);
+    const properties = objectCreate(null);
     const required = [];
-    for (const [name, field] of Object.entries(fields)) {
+    const entries = objectEntries(fields);
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i];
+      const name = entry[0];
+      const field = entry[1];
       if (isOptional(field)) {
         properties[name] = field[optionalField];
       } else {
-        properties[name] = requireFragment(field, "schema.object() field " + JSON.stringify(name));
-        required.push(name);
+        properties[name] = requireFragment(field, "schema.object() field " + jsonStringify(name));
+        required[required.length] = name;
       }
     }
     return { type: "object", properties, required, additionalProperties: false };
-  },
+  }),
 });

@@ -15,7 +15,13 @@ def main() -> int:
         if os.name != "nt":
             # The native runner should receive terminal signals directly.
             os.execv(executable, arguments)
-        return subprocess.run(arguments, check=False).returncode
+        worker = subprocess.Popen(arguments)
+        while True:
+            try:
+                return worker.wait()
+            except KeyboardInterrupt:
+                # Windows also delivers Ctrl+C to the worker. Let it finish.
+                continue
     except OSError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1

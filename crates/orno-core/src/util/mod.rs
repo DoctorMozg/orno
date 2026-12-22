@@ -1,8 +1,10 @@
 //! Small utilities used by more than one subsystem and not large enough
 //! to warrant their own module.
 
+pub(crate) mod child_env;
 pub(crate) mod child_guard;
 pub(crate) mod git;
+pub(crate) mod json_bytes;
 #[cfg(unix)]
 pub(crate) mod process_group;
 pub mod tape;
@@ -10,6 +12,14 @@ pub mod tape;
 pub(crate) mod trace_capture;
 
 pub use tape::{TapeFile, read_tape};
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's skip_serializing_if passes a reference"
+)]
+pub(crate) const fn is_zero_u64(count: &u64) -> bool {
+    *count == 0
+}
 
 /// Serialize a `serde_json::Value` with object keys sorted at every level.
 /// Tape keys hash this form, so a `schemars` bump that reorders tool-schema

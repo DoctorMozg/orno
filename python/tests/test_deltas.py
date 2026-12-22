@@ -1194,6 +1194,17 @@ STREAM_AGENT: dict[str, JsonValue] = {
 }
 
 
+STREAM_REASONING: list[JsonValue] = [
+    {"type": "text", "text": "weigh the greeting first"},
+    {"type": "signature", "signature": "sig-greeting"},
+]
+STREAM_RAW_BLOCK: dict[str, JsonValue] = {
+    "provider": "openai",
+    "model": "m",
+    "data": {"type": "web_search_call", "id": "ws_1", "status": "completed"},
+}
+
+
 @pytest.fixture
 def streaming_worker(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     """Point ORNO_BINARY at a test-transport build; returns the tape path to fill."""
@@ -1263,6 +1274,8 @@ class TestRealWorkerDeltas:
                     {
                         "content": "Hello brave new world",
                         "finish_reason": "stop",
+                        "reasoning": STREAM_REASONING,
+                        "raw_blocks": [STREAM_RAW_BLOCK],
                         "usage": {
                             "input_tokens": 1,
                             "output_tokens": 4,
@@ -1281,6 +1294,11 @@ class TestRealWorkerDeltas:
                 collector(received),
             )
         )
+
+        [answer] = [m for m in result.transcript if m["role"] == "assistant"]
+        assert answer.get("raw") == [STREAM_RAW_BLOCK]
+        assert answer.get("reasoning") == STREAM_REASONING
+        assert all("weigh the greeting" not in d["text"] for d in received)
 
         texts = [delta["text"] for delta in received]
         assert len(texts) > 1, texts

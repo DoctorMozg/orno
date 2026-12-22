@@ -1,40 +1,59 @@
 //! `StreamingSink` — production-path `EventSink` for `orno run`. Each
 //! `record` call serializes the envelope to NDJSON and flushes it to
-//! the underlying writer immediately, so stdout stays tailable in
-//! real time. `InMemorySink` is retained for tests that need to
-//! snapshot the event stream.
+//! the underlying writer on a single ordered blocking worker, so stdout
+//! stays tailable in real time without blocking Tokio async workers.
+//! `InMemorySink` is retained for tests that need to snapshot the event
+//! stream.
 //!
-//! A single `Mutex<Inner>` covers both the `seq` counter and the
-//! writer. One lock site keeps seq and wire order in lockstep — a
-//! separate atomic on seq would let two tasks interleave lines in
-//! the NDJSON stream with strictly-monotonic but visually reordered
-//! `seq` values.
+//! A bounded channel orders incoming events and applies backpressure;
+//! one active `spawn_blocking` worker drains the queue until idle and
+//! owns both `next_seq` and the writer so `seq` and wire order stay in
+//! lockstep.
 
 use std::io::Write;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use tokio::sync::mpsc::error::TryRecvError;
+use tokio::sync::{mpsc, oneshot};
 
 use super::sink::EventSink;
 use super::{Event, EventEnvelope};
 
+/// Bounded capacity of pending write jobs awaiting the blocking worker.
+const QUEUE_CAPACITY: usize = 64;
+
 struct Inner {
     writer: Box<dyn Write + Send>,
     next_seq: u64,
+    broken: bool,
 }
 
+struct WriteJob {
+    event: Event,
+    ack: oneshot::Sender<()>,
+}
+
+enum WorkerState {
+    Idle {
+        inner: Inner,
+        rx: mpsc::Receiver<WriteJob>,
+    },
+    Running,
+}
+
+/// Production [`EventSink`] that serializes envelopes to NDJSON and flushes
+/// each line on an ordered blocking worker so slow writers do not stall
+/// async tasks.
 pub struct StreamingSink {
-    inner: Mutex<Inner>,
-    /// Set the first time a write to the underlying stream fails.
-    /// `record` returns `()`, so a downstream EPIPE (operator closed
-    /// the consumer of `orno run | jq …`) cannot reach the runner
-    /// in-band — but the CLI checks this flag after the run so
-    /// the process can exit non-zero instead of silently swallowing
-    /// the failure. `Ordering::Relaxed` is enough because the CLI
-    /// reads it strictly after the run completes,
-    /// which already provides happens-before through the runtime.
-    broken: AtomicBool,
+    tx: mpsc::Sender<WriteJob>,
+    worker: Arc<Mutex<WorkerState>>,
+    /// Set the first time serialization, write, flush, or the worker panics.
+    /// `record` returns `()`, so a downstream EPIPE (operator closed the
+    /// consumer of `orno run | jq …`) cannot reach the runner in-band — the
+    /// CLI checks this flag after the run so the process exits non-zero.
+    broken: Arc<AtomicBool>,
 }
 
 impl StreamingSink {
@@ -42,12 +61,18 @@ impl StreamingSink {
     /// tests can pass a buffer to assert on the rendered NDJSON.
     #[must_use]
     pub fn new(writer: Box<dyn Write + Send>) -> Self {
+        let (tx, rx) = mpsc::channel(QUEUE_CAPACITY);
         Self {
-            inner: Mutex::new(Inner {
-                writer,
-                next_seq: 0,
-            }),
-            broken: AtomicBool::new(false),
+            tx,
+            worker: Arc::new(Mutex::new(WorkerState::Idle {
+                inner: Inner {
+                    writer,
+                    next_seq: 0,
+                    broken: false,
+                },
+                rx,
+            })),
+            broken: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -65,62 +90,140 @@ impl StreamingSink {
     /// pretending the run produced a complete NDJSON stream.
     #[must_use]
     pub fn is_broken(&self) -> bool {
-        self.broken.load(Ordering::Relaxed)
+        self.broken.load(Ordering::Acquire)
     }
+
+    fn ensure_worker_running(&self) {
+        let taken = {
+            let mut state = self
+                .worker
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match std::mem::replace(&mut *state, WorkerState::Running) {
+                WorkerState::Idle { inner, rx } => Some((inner, rx)),
+                WorkerState::Running => None,
+            }
+        };
+        if let Some((inner, rx)) = taken {
+            let worker = Arc::clone(&self.worker);
+            let broken = Arc::clone(&self.broken);
+            drop(tokio::task::spawn_blocking(move || {
+                drain_loop(inner, rx, &worker, &broken);
+            }));
+        }
+    }
+}
+
+struct PanicGuard<'a> {
+    broken: &'a AtomicBool,
+    disarmed: bool,
+}
+
+impl Drop for PanicGuard<'_> {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            self.broken.store(true, Ordering::Release);
+        }
+    }
+}
+
+fn drain_loop(
+    mut inner: Inner,
+    mut rx: mpsc::Receiver<WriteJob>,
+    worker: &Mutex<WorkerState>,
+    broken: &AtomicBool,
+) {
+    let mut panic_guard = PanicGuard {
+        broken,
+        disarmed: false,
+    };
+    loop {
+        let job = match rx.try_recv() {
+            Ok(job) => job,
+            Err(TryRecvError::Empty) => {
+                let mut state = worker
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                // Re-check under the worker lock so a job sent just before we
+                // parked cannot be left stranded without an active worker.
+                match rx.try_recv() {
+                    Ok(job) => job,
+                    Err(TryRecvError::Empty) => {
+                        *state = WorkerState::Idle { inner, rx };
+                        panic_guard.disarmed = true;
+                        return;
+                    },
+                    Err(TryRecvError::Disconnected) => {
+                        panic_guard.disarmed = true;
+                        return;
+                    },
+                }
+            },
+            Err(TryRecvError::Disconnected) => {
+                panic_guard.disarmed = true;
+                return;
+            },
+        };
+        process_job(&mut inner, job, broken);
+    }
+}
+
+fn process_job(inner: &mut Inner, job: WriteJob, broken: &AtomicBool) {
+    let WriteJob { event, ack } = job;
+    if inner.broken {
+        let _ = ack.send(());
+        return;
+    }
+    // Build the envelope at a tentative seq, but commit the counter
+    // only after serialization succeeds. Bumping `next_seq` first and
+    // then dropping on a serde failure leaves a hole in the seq
+    // sequence — replay's strict-monotonic invariant treats holes as
+    // dropped events and aborts the tape.
+    let tentative_seq = inner.next_seq + 1;
+    let envelope = EventEnvelope::new(tentative_seq, event);
+    let line = match serde_json::to_string(&envelope) {
+        Ok(line) => line,
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                seq = tentative_seq,
+                "failed to serialize event envelope; seq not advanced",
+            );
+            inner.broken = true;
+            broken.store(true, Ordering::Release);
+            let _ = ack.send(());
+            return;
+        },
+    };
+    inner.next_seq = tentative_seq;
+    if let Err(e) = inner
+        .writer
+        .write_all(line.as_bytes())
+        .and_then(|()| inner.writer.write_all(b"\n"))
+        .and_then(|()| inner.writer.flush())
+    {
+        tracing::warn!(error = %e, "failed to write event envelope to stream");
+        inner.broken = true;
+        broken.store(true, Ordering::Release);
+    }
+    let _ = ack.send(());
 }
 
 #[async_trait]
 impl EventSink for StreamingSink {
+    #[tracing::instrument(skip(self, event))]
     async fn record(&self, event: Event) {
-        // Poison recovery matches `InMemorySink` — a panicking task on a
-        // sibling node must not starve `RunFinished` on the way out.
-        let mut guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // Build the envelope at a tentative seq, but commit the counter
-        // only after serialization succeeds. Bumping `next_seq` first and
-        // then dropping on a serde failure leaves a hole in the seq
-        // sequence — replay's strict-monotonic invariant treats holes as
-        // dropped events and aborts the tape. Defer the commit so a
-        // serializer panic on event N does not silently corrupt event
-        // N+1's seq.
-        let tentative_seq = guard.next_seq + 1;
-        let envelope = EventEnvelope::new(tentative_seq, event);
-        let line = match serde_json::to_string(&envelope) {
-            Ok(line) => line,
-            Err(e) => {
-                // Serialization failure is a bug in the event shape,
-                // not a runtime condition the runner can recover from
-                // per-event. Log and drop — `EventSink::record` returns
-                // `()` so we cannot surface it to the caller. The
-                // tentative seq is discarded so the next call reuses it.
-                tracing::warn!(
-                    error = %e,
-                    seq = tentative_seq,
-                    "failed to serialize event envelope; seq not advanced",
-                );
-                // Latch the broken flag so the CLI can detect that an
-                // event was silently dropped. Without this, `is_broken`
-                // would report a clean run even though the NDJSON stream
-                // is missing an envelope.
-                self.broken.store(true, Ordering::Relaxed);
-                return;
-            },
+        let Ok(permit) = self.tx.reserve().await else {
+            self.broken.store(true, Ordering::Release);
+            return;
         };
-        guard.next_seq = tentative_seq;
-        if let Err(e) = guard
-            .writer
-            .write_all(line.as_bytes())
-            .and_then(|()| guard.writer.write_all(b"\n"))
-            .and_then(|()| guard.writer.flush())
-        {
-            tracing::warn!(error = %e, "failed to write event envelope to stream");
-            // Latch the broken flag so the CLI can bail after the run
-            // completes. `Relaxed` is fine: the CLI reads strictly
-            // after the run future resolves, which carries its own
-            // happens-before barrier.
-            self.broken.store(true, Ordering::Relaxed);
+        let (ack_tx, ack_rx) = oneshot::channel();
+        permit.send(WriteJob { event, ack: ack_tx });
+        // No `.await` between enqueue and worker activation so task
+        // cancellation cannot strand a queued job without a running worker.
+        self.ensure_worker_running();
+        if ack_rx.await.is_err() {
+            self.broken.store(true, Ordering::Release);
         }
     }
 }

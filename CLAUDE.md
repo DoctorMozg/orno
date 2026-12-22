@@ -4,9 +4,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## About orno
 
-Orno is a CI-native runner for **strict agentic loops** (Rust workspace) at v2.1.0. A pipeline is one JavaScript file: `plan()` returns the spec (agents, commands, MCP servers, run budget, optional `git` block) and `run(ctx)` drives the calls (`ctx.agent.<name>(...)`, `ctx.cmd.<name>(...)`, and with `git` declared `ctx.worktree.create(...)` and `ctx.merge(...)`). The agent loop, tool handlers (`BashHandler`, `ReadHandler`, `EditHandler`, `WriteHandler`, `WebFetchHandler`, `SetStateHandler`, `SubagentHandler`, `McpHandler`), LLM transport (via `genai`), MCP client (via `rmcp`), the JS runtime (via `rquickjs`), and record/replay are all implemented. Per-agent budget enforcement is **inlined** in `loop_agent/run.rs` (per-iteration token, tool-call, and subagent-depth checks) and the run-level budget (`max_agent_calls`, `max_cmd_calls`, tokens, cost, wall clock) in `execution/script_run` — there is no separate `BudgetEnforcer` seam. YAML pipelines were removed in 2.0.0.
+Orno v3.0.0 is a CI-native runner for strict agent loops. A pipeline's JavaScript module exports `plan(ctx)`, which declares capabilities and limits, and `run(ctx)`, which drives agent, command and optional Git calls. The TypeScript and Python SDKs can drive the same Rust runner from host code. The Rust workspace implements the agent loop, provider and tool dispatch, MCP sessions, the QuickJS runtime, and recording and replay.
 
-"Multi-agent" in orno means recursive single-agent loops where a parent treats a child as a tool call (Claude Code-style), not peer-to-peer messaging between agents.
+Scripts can schedule concurrent agent calls. Inside an agent loop, tool calls run in declaration order, and an allowed subagent runs as a tool call in the parent loop.
 
 ## Common commands
 
@@ -25,9 +25,13 @@ cargo test -p orno run_emits_lifecycle_events   # single test by name
 
 # Run locally
 cargo run -p orno -- run examples/hello/pipeline.js
+cargo run -p orno -- plan examples/hello/pipeline.js
 cargo run -p orno -- validate examples/hello/pipeline.js
+cargo run -p orno -- replay run.ndjson
+cargo run -p orno -- draft "Summarize recent commits" --provider openrouter --model openai/gpt-5 --output draft.js
 cargo run -p orno -- schema > schemas/pipeline.schema.json
-cargo run -p orno -- types > orno.d.ts
+cargo run -p orno -- schema --events > schemas/events.schema.json
+cargo run -p orno -- types
 cargo run -p orno -- completions bash
 
 # Supply-chain and quality gates
@@ -37,7 +41,7 @@ cargo machete                                       # unused-dep scan
 cargo nextest run --workspace --all-targets         # faster test runner (optional)
 ```
 
-CI (`.github/workflows/ci.yml`) runs 15 parallel jobs: `fmt`, `clippy`, `docs`, `deny`, `machete`, `typos`, `shellcheck`, `test`, `test-mcp-real`, `test-npm`, `test-python`, `coverage`, `build-matrix`, `install-smoke`, and `dogfood`. First-party actions are tag-pinned (`actions/checkout@v6`); third-party actions are pinned to full commit SHAs. Jobs that compile Rust use `Swatinem/rust-cache`; `deny`, `machete`, `typos`, and `shellcheck` do not. Toolchain pinned by `rust-toolchain.toml` (1.98.1). The `docs` job enforces `RUSTDOCFLAGS="-D warnings"`.
+[CI](.github/workflows/ci.yml) defines 17 jobs (`fmt`, `clippy`, `no-default-features`, `docs`, `deny`, `machete`, `typos`, `shellcheck`, `test`, `test-mcp-real`, `test-npm`, `test-python`, `coverage`, `windows-runtime`, `build-matrix`, `install-smoke`, and `dogfood`). It tag-pins `actions/checkout`, `actions/setup-node` and `actions/setup-python` to `v7` and pins third-party actions to full commit SHAs. The Rust toolchain is pinned to 1.98.1 in [rust-toolchain.toml](rust-toolchain.toml).
 
 ## Verification after every change batch
 
@@ -50,7 +54,7 @@ cargo test --workspace --all-targets --all-features
 cargo deny check
 cargo machete
 typos
-cargo doc --workspace --all-features --no-deps
+RUSTDOCFLAGS='-D warnings' cargo doc --workspace --all-features --no-deps
 ```
 
 All seven must pass. A green `cargo test` alone is not sufficient: `cargo deny` catches new advisories on transitive deps (including `rmcp` → `paste`), `typos` catches wording drift in doc comments and docs, `machete` catches dead deps, `cargo doc` catches broken intra-doc links, and `fmt`/`clippy` catch style and lint regressions that will fail CI. Never claim a change is complete based on a subset — CI runs all of them and will red-flag anything skipped locally.
@@ -68,23 +72,34 @@ Do not split further without a concrete consumer or a build-parallelism justific
 
 ## Architectural seams
 
-Seven traits constrain the architecture. Every executor path routes through one of these; nothing side-steps them. Additions are append-only.
+- **Providers.** `LlmTransport` (`llm/mod.rs`) handles every model call and keeps `genai` types private. `ProviderDescriptor` (`llm/providers.rs`) describes provider capabilities and credential discovery. Embedders can supply a custom descriptor and its transport with `RunBuilder::with_provider` and `with_transport`.
+- **Host calls and workspaces.** `NodeExecutor` (`node/mod.rs`) handles agent, shell, worktree and merge calls. Git uses argv through `util::git`, with hooks disabled. Workspace creation and merges use IDs `worktree#<n>` and `merge#<n>`. They publish `worktree_created` and one `merge_step` per branch, respectively. `WorkspaceProvider` (`node/workspace.rs`) lets an embedder resolve and finalize its own workspace handles on plans without managed Git.
+- **Agents and tools.** `Agent` defines the loop contract, and `LoopAgent` enforces runtime policy. `ToolHandler` defines a tool's descriptor, effects and invocation. `RunBuilder::with_tool` registers the handler and makes its descriptor available to validation. Builtins and `cmd.<name>`, `callback.<name>`, subagent and MCP tools use this seam. `SandboxBackend` prepares sandboxed subprocess launches for commands and `Bash`. The CLI uses bubblewrap on Linux.
+- **Middleware and hooks.** Plan and agent middleware settings resolve to an effective policy. Rust embedders can add a `MiddlewareStage` with `LoopAgent::with_middleware_stage` to inspect or edit protected requests and responses within the stage contract. `LoopHooks` are awaited callbacks that can abort the loop. Rust request and response hooks receive protected views. The SDK v1 bridge exposes three hooks (`before_llm_call`, `before_dispatch`, and `after_result`).
+- **Events.** `EventSink` receives lifecycle events, and `EventEnvelope { schema_version, seq, timestamp, event }` is the versioned wire format. The streaming sink writes NDJSON, and `InMemorySink` supports tests and snapshots. Use `seq` for strict ordering and the RFC 3339 timestamp for wall-clock correlation.
+- **MCP.** `McpClient` keeps `rmcp` behind a trait. `McpSessionPool` starts referenced servers, discovers their tools, expands wildcard allowlists and drains the sessions on shutdown. Startup failure or cancellation drains any sessions already opened.
 
-1. **`LlmTransport`** (`orno-core/src/llm/mod.rs`) — every LLM call. Concrete impl wraps `genai`; record/replay lands as a decorator. Do NOT expose `genai` types on orno's public surface.
-2. **`NodeExecutor`** (`orno-core/src/node/mod.rs`) — every host call of a script run, one per call kind (`agent`, `shell` for commands, `worktree`, `merge`). Git is driven through the `git` binary in `util::git`, argv only, with hooks disabled (`core.hooksPath=/dev/null`). Subprocess plugins would arrive as a `transport` axis on the existing kinds, not as a new kind.
-3. **`EventSink`** (`orno-core/src/events/sink.rs`) — every lifecycle event. Implemented by `InMemorySink` (tests, snapshots) and `StreamingSink` (NDJSON on stdout); a new sink plugs in without scheduler changes.
-4. **`EventEnvelope { schema_version, seq, timestamp, event }`** (`orno-core/src/events/mod.rs`) with `#[non_exhaustive]` on `Event` (`orno-core/src/events/event.rs`) — versioned wire format (`schema_version` set per envelope, currently up to 9: `tool_denied` events and `tool_denied` failures are 9, `privacy_blocked`/`context_overflow` failures 8, everything else 7). `timestamp` is RFC 3339 UTC; `seq` stays the strict-ordering key for replay. Each `ctx.agent` / `ctx.cmd` call is a node with the id `<name>#<n>`, counted per name in JS call order; `ctx.worktree.create` and `ctx.merge` calls are `worktree#<n>` and `merge#<n>`, and emit `Event::WorktreeCreated` and one `Event::MergeStep` per branch. `Event::NodeFinished` carries `failure: Option<NodeFailure>` populated exactly when `ok: false`; `NodeFailure` is `#[non_exhaustive]` and discriminates `NoExecutorRegistered`, `ExecutorError`, `NodePayloadFailure { exit_code, signal, stderr_tail }` (`signal` is set when a Unix process was killed by a signal, and `exit_code` is then `None`), `IterationLimitExceeded`, `BudgetExceeded`, `ToolDenied`, `OutputSchemaViolation`, `TimedOut { limit_secs, stderr_tail }` (`stderr_tail` set for commands) and `Cancelled` — nine kinds in all. A rejected call reaches the script as an `OrnoError` carrying the same kind and fields plus `node_id`; `ToolDenied` carries a typed `reason_code` (`ToolDenialCode`). `Event::LlmRequestFailed { failure: LlmFailure }` pairs every dangling `LlmRequestStarted` on a transport failure; `LlmFailure` is `#[non_exhaustive]` with typed variants (`AuthFailed`, `RateLimited`, `ModelNotFound`, `ApiError { status, body_excerpt }`, `Transport`, `ConfigError`, `ParseError`, `ReplayMiss`, `Other`). `Event::RunFinished` carries `failed_nodes: Vec<String>` in causal order, the `output` `run()` resolved to, and a typed `error: RunFailure` (`Exception`, `BudgetExceeded`, `InvalidOutput`, `MemoryLimit`, `Internal`, `ReplayMiss`) when the run failed, plus `kept_worktrees` (worktrees left on disk: all of them on a failed run, only those holding uncommitted or unmerged work on a good one; not reproduced by replay), so a tail-line read of the stream summarizes the outcome without folding.
+`RunBuilder::preflight` resolves secrets, validates the plan and checks runtime prerequisites. `RunPreparation::start` initializes executors and any MCP sessions and returns a `PreparedRun`. `PreparedRun::run` drives a script VM, and `run_with` drives an external host using the same lifecycle. Both drain MCP, finalize worktrees and the recording, and publish the terminal event for a started run. Use `shutdown` when a prepared host cannot start its script.
 
-5. **`Agent`** — agent-loop trait; `LoopAgent` implements the five strictness dimensions.
-6. **`ToolHandler`** — one impl per builtin tool (`BashHandler`, `ReadHandler`, `EditHandler`, `WriteHandler`, `WebFetchHandler`, `SetStateHandler`) plus `SubagentHandler` and `McpHandler`.
-7. **`McpClient`** — MCP protocol client. Wraps `rmcp`; swap without touching tool dispatch.
+### Event envelopes and failures
+
+| Schema version | Events |
+| --- | --- |
+| 10 | `run_started`, `run_finished`, `llm_request_started`, `llm_response_received`, `tool_call_recorded` |
+| 9 | `tool_denied`, plus `node_finished` with a `tool_denied` failure |
+| 8 | `node_finished` with a `privacy_blocked` or `context_overflow` failure |
+| 7 | All remaining events and `node_finished` outcomes |
+
+- `NodeFailure` kinds are `no_executor_registered`, `executor_error`, `node_payload_failure`, `iteration_limit_exceeded`, `budget_exceeded`, `tool_denied`, `output_schema_violation`, `privacy_blocked`, `context_overflow`, `timed_out` and `cancelled`. A rejected call exposes its kind and details through `OrnoError`. Tool denials include a typed `reason_code`. A command killed by a Unix signal reports `signal` with no `exit_code`.
+- `LlmFailure` on `llm_request_failed` distinguishes `auth_failed`, `rate_limited`, `model_not_found`, `api_error`, `transport`, `config_error`, `parse_error` and `other`.
+- `RunFailure` kinds are `exception`, `budget_exceeded`, `invalid_output`, `memory_limit`, `internal`, `replay_miss` and `mcp_server_failed`. `run_finished` reports `failed_nodes` in terminal publication order, any returned output and any retained worktree paths. Its `RunUsage` totals include subagents and failed runs. It reports input, output and total tokens, optional cache read and write counts when reported and PII middleware is off throughout the run, and `cost_usd` when recorded spend is positive.
 
 ## The five strictness dimensions
 
 Every agent call enforces these at runtime. They are user-facing guarantees, not internal knobs:
 
 1. **Bounded iteration** — `max_iterations` mandatory; overrun → `IterationLimitExceeded` → terminate.
-2. **Bounded tool surface** — only explicitly-listed builtins + MCP tools are callable. Unknown tool → `UnknownToolCalled` → terminate.
+2. **Bounded tool surface** — only tools permitted by the agent's allowlist are callable. Unknown tool → `UnknownToolCalled` → terminate.
 3. **Bounded effects** — `allow_mutations` + `allow_network` booleans plus `allowed_domains` / `blocked_domains`. Each tool has a declared effect class; `SetState` uses `ContextSelf`, which needs `allow_context_writes` and only records keys on the agent's own state, returned to the script as `AgentResult.state`.
 4. **Bounded resources** — `max_total_tokens`, `max_tool_calls`, `max_tool_output_bytes`. Breach of the first two → `BudgetExceeded { kind }` → terminate. Per-call tool output that exceeds `max_tool_output_bytes` (default 256 KiB) is head-truncated with an ellipsis marker before it lands in the conversation history — the loop does not terminate, but the next LLM turn sees a bounded payload. Wall-clock is handled separately by the per-call `timeout_secs` option, a command's own `timeout_secs`, and the run budget's `timeout_secs`; a per-call timeout emits `NodeTimedOut` and applies to agents and commands alike. The run-level `budget` also caps `max_agent_calls`, `max_cmd_calls`, total tokens and cost across the whole run. Token budget enforcement depends on the provider returning a `usage` block; when usage is omitted the loop emits a `tracing::warn` per response — the cap is intrinsically degraded for that response since there are no tokens to charge against the budget. Commands have a separate per-stream cap, `RunnerConfig.max_node_output_bytes` (default 8 MiB, exposed as `--max-node-output-bytes`), enforced by the `ShellExecutor` itself: stdout and stderr are streamed concurrently in 16 KiB chunks, the captured prefix is retained, the child keeps running so it does not block on a full pipe buffer, and an `Event::NodeOutputTruncated { stream, total_bytes, cap_bytes }` is emitted per overflowed stream. Truncation walks back to the nearest UTF-8 lead byte so the captured slice stays valid UTF-8 even when the child wrote a multi-byte character across the boundary.
 5. **Bounded non-determinism** — every LLM request and tool call recorded; replay reproduces bit-for-bit.
@@ -93,28 +108,45 @@ Parallel tool calls are executed **serially** in declaration order. Parallelism 
 
 ## Pipeline wire format
 
-A pipeline is one `.js` / `.mjs` file run by the `script` module on `rquickjs`. It exports `plan(ctx)` (returns a `PipelineSpec`), `run(ctx)` (async, drives the calls), and optionally `env` and `secrets`, the names it reads from the environment. The `orno` module offers `file`, `file.json`, `secret` and `fence`. The editor types live in `crates/orno-cli/src/orno.d.ts`, printed by `orno types`; the `every_spec_property_is_declared` test in `commands/types.rs` fails when the schema gains a property the file does not declare.
+A pipeline is one `.js` / `.mjs` file run by the `script` module on `rquickjs`. It exports `plan(ctx)` (returns a `PipelineSpec`), `run(ctx)` (async, drives the calls), and optionally `env` and `secrets`, the names it reads from the environment. The `orno` module offers `file`, `file.json`, `secret` and `fence`. `orno types` prints the checked-in editor declarations from `crates/orno-cli/src/orno.d.ts`.
 
-`orno_core::pipeline::PipelineSpec` is the validated shape of what `plan()` returns (v2.1.0):
+`orno_core::pipeline::PipelineSpec` is the validated shape of what `plan()` returns:
 
 - `budget` — run-level limits: `max_agent_calls`, `timeout_secs` and the optional `max_cmd_calls`, `max_total_tokens`, `max_cost_usd`.
 - `agents: Map<String, AgentConfig>` — named agent configurations.
-- `commands: Map<String, CommandSpec>` — fixed `argv` per command; `ctx.cmd.<name>(args)` appends arguments and never passes through a shell.
-- `mcp_servers: Map<String, McpServerConfig>` — MCP servers spawned at run start, shut down at run end.
+- `commands: Map<String, CommandSpec>` — fixed command argv. `ctx.cmd.<name>(args)` appends arguments directly. A command may also expose a `cmd.<name>` agent tool.
+- `callback_tools` — declares `callback.<name>` tools served by the TypeScript or Python SDK host. The SDK requires matching handlers.
+- `mcp_servers: Map<String, McpServerConfig>` — server configurations for the run. `mcp_defaults` supplies the fallback MCP tool call timeout for servers that omit one.
+- `middleware` — plan defaults with per-agent overrides, including plugin settings or `false` to disable a plugin.
+- `retry` — plan defaults for retrying eligible LLM failures. An agent's own policy replaces the plan policy.
 - `git: Option<GitSpec>` — `repo`, mandatory `max_worktrees` (a run budget kind, `worktrees`), and `merge_into` ref globs (`literal_separator`, so `orno/*` never matches the worktree branches `orno/<run_id>/<name>`). Its absence removes `ctx.worktree` and `ctx.merge`; its presence reserves `worktree` and `merge` as agent/command names.
 
-Secrets are typed: `SecretString` (`pipeline/secret.rs`) is literal text or the `{"$secret": "NAME"}` handle `secret("NAME")` builds. Only credential fields (agent `headers`, MCP `env`, `headers` and `auth`, command `env`) accept a handle; a handle anywhere else fails schema validation with a hint. `PipelineSpec::resolve_secrets` is the single place handles become values, and `literal_credentials()` feeds the `Redactor`.
+Secrets are typed: `SecretString` (`pipeline/secret.rs`) is literal text or the `{"$secret": "NAME"}` handle `secret("NAME")` builds. Credential sites accept handles, including agent `headers`, MCP `env`, `headers` and credential fields in `auth`, command `env`, and `agents.<name>.policy.bash_env.set`; a handle anywhere else fails schema validation with a hint. `PipelineSpec::resolve_secrets` is the single place handles become values, and `literal_credentials()` feeds the `Redactor`.
 
-`Event` uses `#[serde(tag = "type")]` and `NodeRequest` uses `#[serde(tag = "kind")]`; both are `#[non_exhaustive]`. After changing the spec shape, regenerate `schemas/pipeline.schema.json` via `cargo run -p orno -- schema` and update `orno.d.ts`. After changing `Event` or a type it carries, regenerate `schemas/events.schema.json` via `cargo run -p orno -- schema --events`, then the SDK event types (`python/src/orno/_events.py`, `npm/orno/src/events.ts`) via `python3 scripts/generate_event_types.py`; `crates/orno-core/tests/events_schema.rs` needs a sample for any new variant.
+`Event` uses `#[serde(tag = "type")]` and `NodeRequest` uses `#[serde(tag = "kind")]`. Both are `#[non_exhaustive]`.
+
+### Schemas and generated types
+
+Regenerate `schemas/pipeline.schema.json` with `orno schema` when the spec changes and `schemas/events.schema.json` with `orno schema --events` when an event or one of its types changes. Add a sample for every new event variant in `crates/orno-core/tests/events_schema.rs`. CLI tests compare both checked-in schemas with command output. The Rust type tests check declarations for pipeline properties, tool-denial codes and each `NodeFailure` variant.
+
+The event type generator (`python3 scripts/generate_event_types.py`) reads the event schema and writes `python/src/orno/_events.py` and `npm/orno/src/events.ts`. The pipeline and failure generator (`python3 scripts/generate_pipeline_types.py`) reads the pipeline schema and the event schema's failure definitions and updates generated sections of `orno.d.ts` and `python/src/orno/_types.py`. CI runs both generators with `--check` to detect drift without rewriting the files. Keep runtime-only types in their hand-authored sections. The npm build projects `orno.d.ts` into the generated `pipeline-types.ts` it compiles with the SDK.
 
 Execution model: `ScriptRunner` (`execution::script_run`) runs the script on a VM thread that only ever sees answers. Each host call is dispatched through `NodeRegistry::get(kind_str).execute(id, req)`, checked against the run budget, and recorded as events. `Promise.all` fans calls out up to `RunnerConfig.max_parallel_calls` (`--max-parallel`, default 4). `--record <file>` writes one NDJSON entry per finished call (`ScriptTape`), `orno replay` and `--resume` serve calls from it while each call's node id and request hash match, so replay needs no model, no network and no commands. Secrets never enter a recording.
 
-Stream separation in `orno run`:
+### SDK hooks and streaming
 
-- **stdout**: `EventEnvelope` NDJSON (consumed by downstream tools).
-- **stderr**: `tracing` JSON logs (consumed by log pipelines).
+The npm and Python SDKs require the worker's `hooks` capability when registering hooks. They use a matching `hook` and `hook_result` exchange for each invocation. Hooks run during live execution. Cancellation retires pending hooks for the call.
 
-Do not cross the streams. `init_tracing` in `orno-cli/src/main.rs` enforces the split. SIGINT and SIGTERM both end stdout with a `run_finished` envelope (`ok: false`) and exit 130 and 143 respectively. Both streams use the same RFC 3339 UTC timestamp format so a run's stdout and stderr are trivially joinable on wall clock.
+Treat hook inputs as sensitive. The trusted host's `before_dispatch` hook sees the model's original tool arguments and reasoning, which bypass PII filtering and secret redaction. With PII middleware enabled, response privacy checks cover turn text, tool names and IDs, and readable raw-block data. Opaque raw fields pass through. `after_result` sees the call and result prepared for history. The worker applies settlement privacy rules separately to SDK replies.
+
+Deltas carry text. Provider raw blocks and reasoning travel in the returned transcript for both streamed and unstreamed calls, subject to privacy controls. The npm and Python real-worker hook tests use `ORNO_STREAMING_BINARY` to select a worker built with `test-transport`. They check that an allowing hook preserves text streaming and that both modes retain raw blocks and reasoning.
+
+### CLI streams
+
+- **stdout** carries `EventEnvelope` NDJSON during `run` and `replay`.
+- **stderr** carries structured JSON tracing diagnostics. Opt-in `--progress` also writes plain-text progress and a phase summary to stderr. `crates/orno-cli/tests/progress.rs` checks replay, resume, consistent stdout events and metadata redaction.
+
+`init_tracing` in `crates/orno-cli/src/main.rs` sets up the tracing stream. Events and tracing use RFC 3339 timestamps. SIGINT and SIGTERM end a started run with an unsuccessful `run_finished` envelope and exit 130 and 143 respectively.
 
 ## Dependency discipline
 
@@ -155,7 +187,7 @@ Stream discipline is already fixed: stdout = NDJSON events, stderr = tracing JSO
 - **`#[instrument]` on every seam-crossing async function.** Transport calls, node execute, tool invoke, sink write. Use `skip(self, …)` to keep large fields out of the span, `name = "…"` when the function name is too generic, and `fields(node.id = %id)` to hoist parameters.
 - **Attach async work with `.instrument(span)`.** Never `let _g = span.enter()` across an `.await` — entering a span across yields corrupts the active-span stack.
 - **No secrets in logs above `debug!`.** API keys, token-bearing headers, and MCP server env blocks are redacted before emission. Tool outputs may contain user data — never log them at `info!`.
-- **Events ≠ tracing.** `EventSink::emit` is the user-facing log (stdout, versioned envelope, schema guaranteed). `tracing` is internal observability (stderr, no schema). Do not emit user-facing state via `tracing`, and do not emit diagnostic noise via `EventSink`.
+- **Events ≠ tracing.** `EventSink::record` is the user-facing log (stdout, versioned envelope, schema guaranteed). `tracing` is internal observability (stderr, no schema). Do not emit user-facing state via `tracing`, and do not emit diagnostic noise via `EventSink`.
 
 ## Comments
 

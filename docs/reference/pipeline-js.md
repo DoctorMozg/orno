@@ -251,7 +251,7 @@ Required fields have no default. Defaults below are what `orno plan` prints.
 | `allowed_domains`           | no       | string[]                    | `[]`         | Host allowlist for `WebFetch` and URLs in the arguments of MCP tools whose server's `effect` includes network. Empty means no restriction. A domain matches itself and its subdomains. |
 | `blocked_domains`           | no       | string[]                    | `[]`         | Always wins over `allowed_domains`.                                     |
 | `roots`                     | no       | (string or `{ path, mode }`)[] | `[]`      | Directories the file tools are jailed to. A string is an `rw` root; `{ path, mode: "ro" \| "rw" }` sets the mode (both keys required). `roots[0]` must be `rw`. A relative root resolves against orno's working directory. A relative tool path resolves against `roots[0]`, which is also the default search directory and `Bash`'s base. No entry may contain `..`. The deepest root holding a path decides its mode: `Read`, `Grep` and `Glob` work in any root, `Write` and `Edit` need that root to be `rw` (`read_only_root` otherwise), and a sandboxed `Bash` mounts `ro` roots read-only. See [Root modes](tools.md#root-modes). |
-| `search`                    | no       | `{ hidden?, respect_ignore? }` | `{ hidden: false, respect_ignore: true }` | How `Grep` and `Glob` walk the roots: `hidden` visits dot files, `respect_ignore` honors `.gitignore` / `.ignore`. Both optional. Set by the author, never by the model. With `respect_ignore` on, a search output ends with a `(<n> paths skipped by ignore rules)` line when ignore rules hid files; see [`Grep`](tools.md#grep). |
+| `search`                    | no       | `{ hidden?, respect_ignore? }` | `{ hidden: false, respect_ignore: true }` | How `Grep` and `Glob` walk the roots. `hidden` visits dot files and `respect_ignore` honors `.gitignore` / `.ignore`. Both are optional and set by the author. With ignore rules enabled, the count probes at most 1,024 raw `read_dir` entries across ignored subtrees. After `Grep` truncates its results, the remaining walk for the footer allows up to 100,000 directory opens and entry reads combined. A capped positive count adds `(N+ paths skipped by ignore rules)`. Hitting either walk budget with zero skipped matches adds `(ignored-path count incomplete)`. Exact zero omits the footer. See [`Grep`](tools.md#grep). |
 | `bash_env`                  | no       | `{ set?, pass? }`           | none         | Environment for the `Bash` child: `set` maps names to a string or secret (a literal is redacted when its name or value looks like a credential, and a credential-shaped name holding a literal warns), `pass` lists names copied from orno's environment. Names must be non-empty without `=` or NUL; `LD_*` and `DYLD_*` are rejected; `PATH` in `set` needs a `sandbox`. `Bash` applies it as described in [tools](tools.md#bash); `set` wins over `pass`. |
 | `max_message_history_bytes` | no       | integer or `null`           | 4194304      | Soft cap on conversation size. Oldest whole turns are removed, but the newest turn is always kept. `null` disables it. |
 | `on_history_overflow`       | no       | `"truncate"` or `"summarize"` | `"truncate"` | `summarize` has the agent's model summarize removed turns (charged to the token budget). Needs a non-null `max_message_history_bytes`. |
@@ -553,8 +553,8 @@ Every `create` call counts against `git.max_worktrees`, one that fails included.
 
 When the run succeeds (`run_finished.ok: true`), orno removes every worktree the run created, and its branch, unless removing it would lose work:
 
-- The worktree has uncommitted changes, or
-- its branch has commits that no other branch, tag or remote-tracking branch has (it was never merged).
+- The worktree has uncommitted changes.
+- Its managed branch or actual `HEAD` has commits that no branch, tag, or remote-tracking branch outside the workspace contains. This includes work on a local branch or detached `HEAD`.
 
 Those stay on disk with their branches. After a failed run, or one stopped by SIGINT or SIGTERM, all of its worktrees stay, merge staging included. Either way `run_finished.kept_worktrees` lists the paths that stayed. orno never prunes them later. To drop one, run `git worktree remove --force <path>` and `git branch -D <branch>` yourself. A removal that fails keeps the worktree and logs a warning.
 
@@ -574,7 +574,7 @@ const t = await ctx.cmd.tests([], { workspace: parser });
 | `ctx.agent.*`   | The worktree replaces `policy.roots[0]` for this call. Other roots stay. An agent with no roots gets the worktree as its only root. Relative file-tool paths, `Grep`, `Glob` and `Bash` all start there, and so do `cmd.<name>` tools, including those of every subagent the call delegates to. |
 | `ctx.cmd.*`     | The child starts in the worktree. Without `workspace` it starts in orno's working directory.                    |
 
-With a `sandbox`, the worktree is mounted writable, and mounts under the directory the call would otherwise work in move to the same relative path in the worktree, so the call cannot write your checkout through them. For an agent that directory is the old `roots[0]`, and for a command it is orno's working directory. A mount the worktree lacks is dropped, because bubblewrap refuses a missing path. That is how an untracked `target/` disappears from the sandbox. Mounts outside that directory stay as they were.
+With a `sandbox`, the worktree root is mounted read-only if the sandbox has no `rw` mounts, and writable otherwise. Mounts under the directory the call would otherwise work in move to the same relative path in the worktree, so the call cannot write your checkout through them. For an agent that directory is the old `roots[0]`, and for a command it is orno's working directory. A mount the worktree lacks is dropped, because bubblewrap refuses a missing path. That is how an untracked `target/` disappears from the sandbox. Mounts outside that directory stay as they were.
 
 `Bash` starts in `roots[0]` when the call has no `cwd`, for every agent with roots, bound or not. Before 2.1.0 an unsandboxed `Bash` started in orno's working directory, so a pipeline that ran `Bash` from a root other than that directory now starts somewhere else. With no roots it still starts there.
 
@@ -592,7 +592,7 @@ const res = await ctx.merge({
 //   { name: "lexer", status: "conflict", stderr_tail: "CONFLICT (content): ..." } ] }
 ```
 
-`ctx.merge(options)` folds worktree branches into one named branch, one at a time, in the order given. It exists only with a [`git`](#git) block and accepts [call metadata](#call-metadata).
+`ctx.merge(options)` folds worktree commits into one named branch, one at a time, in the order given. It exists only with a [`git`](#git) block and accepts [call metadata](#call-metadata).
 
 | Option     | Type         | Default                | Meaning                                                                                  |
 | ---------- | ------------ | ---------------------- | ---------------------------------------------------------------------------------------- |
@@ -608,7 +608,7 @@ Unknown options and a wrong type are a `TypeError`.
 | Field      | Type     | Meaning                                                                       |
 | ---------- | -------- | ----------------------------------------------------------------------------- |
 | `into`     | string   | As passed.                                                                    |
-| `head_sha` | string   | The head of `into` once the queue is done.                                    |
+| `head_sha` | string   | The last published tip. With no publication, this is the original target tip or the first worktree's `base_sha` if the target was absent. |
 | `results`  | object[] | One per branch, in queue order.                                               |
 
 Each entry is `{ name, status, sha?, stderr_tail? }`:
@@ -617,21 +617,21 @@ Each entry is `{ name, status, sha?, stderr_tail? }`:
 | --------------- | ------------------------------------------------------------------------------------------------ | ------------- |
 | `merged`        | The branch is in `into`. `sha` is the head of `into` after it. A branch with nothing new also reads `merged`. | `sha`         |
 | `conflict`      | Git could not combine the branch with `into`. The merge is aborted and `into` is unchanged.      | `stderr_tail` |
-| `verify_failed` | The verify command failed on the merge. `into` is back where it was before this branch.          | `stderr_tail` |
+| `verify_failed` | The verify command failed on the merge. `into` stays unchanged, including when it is absent.    | `stderr_tail` |
 
 `stderr_tail` is git's output for a conflict and the verify command's stderr for a failed verify, redacted and bounded like a command's. A `conflict` or `verify_failed` does not stop the queue, so the next branch is tried on top of what has landed. Even then the call resolves and its node finishes `ok: true`: the script decides what a non-`merged` status means.
 
 #### How it works
 
-1. `into` and the queue are checked. After that the call waits its turn: merges into one branch run one after another, merges into different branches in parallel.
-2. Git needs an identity. When `user.name` or `user.email` is missing the call rejects before it changes anything.
-3. The merges happen in a staging worktree at `<git directory>/orno-worktrees/<run id>/.merge-<hash>`, never in your checkout. It sits on a detached `HEAD` at `into`'s tip, so it never holds `into` checked out. Made at the first merge into a branch, it is reset to the tip and reused by later merges in the run. When `into` does not exist, it is created at the first worktree's `base_sha`.
-4. A worktree with uncommitted changes gets them committed first, on its own branch, as `orno: <name>` (author from your git config), so the agent need not run `git commit`. Whatever is in the tree is committed, conflict markers included.
-5. For each branch: `git merge --no-ff -m <message> <branch>` in the staging worktree. On a conflict orno aborts the merge. Then the verify command runs, when there is one, and `into` moves to the merge only once it passes. A run cut off during verify leaves `into` where it was.
+1. orno checks the target and the queue. Merges into the same branch run in order. Merges into different branches can run in parallel.
+2. Each source worktree's actual `HEAD` must contain its recorded `base_sha` in its history. Git also needs `user.name` and `user.email` before it can commit. When a source has pending changes, orno checks that Git supports the prepared reference-transaction hook before creating or rewinding the staging worktree. If Git lacks the hook, commit the pending changes manually or upgrade Git. Clean source worktrees can merge without the hook.
+3. orno uses a detached staging worktree at `<git directory>/orno-worktrees/<run id>/.merge-<hash>`, with a 32-digit hexadecimal suffix. It starts at the target tip or, if the target is absent, at the first worktree's `base_sha`. Later merges into the same target reuse the staging worktree.
+4. orno commits pending source files as `orno: <name>` on the worktree's current branch or detached `HEAD`, using your Git identity and signing settings. It checks the source commit and checkout identity while Git holds the ref locks and checks the resulting commit and checkout again before merging.
+5. orno merges each prepared commit with `git merge --no-ff` in staging, aborts conflicts, and runs the optional verify command after each merge. The first successful merge creates an absent target. Each publication checks that the target still has the expected tip or is still absent. A failed or interrupted verification leaves the target unchanged, and the next branch in a continuing queue starts at the last successful tip or the original staging base.
 
 orno never moves your checkout, your `HEAD` or its index. It refuses an `into` that is checked out in any worktree, yours included (`` merge target `main` is checked out at `...`; orno never moves a checked-out branch ``). Land on a branch of your own, such as `orno/integrate-<run id>`, and merge or push it yourself. orno never pushes.
 
-An agent can write anything in its worktree, so orno's own git commands never let those files decide what runs. They run with hooks and fsmonitor off (`core.hooksPath=/dev/null`, `core.fsmonitor=false`), without looking inside embedded repositories (`diff.ignoreSubmodules=dirty`), and with a cleared environment. In a worktree, orno names the worktree's git directory from the repository's own records instead of following the `.git` file there, which an agent could point at a repository it made. Commands you declare and tools an agent calls are not affected. A `git commit` there runs hooks as usual.
+An agent can write anything in its worktree, so orno's own git commands disable repository hooks and fsmonitor and avoid looking inside embedded repositories (`diff.ignoreSubmodules=dirty`). An automatic source commit uses only orno's temporary guard hook. Git runs with a cleared environment, and orno names the worktree's git directory from the repository's own records. Commands you declare and tools an agent calls use their usual Git configuration.
 
 An error ends the call. Branches already merged stay in `into`. The errors a script can catch are `OrnoError`s of kind `executor_error`, and `e.message` says which:
 
@@ -642,6 +642,10 @@ An error ends the call. Branches already merged stay in `into`. The errors a scr
 | `into` is checked out somewhere                      | `` merge target `x` is checked out at ``                                      |
 | A worktree is queued twice                           | `` worktree `x` is queued twice ``                                            |
 | A worktree is not this run's, or is gone             | `` workspace `x` ``                                                           |
+| A worktree's actual HEAD lacks its recorded base     | `` `<base>` is not a commit the branch of worktree `x` was made from ``          |
+| A source checkout changes during preparation        | `` source checkout for worktree `x` changed ``                                 |
+| Git lacks the prepared hook for an automatic commit | `` cannot guard an automatic source commit for worktree `x` ``                |
+| The source commit succeeds but Git cannot install its staged index | `` source commit `<sha>` was published for worktree `x`, but its index was not installed `` |
 | `verify` names no declared command                   | `` the spec declares no command named `x` ``                                  |
 | No git identity                                      | `git has no identity to commit with`                                          |
 | Git itself fails                                     | `` `git <args>` failed (<status>): <stderr> ``                                |
@@ -785,6 +789,14 @@ The request hash covers the call's payload (an agent call's `history` included) 
 After a recording passes the policy digest check, a parent call can still miss if the recording predates hashing full subagent declarations. On that miss, strict replay ends with `replay_miss`. Resume runs that call and all later calls live.
 
 Strict offline replay uses recorded start positions when a configured tape has complete ordering data. At each start it requires the request hash of that recorded call. Resume and tapes without usable ordering data use call blocks. They prefer a reply with the same node ID and request hash, then the earliest unused reply with the same hash. If the current ID and hash match an entry without a reply, that is a miss. A reply found under another ID has its events re-stamped with the current call ID.
+
+Strict offline replay of an `after_script` interruption that recorded undispatched queued calls requires a provable timeline before binding promises or consuming the queued FIFO:
+
+- **Ordered recordings** must supply strictly increasing, unique, contiguous publication positions starting at `0` for every recorded call, with all call lines preceding the interruption marker, physical call-line order matching terminal publication order, no starts after an unsettled cutoff finishes, and at least one unsettled cutoff witness.
+- **Orderless legacy recordings** are accepted only when no call carries order positions, all call lines precede the interruption marker, at most one reply-bearing call physically precedes one or more `unsettled` cutoff lines, and no incompatible result types appear.
+- **Ambiguous or incomplete recordings** (such as multi-reply recordings without complete order positions, mixed or gapped positions, duplicate or conflicting order data, misplaced markers, or uncorroborated queues) fail closed after `run_started` with a generic `replay_miss` (`node_id: "<run>"`) instead of guessing promise ownership or reordering queued calls. Existing orderless multi-reply recordings with queued calls are therefore refused under strict replay and require a recording with complete publication order.
+
+In this lane, each started call and queued FIFO entry binds at most once by exact protected identity and full request (including preserved identity refusals without live secret tokens). Queued entries are consumed at the FIFO head only after all recorded starts are accounted for, and never dispatch, reply, or charge usage. Unproved or protected identities on a miss are masked with `<run>` or the matched synthetic refusal ID.
 
 For record and resume, Orno checks declared environment values as supplied. If existing secret redaction or active privacy rules would change or block a value, admission fails before tape writes, events, or tool effects. The original environment drives `plan()`. Recorded call settlements and events have already passed their applicable privacy and secret checks.
 

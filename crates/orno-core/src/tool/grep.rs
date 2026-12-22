@@ -15,10 +15,10 @@ use serde_json::Value;
 use tokio::sync::mpsc;
 use tracing::{debug, instrument};
 
-use super::fs_util::{MAX_FILE_BYTES, open_nofollow, run_blocking};
+use super::fs_util::{MAX_FILE_BYTES, open_nofollow};
 use super::path_guard::{Access, jail_path};
 use super::search_util::{
-    PathMatcher, Skipped, canonical_primary_root, count_ignored, push_skipped_line, walk_files,
+    PathMatcher, Skipped, push_skipped_line, run_search, visit_ordered_files,
 };
 use super::{ToolEffect, ToolHandler, ToolInvocation, protect_jail_diagnostic};
 use crate::error::ToolError;
@@ -75,6 +75,10 @@ impl ToolHandler for GrepHandler {
         true
     }
 
+    fn protected_argument_pointers(&self, _args: &Value) -> Vec<String> {
+        vec!["/path".into(), "/glob".into()]
+    }
+
     #[instrument(skip(self, args), fields(tool.name = "Grep", tool.call_id = %inv.call_id))]
     async fn invoke(&self, inv: ToolInvocation<'_>, args: Value) -> Result<String, ToolError> {
         let GrepArgs {
@@ -104,56 +108,66 @@ impl ToolHandler for GrepHandler {
                 error
             }
         };
-        let search_root = jail_path(inv.roots, path.as_deref().unwrap_or("."), Access::Read)
+        let requested = path.as_deref().unwrap_or(".");
+        let search_root = jail_path(inv.roots, requested, Access::Read)
             .await
             .map_err(safe_error)?;
-        let primary_root =
-            canonical_primary_root("Grep", inv.roots).map_err(|error| match error {
-                ToolError::Recoverable { name, kind, .. } if pii.is_some() => {
-                    ToolError::Recoverable {
-                        name,
-                        kind,
-                        message: "Grep could not resolve the primary search root".into(),
-                    }
-                },
-                other => safe_error(other),
-            })?;
+        let primary_error = |error| match error {
+            ToolError::Recoverable { name, kind, .. } if pii.is_some() => ToolError::Recoverable {
+                name,
+                kind,
+                message: "Grep could not resolve the primary search root".into(),
+            },
+            other => safe_error(other),
+        };
         let Some(middleware) = pii else {
             debug!(search.root = %search_root.display(), search.limit = limit, "grep started");
-            return run_blocking("Grep", move || {
-                let mut out = String::new();
-                let truncated = query.search([&search_root, &primary_root], |path, line, bytes| {
-                    let text = clip_line(String::from_utf8_lossy(bytes));
-                    let _ = writeln!(out, "{}:{line}:{text}", path.display());
-                    true
-                });
-                let skipped = query.skipped(&search_root);
-                Ok(finish_search(out, truncated, skipped, limit))
-            })
-            .await;
+            return run_search(
+                "Grep",
+                inv.roots,
+                requested,
+                search_root,
+                move |search_root, primary_root| {
+                    let mut out = String::new();
+                    let (truncated, skipped) =
+                        query.search([search_root, primary_root], |path, line, bytes| {
+                            let text = clip_line(String::from_utf8_lossy(bytes));
+                            let _ = writeln!(out, "{}:{line}:{text}", path.display());
+                            true
+                        });
+                    Ok(finish_search(out, truncated, skipped, limit))
+                },
+            )
+            .await
+            .map_err(primary_error);
         };
 
         debug!(search.limit = limit, "grep started");
         // Keep complete matches bounded in flight while the caller borrows the redactor.
         let (matches, mut received) = mpsc::channel(1);
-        let scan = run_blocking("Grep", move || {
-            // The shared walker and no-follow opener can log unchecked paths.
-            tracing::dispatcher::with_default(&tracing::Dispatch::none(), || {
-                let truncated = query.search([&search_root, &primary_root], |path, line, bytes| {
-                    let hit = match (path.to_str(), std::str::from_utf8(bytes)) {
-                        (Some(path), Ok(text)) => SearchHit::Text {
-                            path: path.to_owned(),
-                            line,
-                            text: text.to_owned(),
-                        },
-                        _ => SearchHit::UnsupportedEncoding,
-                    };
-                    matches.blocking_send(hit).is_ok()
-                });
-                let skipped = query.skipped(&search_root);
-                Ok((truncated, skipped))
-            })
-        });
+        let scan = run_search(
+            "Grep",
+            inv.roots,
+            requested,
+            search_root,
+            move |search_root, primary_root| {
+                // The shared walker and no-follow opener can log unchecked paths.
+                tracing::dispatcher::with_default(&tracing::Dispatch::none(), || {
+                    let result = query.search([search_root, primary_root], |path, line, bytes| {
+                        let hit = match (path.to_str(), std::str::from_utf8(bytes)) {
+                            (Some(path), Ok(text)) => SearchHit::Text {
+                                path: path.to_owned(),
+                                line,
+                                text: text.to_owned(),
+                            },
+                            _ => SearchHit::UnsupportedEncoding,
+                        };
+                        matches.blocking_send(hit).is_ok()
+                    });
+                    Ok(result)
+                })
+            },
+        );
         let render = async {
             let mut out = String::new();
             while let Some(hit) = received.recv().await {
@@ -173,7 +187,7 @@ impl ToolHandler for GrepHandler {
             }
             Ok(out)
         };
-        let ((truncated, skipped), out) = tokio::try_join!(scan, render)?;
+        let ((truncated, skipped), out) = tokio::try_join!(scan, render).map_err(primary_error)?;
         Ok(finish_search(out, truncated, skipped, limit))
     }
 }
@@ -237,43 +251,30 @@ impl Query {
         &self,
         [search_root, primary_root]: [&Path; 2],
         mut emit: impl FnMut(&Path, usize, &[u8]) -> bool,
-    ) -> bool {
+    ) -> (bool, Skipped) {
         let mut found = 0;
-
-        for file in walk_files(search_root, self.policy) {
-            if !self.wants(search_root, &file) {
-                continue;
-            }
-            let path = file.strip_prefix(primary_root).unwrap_or(&file);
-            let on_match = |line, bytes: &[u8]| {
-                // One match past the limit proves the output is truncated.
-                if found == self.limit {
-                    return ControlFlow::Break(true);
+        let mut truncated = false;
+        let skipped =
+            visit_ordered_files(search_root, self.policy, self.matcher.as_ref(), |file| {
+                let path = file.strip_prefix(primary_root).unwrap_or(&file);
+                let on_match = |line, bytes: &[u8]| {
+                    // One match past the limit proves the output is truncated.
+                    if found == self.limit {
+                        return ControlFlow::Break(true);
+                    }
+                    if !emit(path, line, bytes) {
+                        return ControlFlow::Break(false);
+                    }
+                    found += 1;
+                    ControlFlow::Continue(())
+                };
+                if let ControlFlow::Break(overflow) = matching_lines(&self.regex, &file, on_match) {
+                    truncated = overflow;
+                    return false;
                 }
-                if !emit(path, line, bytes) {
-                    return ControlFlow::Break(false);
-                }
-                found += 1;
-                ControlFlow::Continue(())
-            };
-            if let ControlFlow::Break(truncated) = matching_lines(&self.regex, &file, on_match) {
-                return truncated;
-            }
-        }
-        false
-    }
-
-    /// Ignored files the search would have scanned; content plays no part in the count.
-    fn skipped(&self, search_root: &Path) -> Skipped {
-        count_ignored(search_root, self.policy, |file| {
-            self.wants(search_root, file)
-        })
-    }
-
-    fn wants(&self, search_root: &Path, file: &Path) -> bool {
-        self.matcher
-            .as_ref()
-            .is_none_or(|m| m.is_match(search_root, file))
+                true
+            });
+        (truncated, skipped)
     }
 }
 
@@ -362,10 +363,7 @@ fn clip_line(text: Cow<'_, str>) -> Cow<'_, str> {
     if text.len() <= MAX_LINE_BYTES {
         return text;
     }
-    let cut = (0..=MAX_LINE_BYTES)
-        .rev()
-        .find(|i| text.is_char_boundary(*i))
-        .unwrap_or(0);
+    let cut = text.floor_char_boundary(MAX_LINE_BYTES);
     Cow::Owned(format!("{}... [line truncated]", &text[..cut]))
 }
 
@@ -379,7 +377,9 @@ mod tests {
     use crate::error::RecoverableKind;
     use crate::middleware::MiddlewareConfig;
     use crate::pipeline::{Root, SearchPolicy};
-    use crate::tool::search_util::fixtures::{parent_ignore_tree, roots_of, sample_tree};
+    use crate::tool::search_util::fixtures::{
+        parent_ignore_tree, roots_of, sample_tree, skipped_footer_tree,
+    };
 
     #[fixture]
     fn tree() -> TempDir {
@@ -510,6 +510,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn truncated_search_keeps_an_exact_small_footer() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::write(tmp.path().join("a.rs"), "hit\nhit\n").unwrap();
+        std::fs::write(tmp.path().join(".gitignore"), "z/ignored.rs\n").unwrap();
+        let later = tmp.path().join("z");
+        std::fs::create_dir(&later).unwrap();
+        std::fs::write(later.join("ignored.rs"), "hit\n").unwrap();
+
+        let out = grep(
+            &roots_of(&[&tmp]),
+            json!({"pattern": "hit", "max_results": 1}),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            out,
+            "a.rs:1:hit\n[truncated: showing first 1 matches; narrow `pattern`, `path` or `glob`]\n(1 paths skipped by ignore rules)\n"
+        );
+    }
+
+    #[tokio::test]
     async fn requested_limit_is_clamped_to_the_hard_cap() {
         let tmp = TempDir::new().unwrap();
         std::fs::write(tmp.path().join("many.txt"), "hit\n".repeat(2100)).unwrap();
@@ -567,6 +589,45 @@ mod tests {
             .unwrap();
 
         assert_eq!(out, "w.txt:1:win line\nw.txt:2:ok\u{fffd}end\n");
+    }
+
+    #[rstest]
+    #[case::ignore_on(true)]
+    #[case::ignore_off(false)]
+    #[tokio::test]
+    async fn private_grep_checks_paths_and_clips_on_a_utf8_boundary(#[case] respect_ignore: bool) {
+        let tree = TempDir::new().unwrap();
+        std::fs::write(tree.path().join(".gitignore"), "fixture-private.rs\n").unwrap();
+        let prefix = "x".repeat(MAX_LINE_BYTES - 1);
+        std::fs::write(tree.path().join("café.rs"), format!("{prefix}é\n")).unwrap();
+        std::fs::write(tree.path().join("fixture-private.rs"), "é\n").unwrap();
+        let roots = roots_of(&[&tree]);
+        let middleware: MiddlewareConfig = serde_json::from_value(json!({
+            "pii": {"recognizers": [{
+                "id": "test_path",
+                "kind": "regex",
+                "pattern": "fixture-private",
+                "action": "redact"
+            }]}
+        }))
+        .unwrap();
+        let middleware = middleware.resolve(None);
+        let mut inv = ToolInvocation::for_test_with_roots("protected-grep", &roots);
+        inv.search = policy(false, respect_ignore);
+        inv.middleware = Some(&middleware);
+        let out = GrepHandler
+            .invoke(inv, json!({"pattern": "é", "glob": "*.rs"}))
+            .await
+            .unwrap();
+        let tail = if respect_ignore {
+            "(1 paths skipped by ignore rules)\n"
+        } else {
+            "[REDACTED:REGEX].rs:1:é\n"
+        };
+        assert_eq!(
+            out,
+            format!("café.rs:1:{prefix}... [line truncated]\n{tail}")
+        );
     }
 
     #[tokio::test]
@@ -834,6 +895,47 @@ mod tests {
             .unwrap();
 
         assert_eq!(out.lines().collect::<Vec<_>>(), expected, "{out}");
+    }
+
+    #[rstest]
+    #[case::capped(true, "kept.rs:1:needle\n(ignored-path count incomplete)\n")]
+    #[case::exact(false, "kept.rs:1:needle\n")]
+    #[tokio::test]
+    async fn zero_skipped_matches_report_only_an_incomplete_count(
+        #[case] capped: bool,
+        #[case] expected: &str,
+    ) {
+        let tree = skipped_footer_tree(capped);
+        let out = grep(
+            &roots_of(&[&tree]),
+            json!({"pattern": "needle", "glob": "*.rs"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out, expected);
+    }
+
+    #[tokio::test]
+    async fn grep_orders_by_path_components_before_applying_the_limit() {
+        let tree = TempDir::new().unwrap();
+        std::fs::create_dir(tree.path().join("a")).unwrap();
+        for file in ["a-b.rs", "a/z.rs"] {
+            std::fs::write(tree.path().join(file), "needle\n").unwrap();
+        }
+        let out = grep(
+            &roots_of(&[&tree]),
+            json!({"pattern": "needle", "glob": "*.rs", "max_results": 1}),
+        )
+        .await
+        .unwrap();
+        let nested = Path::new("a").join("z.rs");
+        assert_eq!(
+            out,
+            format!(
+                "{}:1:needle\n[truncated: showing first 1 matches; narrow `pattern`, `path` or `glob`]\n",
+                nested.display()
+            )
+        );
     }
 
     // Exact strings: the footer ends with a newline only when the text before it did.

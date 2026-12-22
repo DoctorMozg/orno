@@ -6,6 +6,7 @@
 //! settles the promise. Nothing here knows what an agent or a command is.
 
 use std::collections::BTreeMap;
+use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::Duration;
@@ -20,11 +21,11 @@ use crate::error::ScriptError;
 use crate::events::redactor::RedactionSnapshot;
 use crate::events::{CallMetadata, Event, NodeFailure};
 use crate::middleware::privacy::Boundary;
-use crate::node::CallControls;
+use crate::node::{CallControls, CustomNodeRequest};
 
 use super::Request;
 
-/// What a host call targets. The two share one namespace of node ids.
+/// What a host call targets. All calls share one namespace of node IDs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum HostKind {
@@ -32,10 +33,12 @@ pub enum HostKind {
     Cmd,
     Worktree,
     Merge,
+    /// A trusted Rust executor reached through [`HostCall::external_custom`].
+    Custom,
 }
 
 impl HostKind {
-    /// The `node_kind` string on events.
+    /// The base kind string. Admitted custom nodes publish `custom/<name>`.
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
@@ -43,6 +46,7 @@ impl HostKind {
             Self::Cmd => "cmd",
             Self::Worktree => "worktree",
             Self::Merge => "merge",
+            Self::Custom => "custom",
         }
     }
 }
@@ -52,15 +56,15 @@ impl HostKind {
 #[derive(Debug)]
 pub struct HostCall {
     pub kind: HostKind,
-    /// The declared agent or command name; `worktree` for a worktree call.
+    /// The bare custom name, declared agent or command name, or Git operation name.
     pub name: String,
-    /// 1-based position among the calls made to `name`, in JS call order.
+    /// 1-based position among calls to this target.
     pub seq: u32,
     /// What the script passed: `{ prompt, timeout_secs?, workspace? }` for an
     /// agent, `{ args, stdin?, env?, timeout_secs?, workspace? }` for a
     /// command (`workspace` is `{ name, path }`),
     /// `{ name, base }` for a worktree and `{ into, branches, verify?, message? }`
-    /// for a merge.
+    /// for a merge. A custom call carries opaque JSON.
     pub payload: Value,
     /// Phase and label for events, separate from the request payload.
     pub metadata: CallMetadata,
@@ -88,23 +92,30 @@ impl AgentInput {
 #[derive(Debug)]
 enum Replier {
     Vm {
+        epoch: u64,
         id: u32,
         requests: mpsc::Sender<Request>,
     },
     External {
-        id: u32,
+        id: NonZeroU64,
         replies: UnboundedSender<ExternalReply>,
     },
+    Custom {
+        id: NonZeroU64,
+        replies: UnboundedSender<ExternalReply>,
+        timeout: Option<Duration>,
+    },
     Settlement {
-        id: u32,
+        id: NonZeroU64,
         candidates: UnboundedSender<ExternalSettlement>,
+        fallback_replies: Option<UnboundedSender<ExternalReply>>,
     },
 }
 
 /// The result sent back to an external callback client.
 #[derive(Debug)]
 pub struct ExternalReply {
-    pub id: u32,
+    pub id: NonZeroU64,
     pub ok: bool,
     pub value: Value,
 }
@@ -153,10 +164,15 @@ impl SettlementGate {
     }
 }
 
-/// A provisional outcome whose publisher owns admission of the event and reply.
+/// A provisional node outcome, or a reply for a call rejected before admission.
 #[derive(Debug)]
 pub struct ExternalSettlement {
     reply: ExternalReply,
+    terminal: Option<SettlementTerminal>,
+}
+
+#[derive(Debug)]
+struct SettlementTerminal {
     event: Box<Event>,
     gate: Arc<SettlementGate>,
     key: Option<u64>,
@@ -171,9 +187,18 @@ impl ExternalSettlement {
     ) -> Self {
         Self {
             reply,
-            event: Box::new(event),
-            gate,
-            key: Some(key),
+            terminal: Some(SettlementTerminal {
+                event: Box::new(event),
+                gate,
+                key: Some(key),
+            }),
+        }
+    }
+
+    fn rejected(reply: ExternalReply) -> Self {
+        Self {
+            reply,
+            terminal: None,
         }
     }
 
@@ -183,50 +208,82 @@ impl ExternalSettlement {
         &self.reply
     }
 
+    /// Whether the publisher must settle a terminal node event with the reply.
+    #[must_use]
+    pub const fn has_terminal_event(&self) -> bool {
+        self.terminal.is_some()
+    }
+
+    /// Consume the candidate for its reply. A pending terminal event goes to the runner.
+    #[must_use]
+    pub fn into_reply(self) -> ExternalReply {
+        self.reply
+    }
+
     /// The actual node identity assigned by the runner.
+    /// Panics if the call was rejected before becoming a node.
     #[must_use]
     pub fn node_id(&self) -> &str {
-        match self.event.as_ref() {
+        match self
+            .terminal
+            .as_ref()
+            .expect("a node identity requires a terminal event")
+            .event
+            .as_ref()
+        {
             Event::NodeFinished { node_id, .. } => node_id,
             _ => unreachable!("a settlement always carries a node finish"),
         }
     }
 
     /// The terminal event to publish for the chosen disposition.
+    /// Panics if the call was rejected before becoming a node.
     #[must_use]
     pub fn node_finished(&self, disposition: SettlementDisposition) -> Event {
-        let mut event = self.event.as_ref().clone();
+        self.terminal_event(disposition)
+            .expect("the settlement has no terminal event")
+    }
+
+    /// The terminal event for the chosen disposition, if the call became a node.
+    #[must_use]
+    pub fn terminal_event(&self, disposition: SettlementDisposition) -> Option<Event> {
+        let mut event = self.terminal.as_ref()?.event.as_ref().clone();
         if matches!(disposition, SettlementDisposition::PrivacyBlocked)
             && let Event::NodeFinished { ok, failure, .. } = &mut event
         {
             *ok = false;
             *failure = Some(NodeFailure::PrivacyBlocked);
         }
-        event
+        Some(event)
     }
 
-    /// Admit the terminal frames synchronously and report their disposition to the runner.
-    /// Prepare frames and acquire any publication locks first. Returns `Ok(false)` on retirement or run limit.
+    /// Admit the frames synchronously after acquiring publication locks. Eventless replies use no gate.
+    /// For a terminal event, report its disposition to the runner or return `Ok(false)` on retirement or limit.
     pub fn commit<E>(
         mut self,
         admit: impl FnOnce(&Self) -> Result<SettlementDisposition, E>,
     ) -> Result<bool, E> {
-        let gate = self
-            .gate
-            .notices
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let Some(notices) = gate.as_ref() else {
+        let Some(terminal) = &self.terminal else {
+            admit(&self)?;
+            return Ok(true);
+        };
+        let gate = Arc::clone(&terminal.gate);
+        let notices = gate.notices.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(notices) = notices.as_ref() else {
             return Ok(false);
         };
         // The publisher already holds its FIFO lock. Charges take only the root spend lock.
-        let spend = self.gate.budget.lock_spend();
-        if self.gate.budget.over_limit().is_some() || Instant::now() >= self.gate.deadline {
+        let spend = gate.budget.lock_spend();
+        if gate.budget.over_limit().is_some() || Instant::now() >= gate.deadline {
             return Ok(false);
         }
         let disposition = admit(&self)?;
         drop(spend);
-        let key = self.key.take().expect("one admission per settlement");
+        let key = self
+            .terminal
+            .as_mut()
+            .and_then(|terminal| terminal.key.take())
+            .expect("one admission per settlement");
         // The same gate orders notifications with admission and run teardown.
         drop(notices.send(SettlementNotice {
             key,
@@ -286,7 +343,7 @@ impl ExternalSettlement {
     }
 }
 
-impl Drop for ExternalSettlement {
+impl Drop for SettlementTerminal {
     fn drop(&mut self) {
         if let Some(key) = self.key.take()
             && let Some(notices) = self
@@ -307,7 +364,7 @@ impl Drop for ExternalSettlement {
 impl HostCall {
     /// Create a host call from an external callback.
     pub fn external(
-        id: u32,
+        id: NonZeroU64,
         request: CallRequest,
         replies: UnboundedSender<ExternalReply>,
     ) -> Result<Self, ScriptError> {
@@ -315,16 +372,69 @@ impl HostCall {
     }
 
     /// Create an external call whose publisher commits its terminal event and reply together.
-    /// Use with a live, unrecorded run and consume or drop each candidate once.
+    /// Live unrecorded runs offer candidates. For recording or replay, attach
+    /// [`Self::with_immediate_replies`] to receive the direct reply.
     pub fn external_with_settlement(
-        id: u32,
+        id: NonZeroU64,
         request: CallRequest,
         candidates: UnboundedSender<ExternalSettlement>,
     ) -> Result<Self, ScriptError> {
-        Self::external_call(request, Replier::Settlement { id, candidates })
+        Self::external_call(
+            request,
+            Replier::Settlement {
+                id,
+                candidates,
+                fallback_replies: None,
+            },
+        )
+    }
+
+    /// Route direct settlements to `replies` when the runner bypasses candidates.
+    #[must_use]
+    pub fn with_immediate_replies(mut self, replies: UnboundedSender<ExternalReply>) -> Self {
+        if let Replier::Settlement {
+            fallback_replies, ..
+        } = &mut self.reply
+        {
+            *fallback_replies = Some(replies);
+        }
+        self
+    }
+
+    /// Create a Rust-only call with an immediate external reply.
+    ///
+    /// # Errors
+    /// Rejects an invalid or reserved name, a zero sequence, or a zero timeout.
+    #[must_use = "submit the resulting call to the runner"]
+    pub fn external_custom(
+        id: NonZeroU64,
+        request: CustomNodeRequest,
+        seq: u32,
+        timeout: Option<Duration>,
+        replies: UnboundedSender<ExternalReply>,
+    ) -> Result<Self, ScriptError> {
+        Self::validate_custom(&request.name, seq, timeout)?;
+        Ok(Self::new(
+            CallRequest {
+                kind: HostKind::Custom,
+                name: request.name,
+                seq,
+                payload: request.payload,
+                metadata: CallMetadata::default(),
+            },
+            None,
+            Replier::Custom {
+                id,
+                replies,
+                timeout,
+            },
+        ))
     }
 
     fn external_call(mut request: CallRequest, reply: Replier) -> Result<Self, ScriptError> {
+        if request.kind == HostKind::Custom {
+            return Err(Self::custom_provenance_error());
+        }
         let agent_input = if request.kind == HostKind::Agent {
             prepare_external_input(&mut request.payload)?
         } else {
@@ -333,9 +443,48 @@ impl HostCall {
         Ok(Self::new(request, agent_input, reply))
     }
 
-    pub(crate) fn settlement(&self) -> Option<(u32, &UnboundedSender<ExternalSettlement>)> {
+    fn validate_custom(name: &str, seq: u32, timeout: Option<Duration>) -> Result<(), ScriptError> {
+        CustomNodeRequest::validate_name(name)
+            .map_err(|reason| ScriptError::Engine(format!("invalid custom call: {reason}")))?;
+        if seq == 0 {
+            return Err(ScriptError::Engine(
+                "custom call sequence must be positive".into(),
+            ));
+        }
+        if timeout == Some(Duration::ZERO) {
+            return Err(ScriptError::Engine(
+                "custom call timeout must be positive".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn custom_provenance_error() -> ScriptError {
+        ScriptError::Engine("custom calls require HostCall::external_custom".into())
+    }
+
+    pub(crate) fn validate_ingress(&self) -> Result<(), ScriptError> {
+        match (self.kind, &self.reply) {
+            (HostKind::Custom, Replier::Custom { timeout, .. }) => {
+                Self::validate_custom(&self.name, self.seq, *timeout)
+            },
+            (HostKind::Custom, _) | (_, Replier::Custom { .. }) => {
+                Err(Self::custom_provenance_error())
+            },
+            _ => Ok(()),
+        }
+    }
+
+    pub(crate) fn custom_timeout(&self) -> Option<Duration> {
         match &self.reply {
-            Replier::Settlement { id, candidates } => Some((*id, candidates)),
+            Replier::Custom { timeout, .. } => *timeout,
+            _ => None,
+        }
+    }
+
+    pub(crate) fn settlement(&self) -> Option<(NonZeroU64, &UnboundedSender<ExternalSettlement>)> {
+        match &self.reply {
+            Replier::Settlement { id, candidates, .. } => Some((*id, candidates)),
             _ => None,
         }
     }
@@ -363,10 +512,22 @@ impl HostCall {
 
     pub(crate) const IDENTITY_REFUSAL_PREFIX: &str = "privacy-refusal:";
 
-    /// The node id on events: `<name>#<seq>`.
+    /// The requested node ID, before privacy admission.
     #[must_use]
     pub fn node_id(&self) -> String {
-        format!("{}#{}", self.name, self.seq)
+        if self.kind == HostKind::Custom {
+            format!("custom/{}#{}", self.name, self.seq)
+        } else {
+            format!("{}#{}", self.name, self.seq)
+        }
+    }
+
+    pub(crate) fn node_kind(&self, identity_blocked: bool) -> String {
+        if self.kind == HostKind::Custom && !identity_blocked {
+            format!("custom/{}", self.name)
+        } else {
+            self.kind.as_str().to_owned()
+        }
     }
 
     /// A stable refusal ID outside the namespace of named calls.
@@ -387,34 +548,55 @@ impl HostCall {
 }
 
 impl Replier {
-    const fn id(&self) -> u32 {
+    fn id(&self) -> u64 {
         match self {
-            Self::Vm { id, .. } | Self::External { id, .. } | Self::Settlement { id, .. } => *id,
+            Self::Vm { id, .. } => u64::from(*id),
+            Self::External { id, .. } | Self::Custom { id, .. } | Self::Settlement { id, .. } => {
+                id.get()
+            },
         }
     }
 
     fn send(self, ok: bool, value: &Value) {
-        let id = self.id();
+        let correlation_id = self.id();
         let sent = match self {
-            Self::Vm { requests, .. } => requests
+            Self::Vm {
+                epoch,
+                id,
+                requests,
+            } => requests
                 .send(Request::Reply(Reply {
+                    epoch,
                     id,
                     ok,
                     json: value.to_string(),
                 }))
                 .is_ok(),
-            Self::External { replies, .. } => replies
+            Self::External { id, replies }
+            | Self::Custom { id, replies, .. }
+            | Self::Settlement {
+                id,
+                fallback_replies: Some(replies),
+                ..
+            } => replies
                 .send(ExternalReply {
                     id,
                     ok,
                     value: value.clone(),
                 })
                 .is_ok(),
+            Self::Settlement { id, candidates, .. } if !ok => candidates
+                .send(ExternalSettlement::rejected(ExternalReply {
+                    id,
+                    ok,
+                    value: value.clone(),
+                }))
+                .is_ok(),
             Self::Settlement { .. } => false,
         };
         if !sent {
             tracing::debug!(
-                call.id = id,
+                call.id = correlation_id,
                 "the script runtime is gone; dropping a host-call answer"
             );
         }
@@ -448,6 +630,7 @@ fn prepare_external_input(payload: &mut Value) -> Result<Option<AgentInput>, Scr
 /// An answer on its way to the VM thread.
 #[derive(Debug)]
 pub(crate) struct Reply {
+    pub(crate) epoch: u64,
     pub(crate) id: u32,
     pub(crate) ok: bool,
     pub(crate) json: String,
@@ -492,13 +675,16 @@ pub struct RunParams {
 }
 
 pub(crate) struct RunRequest {
+    pub(crate) epoch: u64,
     pub(crate) params: RunParams,
     pub(crate) link: RunLink,
+    pub(crate) cancel: Arc<AtomicBool>,
 }
 
 /// The VM thread's ends of a run's channels.
 #[derive(Clone)]
 pub(crate) struct RunLink {
+    pub(crate) epoch: u64,
     pub(crate) events: UnboundedSender<RunEvent>,
     pub(crate) requests: mpsc::Sender<Request>,
 }
@@ -518,6 +704,7 @@ impl RunLink {
             request,
             agent_input,
             Replier::Vm {
+                epoch: self.epoch,
                 id,
                 requests: self.requests.clone(),
             },
@@ -554,6 +741,7 @@ pub struct ScriptRun {
 
 enum RunSource {
     Vm {
+        epoch: u64,
         events: UnboundedReceiver<RunEvent>,
         requests: mpsc::Sender<Request>,
         cancel: Arc<AtomicBool>,
@@ -563,12 +751,14 @@ enum RunSource {
 
 impl ScriptRun {
     pub(crate) const fn vm(
+        epoch: u64,
         events: UnboundedReceiver<RunEvent>,
         requests: mpsc::Sender<Request>,
         cancel: Arc<AtomicBool>,
     ) -> Self {
         Self {
             source: RunSource::Vm {
+                epoch,
                 events,
                 requests,
                 cancel,
@@ -610,11 +800,14 @@ impl ScriptRun {
     /// waiting for a call. `Finished(Err(Cancelled))` follows.
     pub fn abort(&self) {
         if let RunSource::Vm {
-            requests, cancel, ..
+            epoch,
+            requests,
+            cancel,
+            ..
         } = &self.source
         {
             cancel.store(true, Ordering::Relaxed);
-            if requests.send(Request::Abort).is_err() {
+            if requests.send(Request::Abort { epoch: *epoch }).is_err() {
                 tracing::debug!("the VM is already gone; nothing to abort");
             }
         }

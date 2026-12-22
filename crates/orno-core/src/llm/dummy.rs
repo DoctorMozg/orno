@@ -2,18 +2,17 @@
 //! An optional loopback gate lets a test hold scripted stream completion.
 
 use std::collections::VecDeque;
-use std::io::Read as _;
+use std::io::{Read as _, Write as _};
 use std::net::{SocketAddr, TcpStream};
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use serde_json::Value;
 
 use crate::error::LlmError;
-
-use super::{
-    LlmRequest, LlmResponse, LlmTransport, OrnoChatMessage, OrnoChatToolCall, StreamDelta,
+use crate::llm::{
+    LlmRequest, LlmResponse, LlmTransport, OrnoChatMessage, ReasoningPart, StreamDelta,
     StreamObserver, Usage,
 };
 
@@ -108,6 +107,7 @@ async fn blocking<T: Send + 'static>(
 pub struct ScriptedTransport {
     responses: Mutex<VecDeque<LlmResponse>>,
     stream_gate: Option<String>,
+    request_sink: Option<PathBuf>,
 }
 
 impl ScriptedTransport {
@@ -117,6 +117,7 @@ impl ScriptedTransport {
         Self {
             responses: Mutex::new(responses.into()),
             stream_gate: None,
+            request_sink: None,
         }
     }
 
@@ -127,7 +128,15 @@ impl ScriptedTransport {
         self
     }
 
+    /// Append every received request to `path` as one JSON line, creating the file if needed.
+    #[must_use]
+    pub fn with_request_sink(mut self, path: PathBuf) -> Self {
+        self.request_sink = Some(path);
+        self
+    }
+
     /// Build a response that looks like a plain text stop.
+    #[cfg(test)]
     #[must_use]
     pub fn text_response(content: impl Into<String>) -> LlmResponse {
         LlmResponse {
@@ -144,11 +153,12 @@ impl ScriptedTransport {
     }
 
     /// Build a response that carries one tool call.
+    #[cfg(test)]
     #[must_use]
     pub fn tool_call_response(
         call_id: impl Into<String>,
         fn_name: impl Into<String>,
-        args: Value,
+        args: serde_json::Value,
     ) -> LlmResponse {
         LlmResponse {
             finish_reason: Some("tool_calls".to_string()),
@@ -158,7 +168,7 @@ impl ScriptedTransport {
                 total_tokens: 15,
                 ..Default::default()
             }),
-            tool_calls: vec![OrnoChatToolCall {
+            tool_calls: vec![crate::llm::OrnoChatToolCall {
                 call_id: call_id.into(),
                 fn_name: fn_name.into(),
                 fn_arguments: args,
@@ -166,16 +176,42 @@ impl ScriptedTransport {
             ..LlmResponse::default()
         }
     }
+
+    /// Record `req` in the sink, if any, and pop the next scripted reply.
+    fn answer(&self, req: &LlmRequest) -> Result<LlmResponse, LlmError> {
+        // The lock also serializes sink writes, so lines never interleave.
+        let mut responses = self
+            .responses
+            .lock()
+            .expect("ScriptedTransport mutex poisoned");
+        if let Some(path) = &self.request_sink {
+            record_request(path, req)?;
+        }
+        responses
+            .pop_front()
+            .ok_or_else(|| LlmError::Rejected("no more scripted responses".to_string()))
+    }
+}
+
+/// Append `req` to `path` as one JSON line.
+fn record_request(path: &std::path::Path, req: &LlmRequest) -> Result<(), LlmError> {
+    let mut line = serde_json::to_vec(req).map_err(|err| LlmError::Transport(Box::new(err)))?;
+    line.push(b'\n');
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .and_then(|mut file| file.write_all(&line))
+        .map_err(|err| {
+            tracing::warn!(path = %path.display(), error = %err, "scripted request sink write failed");
+            LlmError::Transport(Box::new(err))
+        })
 }
 
 #[async_trait]
 impl LlmTransport for ScriptedTransport {
-    async fn complete(&self, _req: LlmRequest) -> Result<LlmResponse, LlmError> {
-        self.responses
-            .lock()
-            .expect("ScriptedTransport mutex poisoned")
-            .pop_front()
-            .ok_or_else(|| LlmError::Rejected("no more scripted responses".to_string()))
+    async fn complete(&self, req: LlmRequest) -> Result<LlmResponse, LlmError> {
+        self.answer(&req)
     }
 
     /// Gives integration tests deltas like a streaming provider sends them.
@@ -184,7 +220,12 @@ impl LlmTransport for ScriptedTransport {
         req: LlmRequest,
         observer: &dyn StreamObserver,
     ) -> Result<LlmResponse, LlmError> {
-        let mut response = self.complete(req).await?;
+        let response = self.answer(&req)?;
+        for part in &response.reasoning {
+            if let ReasoningPart::Text { text } = part {
+                observer.on_delta(&StreamDelta::Reasoning { text: text.clone() });
+            }
+        }
         let content = &response.content;
         let bounds = content
             .char_indices()
@@ -210,7 +251,6 @@ impl LlmTransport for ScriptedTransport {
             }
             start = end;
         }
-        response.raw_blocks.clear();
         Ok(response)
     }
 }
@@ -227,25 +267,42 @@ mod tests {
         LlmRequest::from_prompt("openai", "gpt-5", "hello")
     }
 
+    // Scripted stream content preservation tests begin.
+    fn signed_reasoning() -> Vec<ReasoningPart> {
+        vec![
+            ReasoningPart::Text {
+                text: "plan the reply ".into(),
+            },
+            ReasoningPart::Signature {
+                signature: "sig".into(),
+            },
+            ReasoningPart::Text {
+                text: "then answer".into(),
+            },
+        ]
+    }
+
+    fn search_call() -> RawBlock {
+        RawBlock {
+            provider: "anthropic".into(),
+            model: "claude-sonnet-4-6".into(),
+            data: json!({"type": "server_tool_use", "id": "srvtoolu_1",
+                "name": "web_search", "input": {"query": "q"}}),
+        }
+    }
+
     #[rstest]
     #[case("1234567", &["123", "456", "7"])]
     #[case("aé世🍎x", &["aé世", "🍎x"])]
     #[case("", &[])]
     #[tokio::test]
-    async fn scripted_stream_emits_character_chunks_and_drops_raw_blocks(
+    async fn scripted_stream_emits_character_chunks_and_keeps_raw_blocks(
         #[case] content: &str,
         #[case] chunks: &[&str],
     ) {
-        let reasoning = vec![ReasoningPart::Signature {
-            signature: "sig".into(),
-        }];
         let mut response = ScriptedTransport::text_response(content);
-        response.raw_blocks.push(RawBlock {
-            provider: "openai".into(),
-            model: "gpt-5".into(),
-            data: json!({"type": "other_block"}),
-        });
-        response.reasoning.clone_from(&reasoning);
+        response.raw_blocks = vec![search_call()];
+        response.reasoning = signed_reasoning();
         let transport = ScriptedTransport::new(vec![response]);
         let observer = RecordingObserver::default();
 
@@ -253,9 +310,107 @@ mod tests {
 
         assert_eq!(observer.texts(), chunks);
         assert_eq!(observer.texts().concat(), reply.content);
-        assert_eq!(reply.reasoning, reasoning);
-        assert!(reply.raw_blocks.is_empty());
+        assert_eq!(observer.reasoning().concat(), "plan the reply then answer");
+        assert_eq!(reply.reasoning, signed_reasoning());
+        assert_eq!(reply.raw_blocks, [search_call()]);
     }
+
+    /// Every delta in arrival order, of either kind.
+    #[derive(Default)]
+    struct DeltaLog(Mutex<Vec<StreamDelta>>);
+
+    impl StreamObserver for DeltaLog {
+        fn on_delta(&self, delta: &StreamDelta) {
+            self.0.lock().unwrap().push(delta.clone());
+        }
+    }
+
+    #[tokio::test]
+    async fn scripted_stream_sends_reasoning_before_the_reply_text() {
+        let mut response = ScriptedTransport::text_response("Готово ✓");
+        response.reasoning = signed_reasoning();
+        let transport = ScriptedTransport::new(vec![response]);
+        let log = DeltaLog::default();
+
+        transport.stream(sample_request(), &log).await.unwrap();
+
+        let deltas = log.0.lock().unwrap().clone();
+        let first_text = deltas
+            .iter()
+            .position(|d| matches!(d, StreamDelta::Text { .. }))
+            .expect("the reply text streams");
+        let last_reasoning = deltas
+            .iter()
+            .rposition(|d| matches!(d, StreamDelta::Reasoning { .. }))
+            .expect("the reasoning text streams");
+        assert!(last_reasoning < first_text, "{deltas:?}");
+        let text: String = deltas
+            .iter()
+            .filter_map(|d| match d {
+                StreamDelta::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text, "Готово ✓");
+    }
+
+    fn read_lines(path: &std::path::Path) -> Vec<LlmRequest> {
+        std::fs::read_to_string(path)
+            .expect("the sink file exists")
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("each line is one LlmRequest"))
+            .collect()
+    }
+
+    fn follow_up_request() -> LlmRequest {
+        let mut req = LlmRequest::from_prompt("anthropic", "claude-opus-4-1", "");
+        req.messages = std::sync::Arc::new(vec![
+            OrnoChatMessage::user("When do we ship?"),
+            OrnoChatMessage::Assistant {
+                content: "Friday.".into(),
+                reasoning: signed_reasoning(),
+                raw: vec![search_call()],
+            },
+            OrnoChatMessage::user("And the week after?"),
+        ]);
+        req
+    }
+
+    #[tokio::test]
+    async fn request_sink_writes_one_record_per_complete_and_stream_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("requests.jsonl");
+        let transport = ScriptedTransport::new(vec![
+            ScriptedTransport::text_response("first"),
+            ScriptedTransport::text_response("second"),
+        ])
+        .with_request_sink(path.clone());
+
+        transport.complete(sample_request()).await.unwrap();
+        let after_complete = read_lines(&path);
+        transport
+            .stream(follow_up_request(), &RecordingObserver::default())
+            .await
+            .unwrap();
+        let recorded = read_lines(&path);
+
+        assert_eq!(after_complete.len(), 1);
+        assert_eq!(recorded.len(), 2, "one record per request, stream included");
+        assert_eq!(
+            serde_json::to_value(&recorded[0]).unwrap(),
+            serde_json::to_value(sample_request()).unwrap()
+        );
+        assert_eq!(&*recorded[0].prompt, "hello");
+        assert_eq!(&*recorded[1].provider, "anthropic");
+        assert_eq!(&*recorded[1].model, "claude-opus-4-1");
+        assert_eq!(&*recorded[1].prompt, "");
+        assert_eq!(
+            serde_json::to_value(&*recorded[1].messages).unwrap(),
+            serde_json::to_value(&*follow_up_request().messages).unwrap()
+        );
+    }
+
+    // Scripted stream content preservation tests end.
 
     #[tokio::test]
     async fn scripted_returns_responses_in_order() {

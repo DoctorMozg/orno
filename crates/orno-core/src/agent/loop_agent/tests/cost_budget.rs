@@ -187,6 +187,46 @@ async fn unpriced_agent_reports_no_cost() {
     assert_eq!(response_costs(&sink), vec![None]);
 }
 
+/// 12k prompt tokens, 9k of them cache reads, and 3k completion tokens: 15k raw.
+pub(super) fn cache_hit_usage() -> Usage {
+    Usage {
+        input_tokens: 12_000,
+        output_tokens: 3_000,
+        total_tokens: 15_000,
+        cache_read_tokens: Some(9_000),
+        ..Default::default()
+    }
+}
+
+pub(super) fn cache_hit(mut response: LlmResponse) -> LlmResponse {
+    response.usage = Some(cache_hit_usage());
+    response
+}
+
+/// `PRICE` with cache reads at a tenth of the input price.
+pub(super) const CACHE_PRICE: Price = Price {
+    cache_read_usd_per_mtok: Some(1.0),
+    ..PRICE
+};
+
+/// The usage of every `llm_response_received` that reported one, in order.
+pub(super) fn response_usages(sink: &InMemorySink) -> Vec<Usage> {
+    sink.snapshot()
+        .into_iter()
+        .filter_map(|e| match e.event {
+            Event::LlmResponseReceived { usage, .. } => usage,
+            _ => None,
+        })
+        .collect()
+}
+
+pub(super) fn response_total_tokens(sink: &InMemorySink) -> Vec<u32> {
+    response_usages(sink)
+        .into_iter()
+        .map(|usage| usage.total_tokens)
+        .collect()
+}
+
 #[rstest::rstest]
 #[case::cache_priced(Some(1.0), true)]
 #[case::cache_unpriced(None, false)]
@@ -195,12 +235,13 @@ async fn cached_prompt_tokens_count_at_the_cache_price(
     #[case] cache_price: Option<f64>,
     #[case] fits: bool,
 ) {
-    // 15k tokens against a 10k cap; 9k of the prompt are cache reads at a tenth
-    // of the input price, so they count as 900 and the call charges 6.9k.
-    let mut reply = billed(text_response("hi"));
-    reply.usage.as_mut().unwrap().cache_read_tokens = Some(9_000);
-    let transport = Arc::new(RecordingScriptedTransport::new(vec![reply]));
-    let agent = agent_with_subagents(transport, Arc::new(InMemorySink::new()), vec![], vec![]);
+    // 15k raw tokens against a 10k cap; the 9k cache reads count as 900 at a
+    // tenth of the input price, so the call charges 6.9k.
+    let sink = Arc::new(InMemorySink::new());
+    let transport = Arc::new(RecordingScriptedTransport::new(vec![cache_hit(
+        text_response("hi"),
+    )]));
+    let agent = agent_with_subagents(transport, sink.clone(), vec![], vec![]);
     let mut req = request();
     req.policy.max_total_tokens = 10_000;
     req.price = Some(Price {
@@ -210,9 +251,21 @@ async fn cached_prompt_tokens_count_at_the_cache_price(
 
     let result = agent.run("run_test", "n", req).await.result;
 
+    assert_eq!(
+        response_total_tokens(&sink),
+        vec![15_000],
+        "the per-request event keeps the provider's raw total"
+    );
     if fits {
         let out = result.expect("cache reads fit the cap at their price");
-        assert_eq!(out.total_tokens, 6_900);
+        assert_eq!(
+            out.total_tokens, 15_000,
+            "AgentOutput.total_tokens is the raw provider total"
+        );
+        assert_eq!(
+            out.budget_tokens, 6_900,
+            "AgentOutput.budget_tokens is the price-weighted spend"
+        );
     } else {
         assert!(
             matches!(
@@ -224,6 +277,31 @@ async fn cached_prompt_tokens_count_at_the_cache_price(
             "{result:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn an_unpriced_agent_charges_the_raw_total_when_the_provider_total_is_short() {
+    // The provider reports a 50-token total for a 100 + 25 split; the split wins.
+    let mut reply = text_response("hi");
+    reply.usage = Some(Usage {
+        input_tokens: 100,
+        output_tokens: 25,
+        total_tokens: 50,
+        ..Default::default()
+    });
+    let transport = Arc::new(RecordingScriptedTransport::new(vec![reply]));
+    let agent = agent_with_subagents(transport, Arc::new(InMemorySink::new()), vec![], vec![]);
+    let mut req = request();
+    req.policy.max_total_tokens = 1_000;
+
+    let out = agent
+        .run("run_test", "n", req)
+        .await
+        .result
+        .expect("125 tokens fit a 1k cap");
+
+    assert_eq!(out.total_tokens, 125, "raw total");
+    assert_eq!(out.budget_tokens, 125, "unpriced spend is the raw total");
 }
 
 #[tokio::test]

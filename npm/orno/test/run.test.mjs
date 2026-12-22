@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 import { after, describe, test } from "node:test";
 import { createRunContext } from "../dist/context.js";
 import * as orno from "../dist/index.js";
+import { EngineProcess } from "../dist/process.js";
 import { FakeLlm } from "../dist/testing.js";
 
 const { secret } = orno;
@@ -633,19 +634,150 @@ describe("run options", () => {
   }
 });
 
+for (const [wire, message] of [
+  ["2", /unsupported/], ['"1"', /valid SDK protocol/],
+  ["absent", /valid SDK protocol/], ["eof", /without a ready frame/],
+]) {
+  test(`rejects ready protocol fixture ${wire} before invoking either callback`, async () => {
+    await assert.rejects(orno.run(
+      () => assert.fail("plan started"), () => assert.fail("callback started"),
+      { workerEnv: { ...process.env, ORNO_TEST_PROTOCOL: wire } },
+    ), { name: "OrnoError", kind: "protocol", message });
+  });
+}
+
+test("drains a large remaining stdout write after the terminal frame", { timeout: 5000 }, async () => {
+  const result = await run(() => ({ budget }), () => "done", {
+    workerEnv: { ...process.env, ORNO_TEST_DRAIN: "1" },
+  });
+  assert.equal(result.output, "done");
+});
+
+test("termination signals the worker group even after its leader exits", {
+  timeout: 5000, skip: process.platform === "win32",
+}, async (t) => {
+  const temp = mkdtempSync(join(tmpdir(), "orno-group-"));
+  t.after(() => rmSync(temp, { recursive: true, force: true }));
+  const signalFile = join(temp, "signal");
+  const engine = new EngineProcess(undefined, { ...process.env, ORNO_TEST_GROUP_SIGNAL: signalFile });
+  try {
+    for await (const line of engine.lines) {
+      const frame = JSON.parse(line);
+      if (frame.type === "started") break;
+      assert.equal(frame.type, "ready");
+      engine.send({ type: "start", plan: { budget }, env: {}, secrets: {} });
+    }
+    assert.deepEqual(await engine.terminate(100), { code: 0, signal: null });
+    assert.equal(readFileSync(signalFile, "utf8"), "SIGTERM");
+  } finally {
+    await engine.terminate(100);
+  }
+});
+
+test("worker stderr and exit status win over a broken pipe writing the callback result", async () => {
+  await assert.rejects(orno.run(() => ({ budget }), () => "x".repeat(4 * 1024 * 1024), {
+    workerEnv: { ...process.env, ORNO_TEST_BROKEN_PIPE: "1" },
+  }), (error) => {
+    assert.ok(error instanceof orno.OrnoError);
+    assert.equal(error.details.kind, "worker");
+    assert.equal(error.details.exit_code, 7);
+    assert.match(error.message, /worker reported its diagnostic/);
+    assert.equal(error.cause?.code, "EPIPE");
+    return true;
+  });
+});
+
+test("pre-aborted runs preserve AbortError without starting a worker", async () => {
+  await assert.rejects(orno.run(() => assert.fail("plan started"), () => assert.fail("callback started"), {
+    signal: AbortSignal.abort(), workerEnv: "invalid",
+  }), { name: "AbortError" });
+});
+
+test("abort retires a run callback that rejects after shutdown", { timeout: 5000 }, async () => {
+  const controller = new AbortController();
+  let rejectCallback;
+  const pending = new Promise((_, reject) => { rejectCallback = reject; });
+  await assert.rejects(run(() => ({ budget }), () => {
+    controller.abort();
+    return pending;
+  }, { signal: controller.signal }), { name: "AbortError" });
+  rejectCallback(new Error("late run callback rejection"));
+  await new Promise((resolve) => setImmediate(resolve));
+});
+
+test("validates environment maps before starting a worker", async () => {
+  for (const key of ["env", "workerEnv"]) {
+    for (const value of [null, [], new Map(), { "": "x" }, { "A=B": "x" }, { "A\0B": "x" }, { TOKEN: 6 }, { [Symbol("env")]: "x" }]) {
+      await assert.rejects(orno.run(() => assert.fail("plan started"), () => {}, { [key]: value }), {
+        name: "TypeError", message: new RegExp(key),
+      });
+    }
+  }
+});
+
+test("invalid call options reject locally without writing call frames", async (t) => {
+  const temp = mkdtempSync(join(tmpdir(), "orno-invalid-call-"));
+  t.after(() => rmSync(temp, { recursive: true, force: true }));
+  const frameLog = join(temp, "frames");
+  const cycle = {};
+  cycle.self = cycle;
+  await run(() => ({ budget, agents: { echo: {} }, commands: { never: command } }), async (ctx) => {
+    for (const timeout_secs of [0, -1, 1.5, "2", null, Infinity, 2 ** 53]) {
+      await assert.rejects(ctx.agent.echo("hello", { timeout_secs }), { name: "RangeError", message: /timeout_secs/ });
+      await assert.rejects(ctx.cmd.never([], { timeout_secs }), { name: "RangeError", message: /timeout_secs/ });
+    }
+    for (const input of [NaN, { invalid: 10n }, { f() {} }, Symbol(), { toJSON: () => undefined }, cycle]) {
+      await assert.rejects(ctx.agent.echo("hello", { input }), TypeError);
+    }
+    for (const env of [[], null, { "A=B": "x" }, { X: true }]) {
+      await assert.rejects(ctx.cmd.never([], { env }), TypeError);
+    }
+    assert.equal((await ctx.agent.echo("hello", { timeout_secs: 2, input: { x: 1 } })).text, "echo");
+  }, { workerEnv: { ...process.env, ORNO_TEST_FRAME_LOG: frameLog } });
+  const calls = readFileSync(frameLog, "utf8").trim().split("\n").map(JSON.parse).filter((frame) => frame.type === "call");
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0].payload, { prompt: "hello", input: { x: 1 }, timeout_secs: 2 });
+});
+
+test("unknown worker failure kinds keep their original kind and unknown fields", async () => {
+  await run(() => ({ budget, commands: { future_failure: command } }), async (ctx) => {
+    await assert.rejects(ctx.cmd.future_failure(), (error) => {
+      assert.ok(error instanceof orno.OrnoError);
+      assert.equal(error.kind, "future_kind");
+      assert.equal(error.node_id, undefined);
+      assert.deepEqual(error.details, {
+        kind: "unknown", worker_kind: "future_kind", message: "future failure", data: 7,
+      });
+      return true;
+    });
+  });
+});
+
+test("workerInfo wraps spawn and version protocol failures", async (t) => {
+  const path = join(tmpdir(), `orno-absent-${process.pid}`);
+  await assert.rejects(withBinary(path, () => orno.workerInfo()), { name: "OrnoError", kind: "worker" });
+  const temp = mkdtempSync(join(tmpdir(), "orno-invalid-version-"));
+  t.after(() => rmSync(temp, { recursive: true, force: true }));
+  const fake = join(temp, "orno");
+  if (process.platform === "win32") return;
+  writeFileSync(fake, "#!/bin/sh\nprintf 'invalid worker version\\n'\n", { mode: 0o700 });
+  await assert.rejects(withBinary(fake, () => orno.workerInfo()), { name: "OrnoError", kind: "protocol" });
+});
+
 describe("callback and onEvent failures", () => {
   test("a callback exception becomes the cause and reports a stack tail", async () => {
     class BadInput extends Error {}
     let thrown;
     function explode() {
-      thrown = new BadInput("bad input");
+      thrown = new BadInput("bad input\n" + "message continuation\n".repeat(12) + "last message line");
       throw thrown;
     }
     await assert.rejects(run(() => ({ budget }), explode), (error) => {
       assert.ok(error instanceof orno.OrnoError);
       assert.equal(error.kind, "exception");
       assert.equal(error.cause, thrown);
-      assert.match(error.stack_tail, /explode/);
+      assert.match(error.stack_tail, /at explode/);
+      assert.doesNotMatch(error.stack_tail, /message continuation|last message line/);
       return true;
     });
   });

@@ -1,3 +1,4 @@
+use super::cost_budget::{CACHE_PRICE, cache_hit, response_total_tokens};
 use super::helpers::{
     AlwaysInvalid, DottedEchoTool, RecordingScriptedTransport, request, text_response,
     tool_calls_response,
@@ -848,6 +849,58 @@ async fn child_cache_counts_roll_up_to_the_root_agent_output() {
 }
 
 #[tokio::test]
+async fn subagent_completion_reports_weighted_spend_and_the_parent_rolls_up_raw() {
+    // Only the child's reply reports usage: 15k raw, 6.9k at the cache price.
+    let sink = Arc::new(InMemorySink::new());
+    let transport = Arc::new(RecordingScriptedTransport::new(vec![
+        tool_calls_response(&[("c1", "subagent_child", serde_json::json!({"prompt": "go"}))]),
+        cache_hit(text_response("child done")),
+        text_response("root done"),
+    ]));
+    let mut child = child_agent_config();
+    child.price = Some(CACHE_PRICE);
+    child.policy.max_total_tokens = 10_000;
+    let agent = agent_with_subagents(transport, sink.clone(), vec![("child", child)], Vec::new());
+    let mut req = request();
+    req.policy.max_iterations = 3;
+    req.policy.max_subagent_depth = 1;
+    req.policy.max_total_tokens = 10_000;
+    req.allowed_tools = vec!["subagent.child".into()];
+    req.price = Some(CACHE_PRICE);
+
+    let out = agent
+        .run("run_test", "n", req)
+        .await
+        .result
+        .expect("6.9k weighted fits both 10k caps");
+
+    let events = sink.snapshot();
+    let completed: Vec<u64> = events
+        .iter()
+        .filter_map(|e| match &e.event {
+            Event::SubagentCompleted { total_tokens, .. } => Some(*total_tokens),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        completed,
+        vec![6_900],
+        "subagent_completed.total_tokens is the child's weighted spend"
+    );
+    assert_eq!(
+        response_total_tokens(&sink),
+        vec![15_000],
+        "the child's llm_response_received keeps the raw total"
+    );
+    assert_eq!(out.content, "root done");
+    assert_eq!(out.total_tokens, 15_000, "parent rollup of the raw total");
+    assert_eq!(
+        out.budget_tokens, 6_900,
+        "parent rollup of the weighted spend"
+    );
+}
+
+#[tokio::test]
 async fn pii_child_cache_counts_stay_out_of_a_plain_parent_output() {
     let mut parent_call =
         tool_calls_response(&[("c1", "subagent_child", serde_json::json!({"prompt": "go"}))]);
@@ -1293,9 +1346,10 @@ async fn retired_callback_below_a_subagent_cancels_the_root_on_its_final_iterati
     }))
     .expect("callback spec");
     let handler = crate::tool::CallbackToolHandler::new("lookup", &spec, Arc::clone(&hub));
+    let sink = Arc::new(InMemorySink::new());
     let agent = agent_with_subagents(
         transport.clone(),
-        Arc::new(InMemorySink::new()),
+        sink.clone(),
         children,
         vec![Arc::new(EndingCallback {
             end,
@@ -1346,7 +1400,12 @@ async fn retired_callback_below_a_subagent_cancels_the_root_on_its_final_iterati
     };
     assert_eq!(call_id, "c0");
     match end {
-        LeafCallbackEnd::Retired => assert_eq!(content, INTERRUPTED_TOOL_RESULT),
+        LeafCallbackEnd::Retired => {
+            assert_eq!(content, INTERRUPTED_TOOL_RESULT);
+            let events = sink.snapshot();
+            assert_failed_descendants(&events, names);
+            assert_paired_replies(&events, hops + 1);
+        },
         LeafCallbackEnd::HostGone | LeafCallbackEnd::UnrelatedBrokenPipe => {
             assert!(
                 content.starts_with("error: subagent `leaf` failed:"),
@@ -1354,4 +1413,249 @@ async fn retired_callback_below_a_subagent_cancels_the_root_on_its_final_iterati
             );
         },
     }
+}
+
+#[rstest::rstest]
+#[case::context_only(0)]
+#[case::context_and_mutations(1)]
+#[case::context_and_network(2)]
+#[case::all_three(3)]
+#[tokio::test]
+async fn u11_child_context_capability_is_independent_of_external_effects(#[case] caps: u8) {
+    for grant_context in [true, false] {
+        let mut child = child_agent_config();
+        child.policy.allow_context_writes = true;
+        child.policy.allow_mutations = caps & 1 != 0;
+        child.policy.allow_network = caps & 2 != 0;
+        let mut replies = vec![tool_calls_response(&[(
+            "c1",
+            "subagent_child",
+            serde_json::json!({"prompt":"go"}),
+        )])];
+        if grant_context {
+            replies.push(text_response("child done"));
+        }
+        replies.push(text_response("root done"));
+        let sink = Arc::new(InMemorySink::new());
+        let agent = agent_with_subagents(
+            Arc::new(RecordingScriptedTransport::new(replies)),
+            sink.clone(),
+            vec![("child", child)],
+            vec![],
+        );
+        let mut req = request();
+        req.allowed_tools = vec!["subagent.child".into()];
+        req.policy.max_subagent_depth = 1;
+        req.policy.max_iterations = 2;
+        req.policy.max_tool_calls = 1;
+        req.policy.allow_mutations = caps & 1 != 0;
+        req.policy.allow_network = caps & 2 != 0;
+        req.policy.allow_context_writes = grant_context;
+
+        let run = agent.run("run_test", "n", req).await;
+
+        let events = sink.snapshot();
+        let denials: Vec<_> = events
+            .iter()
+            .filter_map(|env| match &env.event {
+                Event::ToolDenied {
+                    tool_name,
+                    reason_code,
+                    reason,
+                    ..
+                } => Some((tool_name.as_str(), *reason_code, reason.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(child_started(&events, "child"), grant_context);
+        if grant_context {
+            assert!(denials.is_empty(), "{denials:?}");
+        } else {
+            let [(name, code, reason)] = denials.as_slice() else {
+                panic!("expected one context denial: {denials:?}");
+            };
+            assert_eq!(*name, "subagent.child");
+            assert_eq!(*code, ToolDenialCode::EffectDisallowed);
+            assert!(reason.contains("allow_context_writes=false"), "{reason}");
+        }
+        assert_eq!(
+            run.result
+                .expect("root completes after dispatch feedback")
+                .content,
+            "root done"
+        );
+    }
+}
+
+// U11 grouped repair 1 test region
+/// Checks identity and nesting order as well as multiplicity.
+pub(super) fn assert_failed_descendants(events: &[crate::events::EventEnvelope], names: &[&str]) {
+    let observed = super::helpers::failed_descendant_lifecycle(events, "run_test", "n");
+    let expected = names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| ("start", *name, i + 1))
+        .chain(
+            names
+                .iter()
+                .enumerate()
+                .rev()
+                .map(|(i, name)| ("failure", *name, i + 1)),
+        )
+        .collect::<Vec<_>>();
+    assert_eq!(observed, expected);
+}
+
+pub(super) fn assert_paired_replies(events: &[crate::events::EventEnvelope], calls: usize) {
+    super::helpers::assert_paired_agent_replies(events, "run_test", "n", calls);
+}
+// End U11 grouped repair 1 test region
+
+#[derive(Default)]
+struct FeedbackGate {
+    events: InMemorySink,
+    reached: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+    parent_recorded: tokio::sync::Notify,
+    leaf_recorded: tokio::sync::Notify,
+}
+
+impl FeedbackGate {
+    async fn run_and_wait_for_feedback(
+        &self,
+        agent: &LoopAgent,
+        req: crate::agent::AgentRequest,
+    ) -> crate::agent::AgentRun {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let run = agent.run("run_test", "n", req);
+            tokio::pin!(run);
+            let already_settled = tokio::select! {
+                output = &mut run => Some(output),
+                () = self.reached.notified() => None,
+            };
+            self.release.notify_one();
+            let run = if let Some(output) = already_settled {
+                self.reached.notified().await;
+                output
+            } else {
+                run.await
+            };
+            self.parent_recorded.notified().await;
+            self.leaf_recorded.notified().await;
+            run
+        })
+        .await
+        .expect("the cancelled root and its paused feedback both settle")
+    }
+}
+
+#[async_trait::async_trait]
+impl EventSink for FeedbackGate {
+    async fn record(&self, event: Event) {
+        let leaf =
+            matches!(&event, Event::SubagentFailed { child_agent, .. } if child_agent == "leaf");
+        if leaf {
+            self.reached.notify_one();
+            self.release.notified().await;
+        }
+        let parent =
+            matches!(&event, Event::ToolCallRecorded { call_id, .. } if call_id == "parent");
+        self.events.record(event).await;
+        if leaf {
+            self.leaf_recorded.notify_one();
+        }
+        if parent {
+            self.parent_recorded.notify_one();
+        }
+    }
+}
+
+#[tokio::test]
+async fn repair2_completed_callback_feedback_follows_its_child_terminal_event() {
+    use crate::tool::{CallbackHub, CallbackToolHandler};
+    use serde_json::json;
+
+    let sink = Arc::new(FeedbackGate::default());
+    let (handle, signal) = crate::agent::cancel_pair();
+    let (hub, mut host_calls) = CallbackHub::new();
+    let callback = CallbackToolHandler::new(
+        "lookup",
+        &serde_json::from_value(json!({
+            "description": "Looks up a fixture",
+            "input_schema": {"type": "object"},
+            "effect": "read_only"
+        }))
+        .expect("callback spec"),
+        hub.clone(),
+    );
+    let callback = Arc::new(EndingCallback {
+        end: LeafCallbackEnd::HostGone,
+        root_cancel: Some(handle),
+        hub,
+        handler: callback,
+    });
+    let transport = Arc::new(RecordingScriptedTransport::new(vec![
+        tool_calls_response(&[("parent", "subagent_leaf", json!({"prompt":"go"}))]),
+        tool_calls_response(&[("callback", "callback_lookup", json!({}))]),
+    ]));
+    let mut leaf = child_agent_config();
+    leaf.allowed_tools = vec!["callback.lookup".into()];
+    leaf.policy.max_tool_calls = 1;
+    let agent = agent_with_subagents(
+        transport.clone(),
+        sink.clone(),
+        vec![("leaf", leaf)],
+        vec![callback],
+    );
+    let mut req = request();
+    req.allowed_tools = vec!["subagent.leaf".into()];
+    req.policy.max_subagent_depth = 1;
+    req.policy.max_tool_calls = 2;
+    req.policy.max_iterations = 2;
+    req.cancel = Some(signal);
+
+    let run = sink.run_and_wait_for_feedback(&agent, req).await;
+
+    assert!(matches!(run.result, Err(AgentError::Cancelled)));
+    assert_eq!(
+        host_calls.try_recv().expect("callback sent").agent_node_id,
+        "n"
+    );
+    assert_eq!(transport.prompts_seen().len(), 2);
+    assert_completed_callback_feedback(&run.transcript, &sink);
+}
+
+fn assert_completed_callback_feedback(transcript: &[OrnoChatMessage], sink: &FeedbackGate) {
+    let Some(OrnoChatMessage::ToolResult {
+        call_id, content, ..
+    }) = transcript.last()
+    else {
+        panic!("missing the completed feedback: {transcript:?}");
+    };
+    assert_eq!(call_id, "parent");
+    assert!(
+        content.starts_with("error: subagent `leaf` failed:"),
+        "{content}"
+    );
+    let events = sink.events.snapshot();
+    assert_failed_descendants(&events, &["leaf"]);
+    assert_paired_replies(&events, 2);
+    let terminal_order: Vec<_> = events
+        .iter()
+        .filter_map(|env| match &env.event {
+            Event::SubagentFailed { child_agent, .. } if child_agent == "leaf" => {
+                Some("leaf failed")
+            },
+            Event::ToolCallRecorded {
+                call_id,
+                output_excerpt,
+                ..
+            } if call_id == "parent" => {
+                assert_eq!(output_excerpt, content);
+                Some("parent feedback")
+            },
+            _ => None,
+        })
+        .collect();
+    assert_eq!(terminal_order, ["leaf failed", "parent feedback"]);
 }

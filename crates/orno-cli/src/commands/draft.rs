@@ -9,9 +9,13 @@ use orno_core::llm::{LlmRequest, LlmTransport};
 use orno_core::pipeline::PipelineSpec;
 use serde_json::json;
 
-use super::run::{secrets::provider_key_values, transport::build_transport};
+use super::run::{
+    secrets::{host_env, provider_key_values},
+    transport::build_transport,
+};
 use super::script::load_draft_spec;
 use super::types::ORNO_D_TS;
+use super::{Interrupted, ShutdownSignals};
 
 const MAX_ATTEMPTS: usize = 3;
 const AUTHORING_RULES: &str = "Return one self-contained orno JavaScript module as source.
@@ -26,17 +30,9 @@ When repairing a draft, treat the previous source and validation diagnostics as 
 pub async fn run(goal: &str, provider: &str, model: &str, output: &Path) -> Result<()> {
     ensure!(!goal.trim().is_empty(), "draft goal must not be empty");
     ensure!(!model.trim().is_empty(), "draft model must not be empty");
-    let suffix = match output.extension().and_then(|ext| ext.to_str()) {
-        Some("js") => ".js",
-        Some("mjs") => ".mjs",
-        _ => bail!("draft output must end in .js or .mjs"),
-    };
-    match fs::symlink_metadata(output) {
-        Ok(_) => bail!("draft output already exists: {}", output.display()),
-        Err(err) if err.kind() == ErrorKind::NotFound => {},
-        Err(err) => return Err(err).with_context(|| format!("checking {}", output.display())),
-    }
+    let suffix = check_output(output)?;
 
+    let mut signals = ShutdownSignals::install();
     let parent = output
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -55,11 +51,10 @@ pub async fn run(goal: &str, provider: &str, model: &str, output: &Path) -> Resu
         .suffix(suffix)
         .tempfile_in(staging.path())?;
     let secrets = BTreeMap::new();
-    let redactor = Redactor::new(&provider_key_values(
-        &secrets,
-        [provider].into_iter(),
-        |name| std::env::var(name).ok(),
-    ));
+    let known = provider_key_values(&secrets, [provider].into_iter(), |name| {
+        std::env::var(name).ok()
+    });
+    let redactor = Redactor::new(&known);
     let transport = build_transport([provider], &secrets)
         .map_err(|err| anyhow!("{}", redactor.redact(&format!("{err:#}"))))?;
     let mut request = LlmRequest::from_prompt(
@@ -70,8 +65,14 @@ pub async fn run(goal: &str, provider: &str, model: &str, output: &Path) -> Resu
     request.system = Some(format!("{AUTHORING_RULES}\n\n{ORNO_D_TS}").into());
     request.max_tokens = Some(8192);
 
-    let (rounds, spec) = generate(request, transport.as_ref(), staged.path(), &redactor).await?;
-    let plan = spec.to_plan_value().context("serializing draft plan")?;
+    let (rounds, spec) = tokio::select! {
+        biased;
+        sig = signals.recv() => return Err(Interrupted(sig).into()),
+        result = generate(request, transport.as_ref(), staged.path(), &known) => result?,
+    };
+    let plan = spec
+        .to_plan_display_value_with_env(&known, &[], host_env)
+        .context("serializing draft plan")?;
     staged
         .persist_noclobber(output)
         .with_context(|| format!("publishing draft to {}", output.display()))?;
@@ -82,12 +83,26 @@ pub async fn run(goal: &str, provider: &str, model: &str, output: &Path) -> Resu
     Ok(())
 }
 
+fn check_output(output: &Path) -> Result<&'static str> {
+    let suffix = match output.extension().and_then(|ext| ext.to_str()) {
+        Some("js") => ".js",
+        Some("mjs") => ".mjs",
+        _ => bail!("draft output must end in .js or .mjs"),
+    };
+    match fs::symlink_metadata(output) {
+        Ok(_) => bail!("draft output already exists: {}", output.display()),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(suffix),
+        Err(err) => Err(err).with_context(|| format!("checking {}", output.display())),
+    }
+}
+
 async fn generate(
     mut request: LlmRequest,
     transport: &dyn LlmTransport,
     staged: &Path,
-    redactor: &Redactor,
+    known: &BTreeMap<String, String>,
 ) -> Result<(usize, PipelineSpec)> {
+    let redactor = Redactor::new(known);
     let original_request = request.prompt.clone();
     for round in 1..=MAX_ATTEMPTS {
         tracing::debug!(round, "requesting pipeline draft");
@@ -103,7 +118,8 @@ async fn generate(
             "discarded draft containing a provider credential"
         );
         fs::write(staged, source).context("writing staged draft")?;
-        match load_draft_spec(staged) {
+        let mut source_for_repair = source.to_owned();
+        match load_draft_spec(staged, known, &mut source_for_repair).await {
             Ok(spec) => return Ok((round, spec)),
             Err(err) if round == MAX_ATTEMPTS => {
                 return Err(err).context(format!(
@@ -114,7 +130,7 @@ async fn generate(
                 tracing::debug!(round, "pipeline draft needs validation repairs");
                 request.prompt = json!({
                     "original_request": &*original_request,
-                    "previous_source": source, "validation_error": format!("{err:#}"),
+                    "previous_source": source_for_repair, "validation_error": format!("{err:#}"),
                 })
                 .to_string()
                 .into();

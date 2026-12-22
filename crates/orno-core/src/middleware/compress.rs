@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::llm::{LlmRequest, OrnoChatMessage};
+use crate::util::json_bytes::byte_len;
 
 /// Opt in to deterministic compression of eligible tool results.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -18,39 +19,47 @@ pub struct CompressionSettings {}
 const JSON_OMISSION_KEY: &str = "_orno_omitted_repeats";
 const LOG_OMISSION_PREFIX: &str = "[orno: omitted ";
 
-/// Compress eligible tool results on a request copy when the policy enables it.
-///
-/// `protected_prefix_len` is the number of leading history messages kept
-/// byte-for-byte for cache stability. The system prompt, task, message order,
-/// tool definitions and tool-call identities are always preserved.
-/// File reads are preserved verbatim. Other outputs are eligible only for
-/// exact runs within a level-prefixed log stream or round-trippable JSON array.
-/// Returns the number of tool results changed.
-pub fn apply(
+#[cfg(test)]
+pub(crate) fn apply(
     request: &mut LlmRequest,
     _settings: CompressionSettings,
     protected_prefix_len: usize,
+    skip_output_compression: impl Fn(&str) -> bool,
 ) -> usize {
-    let file_reads: HashSet<_> = request
-        .messages
-        .iter()
-        .filter_map(|message| match message {
-            OrnoChatMessage::ToolCalls { calls, .. } => Some(calls),
-            _ => None,
-        })
-        .flatten()
-        .filter(|call| call.fn_name == "Read")
-        .map(|call| call.call_id.clone())
-        .collect();
+    apply_to_history(request, protected_prefix_len, 0, |name, _| {
+        skip_output_compression(name)
+    })
+}
+
+/// Compress eligible tool results without changing the prefix reserved for prompt caching.
+pub(crate) fn apply_to_history(
+    request: &mut LlmRequest,
+    protected_prefix_len: usize,
+    seeded_prefix_len: usize,
+    skip_output_compression: impl Fn(&str, bool) -> bool,
+) -> usize {
+    let mut verbatim = HashSet::new();
     let mut changed = 0;
-    for index in protected_prefix_len..request.messages.len() {
-        let OrnoChatMessage::ToolResult {
-            call_id, content, ..
-        } = &request.messages[index]
-        else {
-            continue;
+    for index in 0..request.messages.len() {
+        let (call_id, content) = match &request.messages[index] {
+            OrnoChatMessage::ToolCalls { calls, .. } => {
+                verbatim.clear();
+                verbatim.extend(
+                    calls
+                        .iter()
+                        .filter(|call| {
+                            skip_output_compression(&call.fn_name, index < seeded_prefix_len)
+                        })
+                        .map(|call| call.call_id.clone()),
+                );
+                continue;
+            },
+            OrnoChatMessage::ToolResult {
+                call_id, content, ..
+            } => (call_id, content),
+            _ => continue,
         };
-        if file_reads.contains(call_id) {
+        if index < protected_prefix_len || verbatim.contains(call_id) {
             continue;
         }
         let Some(replacement) = compress_payload(content) else {
@@ -88,9 +97,7 @@ fn compress_payload(content: &str) -> Option<String> {
     if candidate.len() >= content.len() || candidate.chars().count() > content.chars().count() {
         return None;
     }
-    let before = serde_json::to_vec(content).ok()?.len();
-    let after = serde_json::to_vec(&candidate).ok()?.len();
-    (after < before).then_some(candidate)
+    (byte_len(candidate.as_str()) < byte_len(content)).then_some(candidate)
 }
 
 fn compress_json(content: &str) -> Option<String> {
@@ -114,7 +121,7 @@ fn compress_json(content: &str) -> Option<String> {
         compressed.push(Cow::Borrowed(*item));
         if omitted > 0 && !has_diagnostic(first) && !has_failure_field(item) {
             let marker = json!({JSON_OMISSION_KEY: omitted});
-            if marker.to_string().len() + 1 < omitted * (first.len() + 1) {
+            if byte_len(&marker) + 1 < omitted * (first.len() + 1) {
                 compressed.push(Cow::Owned(marker));
                 changed = true;
                 continue;
@@ -341,7 +348,7 @@ mod tests {
 
     fn compress(content: &str) -> String {
         let mut request = request(vec![result("call", content.into())]);
-        apply(&mut request, CompressionSettings {}, 0);
+        apply(&mut request, CompressionSettings {}, 0, |_| false);
         let OrnoChatMessage::ToolResult { content, .. } = &request.messages[0] else {
             panic!("expected paired tool result");
         };
@@ -440,7 +447,14 @@ mod tests {
             ),
             result("read", text.clone()),
         ]);
-        assert_eq!(apply(&mut request, CompressionSettings {}, 1), 0);
+        assert_eq!(
+            apply(&mut request, CompressionSettings {}, 1, |name| {
+                use crate::tool::{ReadHandler, ToolHandler};
+                let handler = ReadHandler;
+                name == handler.name() && handler.skip_output_compression()
+            }),
+            0
+        );
         let OrnoChatMessage::ToolResult { content, .. } = &request.messages[1] else {
             panic!("expected paired file result");
         };
@@ -505,7 +519,7 @@ mod tests {
                 ]);
                 let original = serde_json::to_vec(&request).unwrap();
                 assert_eq!(
-                    apply(&mut request, CompressionSettings {}, 0),
+                    apply(&mut request, CompressionSettings {}, 0, |_| false),
                     0,
                     "{message}"
                 );
@@ -535,7 +549,7 @@ mod tests {
                 result("export", rows),
             ]);
             let original = serde_json::to_vec(&request).unwrap();
-            assert_eq!(apply(&mut request, CompressionSettings {}, 0), 0);
+            assert_eq!(apply(&mut request, CompressionSettings {}, 0, |_| false), 0);
             assert_eq!(serde_json::to_vec(&request).unwrap(), original);
         }
     }
@@ -611,7 +625,10 @@ mod tests {
         }]);
         let original_wire = serde_json::to_vec(&original).unwrap();
         let mut candidate = original.clone();
-        assert_eq!(apply(&mut candidate, CompressionSettings {}, 2), 1);
+        assert_eq!(
+            apply(&mut candidate, CompressionSettings {}, 2, |_| false),
+            1
+        );
         let candidate_wire = serde_json::to_vec(&candidate).unwrap();
         assert!(candidate_wire.len() < original_wire.len());
         let mut candidate_value = serde_json::to_value(&candidate).unwrap();
@@ -629,7 +646,12 @@ mod tests {
         assert_eq!(serde_json::to_vec(&original).unwrap(), original_wire);
 
         let mut protected = original.clone();
-        assert_eq!(apply(&mut protected, CompressionSettings {}, usize::MAX), 0);
+        assert_eq!(
+            apply(&mut protected, CompressionSettings {}, usize::MAX, |_| {
+                false
+            }),
+            0
+        );
         assert!(Arc::ptr_eq(&protected.messages, &original.messages));
     }
 }

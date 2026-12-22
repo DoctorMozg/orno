@@ -14,10 +14,15 @@ use async_trait::async_trait;
 use serde_json::json;
 use tracing::instrument;
 
-use crate::agent::{Agent, AgentOutput, AgentRequest, LoopAgent, LoopAgentConfig};
+#[cfg(test)]
+use crate::agent::LoopAgent;
+use crate::agent::{Agent, AgentOutput, AgentRequest};
 use crate::error::{AgentError, NodeError};
+#[cfg(test)]
 use crate::events::EventSink;
-use crate::llm::{LlmTransport, OrnoChatMessage};
+#[cfg(test)]
+use crate::llm::LlmTransport;
+use crate::llm::OrnoChatMessage;
 use crate::middleware::ResolvedMiddleware;
 use crate::pipeline::RetryPolicy;
 
@@ -70,24 +75,13 @@ impl AgentExecutor {
         self
     }
 
-    /// Construct an adapter backed by a fresh [`LoopAgent`] built from
-    /// the supplied [`LoopAgentConfig`]. The CLI hands transport, sink,
-    /// redactor, body-excerpt cap, and the registered tool-handler
-    /// set; the executor wires them into the default agent. The
-    /// redactor is shared with the runner so secret values redact
-    /// consistently across agent-emitted `LlmRequestStarted` excerpts
-    /// and runner-emitted `NodeFailure` tails.
+    /// Construct a test adapter with the default body-excerpt cap.
+    #[cfg(test)]
     #[must_use]
-    pub fn new(config: LoopAgentConfig) -> Self {
-        Self::from_agent(Arc::new(LoopAgent::new(config)))
-    }
-
-    /// Construct an adapter backed by a [`LoopAgent`] with the default
-    /// body-excerpt cap. Mirrors `LoopAgent::with_defaults` so embedders
-    /// that don't thread an `RunnerConfig` get the same truncation
-    /// policy the CLI threads through.
-    #[must_use]
-    pub fn with_defaults(transport: Arc<dyn LlmTransport>, sink: Arc<dyn EventSink>) -> Self {
+    pub(crate) fn with_defaults(
+        transport: Arc<dyn LlmTransport>,
+        sink: Arc<dyn EventSink>,
+    ) -> Self {
         Self::from_agent(Arc::new(LoopAgent::with_defaults(transport, sink)))
     }
 }
@@ -200,7 +194,7 @@ fn agent_error_to_node(id: &str, err: AgentError) -> NodeError {
 /// validated `output_schema` answer. `state` and `json` are only present
 /// when the agent produced them so other pipelines see no shape change.
 /// `usage` is the last turn's; `total_usage` is the whole call including
-/// subagents. `transcript` is always present so a script can chain it.
+/// subagents, its total the weighted budget spend. `transcript` is always present.
 /// The agent already zeroes cache counts under `pii`; `total_usage` then also drops their keys.
 fn agent_output_to_json(
     out: &AgentOutput,
@@ -220,7 +214,7 @@ fn agent_output_to_json(
     let mut total = json!({
         "input_tokens": out.input_tokens,
         "output_tokens": out.output_tokens,
-        "total_tokens": out.total_tokens,
+        "total_tokens": out.budget_tokens,
     });
     if !pii {
         total["cache_read_tokens"] = json!(out.cache_read_tokens);
@@ -323,6 +317,7 @@ mod tests {
             usage: None,
             iterations: 0,
             total_tokens: 0,
+            budget_tokens: 0,
             input_tokens: 0,
             output_tokens: 0,
             cache_read_tokens: 0,
@@ -405,6 +400,7 @@ mod tests {
             }),
             iterations: 0,
             total_tokens: 7,
+            budget_tokens: 7,
             input_tokens: 3,
             output_tokens: 4,
             cache_read_tokens: 0,
@@ -448,6 +444,7 @@ mod tests {
                 ..Default::default()
             }),
             total_tokens: 105,
+            budget_tokens: 105,
             input_tokens: 100,
             output_tokens: 5,
             cache_read_tokens: 30,
@@ -492,6 +489,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn node_json_total_usage_reports_the_weighted_spend() {
+        // 15k raw tokens with 9k cache reads at a tenth of the input price charge 6.9k.
+        let exec = AgentExecutor::from_agent(FakeAgent::ok(AgentOutput {
+            total_tokens: 15_000,
+            budget_tokens: 6_900,
+            input_tokens: 12_000,
+            output_tokens: 3_000,
+            cache_read_tokens: 9_000,
+            ..text_output("hello")
+        }));
+
+        let resp = exec
+            .execute("run_test", "n", agent_node_request())
+            .await
+            .expect("adapter must forward successful agent output");
+
+        let total = &resp.output["total_usage"];
+        assert_eq!(total["total_tokens"], 6_900, "{total}");
+        assert_eq!(total["input_tokens"], 12_000, "{total}");
+        assert_eq!(total["output_tokens"], 3_000, "{total}");
+    }
+
+    #[tokio::test]
     async fn node_json_hides_cache_counts_under_pii() {
         let pii: ResolvedMiddleware = serde_json::from_value::<crate::middleware::MiddlewareConfig>(
             json!({ "pii": { "recognizers": [{ "kind": "email", "id": "contact", "action": "redact" }] } }),
@@ -524,6 +544,7 @@ mod tests {
             usage: None,
             iterations: 0,
             total_tokens: 0,
+            budget_tokens: 0,
             input_tokens: 0,
             output_tokens: 0,
             cache_read_tokens: 0,
@@ -554,6 +575,7 @@ mod tests {
             usage: None,
             iterations: 0,
             total_tokens: 0,
+            budget_tokens: 0,
             input_tokens: 0,
             output_tokens: 0,
             cache_read_tokens: 0,

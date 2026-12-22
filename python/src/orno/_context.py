@@ -150,6 +150,12 @@ def _transcript_calls(message: Mapping[str, JsonValue], where: str) -> None:
         _transcript_text(call, "fn_name", call_where)
         if "fn_arguments" not in call:
             raise OrnoError(f"Orno sent a {call_where} without 'fn_arguments'")
+    if "content" in message:
+        _transcript_text(message, "content", where)
+    _transcript_reasoning(message, where)
+
+
+def _transcript_reasoning(message: Mapping[str, JsonValue], where: str) -> None:
     if "reasoning" in message and not isinstance(message["reasoning"], list):
         raise OrnoError(f"Orno sent a {where} whose 'reasoning' is not a list")
 
@@ -176,6 +182,7 @@ def _chat_message(value: JsonValue, where: str) -> ChatMessage:
             _transcript_text(message, "content", where)
         case "assistant":
             _transcript_text(message, "content", where)
+            _transcript_reasoning(message, where)
             _transcript_raw(message, where)
         case "tool_calls":
             _transcript_calls(message, where)

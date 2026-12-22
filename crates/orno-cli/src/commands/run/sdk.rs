@@ -1,9 +1,10 @@
 //! Private stdio protocol between SDK clients and the Rust runner.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::io::{self, BufRead, Write};
+use std::num::NonZeroU64;
 use std::ops::Range;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
@@ -12,29 +13,32 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use async_trait::async_trait;
 use orno_core::agent::{CancelHandle, cancel_pair};
-use orno_core::error::ScriptError;
-use orno_core::events::redactor::{RedactionSnapshot, valid_output_schema};
+use orno_core::error::{CallAdmissionError, ScriptError};
 use orno_core::events::{
-    CallMetadata, DeltaRedactor, Event, EventEnvelope, EventSink, NodeFailure, Redactor,
+    CallMetadata, DeltaRedactor, Event, EventEnvelope, EventSink, NodeFailure, RedactionSnapshot,
+    Redactor, valid_output_schema,
+};
+use orno_core::execution::sdk_protocol::{
+    CAPABILITIES, Call, ClientFrame as Incoming, EngineFrame, PROTOCOL, StartRequest,
 };
 use orno_core::execution::{RunnerConfig, ScriptRunOutcome, new_run_id};
 use orno_core::llm::{OrnoChatMessage, StreamDelta, StreamObserver};
+use orno_core::middleware::ResolvedMiddleware;
 use orno_core::middleware::privacy::{self, Boundary, Disposition, Payload};
-use orno_core::middleware::{MiddlewareConfig, ResolvedMiddleware};
 use orno_core::node::CallControls;
+use orno_core::pipeline::PipelineSpec;
 use orno_core::script::{
     CallRequest, ExternalReply, ExternalSettlement, HostCall, HostKind, ScriptEvent, ScriptRun,
     SettlementDisposition,
 };
 use orno_core::tool::{CallbackCall, CallbackHub, CallbackReply};
-use serde::de::Error as _;
-use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::{Number, Value, json};
+use serde::{Deserialize, Serialize};
+use serde_json::{Number, Value};
 use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout, timeout_at};
 
-use super::sdk_hooks::{HookKind, SdkHooks};
+use super::sdk_hooks::SdkHooks;
 use super::sdk_out::{STDOUT_DRAIN_GRACE, SdkOut, SettlementFrames};
 
 use super::{RunFlags, max_parallel_calls};
@@ -45,12 +49,6 @@ mod stdout;
 pub(super) fn open_stdout() -> io::Result<impl Write> {
     stdout::open()
 }
-
-/// Version of the frames below; the `ready` frame announces it.
-const PROTOCOL: u32 = 1;
-
-/// Optional features of this protocol version, announced in the `ready` frame.
-const CAPABILITIES: [&str; 3] = ["cancel", "deltas", "hooks"];
 
 /// How long `finish` or `fail` waits for cancelled calls to reply, so they end with
 /// their own `cancelled` reason rather than the run's teardown.
@@ -68,7 +66,7 @@ pub(super) struct Session {
     incoming: mpsc::Receiver<Result<Incoming>>,
     callbacks: Arc<CallbackHub>,
     callback_calls: mpsc::UnboundedReceiver<CallbackCall>,
-    structured_replies: serde_json::Result<HashMap<String, Arc<StructuredReply>>>,
+    structured_replies: HashMap<String, Arc<StructuredReply>>,
     #[cfg(all(test, unix))]
     fixture_candidate: Option<mpsc::UnboundedSender<ExternalSettlement>>,
 }
@@ -78,79 +76,25 @@ struct StructuredReply {
     policy: ResolvedMiddleware,
 }
 
-#[derive(Deserialize)]
-pub(super) struct StartRequest {
-    pub(super) plan: Value,
-    pub(super) env: BTreeMap<String, String>,
-    #[serde(deserialize_with = "secret_values")]
-    pub(super) secrets: BTreeMap<String, String>,
-    #[serde(default)]
-    pub(super) hooks: Vec<HookKind>,
-    #[serde(default)]
-    max_parallel: Option<Number>,
-    #[serde(default)]
-    excerpt_bytes: Option<Number>,
-    #[serde(default)]
-    max_node_output_bytes: Option<Number>,
-}
-
-impl StartRequest {
-    fn structured_replies(&self) -> serde_json::Result<HashMap<String, Arc<StructuredReply>>> {
-        let defaults = middleware_config(&self.plan)?;
-        self.plan["agents"]
-            .as_object()
-            .into_iter()
-            .flatten()
-            .filter_map(|(name, agent)| {
-                let schema = agent
-                    .get("output_schema")
-                    .filter(|schema| !schema.is_null())?;
-                Some((name, agent, schema))
-            })
-            .map(|(name, agent, schema)| {
-                let policy = defaults.resolve(Some(&middleware_config(agent)?));
-                Ok((
-                    name.clone(),
-                    Arc::new(StructuredReply {
-                        schema: schema.clone(),
-                        policy,
-                    }),
-                ))
-            })
-            .collect()
-    }
-
-    /// The run limits this session asked for, checked like the matching
-    /// `orno run` flags; unset ones take the runner defaults.
-    /// The run limits this session asked for, checked like the matching
-    /// `orno run` flags; unset ones take the runner defaults.
-    pub(super) fn run_flags(&self) -> Result<RunFlags> {
-        let defaults = RunnerConfig::default();
-        let max_parallel_calls = match option_count("max_parallel", self.max_parallel.as_ref())? {
-            Some(value) => max_parallel_calls(value)
-                .map_err(|reason| anyhow!("SDK option `max_parallel` {reason}"))?,
-            None => defaults.max_parallel_calls,
-        };
-        Ok(RunFlags {
-            max_output_bytes: option_bytes("excerpt_bytes", self.excerpt_bytes.as_ref())?
-                .unwrap_or(defaults.max_output_bytes),
-            max_node_output_bytes: option_bytes(
-                "max_node_output_bytes",
-                self.max_node_output_bytes.as_ref(),
-            )?
-            .unwrap_or(defaults.max_node_output_bytes),
-            max_parallel_calls,
-            ..RunFlags::default()
-        })
-    }
-}
-
-fn middleware_config(scope: &Value) -> serde_json::Result<MiddlewareConfig> {
-    scope
-        .get("middleware")
-        .map(MiddlewareConfig::deserialize)
-        .transpose()
-        .map(Option::unwrap_or_default)
+/// Match the limits and defaults of the corresponding CLI flags.
+pub(super) fn run_flags(request: &StartRequest) -> Result<RunFlags> {
+    let defaults = RunnerConfig::default();
+    let max_parallel_calls = match option_count("max_parallel", request.max_parallel.as_ref())? {
+        Some(value) => max_parallel_calls(value)
+            .map_err(|reason| anyhow!("SDK option `max_parallel` {reason}"))?,
+        None => defaults.max_parallel_calls,
+    };
+    Ok(RunFlags {
+        max_output_bytes: option_bytes("excerpt_bytes", request.excerpt_bytes.as_ref())?
+            .unwrap_or(defaults.max_output_bytes),
+        max_node_output_bytes: option_bytes(
+            "max_node_output_bytes",
+            request.max_node_output_bytes.as_ref(),
+        )?
+        .unwrap_or(defaults.max_node_output_bytes),
+        max_parallel_calls,
+        ..RunFlags::default()
+    })
 }
 
 fn option_count(option: &str, value: Option<&Number>) -> Result<Option<u64>> {
@@ -170,99 +114,6 @@ fn option_bytes(option: &str, value: Option<&Number>) -> Result<Option<usize>> {
                 .with_context(|| format!("SDK option `{option}` is too large, got {bytes}"))
         })
         .transpose()
-}
-
-/// Secrets arrive by value. Errors name the offending secret, never its value,
-/// because they reach stderr and the SDK's exception text.
-fn secret_values<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeMap<String, String>, D::Error> {
-    let Value::Object(entries) = Value::deserialize(d)? else {
-        return Err(D::Error::custom(
-            "SDK secrets must be a map of secret names to values",
-        ));
-    };
-    entries
-        .into_iter()
-        .map(|(name, value)| {
-            if name.is_empty() {
-                return Err(D::Error::custom("an SDK secret name is empty"));
-            }
-            if name.contains('=') {
-                return Err(D::Error::custom(format!(
-                    "SDK secret name `{name}` contains `=`"
-                )));
-            }
-            match value {
-                Value::String(value) => Ok((name, value)),
-                _ => Err(D::Error::custom(format!(
-                    "SDK secret `{name}` must have a string value"
-                ))),
-            }
-        })
-        .collect()
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum Incoming {
-    Start(StartRequest),
-    Call(Call),
-    Finish {
-        #[serde(default, deserialize_with = "present_json")]
-        output: Option<Value>,
-    },
-    Fail {
-        message: String,
-        #[serde(default)]
-        error_type: String,
-        #[serde(default)]
-        stack: String,
-    },
-    ToolResult {
-        id: u64,
-        ok: bool,
-        #[serde(default)]
-        content: Value,
-    },
-    HookResult {
-        id: u64,
-        #[serde(default)]
-        abort: Option<String>,
-    },
-    Cancel {
-        id: u32,
-    },
-}
-
-#[derive(Deserialize)]
-struct Call {
-    id: u32,
-    kind: CallKind,
-    name: String,
-    payload: Value,
-    #[serde(default)]
-    stream: bool,
-    #[serde(flatten)]
-    metadata: CallMetadata,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum CallKind {
-    Agent,
-    Cmd,
-    Worktree,
-    Merge,
-}
-
-impl From<CallKind> for HostKind {
-    fn from(kind: CallKind) -> Self {
-        match kind {
-            CallKind::Agent => Self::Agent,
-            CallKind::Cmd => Self::Cmd,
-            CallKind::Worktree => Self::Worktree,
-            CallKind::Merge => Self::Merge,
-        }
-    }
 }
 
 impl Session {
@@ -299,17 +150,16 @@ impl Session {
             incoming: receiver,
             callbacks,
             callback_calls,
-            structured_replies: Ok(HashMap::new()),
+            structured_replies: HashMap::new(),
             #[cfg(all(test, unix))]
             fixture_candidate: None,
         };
-        let ready = json!({
-            "type": "ready",
-            "run_id": session.run_id,
-            "version": env!("CARGO_PKG_VERSION"),
-            "protocol": PROTOCOL,
-            "capabilities": CAPABILITIES,
-        });
+        let ready = EngineFrame::Ready {
+            run_id: &session.run_id,
+            version: env!("CARGO_PKG_VERSION"),
+            protocol: PROTOCOL,
+            capabilities: CAPABILITIES,
+        };
         timeout(STDOUT_DRAIN_GRACE, async {
             wait_for_flush(send(&session.out, &ready)?).await
         })
@@ -321,13 +171,21 @@ impl Session {
             request = session.incoming.recv() => request,
         };
         match request.transpose()? {
-            Some(Incoming::Start(request)) => {
-                // The canonical plan validator decides how to report invalid middleware.
-                session.structured_replies = request.structured_replies();
-                Ok((session, request))
-            },
+            Some(Incoming::Start(request)) => Ok((session, request)),
             _ => bail!("expected an SDK run plan"),
         }
+    }
+
+    pub(super) fn set_structured_replies(&mut self, spec: &PipelineSpec) {
+        self.structured_replies = spec
+            .agents
+            .iter()
+            .filter_map(|(name, agent)| {
+                let schema = agent.output_schema.clone()?;
+                let policy = spec.resolved_middleware(name).expect("declared agent");
+                Some((name.clone(), Arc::new(StructuredReply { schema, policy })))
+            })
+            .collect();
     }
 
     #[cfg(test)]
@@ -342,7 +200,7 @@ impl Session {
         redactor: Arc<Redactor>,
         sink: Arc<SdkEventSink>,
     ) -> Result<ScriptRun> {
-        let started = StdoutFrame::json(&json!({"type": "started"}), FrameGate::None)?;
+        let started = StdoutFrame::json(&EngineFrame::Started, FrameGate::None)?;
         if let Err(error) = self.out.enqueue_line(started)
             && !self.out.is_broken()
         {
@@ -385,12 +243,12 @@ impl Session {
         Ok(ScriptRun::external(receiver))
     }
 
-    fn resolve_hook(&self, id: u64, abort: Option<String>) {
+    fn resolve_hook(&self, id: NonZeroU64, abort: Option<String>) {
         if let Some(hooks) = &self.hooks {
             hooks.resolve(id, abort);
         } else {
             tracing::debug!(
-                hook.id = id,
+                hook.id = %id,
                 "ignoring a result with no SDK hooks registered"
             );
         }
@@ -415,7 +273,7 @@ fn read_requests(incoming: &mpsc::Sender<Result<Incoming>>) -> bool {
     for line in io::stdin().lock().lines() {
         let message = line
             .context("reading an SDK run request")
-            .and_then(|line| serde_json::from_str(&line).context("invalid SDK run request"));
+            .and_then(|line| Incoming::decode(&line).map_err(Into::into));
         let invalid = message.is_err();
         let ends_run = matches!(message, Ok(Incoming::Finish { .. } | Incoming::Fail { .. }));
         if incoming.blocking_send(message).is_err() || invalid {
@@ -433,7 +291,7 @@ enum ReplySender {
 }
 
 impl ReplySender {
-    fn for_call(&self, id: u32) -> Self {
+    fn for_call(&self, id: NonZeroU64) -> Self {
         #[cfg(not(any(debug_assertions, feature = "test-transport")))]
         let _ = id;
         match self {
@@ -448,7 +306,7 @@ impl ReplySender {
         }
     }
 
-    fn host_call(self, id: u32, request: CallRequest) -> Result<HostCall, ScriptError> {
+    fn host_call(self, id: NonZeroU64, request: CallRequest) -> Result<HostCall, ScriptError> {
         match self {
             Self::Settlement(candidates) => {
                 HostCall::external_with_settlement(id, request, candidates)
@@ -550,7 +408,7 @@ async fn bridge_with_replies(
     let mut seq = HashMap::new();
     let mut in_flight = InFlight::default();
     let mut reply_count = 0;
-    loop {
+    let terminal = loop {
         match next_request(
             session,
             &mut in_flight,
@@ -562,37 +420,31 @@ async fn bridge_with_replies(
         {
             Incoming::Call(call) => {
                 let id = call.id;
-                let (call, pending) = call
-                    .prepare_with(&mut seq, sender.for_call(id), session, redactor)
-                    .map_err(|err| protocol_error(&err))?;
+                let (call, pending) =
+                    prepare_call(call, &mut seq, sender.for_call(id), session, redactor)
+                        .map_err(|err| protocol_error(&err))?;
                 in_flight.calls.insert(id, pending);
                 events
                     .send(ScriptEvent::Call(call))
                     .map_err(|_| ScriptError::Cancelled)?;
             },
-            Incoming::Finish { output } => {
-                in_flight
-                    .settle_replies(session, &mut replies, redactor)
-                    .await?;
-                return Ok(output);
-            },
+            Incoming::Finish { output } => break Ok(output),
             Incoming::Fail {
                 message,
                 error_type,
                 stack,
             } => {
-                in_flight
-                    .settle_replies(session, &mut replies, redactor)
-                    .await?;
                 let message = if error_type.is_empty() {
                     message
                 } else {
                     format!("{error_type}: {message}")
                 };
-                return Err(ScriptError::Exception { message, stack });
+                break Err(ScriptError::Exception { message, stack });
             },
             Incoming::ToolResult { id, ok, content } => {
-                session.callbacks.resolve(id, CallbackReply { ok, content });
+                session
+                    .callbacks
+                    .resolve(id.get(), CallbackReply { ok, content });
             },
             Incoming::HookResult { id, abort } => session.resolve_hook(id, abort),
             Incoming::Cancel { id } => {
@@ -603,8 +455,13 @@ async fn bridge_with_replies(
                     "SDK run was already started".to_string(),
                 ));
             },
+            _ => return Err(ScriptError::Engine("unsupported SDK request".to_owned())),
         }
-    }
+    };
+    in_flight
+        .settle_replies(session, &mut replies, redactor)
+        .await?;
+    terminal
 }
 
 async fn next_request(
@@ -653,13 +510,13 @@ async fn next_request(
 // Native regression hosts hold only the second call's real reply.
 #[cfg(any(debug_assertions, feature = "test-transport"))]
 fn test_reply_gate<T: Send + 'static>(
-    id: u32,
+    id: NonZeroU64,
     replies: mpsc::UnboundedSender<T>,
 ) -> mpsc::UnboundedSender<T> {
     use std::io::Read;
     use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 
-    if id != 2 {
+    if id.get() != 2 {
         return replies;
     }
     let Some(port) = std::env::var("ORNO_TEST_SDK_REPLY_GATE")
@@ -693,9 +550,9 @@ fn test_reply_gate<T: Send + 'static>(
 /// Calls whose replies have yet to be written, keyed by call id.
 #[derive(Default)]
 struct InFlight {
-    calls: HashMap<u32, PendingCall>,
+    calls: HashMap<NonZeroU64, PendingCall>,
     /// Calls the host cancelled whose `reply` is not written yet.
-    cancelled: BTreeSet<u32>,
+    cancelled: BTreeSet<NonZeroU64>,
     writing: Option<BridgeWrite>,
     settling: Option<ExternalSettlement>,
     reply_window: Arc<ReplyWindow>,
@@ -714,7 +571,7 @@ struct AgentCall {
 }
 
 struct BridgeWrite {
-    reply_id: Option<u32>,
+    reply_id: Option<NonZeroU64>,
     flushed: oneshot::Receiver<io::Result<bool>>,
 }
 
@@ -777,7 +634,7 @@ impl Drop for InFlight {
 }
 
 impl InFlight {
-    fn cancel(&mut self, id: u32, hub: &CallbackHub, hooks: Option<&SdkHooks>) {
+    fn cancel(&mut self, id: NonZeroU64, hub: &CallbackHub, hooks: Option<&SdkHooks>) {
         let Some(PendingCall {
             agent: Some(AgentCall { cancel, .. }),
             node_id,
@@ -806,9 +663,10 @@ impl InFlight {
         redactor: &Redactor,
         reply: BridgeReply,
     ) -> Result<(), ScriptError> {
-        #[cfg(not(test))]
-        let _ = (out, redactor);
         match reply {
+            BridgeReply::Settlement(candidate) if !candidate.has_terminal_event() => {
+                self.queue_reply(out, redactor, candidate.into_reply())
+            },
             BridgeReply::Settlement(candidate) => {
                 self.settling = Some(candidate);
                 Ok(())
@@ -830,10 +688,7 @@ impl InFlight {
             permit,
         } = slot;
         let id = candidate.reply().id;
-        let call = self
-            .calls
-            .get(&id)
-            .ok_or_else(|| ScriptError::Engine("SDK reply has no in-flight call".to_string()))?;
+        let call = self.reply_call(id)?;
         let deltas = call
             .agent
             .as_ref()
@@ -900,7 +755,6 @@ impl InFlight {
         Ok((SettlementFrames { event, tail, reply }, protocol_failure))
     }
 
-    #[cfg(test)]
     fn queue_reply(
         &mut self,
         out: &SdkOut,
@@ -908,10 +762,7 @@ impl InFlight {
         mut reply: ExternalReply,
     ) -> Result<(), ScriptError> {
         let id = reply.id;
-        let call = self
-            .calls
-            .get(&id)
-            .ok_or_else(|| ScriptError::Engine("SDK reply has no in-flight call".to_string()))?;
+        let call = self.reply_call(id)?;
         let deltas_safe = call
             .agent
             .as_ref()
@@ -920,7 +771,7 @@ impl InFlight {
             .map_err(|err| protocol_error(&err))?;
         let flushed = redactor
             .with_snapshot(|snapshot| {
-                let line = call.encode_original_reply(snapshot, &mut reply, deltas_safe)?;
+                let line = call.encode_original_reply(snapshot, &mut reply, deltas_safe, true)?;
                 let line = match line {
                     Some(line) => line,
                     None => call.encode_privacy_failure(snapshot, reply, &call.node_id)?,
@@ -941,6 +792,23 @@ impl InFlight {
             flushed,
         });
         Ok(())
+    }
+
+    fn reply_call(&self, id: NonZeroU64) -> Result<&PendingCall, ScriptError> {
+        let call = self
+            .calls
+            .get(&id)
+            .ok_or_else(|| ScriptError::Engine("SDK reply has no in-flight call".to_string()))?;
+        if !matches!(
+            call.kind,
+            HostKind::Agent | HostKind::Cmd | HostKind::Worktree | HostKind::Merge
+        ) {
+            return Err(ScriptError::Engine(format!(
+                "unsupported SDK reply kind `{}`",
+                call.kind.as_str()
+            )));
+        }
+        Ok(call)
     }
 
     fn queue_callback(
@@ -1106,7 +974,7 @@ impl PendingCall {
             ok: original.ok,
             value: original.value.clone(),
         };
-        if let Some(line) = self.encode_original_reply(snapshot, &mut reply, deltas_safe)? {
+        if let Some(line) = self.encode_original_reply(snapshot, &mut reply, deltas_safe, false)? {
             Ok((SettlementDisposition::Original, Ok(line)))
         } else {
             Ok((
@@ -1121,8 +989,10 @@ impl PendingCall {
         snapshot: &RedactionSnapshot<'_>,
         reply: &mut ExternalReply,
         deltas_safe: bool,
+        allow_admission_error: bool,
     ) -> Result<Option<Vec<u8>>> {
-        if (!reply.ok || deltas_safe) && self.protect_reply(reply, snapshot) {
+        if (!reply.ok || deltas_safe) && self.protect_reply(reply, snapshot, allow_admission_error)
+        {
             encode_reply(snapshot, reply)
         } else {
             Ok(None)
@@ -1147,7 +1017,7 @@ impl PendingCall {
         detail["node_id"] = Value::String(node_id.to_owned());
         reply.ok = false;
         reply.value = detail;
-        if self.protect_reply(&mut reply, snapshot)
+        if self.protect_reply(&mut reply, snapshot, false)
             && let Some(line) = encode_reply(snapshot, &reply)?
         {
             return Ok(line);
@@ -1158,7 +1028,7 @@ impl PendingCall {
             .as_object_mut()
             .expect("SDK privacy failure object")
             .remove("node_id");
-        if self.protect_reply(&mut reply, snapshot)
+        if self.protect_reply(&mut reply, snapshot, false)
             && let Some(line) = encode_reply(snapshot, &reply)?
         {
             return Ok(line);
@@ -1166,7 +1036,12 @@ impl PendingCall {
         bail!("SDK reply blocked by privacy rules")
     }
 
-    fn protect_reply(&self, reply: &mut ExternalReply, snapshot: &RedactionSnapshot<'_>) -> bool {
+    fn protect_reply(
+        &self,
+        reply: &mut ExternalReply,
+        snapshot: &RedactionSnapshot<'_>,
+        allow_admission_error: bool,
+    ) -> bool {
         let structured = self.structured_reply.as_deref().filter(|_| reply.ok);
         if structured.is_some() {
             let Some(text) = reply.value.get_mut("text") else {
@@ -1193,9 +1068,7 @@ impl PendingCall {
         } else {
             Boundary::Structured {
                 protected: &["/kind", "/node_id"],
-                is_valid: &|value| {
-                    value["message"].is_string() && NodeFailure::deserialize(value).is_ok()
-                },
+                is_valid: &|value| valid_reply_failure(value, allow_admission_error),
             }
         };
         let transcript = if reply.ok && matches!(self.kind, HostKind::Agent) {
@@ -1222,6 +1095,12 @@ impl PendingCall {
         }
         true
     }
+}
+
+fn valid_reply_failure(value: &Value, allow_admission_error: bool) -> bool {
+    value["message"].is_string()
+        && (NodeFailure::deserialize(value).is_ok()
+            || (allow_admission_error && CallAdmissionError::deserialize(value).is_ok()))
 }
 
 impl StructuredReply {
@@ -1349,7 +1228,7 @@ fn keep_safe_reasoning(snapshot: &RedactionSnapshot<'_>, parts: Vec<Value>) -> V
 }
 
 struct SdkDeltas {
-    id: u32,
+    id: NonZeroU64,
     node_id: Arc<str>,
     out: SdkOut,
     redactor: Mutex<Option<DeltaRedactor>>,
@@ -1378,19 +1257,12 @@ impl SdkDeltas {
         }
         let line = encode_frame(
             snapshot,
-            &DeltaFrame {
-                id: self.id,
-                kind: "text",
-                node_id: &self.node_id,
-                text,
-                frame_type: "delta",
-            },
+            &EngineFrame::text_delta(self.id, &self.node_id, text),
             &["id", "kind", "text", "node_id", "type", "delta"],
         )?;
         Ok(line.map(|line| StdoutFrame::new(line, FrameGate::None)))
     }
 
-    #[cfg(test)]
     fn finish(&self) -> Result<bool> {
         let mut redactor = self.redactor.lock().expect("SDK delta redactor poisoned");
         redactor.take().map_or(Ok(false), |mut stream| {
@@ -1439,14 +1311,14 @@ impl StreamObserver for SdkDeltas {
             *redactor = None;
         }
         if let Err(err) = admitted {
-            tracing::debug!(sdk.call_id = self.id, error = %err, "SDK delta encoding failed");
+            tracing::debug!(sdk.call_id = %self.id, error = %err, "SDK delta encoding failed");
         }
     }
 }
 
 /// The `tool_call` frame for `call`; `None` when nothing waits for it any more, as after
 /// its agent call was cancelled.
-fn callback_frame(hub: &CallbackHub, call: CallbackCall) -> Option<Value> {
+fn callback_frame(hub: &CallbackHub, call: CallbackCall) -> Option<EngineFrame<'static>> {
     if !hub.is_pending(call.id) {
         tracing::debug!(
             callback.id = call.id,
@@ -1454,96 +1326,80 @@ fn callback_frame(hub: &CallbackHub, call: CallbackCall) -> Option<Value> {
         );
         return None;
     }
-    Some(json!({
-        "type": "tool_call",
-        "id": call.id,
-        "tool": Value::String(call.tool),
-        "args": call.args,
-        "agent_node_id": Value::String(call.agent_node_id),
-    }))
+    Some(EngineFrame::ToolCall {
+        id: NonZeroU64::new(call.id).expect("callback hub issues positive IDs"),
+        tool: call.tool,
+        args: call.args,
+        agent_node_id: call.agent_node_id,
+    })
 }
 
-impl Call {
-    /// Prepare the host call and any agent controls the bridge needs through its reply.
-    #[cfg(test)]
-    fn prepare(
-        self,
-        seq: &mut HashMap<String, u32>,
-        replies: mpsc::UnboundedSender<ExternalReply>,
-        session: &Session,
-        redactor: &Arc<Redactor>,
-    ) -> Result<(HostCall, PendingCall)> {
-        self.prepare_with(seq, ReplySender::Legacy(replies), session, redactor)
+fn prepare_call(
+    call: Call,
+    seq: &mut HashMap<String, u32>,
+    replies: ReplySender,
+    session: &Session,
+    redactor: &Arc<Redactor>,
+) -> Result<(HostCall, PendingCall)> {
+    let kind = HostKind::from(call.kind);
+    ensure!(
+        kind == HostKind::Agent || !call.stream,
+        "only agent calls stream"
+    );
+    ensure!(
+        kind == HostKind::Cmd || call.payload.is_object(),
+        "SDK call payload must be an object"
+    );
+    if matches!(kind, HostKind::Worktree | HostKind::Merge) {
+        ensure!(call.name == kind.as_str(), "invalid SDK operation name");
     }
-
-    fn prepare_with(
-        self,
-        seq: &mut HashMap<String, u32>,
-        replies: ReplySender,
-        session: &Session,
-        redactor: &Arc<Redactor>,
-    ) -> Result<(HostCall, PendingCall)> {
-        let kind = HostKind::from(self.kind);
-        ensure!(
-            kind == HostKind::Agent || !self.stream,
-            "only agent calls stream"
-        );
-        ensure!(
-            self.payload.is_object(),
-            "SDK call payload must be an object"
-        );
-        if matches!(kind, HostKind::Worktree | HostKind::Merge) {
-            ensure!(self.name == kind.as_str(), "invalid SDK operation name");
-        }
-        let ordinal = seq.entry(self.name.clone()).or_default();
-        *ordinal += 1;
-        let request = CallRequest {
-            kind,
-            name: self.name,
-            seq: *ordinal,
-            payload: self.payload,
-            metadata: self.metadata,
-        };
-        let call = replies
-            .host_call(self.id, request)
-            .context("preparing SDK host call")?;
-        let mut pending = PendingCall {
-            kind,
-            node_id: Arc::from(call.node_id()),
-            structured_reply: None,
-            agent: None,
-        };
-        if kind != HostKind::Agent {
-            return Ok((call, pending));
-        }
-        let structured = session.structured_replies.as_ref();
-        let structured = structured.map_err(|_| anyhow!("invalid SDK reply middleware"))?;
-        pending.structured_reply = structured.get(&call.name).cloned();
-        let (handle, signal) = cancel_pair();
-        let deltas = self.stream.then(|| {
-            Arc::new(SdkDeltas {
-                id: self.id,
-                node_id: Arc::clone(&pending.node_id),
-                out: session.out.clone(),
-                redactor: Mutex::new(Some(DeltaRedactor::new(Arc::clone(redactor)))),
-            })
-        });
-        let controls = CallControls {
-            cancel: Some(signal),
-            stream: deltas
-                .clone()
-                .map(|deltas| -> Arc<dyn StreamObserver> { deltas }),
-        };
-        pending.agent = Some(AgentCall {
-            cancel: handle,
-            deltas,
-        });
-        Ok((call.with_controls(controls), pending))
+    let ordinal = seq.entry(call.name.clone()).or_default();
+    *ordinal = ordinal
+        .checked_add(1)
+        .context("SDK call sequence exhausted")?;
+    let request = CallRequest {
+        kind,
+        name: call.name,
+        seq: *ordinal,
+        payload: call.payload,
+        metadata: CallMetadata {
+            phase: call.phase,
+            label: call.label,
+        },
+    };
+    let host_call = replies
+        .host_call(call.id, request)
+        .context("preparing SDK host call")?;
+    let mut pending = PendingCall {
+        kind,
+        node_id: Arc::from(host_call.node_id()),
+        structured_reply: None,
+        agent: None,
+    };
+    if kind != HostKind::Agent {
+        return Ok((host_call, pending));
     }
-}
-
-fn present_json<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
-    Value::deserialize(d).map(Some)
+    pending.structured_reply = session.structured_replies.get(&host_call.name).cloned();
+    let (handle, signal) = cancel_pair();
+    let deltas = call.stream.then(|| {
+        Arc::new(SdkDeltas {
+            id: call.id,
+            node_id: Arc::clone(&pending.node_id),
+            out: session.out.clone(),
+            redactor: Mutex::new(Some(DeltaRedactor::new(Arc::clone(redactor)))),
+        })
+    });
+    let controls = CallControls {
+        cancel: Some(signal),
+        stream: deltas
+            .clone()
+            .map(|deltas| -> Arc<dyn StreamObserver> { deltas }),
+    };
+    pending.agent = Some(AgentCall {
+        cancel: handle,
+        deltas,
+    });
+    Ok((host_call.with_controls(controls), pending))
 }
 
 fn protocol_error(err: &anyhow::Error) -> ScriptError {
@@ -1557,13 +1413,10 @@ fn stdout_stopped() -> ScriptError {
 
 pub(super) async fn send_finished(out: &SdkOut, outcome: &ScriptRunOutcome) -> Result<()> {
     let error = outcome.error.as_ref().map(ToString::to_string);
-    let mut finished = json!({"type": "finished", "ok": outcome.ok});
-    if let Some(output) = &outcome.output {
-        finished["output"] = output.clone();
-    }
-    if let Some(error) = error {
-        finished["error"] = Value::String(error);
-    }
+    let finished = EngineFrame::Finished {
+        ok: outcome.ok,
+        error: error.as_deref(),
+    };
     wait_for_flush(send(out, &finished)?).await.map(drop)
 }
 
@@ -1632,13 +1485,8 @@ impl SdkEventSink {
     }
 
     fn encode_event(envelope: &EventEnvelope) -> serde_json::Result<StdoutFrame> {
-        StdoutFrame::json(
-            &EventFrame {
-                frame_type: "event",
-                event: envelope,
-            },
-            FrameGate::None,
-        )
+        let event = serde_json::value::to_raw_value(envelope)?;
+        StdoutFrame::json(&EngineFrame::Event { event: &event }, FrameGate::None)
     }
 
     fn terminal(&self) -> MutexGuard<'_, TerminalEvents> {
@@ -1678,10 +1526,12 @@ impl EventSink for SdkEventSink {
             if terminal.finished {
                 return;
             }
-            if !*ok && error.is_none() {
-                failed_nodes.splice(..0, terminal.failed_nodes.iter().cloned());
-            } else {
-                failed_nodes.clone_from(&terminal.failed_nodes);
+            let interrupted =
+                !*ok && error.is_none() && failed_nodes.iter().any(|id| id == "<interrupted>");
+            failed_nodes.clone_from(&terminal.failed_nodes);
+            if interrupted {
+                failed_nodes.retain(|id| id != "<interrupted>");
+                failed_nodes.push("<interrupted>".to_owned());
             }
         }
         let result = async {
@@ -1724,44 +1574,13 @@ pub(super) enum FrameGate {
     Callback { id: u64, hub: Arc<CallbackHub> },
 }
 
-#[derive(Serialize)]
-struct EventFrame<'a> {
-    #[serde(rename = "type")]
-    frame_type: &'static str,
-    event: &'a EventEnvelope,
-}
-
-#[derive(Serialize)]
-struct ReplyFrame<'a> {
-    id: u32,
-    ok: bool,
-    #[serde(rename = "type")]
-    frame_type: &'static str,
-    value: &'a Value,
-}
-
-#[derive(Serialize)]
-struct DeltaFrame<'a> {
-    id: u32,
-    kind: &'static str,
-    node_id: &'a str,
-    text: &'a str,
-    #[serde(rename = "type")]
-    frame_type: &'static str,
-}
-
 fn encode_reply(
     snapshot: &RedactionSnapshot<'_>,
     reply: &ExternalReply,
 ) -> Result<Option<Vec<u8>>> {
     encode_frame(
         snapshot,
-        &ReplyFrame {
-            id: reply.id,
-            ok: reply.ok,
-            frame_type: "reply",
-            value: &reply.value,
-        },
+        &EngineFrame::reply(reply.id, reply.ok, &reply.value),
         &["id", "ok", "type", "reply", "value"],
     )
 }
@@ -2220,11 +2039,13 @@ impl StdoutFrame {
     }
 }
 
+// U5d SDK settlement test region begin
 #[cfg(test)]
 pub(in crate::commands::run) mod tests {
     use std::collections::{BTreeMap, HashMap};
     use std::future::Future;
     use std::io::{self, BufRead, BufReader, Write};
+    use std::num::NonZeroU64;
     use std::pin::Pin;
     use std::process::{Command, Stdio};
     use std::sync::{Arc, OnceLock};
@@ -2234,11 +2055,11 @@ pub(in crate::commands::run) mod tests {
     use orno_core::agent::{HookAbort, HookContext, LlmCallKind, LoopHooks, cancel_pair};
     use orno_core::error::{ScriptError, ToolError};
     use orno_core::events::{BudgetKind, InMemorySink, Redactor, RunFailure};
+    use orno_core::execution::sdk_protocol::HookKind;
     use orno_core::execution::{RunnerConfig, ScriptRunInputs, ScriptRunner, ScriptTape};
     use orno_core::node::NodeRegistry;
-    use orno_core::pipeline::{BashEnv, CallbackToolSpec, SearchPolicy};
+    use orno_core::pipeline::{BashEnv, CallbackToolSpec};
     use orno_core::script::{ExternalReply, ScriptEvent};
-    use orno_core::tool::net_guard::DomainRules;
     use orno_core::tool::{
         CallbackCall, CallbackHub, CallbackToolHandler, ToolHandler, ToolInvocation,
     };
@@ -2252,7 +2073,7 @@ pub(in crate::commands::run) mod tests {
         ReplyPhase, ReplyWindow, STDOUT_STOPPED, SdkOut, Session, StdoutFrame, bridge,
         callback_frame, wait_for_flush,
     };
-    use crate::commands::run::sdk_hooks::{HookKind, SdkHooks};
+    use crate::commands::run::sdk_hooks::SdkHooks;
 
     type Invoke<'a> = Pin<Box<dyn Future<Output = Result<String, ToolError>> + Send + 'a>>;
 
@@ -2288,7 +2109,7 @@ pub(in crate::commands::run) mod tests {
                 incoming,
                 callbacks,
                 callback_calls,
-                structured_replies: Ok(HashMap::new()),
+                structured_replies: HashMap::new(),
                 fixture_candidate: hold_candidate.then_some(fixture_candidate),
             },
             connection,
@@ -2307,25 +2128,7 @@ pub(in crate::commands::run) mod tests {
     }
 
     pub(in crate::commands::run) fn invocation(bash_env: &BashEnv) -> ToolInvocation<'_> {
-        ToolInvocation {
-            run_id: "run_test",
-            node_id: "helper#1",
-            call_id: "c1",
-            depth: 0,
-            state_handle: None,
-            budget: None,
-            roots: &[],
-            ancestor_roots: &[],
-            search: SearchPolicy::default(),
-            bash_env,
-            domains: DomainRules::default(),
-            sandbox: None,
-            middleware: None,
-            redactor: None,
-            deadline: None,
-            workspace: None,
-            output_cap: None,
-        }
+        ToolInvocation::new("run_test", "helper#1", "c1", bash_env)
     }
 
     /// The call `helper#1` queued for the host; it stays pending while `Invoke` is held unpolled.
@@ -2342,6 +2145,10 @@ pub(in crate::commands::run) mod tests {
         (call, invoke)
     }
 
+    pub(super) fn fixture_id(id: u64) -> NonZeroU64 {
+        NonZeroU64::new(id).expect("positive fixture ID")
+    }
+
     #[tokio::test]
     async fn callback_frame_is_the_tool_call_frame_of_a_pending_call() {
         let (hub, mut calls) = CallbackHub::new();
@@ -2350,7 +2157,7 @@ pub(in crate::commands::run) mod tests {
         let (call, _invoke) = queued_call(&handler, &bash_env, &mut calls).await;
         let id = call.id;
 
-        let frame = callback_frame(&hub, call);
+        let frame = callback_frame(&hub, call).map(|frame| serde_json::to_value(frame).unwrap());
 
         assert_eq!(
             frame,
@@ -2373,7 +2180,7 @@ pub(in crate::commands::run) mod tests {
 
         hub.cancel_node("helper#1");
 
-        assert_eq!(callback_frame(&hub, call), None);
+        assert!(callback_frame(&hub, call).is_none());
     }
 
     #[derive(Default)]
@@ -2778,7 +2585,7 @@ pub(in crate::commands::run) mod tests {
             incoming,
             callbacks: Arc::clone(hub),
             callback_calls: calls,
-            structured_replies: Ok(HashMap::new()),
+            structured_replies: HashMap::new(),
             #[cfg(unix)]
             fixture_candidate: None,
         };
@@ -2788,7 +2595,7 @@ pub(in crate::commands::run) mod tests {
     fn register_agent(in_flight: &mut InFlight, node_id: &str) {
         let (cancel, _signal) = cancel_pair();
         in_flight.calls.insert(
-            1,
+            fixture_id(1),
             PendingCall {
                 kind: HostKind::Agent,
                 node_id: Arc::from(node_id),
@@ -3001,6 +2808,8 @@ pub(in crate::commands::run) mod tests {
     #[tokio::test]
     async fn inbound_cancel_progresses_during_repeated_reply_bursts() {
         if std::env::var_os(CANCEL_PROGRESS_CHILD).is_some() {
+            // Libtest leaves its serial progress prefix on the current stdout line.
+            writeln!(io::stdout().lock()).expect("separate the test harness from SDK replies");
             cancel_with_a_reply_backlog().await;
             return;
         }
@@ -3035,12 +2844,15 @@ pub(in crate::commands::run) mod tests {
                         .then(|| frame["id"].as_u64())
                         .flatten()
                 })
-                .filter(|id| (10..74).contains(id))
-                .count()
+                .filter(|&id| id != 1)
+                .collect::<Vec<_>>()
         };
-        let before_count = command_replies(before);
-        let after_count = command_replies(after);
-        assert_eq!(before_count + after_count, 64, "{stdout}");
+        let before_replies = command_replies(before);
+        let after_replies = command_replies(after);
+        let (before_count, after_count) = (before_replies.len(), after_replies.len());
+        let mut reply_ids: Vec<_> = before_replies.into_iter().chain(after_replies).collect();
+        reply_ids.sort_unstable();
+        assert_eq!(reply_ids, (10..74).collect::<Vec<_>>(), "{stdout}");
         assert!(
             before_count > 0 && after_count > 0,
             "a ready backlog of 64 command replies should straddle the cancellation, got {before_count} before and {after_count} after"
@@ -3209,7 +3021,7 @@ pub(in crate::commands::run) mod tests {
         let (mut session, _frames) = session(&hub, calls);
         let mut in_flight = InFlight::default();
         register_agent(&mut in_flight, "drafter#1");
-        in_flight.cancel(1, &hub, None);
+        in_flight.cancel(fixture_id(1), &hub, None);
         let mut sibling = handler.invoke(invocation(&bash_env), json!({"q": "ada"}));
         queue(&mut sibling).await;
         let (reply_tx, mut replies) = mpsc::unbounded_channel();
@@ -3223,7 +3035,7 @@ pub(in crate::commands::run) mod tests {
             assert_run_ended(&beside(settle.as_mut(), "settlement", late).await);
             reply_tx
                 .send(ExternalReply {
-                    id: 1,
+                    id: fixture_id(1),
                     ok: false,
                     value: json!({"kind": "cancelled", "reason": "cancelled by the embedder"}),
                 })
@@ -3268,7 +3080,7 @@ pub(in crate::commands::run) mod tests {
         assert!(hub.is_pending(holder_id), "sent callback is pending");
         let mut in_flight = InFlight::default();
         register_agent(&mut in_flight, "drafter#1");
-        in_flight.cancel(1, &hub, None);
+        in_flight.cancel(fixture_id(1), &hub, None);
         let (reply_tx, mut replies) = mpsc::unbounded_channel();
 
         let redactor = Redactor::default();
@@ -3287,7 +3099,7 @@ pub(in crate::commands::run) mod tests {
         }
         reply_tx
             .send(ExternalReply {
-                id: 1,
+                id: fixture_id(1),
                 ok: false,
                 value: json!({"kind": "cancelled", "reason": "cancelled by the embedder"}),
             })
@@ -3327,7 +3139,7 @@ pub(in crate::commands::run) mod tests {
         write_callback(&session.out, &hub, holder_call).await;
         let mut in_flight = InFlight::default();
         register_agent(&mut in_flight, "drafter#1");
-        in_flight.cancel(1, &hub, None);
+        in_flight.cancel(fixture_id(1), &hub, None);
         // The sender stays alive, so only the grace can end the wait for call 1's reply.
         let (_reply_tx, mut replies) = mpsc::unbounded_channel::<ExternalReply>();
         let started = Instant::now();
@@ -3355,7 +3167,7 @@ pub(in crate::commands::run) mod tests {
             started.elapsed()
         );
         assert!(
-            in_flight.cancelled.contains(&1),
+            in_flight.cancelled.contains(&fixture_id(1)),
             "call 1 never replied, yet settlement recorded its reply"
         );
         assert!(
@@ -3371,7 +3183,7 @@ pub(in crate::commands::run) mod tests {
         let (mut session, _frames) = session(&hub, calls);
         let mut in_flight = InFlight::default();
         register_agent(&mut in_flight, "cancelled#1");
-        in_flight.cancel(1, &hub, None);
+        in_flight.cancel(fixture_id(1), &hub, None);
         let (reply_tx, mut replies) = mpsc::unbounded_channel();
         session.out = SdkOut::stdout().expect("SDK stdout");
         let out = session.out.clone();
@@ -3379,7 +3191,7 @@ pub(in crate::commands::run) mod tests {
         let payload =
             json!({"ok": true, "stdout": "x".repeat(SLOW_HOST_REPLY_BYTES), "stderr": ""});
         in_flight.calls.insert(
-            2,
+            fixture_id(2),
             PendingCall {
                 kind: HostKind::Cmd,
                 node_id: Arc::from("command#1"),
@@ -3392,7 +3204,7 @@ pub(in crate::commands::run) mod tests {
         } else {
             reply_tx
                 .send(ExternalReply {
-                    id: 2,
+                    id: fixture_id(2),
                     ok: true,
                     value: payload,
                 })
@@ -3405,7 +3217,7 @@ pub(in crate::commands::run) mod tests {
             .expect("settlement succeeded");
         let elapsed = started.elapsed();
         assert!(
-            in_flight.cancelled.contains(&1),
+            in_flight.cancelled.contains(&fixture_id(1)),
             "the cancelled call never replied"
         );
         writeln!(io::stderr().lock(), "settled {}", elapsed.as_micros())
@@ -3442,7 +3254,7 @@ pub(in crate::commands::run) mod tests {
                 out,
                 redactor,
                 ExternalReply {
-                    id: 1,
+                    id: fixture_id(1),
                     ok: false,
                     value: json!({"kind": "cancelled", "reason": "cancelled by the embedder"}),
                 },
@@ -3625,7 +3437,7 @@ pub(in crate::commands::run) mod tests {
             incoming,
             callbacks,
             callback_calls,
-            structured_replies: Ok(HashMap::new()),
+            structured_replies: HashMap::new(),
             #[cfg(unix)]
             fixture_candidate: None,
         };
@@ -3735,13 +3547,13 @@ pub(in crate::commands::run) mod tests {
                 json!({"type": "call", "id": 41, "kind": "agent", "name": "helper",
                 "payload": {"prompt": "Find Ada"}}),
             ),
-            Ok(Incoming::Cancel { id: 41 }),
+            Ok(Incoming::Cancel { id: fixture_id(41) }),
             Ok(Incoming::HookResult {
-                id: held_frame["id"].as_u64().expect("held hook ID"),
+                id: fixture_id(held_frame["id"].as_u64().expect("held hook ID")),
                 abort: Some("late".into()),
             }),
             Ok(Incoming::HookResult {
-                id: sibling_frame["id"].as_u64().expect("sibling hook ID"),
+                id: fixture_id(sibling_frame["id"].as_u64().expect("sibling hook ID")),
                 abort: None,
             }),
         ] {
@@ -3791,6 +3603,7 @@ pub(in crate::commands::run) mod tests {
 
     struct PausedSettlementWriter {
         captured: CapturedFrames,
+        reply_id: Option<u64>,
         gate: Option<(oneshot::Sender<()>, std::sync::mpsc::Receiver<()>)>,
     }
 
@@ -3801,18 +3614,41 @@ pub(in crate::commands::run) mod tests {
             oneshot::Receiver<()>,
             std::sync::mpsc::Sender<()>,
         ) {
+            Self::start_holding(None)
+        }
+
+        fn start_holding(
+            reply_id: Option<u64>,
+        ) -> (
+            SdkOut,
+            CapturedFrames,
+            oneshot::Receiver<()>,
+            std::sync::mpsc::Sender<()>,
+        ) {
             let captured = CapturedFrames::default();
-            let (entered, first_flush) = oneshot::channel();
+            let (entered, target_flush) = oneshot::channel();
             let (resume, release) = std::sync::mpsc::channel();
             let out = SdkOut::new(
                 Self {
                     captured: captured.clone(),
+                    reply_id,
                     gate: Some((entered, release)),
                 },
                 4096,
             )
             .expect("start writer");
-            (out, captured, first_flush, resume)
+            (out, captured, target_flush, resume)
+        }
+
+        fn is_target_flush(&self) -> bool {
+            self.reply_id.is_none_or(|id| {
+                let bytes = self.captured.0.lock().unwrap();
+                bytes
+                    .strip_suffix(b"\n")
+                    .and_then(|bytes| bytes.rsplit(|byte| *byte == b'\n').next())
+                    .and_then(|line| serde_json::from_slice::<Value>(line).ok())
+                    .is_some_and(|frame| frame["type"] == "reply" && frame["id"] == id)
+            })
         }
     }
 
@@ -3822,11 +3658,14 @@ pub(in crate::commands::run) mod tests {
         }
 
         fn flush(&mut self) -> io::Result<()> {
-            if let Some((entered, release)) = self.gate.take() {
-                entered.send(()).expect("signal first flush");
+            if self.gate.is_some()
+                && self.is_target_flush()
+                && let Some((entered, release)) = self.gate.take()
+            {
+                entered.send(()).expect("signal selected flush");
                 release
                     .recv_timeout(STEP_BOUND)
-                    .expect("resume first flush");
+                    .expect("resume selected flush");
             }
             Ok(())
         }
@@ -3903,14 +3742,152 @@ pub(in crate::commands::run) mod tests {
             id: &str,
             request: orno_core::node::NodeRequest,
         ) -> Result<orno_core::node::NodeResponse, orno_core::error::NodeError> {
-            if matches!(&request, orno_core::node::NodeRequest::Shell(_)) {
-                return Ok(orno_core::node::NodeResponse {
-                    node_id: id.into(),
-                    output: json!({"exit_code": 3, "stderr": SETTLEMENT_STDERR}),
-                });
-            }
             SettlementFixture.execute(run_id, id, request).await
         }
+
+        async fn run_shell(
+            &self,
+            _run_id: &str,
+            _id: &str,
+            _request: orno_core::node::ShellNodeRequest,
+        ) -> Result<orno_core::node::ShellOutput, orno_core::error::NodeError> {
+            Ok(orno_core::node::ShellOutput {
+                stdout: String::new(),
+                stderr: SETTLEMENT_STDERR.into(),
+                exit_code: Some(3),
+                signal: None,
+                timed_out: false,
+            })
+        }
+    }
+
+    const SDK_TIMEOUT_LIMIT_SECS: u64 = 3;
+    const SDK_TIMEOUT_STDOUT: &str = "partial-out";
+    const SDK_TIMEOUT_STDERR: &str = "partial-err";
+
+    struct TimeoutSettlementFixture;
+
+    #[async_trait::async_trait]
+    impl orno_core::node::NodeExecutor for TimeoutSettlementFixture {
+        async fn execute(
+            &self,
+            _run_id: &str,
+            _id: &str,
+            _request: orno_core::node::NodeRequest,
+        ) -> Result<orno_core::node::NodeResponse, orno_core::error::NodeError> {
+            panic!("expected a typed SDK command");
+        }
+
+        async fn run_shell(
+            &self,
+            _run_id: &str,
+            _id: &str,
+            request: orno_core::node::ShellNodeRequest,
+        ) -> Result<orno_core::node::ShellOutput, orno_core::error::NodeError> {
+            assert_eq!(
+                request.timeout,
+                Some(Duration::from_secs(SDK_TIMEOUT_LIMIT_SECS))
+            );
+            Ok(orno_core::node::ShellOutput {
+                stdout: SDK_TIMEOUT_STDOUT.into(),
+                stderr: SDK_TIMEOUT_STDERR.into(),
+                exit_code: None,
+                signal: None,
+                timed_out: true,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn sdk_settlement_preserves_captured_timeout_output() {
+        let captured = CapturedFrames::default();
+        let out = SdkOut::new(captured.clone(), 4096).expect("start writer");
+        let sink = super::event_sink(out.clone());
+        let redactor = Arc::new(Redactor::default());
+        let (runner, inputs) = settlement_repair_runner(
+            sink.clone(),
+            redactor.clone(),
+            &json!({"max_agent_calls": 1, "timeout_secs": 10}),
+            Arc::new(TimeoutSettlementFixture),
+        );
+        let (events, incoming) = mpsc::unbounded_channel();
+        let (settlement, mut candidates) = mpsc::unbounded_channel();
+        let (mut call, mut in_flight) = prepare_failed_command(41, 1, settlement);
+        call.payload["timeout_secs"] = json!(SDK_TIMEOUT_LIMIT_SECS);
+        events.send(ScriptEvent::Call(call)).expect("send call");
+        let mut run = std::pin::pin!(
+            runner.run_with(inputs, |_| { Ok(super::ScriptRun::external(incoming)) })
+        );
+
+        let candidate = beside(run.as_mut(), "run", candidates.recv())
+            .await
+            .expect("timeout completed");
+        let slot = settlement_slot(&sink).await;
+        in_flight
+            .commit_reply(slot, &redactor, candidate)
+            .expect("admit timed-out command");
+        wait_for_settlement_reply(&mut in_flight).await;
+        events
+            .send(ScriptEvent::Finished(Ok(None)))
+            .expect("finish after reply");
+        let outcome = tokio::time::timeout(STEP_BOUND, run)
+            .await
+            .expect("finish run");
+        assert!(outcome.ok, "{outcome:?}");
+        assert_eq!(outcome.failed_nodes, ["failed#1"]);
+        assert_timeout_settlement_frames(&drain_captured_frames(&out, &captured));
+    }
+
+    fn assert_timeout_settlement_frames(frames: &[Value]) {
+        let ordered: Vec<_> = frames
+            .iter()
+            .filter(|frame| {
+                frame["type"] == "reply"
+                    || matches!(
+                        frame["event"]["event"]["type"].as_str(),
+                        Some("node_timed_out" | "node_finished" | "run_finished")
+                    )
+            })
+            .collect();
+        let [timeout, terminal, reply, summary] = ordered.as_slice() else {
+            panic!("expected one timeout, terminal event, reply and run summary: {ordered:?}");
+        };
+        let timeout = &timeout["event"]["event"];
+        assert_eq!(timeout["type"], "node_timed_out");
+        assert_eq!(timeout["node_id"], "failed#1");
+        assert_eq!(timeout["limit_secs"], SDK_TIMEOUT_LIMIT_SECS);
+        let terminal = &terminal["event"]["event"];
+        assert_eq!(terminal["type"], "node_finished");
+        assert_eq!(terminal["node_id"], "failed#1");
+        assert_eq!(terminal["node_kind"], "cmd");
+        assert_eq!(terminal["ok"], false);
+        assert_eq!(
+            terminal["failure"],
+            json!({
+                "kind": "timed_out",
+                "limit_secs": SDK_TIMEOUT_LIMIT_SECS,
+                "stderr_tail": SDK_TIMEOUT_STDERR,
+            })
+        );
+        assert_eq!(
+            **reply,
+            json!({
+                "type": "reply",
+                "id": 41,
+                "ok": true,
+                "value": {
+                    "ok": false,
+                    "exit_code": null,
+                    "signal": null,
+                    "timed_out": true,
+                    "stdout": SDK_TIMEOUT_STDOUT,
+                    "stderr": SDK_TIMEOUT_STDERR,
+                },
+            })
+        );
+        let summary = &summary["event"]["event"];
+        assert_eq!(summary["type"], "run_finished");
+        assert_eq!(summary["failed_nodes"], json!(["failed#1"]));
     }
 
     fn settlement_repair_runner(
@@ -4021,10 +3998,11 @@ pub(in crate::commands::run) mod tests {
     }
 
     fn prepare_failed_command(
-        id: u32,
+        id: u64,
         seq: u32,
         settlement: mpsc::UnboundedSender<super::ExternalSettlement>,
     ) -> (super::HostCall, InFlight) {
+        let id = fixture_id(id);
         let call = super::HostCall::external_with_settlement(
             id,
             super::CallRequest {
@@ -4048,6 +4026,179 @@ pub(in crate::commands::run) mod tests {
             },
         );
         (call, in_flight)
+    }
+
+    #[tokio::test]
+    async fn duplicate_sequence_flushes_only_a_redacted_reply_and_retires_the_sdk_call() {
+        let (out, captured, duplicate_flush, release_duplicate) =
+            PausedSettlementWriter::start_holding(Some(42));
+        let sink = super::event_sink(out.clone());
+        let redactor = Arc::new(Redactor::default());
+        let (runner, inputs) = settlement_repair_runner(
+            sink.clone(),
+            redactor.clone(),
+            &json!({"max_agent_calls": 1, "max_cmd_calls": 1, "timeout_secs": 10}),
+            Arc::new(SettlementRepairFixture),
+        );
+        let (events, incoming) = mpsc::unbounded_channel();
+        let (settlements, mut candidates) = mpsc::unbounded_channel();
+        let (first, mut in_flight) = prepare_failed_command(41, 1, settlements.clone());
+        let (duplicate, mut duplicate_flight) = prepare_failed_command(42, 1, settlements);
+        in_flight.calls.extend(duplicate_flight.calls.drain());
+        events
+            .send(ScriptEvent::Call(first))
+            .expect("first SDK call");
+
+        let mut run =
+            std::pin::pin!(runner.run_with(inputs, |_| Ok(super::ScriptRun::external(incoming))));
+        let first = beside(run.as_mut(), "run", candidates.recv())
+            .await
+            .expect("first candidate");
+        let slot = settlement_slot(&sink).await;
+        in_flight
+            .commit_reply(slot, &redactor, first)
+            .expect("commit the first reply");
+        wait_for_settlement_reply(&mut in_flight).await;
+        let seq_before = *sink.seq.lock().await;
+        let failed_before = sink.failed_nodes();
+        assert_eq!(failed_before, ["failed#1"]);
+
+        events
+            .send(ScriptEvent::Call(duplicate))
+            .expect("duplicate SDK call");
+        let duplicate = beside(run.as_mut(), "run", candidates.recv())
+            .await
+            .expect("eventless rejection");
+        let raw_message = receive_duplicate_sdk_reply(&mut in_flight, &sink, &redactor, duplicate);
+        assert_duplicate_sdk_flush_is_held(&mut in_flight, &sink, &redactor, duplicate_flush).await;
+        assert_eq!(*sink.seq.lock().await, seq_before);
+        assert_eq!(sink.failed_nodes(), failed_before);
+        complete_duplicate_sdk_flush(&mut in_flight, &sink, &redactor, release_duplicate).await;
+        assert!(!in_flight.calls.contains_key(&fixture_id(42)));
+        assert_eq!(*sink.seq.lock().await, seq_before);
+        assert_eq!(sink.failed_nodes(), failed_before);
+
+        events
+            .send(ScriptEvent::Finished(Ok(None)))
+            .expect("finish after replies");
+        let outcome = tokio::time::timeout(STEP_BOUND, run)
+            .await
+            .expect("finish run");
+        assert!(outcome.ok, "{outcome:?}");
+        assert_eq!(outcome.failed_nodes, failed_before);
+        assert_duplicate_sdk_fifo_frames(&drain_captured_frames(&out, &captured), &raw_message);
+    }
+
+    fn receive_duplicate_sdk_reply(
+        in_flight: &mut InFlight,
+        sink: &super::SdkEventSink,
+        redactor: &Redactor,
+        duplicate: super::ExternalSettlement,
+    ) -> String {
+        assert_eq!(duplicate.reply().id, fixture_id(42));
+        assert!(!duplicate.reply().ok);
+        assert_eq!(duplicate.reply().value["kind"], "duplicate_node_id");
+        assert_eq!(duplicate.reply().value["node_id"], "failed#1");
+        let raw_message = duplicate.reply().value["message"]
+            .as_str()
+            .expect("typed message")
+            .to_owned();
+        redactor.register(&raw_message);
+        in_flight
+            .receive_reply(
+                &sink.out,
+                redactor,
+                super::BridgeReply::Settlement(duplicate),
+            )
+            .expect("receive duplicate reply");
+        raw_message
+    }
+
+    async fn assert_duplicate_sdk_flush_is_held(
+        in_flight: &mut InFlight,
+        sink: &super::SdkEventSink,
+        redactor: &Redactor,
+        duplicate_flush: oneshot::Receiver<()>,
+    ) {
+        {
+            let mut flush = std::pin::pin!(in_flight.flush_reply(Some(sink), redactor));
+            beside(flush.as_mut(), "duplicate reply flush", duplicate_flush)
+                .await
+                .expect("duplicate reply flush is held");
+            assert!(
+                poll_once(&mut flush).await.is_pending(),
+                "flush_reply must wait for the writer's receipt"
+            );
+        }
+        assert!(
+            in_flight.calls.contains_key(&fixture_id(42)),
+            "ID stays live during flush"
+        );
+    }
+
+    async fn complete_duplicate_sdk_flush(
+        in_flight: &mut InFlight,
+        sink: &super::SdkEventSink,
+        redactor: &Redactor,
+        release_duplicate: std::sync::mpsc::Sender<()>,
+    ) {
+        let mut flush = std::pin::pin!(in_flight.flush_reply(Some(sink), redactor));
+        assert!(poll_once(&mut flush).await.is_pending());
+        release_duplicate.send(()).expect("release duplicate flush");
+        assert!(
+            tokio::time::timeout(STEP_BOUND, flush)
+                .await
+                .expect("duplicate reply flush completes")
+                .expect("duplicate reply is written")
+        );
+    }
+
+    fn assert_duplicate_sdk_fifo_frames(frames: &[Value], raw_message: &str) {
+        let nodes: Vec<_> = frames
+            .iter()
+            .filter(|frame| {
+                matches!(
+                    frame["event"]["event"]["type"].as_str(),
+                    Some("node_started" | "node_finished")
+                )
+            })
+            .collect();
+        assert_eq!(nodes.len(), 2);
+        assert_eq!(nodes[0]["event"]["event"]["type"], "node_started");
+        assert_eq!(nodes[1]["event"]["event"]["type"], "node_finished");
+        assert!(
+            nodes
+                .iter()
+                .all(|frame| frame["event"]["event"]["node_id"] == "failed#1")
+        );
+        let terminal = terminal_frames(frames);
+        let [_, accepted, duplicate, summary] = terminal.as_slice() else {
+            panic!(
+                "expected finish, accepted reply, duplicate reply and run summary: {terminal:?}"
+            );
+        };
+        assert_eq!(accepted["id"], 41);
+        assert_eq!(accepted["ok"], true);
+        assert_eq!(accepted["value"]["exit_code"], 3);
+        assert_eq!(duplicate["id"], 42);
+        assert_eq!(duplicate["type"], "reply");
+        assert_eq!(duplicate["ok"], false);
+        assert_eq!(duplicate["value"]["message"], "***");
+        assert_eq!(duplicate["value"]["node_id"], "failed#1");
+        assert_eq!(duplicate["value"]["kind"], "duplicate_node_id");
+        assert!(
+            !serde_json::to_string(frames)
+                .expect("SDK frame JSON")
+                .contains(raw_message)
+        );
+        assert_eq!(
+            summary["event"]["seq"],
+            nodes[1]["event"]["seq"].as_u64().unwrap() + 1
+        );
+        assert_eq!(
+            summary["event"]["event"]["failed_nodes"],
+            json!(["failed#1"])
+        );
     }
 
     fn terminal_frames(frames: &[Value]) -> Vec<&Value> {
@@ -4325,7 +4476,7 @@ pub(in crate::commands::run) mod tests {
         let candidate = beside(run.as_mut(), "run", candidates.recv())
             .await
             .expect("completed call");
-        assert_eq!(candidate.reply().id, 41);
+        assert_eq!(candidate.reply().id, fixture_id(41));
         assert!(candidate.reply().ok);
         if !wall_clock {
             beside(run.as_mut(), "run", charge.started.notified()).await;
@@ -4351,7 +4502,7 @@ pub(in crate::commands::run) mod tests {
         assert_run_budget_result(run, kind).await;
         assert_settlement_budget_frames(
             &drain_captured_frames(&out, &captured),
-            kind,
+            Some(kind),
             boundary == BudgetBoundary::AfterAdmission,
         );
     }
@@ -4437,7 +4588,7 @@ pub(in crate::commands::run) mod tests {
         settlement: mpsc::UnboundedSender<super::ExternalSettlement>,
     ) {
         let sibling = super::HostCall::external_with_settlement(
-            42,
+            fixture_id(42),
             super::CallRequest {
                 kind: HostKind::Agent,
                 name: "helper".into(),
@@ -4503,7 +4654,12 @@ pub(in crate::commands::run) mod tests {
             .expect("retire after the deadline");
     }
 
-    fn assert_settlement_budget_frames(frames: &[Value], kind: BudgetKind, admitted_first: bool) {
+    /// `kind` is the run budget breached, `None` for a run that ends within it.
+    fn assert_settlement_budget_frames(
+        frames: &[Value],
+        kind: Option<BudgetKind>,
+        admitted_first: bool,
+    ) {
         let terminal: Vec<_> = frames
             .iter()
             .filter(|frame| {
@@ -4540,17 +4696,254 @@ pub(in crate::commands::run) mod tests {
         assert_eq!(node["ok"], true);
         let summary = &summary["event"]["event"];
         assert_eq!(summary["type"], "run_finished");
-        assert_eq!(summary["ok"], false);
-        assert_eq!(
-            summary["error"],
-            json!({"kind": "budget_exceeded", "budget_kind": kind})
-        );
+        assert_eq!(summary["ok"], kind.is_none());
+        match kind {
+            Some(kind) => assert_eq!(
+                summary["error"],
+                json!({"kind": "budget_exceeded", "budget_kind": kind})
+            ),
+            None => assert!(
+                summary.get("error").is_none(),
+                "the run must not breach on raw tokens: {summary}"
+            ),
+        }
         assert!(
             !summary["failed_nodes"]
                 .as_array()
                 .unwrap()
                 .contains(&json!("helper#1"))
         );
+    }
+
+    /// Answers once released with 12k prompt (`cache_reads` of them cached) and 3k completion tokens.
+    struct CacheHitTransport {
+        cache_reads: u32,
+        started: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl orno_core::llm::LlmTransport for CacheHitTransport {
+        async fn complete(
+            &self,
+            _req: orno_core::llm::LlmRequest,
+        ) -> Result<orno_core::llm::LlmResponse, orno_core::error::LlmError> {
+            self.started.notify_one();
+            self.release.notified().await;
+            Ok(orno_core::llm::LlmResponse {
+                content: "sibling reply".into(),
+                finish_reason: Some("stop".into()),
+                usage: Some(orno_core::llm::Usage {
+                    input_tokens: 12_000,
+                    output_tokens: 3_000,
+                    total_tokens: 15_000,
+                    cache_read_tokens: Some(self.cache_reads),
+                    ..Default::default()
+                }),
+                ..orno_core::llm::LlmResponse::default()
+            })
+        }
+    }
+
+    /// Runs the sibling `helper#2` through the real agent loop and executor, so its
+    /// usage is weighted and charged by production code, then holds it open.
+    struct WeightedSibling {
+        transport: Arc<CacheHitTransport>,
+        breaches: bool,
+        run_budget: std::sync::Mutex<Option<Arc<orno_core::agent::BudgetScope>>>,
+        result: std::sync::Mutex<
+            Option<Result<orno_core::node::NodeResponse, orno_core::error::NodeError>>,
+        >,
+        charged: tokio::sync::Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl orno_core::node::NodeExecutor for WeightedSibling {
+        async fn execute(
+            &self,
+            run_id: &str,
+            id: &str,
+            request: orno_core::node::NodeRequest,
+        ) -> Result<orno_core::node::NodeResponse, orno_core::error::NodeError> {
+            if id != "helper#2" {
+                return SettlementFixture.execute(run_id, id, request).await;
+            }
+            let orno_core::node::NodeRequest::Agent(agent) = &request else {
+                panic!("expected the sibling agent");
+            };
+            *self.run_budget.lock().unwrap() = agent.parent_budget.clone();
+            let transport: Arc<dyn orno_core::llm::LlmTransport> = self.transport.clone();
+            let agent = orno_core::agent::LoopAgent::with_defaults(
+                transport,
+                Arc::new(InMemorySink::new()),
+            );
+            let executor = orno_core::node::AgentExecutor::from_agent(Arc::new(agent));
+            let result = executor.execute(run_id, id, request).await;
+            // Checked by the test after the wake-up, so a wrong result fails with its own message.
+            *self.result.lock().unwrap() = Some(result);
+            self.charged.notify_one();
+            // Held open so only the run budget, not this call's settlement, ends the run.
+            std::future::pending().await
+        }
+    }
+
+    impl WeightedSibling {
+        /// `weighted` is the run's token spend once the sibling has charged.
+        fn assert_charged(&self, weighted: u64) {
+            let run_budget = self.run_budget.lock().unwrap().clone();
+            let run_budget = run_budget.expect("the sibling shares the run budget");
+            assert_eq!(
+                run_budget.tokens_used(),
+                weighted,
+                "the run's weighted spend"
+            );
+            let result = self.result.lock().unwrap().take();
+            let result = result.expect("the sibling recorded its result");
+            if self.breaches {
+                let Err(orno_core::error::NodeError::Execution { source, .. }) = result else {
+                    panic!("the sibling must breach the run token budget: {result:?}");
+                };
+                assert!(
+                    matches!(
+                        source.downcast_ref::<orno_core::AgentError>(),
+                        Some(orno_core::AgentError::BudgetExceeded {
+                            kind: BudgetKind::Tokens
+                        })
+                    ),
+                    "{source:?}"
+                );
+            } else {
+                assert!(result.is_ok(), "the weighted spend fits: {result:?}");
+            }
+        }
+    }
+
+    // 12k prompt + 3k completion is 15k raw against the 10k run cap. Cache reads weigh a
+    // tenth of the input price: 9k weigh 900, so the sibling spends 6.9k and fits; 3k weigh
+    // 300, so 12.3k breaches, before the candidate's admission or after it.
+    #[tokio::test]
+    async fn sdk_settlement_weighted_token_charge_governs_admission() {
+        for (cache_reads, boundary, breaches, weighted) in [
+            (9_000, BudgetBoundary::BeforeCommit, false, 6_900),
+            (3_000, BudgetBoundary::BeforeCommit, true, 12_300),
+            (3_000, BudgetBoundary::AfterAdmission, true, 12_300),
+        ] {
+            assert_weighted_settlement(cache_reads, boundary, breaches, weighted).await;
+        }
+    }
+
+    /// Streams the candidate `helper#1` while the queued cache-hit sibling `helper#2` charges.
+    async fn assert_weighted_settlement(
+        cache_reads: u32,
+        boundary: BudgetBoundary,
+        breaches: bool,
+        weighted: u64,
+    ) {
+        let (out, captured, first_flush, resume) = PausedSettlementWriter::start();
+        let sink = super::event_sink(out.clone());
+        let redactor = Arc::new(Redactor::default());
+        let sibling = Arc::new(WeightedSibling {
+            transport: Arc::new(CacheHitTransport {
+                cache_reads,
+                started: tokio::sync::Notify::new(),
+                release: tokio::sync::Notify::new(),
+            }),
+            breaches,
+            run_budget: std::sync::Mutex::new(None),
+            result: std::sync::Mutex::new(None),
+            charged: tokio::sync::Notify::new(),
+        });
+        let (runner, inputs) =
+            weighted_settlement_runner(sink.clone(), redactor.clone(), sibling.clone());
+        let (events, incoming) = mpsc::unbounded_channel();
+        let (settlement, mut candidates) = mpsc::unbounded_channel();
+        redactor.register("longer-seed-that-keeps-the-fixture-delta-buffered-until-settlement");
+        let (call, in_flight) = prepare_settlement_call(&out, &redactor, true, settlement.clone());
+        events.send(ScriptEvent::Call(call)).expect("send call");
+        queue_budget_sibling(&events, settlement);
+        let mut run = std::pin::pin!(
+            runner.run_with(inputs, |_| { Ok(super::ScriptRun::external(incoming)) })
+        );
+        let candidate = beside(run.as_mut(), "run", candidates.recv())
+            .await
+            .expect("completed call");
+        assert_eq!(candidate.reply().id, fixture_id(41));
+        assert!(candidate.reply().ok);
+        beside(run.as_mut(), "run", sibling.transport.started.notified()).await;
+        tokio::time::timeout(STEP_BOUND, first_flush)
+            .await
+            .expect("writer starts")
+            .expect("first flush held");
+        let charge = async {
+            sibling.transport.release.notify_one();
+            tokio::time::timeout(STEP_BOUND, sibling.charged.notified())
+                .await
+                .expect("sibling charges its usage");
+        };
+        let admission = BudgetAdmission {
+            sink: &sink,
+            redactor: &redactor,
+            in_flight,
+            candidate,
+        };
+        commit_around_budget(boundary, admission, charge).await;
+        sibling.assert_charged(weighted);
+        resume.send(()).expect("resume writer");
+        let frames = || drain_captured_frames(&out, &captured);
+        assert_weighted_end(run, &events, frames, breaches, boundary).await;
+    }
+
+    async fn assert_weighted_end(
+        run: impl Future<Output = super::ScriptRunOutcome>,
+        events: &mpsc::UnboundedSender<ScriptEvent>,
+        frames: impl FnOnce() -> Vec<Value>,
+        breaches: bool,
+        boundary: BudgetBoundary,
+    ) {
+        if breaches {
+            assert_run_budget_result(run, BudgetKind::Tokens).await;
+        } else {
+            events
+                .send(ScriptEvent::Finished(Ok(None)))
+                .expect("finish after the admitted reply");
+            let finished = tokio::time::timeout(STEP_BOUND, run)
+                .await
+                .expect("finish run");
+            assert!(finished.error.is_none(), "{finished:?}");
+        }
+        assert_settlement_budget_frames(
+            &frames(),
+            breaches.then_some(BudgetKind::Tokens),
+            !breaches || boundary == BudgetBoundary::AfterAdmission,
+        );
+    }
+
+    fn weighted_settlement_runner(
+        sink: Arc<dyn orno_core::events::EventSink>,
+        redactor: Arc<Redactor>,
+        executor: Arc<dyn orno_core::node::NodeExecutor>,
+    ) -> (ScriptRunner, ScriptRunInputs) {
+        let plan = json!({
+            "budget": {"max_agent_calls": 2, "timeout_secs": 10, "max_total_tokens": 10_000},
+            "agents": {"helper": {"model": "m", "provider": "openai", "allowed_tools": [],
+                "price": {"input_usd_per_mtok": 10.0, "output_usd_per_mtok": 20.0,
+                    "cache_read_usd_per_mtok": 1.0},
+                "policy": {"max_iterations": 1, "max_total_tokens": 1_000_000, "max_tool_calls": 0,
+                    "max_subagent_depth": 0, "allow_mutations": false, "allow_network": false}}}
+        });
+        let inputs = ScriptRunInputs {
+            run_id: "run_test".into(),
+            spec: Arc::new(serde_json::from_value(plan.clone()).expect("run plan")),
+            env: BTreeMap::new(),
+            clock_ms: 0.0,
+            plan_value: plan,
+            tape: ScriptTape::default(),
+            started_at: tokio::time::Instant::now(),
+        };
+        let mut registry = NodeRegistry::new();
+        registry.register("agent", executor);
+        let runner = ScriptRunner::new(sink, Arc::new(registry), redactor, RunnerConfig::default());
+        (runner, inputs)
     }
 
     async fn assert_settlement_registration(stream: bool, after_admission: bool) {
@@ -4622,9 +5015,9 @@ pub(in crate::commands::run) mod tests {
             .as_ref()
             .and_then(|agent| agent.deltas.clone());
         let mut in_flight = InFlight::default();
-        in_flight.calls.insert(41, pending);
+        in_flight.calls.insert(fixture_id(41), pending);
         let call = super::HostCall::external_with_settlement(
-            41,
+            fixture_id(41),
             super::CallRequest {
                 kind: HostKind::Agent,
                 name: "helper".into(),
@@ -4848,19 +5241,15 @@ pub(in crate::commands::run) mod tests {
         }
         let captured = CapturedFrames::default();
         let value = json!({"ok": true, "stdout": stdout, "stderr": "y".repeat(1500)});
-        let canonical = serde_json::to_string(&super::ReplyFrame {
-            id: 41,
-            ok: true,
-            frame_type: "reply",
-            value: &value,
-        })
-        .unwrap();
+        let canonical =
+            serde_json::to_string(&super::EngineFrame::reply(fixture_id(41), true, &value))
+                .unwrap();
         assert!(late_tokens.iter().any(|token| canonical.contains(token)));
         // Allow the newline and one alternate scalar escape above the compact reply size.
         let out = SdkOut::new(captured.clone(), canonical.len() + 6).expect("start writer");
         let mut in_flight = InFlight::default();
         in_flight.calls.insert(
-            41,
+            fixture_id(41),
             PendingCall {
                 kind: HostKind::Cmd,
                 node_id: Arc::from("fixture#1"),
@@ -4873,7 +5262,7 @@ pub(in crate::commands::run) mod tests {
                 &out,
                 &redactor,
                 ExternalReply {
-                    id: 41,
+                    id: fixture_id(41),
                     ok: true,
                     value: value.clone(),
                 },
@@ -4915,9 +5304,103 @@ pub(in crate::commands::run) mod tests {
         assert_eq!(reply["value"], settled);
     }
 
+    #[tokio::test]
+    async fn sdk_late_structured_reply_uses_resolved_agent_policy() {
+        let secret = "fixture-register-late";
+        let settled = json!({
+            "text": "rebuild from structured output",
+            "state": {},
+            "json": {"protected": "[REDACTED:FIELD]", "other": secret},
+        });
+        let schema = json!({"type": "object", "properties": {
+            "protected": {"type": "string"}, "other": {"type": "string"}
+        }, "required": ["protected", "other"]});
+        let defaults = json!({"pii": {"fields": [
+            {"id": "forbid-other", "pointer": "/json/other", "action": "block"}
+        ]}});
+        let override_ = json!({"pii": {"fields": [
+            {"id": "mask-protected", "pointer": "/json/protected", "action": "redact"}
+        ]}});
+        for (agent_policy, succeeds) in [
+            (override_.clone(), true),
+            (json!({}), false),
+            (json!({"pii": false}), true),
+        ] {
+            let reply = policy_reply_after_registration(
+                settled.clone(),
+                Some(schema.clone()),
+                &defaults,
+                &agent_policy,
+                &[secret],
+            )
+            .await;
+            assert_eq!(reply["ok"], succeeds, "{reply}");
+            if succeeds {
+                let text = reply["value"]["text"].as_str().unwrap();
+                let parsed: Value = serde_json::from_str(text).unwrap();
+                assert_eq!(reply["value"]["json"], parsed);
+                assert_eq!(
+                    parsed,
+                    json!({"protected": "[REDACTED:FIELD]", "other": "***"})
+                );
+            } else {
+                assert_eq!(reply["value"]["kind"], "privacy_blocked");
+            }
+        }
+
+        let mut strict_schema = schema;
+        strict_schema["properties"]["other"]["const"] = json!(secret);
+        let reply = policy_reply_after_registration(
+            settled,
+            Some(strict_schema),
+            &defaults,
+            &override_,
+            &[secret],
+        )
+        .await;
+        assert_eq!(reply["ok"], false);
+        assert_eq!(reply["value"]["kind"], "privacy_blocked");
+    }
+
     async fn reply_after_registration(
+        settled: Value,
+        schema: Option<Value>,
+        late_tokens: &[&str],
+    ) -> Value {
+        policy_reply_after_registration(settled, schema, &json!({}), &json!({}), late_tokens).await
+    }
+
+    fn reply_fixture_plan(
+        schema: Option<Value>,
+        defaults: &Value,
+        agent_policy: &Value,
+    ) -> super::PipelineSpec {
+        let mut agent = json!({
+            "provider": "openai", "model": "m",
+            "policy": {"max_iterations": 1, "max_total_tokens": 1000,
+                       "max_tool_calls": 1, "max_subagent_depth": 0,
+                       "allow_mutations": false, "allow_network": false}
+        });
+        if let Some(schema) = schema {
+            agent["output_schema"] = schema;
+        }
+        agent["middleware"] = agent_policy.clone();
+        super::PipelineSpec::from_plan_value(
+            json!({
+                "budget": {"max_agent_calls": 1, "timeout_secs": 30},
+                "middleware": defaults,
+                "agents": {"helper": agent},
+            }),
+            &[],
+        )
+        .expect("valid fixture plan")
+    }
+
+    async fn policy_reply_after_registration(
         mut settled: Value,
         schema: Option<Value>,
+        defaults: &Value,
+        agent_policy: &Value,
         late_tokens: &[&str],
     ) -> Value {
         use orno_core::middleware::{ResolvedMiddleware, privacy::Boundary};
@@ -4925,17 +5408,7 @@ pub(in crate::commands::run) mod tests {
         let captured = CapturedFrames::default();
         let out = SdkOut::new(captured.clone(), 4096).expect("start writer");
         let (mut session, requests) = session_with_output(out.clone());
-        let mut agent = json!({});
-        if let Some(schema) = schema {
-            agent["output_schema"] = schema;
-        }
-        let start: super::StartRequest = serde_json::from_value(json!({
-            "plan": {"agents": {"helper": agent}},
-            "env": {},
-            "secrets": {},
-        }))
-        .expect("SDK start request");
-        session.structured_replies = start.structured_replies();
+        session.set_structured_replies(&reply_fixture_plan(schema, defaults, agent_policy));
         let (events, mut runner_events) = mpsc::unbounded_channel();
         let redactor = Arc::new(Redactor::default());
         let request = serde_json::from_value(json!({
@@ -5007,13 +5480,13 @@ pub(in crate::commands::run) mod tests {
         }
 
         let mut in_flight = InFlight::default();
-        in_flight.calls.insert(41, call);
+        in_flight.calls.insert(fixture_id(41), call);
         in_flight
             .queue_reply(
                 &out,
                 &redactor,
                 ExternalReply {
-                    id: 41,
+                    id: fixture_id(41),
                     ok: true,
                     value: json!({"text": "*** tail"}),
                 },
@@ -5065,13 +5538,13 @@ pub(in crate::commands::run) mod tests {
             });
 
             let mut in_flight = InFlight::default();
-            in_flight.calls.insert(41, call);
+            in_flight.calls.insert(fixture_id(41), call);
             in_flight
                 .queue_reply(
                     &out,
                     &redactor,
                     ExternalReply {
-                        id: 41,
+                        id: fixture_id(41),
                         ok: true,
                         value: json!({"text": "safe reply", "state": {}}),
                     },
@@ -5113,14 +5586,14 @@ pub(in crate::commands::run) mod tests {
         let mut in_flight = InFlight::default();
         in_flight
             .calls
-            .insert(41, prepare_test_agent(&out, &redactor, false));
+            .insert(fixture_id(41), prepare_test_agent(&out, &redactor, false));
         redactor.register("cancelled");
         in_flight
             .queue_reply(
                 &out,
                 &redactor,
                 ExternalReply {
-                    id: 41,
+                    id: fixture_id(41),
                     ok: false,
                     value: json!({
                         "kind": "cancelled", "reason": "host decision", "message": "host decision",
@@ -5134,6 +5607,93 @@ pub(in crate::commands::run) mod tests {
         assert_eq!(frames[0]["value"]["kind"], "privacy_blocked");
         assert_eq!(frames[0]["value"]["node_id"], "privacy-refusal:41");
     }
+
+    // Reasoning delta filtering tests begin.
+    /// Feeds `deltas` to a streamed agent call's SDK observer, settles it, and returns the frames.
+    fn sdk_frames_for(deltas: &[orno_core::llm::StreamDelta]) -> Vec<Value> {
+        use orno_core::llm::StreamObserver;
+
+        let captured = CapturedFrames::default();
+        let out = SdkOut::new(captured.clone(), 4096).expect("start writer");
+        let redactor = Arc::new(Redactor::default());
+        let call = prepare_test_agent(&out, &redactor, true);
+        let observer = call
+            .agent
+            .as_ref()
+            .unwrap()
+            .deltas
+            .as_ref()
+            .expect("stream observer");
+        for delta in deltas {
+            observer.on_delta(delta);
+        }
+        let mut in_flight = InFlight::default();
+        in_flight.calls.insert(fixture_id(41), call);
+        in_flight
+            .queue_reply(
+                &out,
+                &redactor,
+                ExternalReply {
+                    id: fixture_id(41),
+                    ok: true,
+                    value: json!({"text": "visible answer", "state": {}}),
+                },
+            )
+            .expect("reply");
+        drain_captured_frames(&out, &captured)
+    }
+
+    fn joined_delta_text(frames: &[Value]) -> String {
+        frames
+            .iter()
+            .filter(|frame| frame["type"] == "delta")
+            .inspect(|frame| assert_eq!(frame["kind"], "text", "{frame}"))
+            .map(|frame| frame["text"].as_str().expect("delta text").to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn sdk_deltas_ignore_reasoning() {
+        use orno_core::llm::StreamDelta;
+
+        let frames = sdk_frames_for(&[
+            StreamDelta::Reasoning {
+                text: "hidden chain of thought".into(),
+            },
+            StreamDelta::Text {
+                text: "visible ".into(),
+            },
+            StreamDelta::Reasoning {
+                text: "more hidden thought".into(),
+            },
+            StreamDelta::Text {
+                text: "answer".into(),
+            },
+        ]);
+
+        assert_eq!(joined_delta_text(&frames), "visible answer");
+        let wire = Value::Array(frames.clone()).to_string();
+        assert!(!wire.contains("hidden"), "{wire}");
+        assert_eq!(frames.last().unwrap()["type"], "reply");
+    }
+
+    #[test]
+    fn sdk_deltas_forward_text_only_streams_unchanged() {
+        use orno_core::llm::StreamDelta;
+
+        let frames = sdk_frames_for(&[
+            StreamDelta::Text {
+                text: "visible ".into(),
+            },
+            StreamDelta::Text {
+                text: "answer".into(),
+            },
+        ]);
+
+        assert_eq!(joined_delta_text(&frames), "visible answer");
+        assert_eq!(frames.last().unwrap()["type"], "reply");
+    }
+    // Reasoning delta filtering tests end.
 
     pub(in crate::commands::run) fn drain_captured_frames(
         out: &SdkOut,
@@ -5159,9 +5719,14 @@ pub(in crate::commands::run) mod tests {
         .expect("agent call");
         let (session, _requests) = session_with_output(out.clone());
         let (replies, _receiver) = mpsc::unbounded_channel();
-        let (_, pending) = call
-            .prepare(&mut HashMap::new(), replies, &session, redactor)
-            .expect("prepare agent call");
+        let (_, pending) = super::prepare_call(
+            call,
+            &mut HashMap::new(),
+            super::ReplySender::Legacy(replies),
+            &session,
+            redactor,
+        )
+        .expect("prepare agent call");
         pending
     }
 
@@ -5240,7 +5805,7 @@ pub(in crate::commands::run) mod tests {
             .expect("agent call");
             requests.try_send(Ok(call)).expect("queue call");
             requests
-                .try_send(Ok(Incoming::Cancel { id: 1 }))
+                .try_send(Ok(Incoming::Cancel { id: fixture_id(1) }))
                 .expect("queue cancel");
             requests
                 .try_send(Ok(terminal))
@@ -5270,3 +5835,61 @@ pub(in crate::commands::run) mod tests {
         }
     }
 }
+// U5d SDK settlement test region end
+
+// BEGIN U5 RUST CUSTOM SDK TESTS
+#[cfg(test)]
+mod rust_custom_tests {
+    use super::tests::{CapturedFrames, drain_captured_frames, fixture_id};
+    use super::{InFlight, PendingCall, SdkOut};
+    use orno_core::error::ScriptError;
+    use orno_core::events::Redactor;
+    use orno_core::script::{ExternalReply, HostKind};
+    use serde_json::json;
+    use std::sync::Arc;
+
+    #[test]
+    fn sdk_reply_adapter_refuses_rust_only_custom_kind() {
+        let captured = CapturedFrames::default();
+        let out = SdkOut::new(captured.clone(), 4096).expect("start FIFO writer");
+        let redactor = Redactor::default();
+        let mut in_flight = InFlight::default();
+        for (id, ok, value) in [
+            (41, true, json!({"visible": "value"})),
+            (
+                42,
+                false,
+                json!({
+                    "kind": "executor_error",
+                    "error": "custom fixture failed",
+                    "message": "custom fixture failed",
+                    "node_id": "custom/fixture#1",
+                }),
+            ),
+        ] {
+            let id = fixture_id(id);
+            in_flight.calls.insert(
+                id,
+                PendingCall {
+                    kind: HostKind::Custom,
+                    node_id: Arc::from("custom/fixture#1"),
+                    structured_reply: None,
+                    agent: None,
+                },
+            );
+            let result = in_flight.queue_reply(&out, &redactor, ExternalReply { id, ok, value });
+            let Err(ScriptError::Engine(message)) = result else {
+                panic!("expected an explicit SDK refusal for the Rust-only reply: {result:?}");
+            };
+            let reason = message.to_ascii_lowercase();
+            assert!(
+                reason.contains("custom")
+                    || (reason.contains("unsupported") && reason.contains("kind")),
+                "{message}"
+            );
+            assert!(in_flight.writing.is_none());
+        }
+        assert!(drain_captured_frames(&out, &captured).is_empty());
+    }
+}
+// END U5 RUST CUSTOM SDK TESTS
