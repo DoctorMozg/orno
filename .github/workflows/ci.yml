@@ -187,7 +187,7 @@ jobs:
       - working-directory: npm/orno
         run: |
           npm ci --omit=optional --ignore-scripts
-          npm test
+          ORNO_BINARY="$GITHUB_WORKSPACE/target/debug/orno" npm test
           npm run build:examples
           ORNO_BINARY="$GITHUB_WORKSPACE/target/debug/orno" npm run test:middleware
 
@@ -212,11 +212,11 @@ jobs:
       - run: python -m ruff check python scripts
       - run: python -m ruff format --check python scripts
       - run: python -m mypy --strict --disallow-any-explicit python/src python/tests python/examples scripts
-      - name: SDK event types drift gate
-        # The SDK event types are generated from schemas/events.schema.json.
+      - name: SDK types drift gate
         run: |
-          python scripts/generate_event_types.py
-          git diff --exit-code -- python/src/orno/_events.py npm/orno/src/events.ts
+          python scripts/generate_pipeline_types.py --check
+          python scripts/generate_event_types.py --check
+      - run: python -m pytest -q scripts/test_generate_pipeline_types.py
       - run: cargo build --locked -p orno
       - run: ORNO_BINARY="$GITHUB_WORKSPACE/target/debug/orno" python -m pytest -q python/tests
 

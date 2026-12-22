@@ -15,16 +15,21 @@ from orno import (
     Effort,
     EffortResolution,
     EventEnvelope,
+    ImageMediaType,
     ImagePart,
     JsonValue,
+    JwtAlgorithm,
     KnownEvent,
     LlmRequestFailedEvent,
     McpDefaults,
     McpHttpConfig,
+    McpOAuthClientSecretAuth,
+    McpOAuthPrivateKeyJwtAuth,
     McpStdioConfig,
     MiddlewareConfig,
     PlanContext,
     PlanSpec,
+    ReasoningPart,
     ReportedUsage,
     RunContext,
     RunFinishedEvent,
@@ -172,7 +177,8 @@ def check_mcp_defaults() -> McpDefaults:
 
 
 def check_images() -> list[ChatMessage]:
-    png: ImagePart = {"media_type": "image/png", "data": "iVBORw0KGgo="}
+    media_type: ImageMediaType = "image/png"
+    png: ImagePart = {"media_type": media_type, "data": "iVBORw0KGgo="}
     user: UserMessage = {"role": "user", "content": "Describe it.", "images": [png]}
     result: ToolResultMessage = {
         "role": "tool_result",
@@ -190,10 +196,11 @@ async def converse(ctx: RunContext) -> str:
     assert_type(first.transcript, tuple[ChatMessage, ...])
     second = await ctx.agent["review"]("", history=first.transcript)
     call: ChatToolCall = {"call_id": "c1", "fn_name": "Read", "fn_arguments": {"p": 1}}
+    parts: list[ReasoningPart] = [{"type": "block", "data": {"type": "thinking"}}]
     tool_calls: ToolCallsMessage = {
         "role": "tool_calls",
         "calls": [call],
-        "reasoning": [{"type": "thinking"}],
+        "reasoning": parts,
     }
     result: ToolResultMessage = {"role": "tool_result", "call_id": "c1", "content": ""}
     reply: AssistantMessage = {"role": "assistant", "content": second.text}
@@ -266,3 +273,39 @@ RUN_TIMEOUT: WorkerTimeoutDetails = {
 }
 
 HIGH_EFFORT: EffortResolution = {"requested": "HIGH", "resolved": "high"}
+
+
+def check_oauth() -> PlanSpec:
+    shared: McpOAuthClientSecretAuth = {
+        "kind": "oauth_client_secret",
+        "client_id": "sdk",
+        "client_secret": orno.secret("MCP_CLIENT_SECRET"),
+        "resource": None,
+    }
+    algorithm: JwtAlgorithm = "ES256"
+    signed: McpOAuthPrivateKeyJwtAuth = {
+        "kind": "oauth_private_key_jwt",
+        "client_id": "sdk",
+        "private_key": orno.secret("MCP_KEY"),
+        "algorithm": algorithm,
+        "audience": None,
+    }
+    signed["algorithm"] = "HS256"  # type: ignore[typeddict-item]
+    return {
+        "budget": {"max_agent_calls": 1, "timeout_secs": 30, "max_cmd_calls": None},
+        "git": None,
+        "retry": None,
+        "mcp_defaults": None,
+        "mcp_servers": {
+            "shared": {
+                "transport": "http",
+                "url": "https://example.org/mcp",
+                "auth": shared,
+            },
+            "signed": {
+                "transport": "http",
+                "url": "https://example.org/mcp",
+                "auth": signed,
+            },
+        },
+    }

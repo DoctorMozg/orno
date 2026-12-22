@@ -1,7 +1,7 @@
 import { isAsyncFunction, isGeneratorFunction } from "node:util/types";
 import type { RunSignal } from "./index.js";
 import type {
-  AgentCallOptions, AgentResult, CmdCallOptions, GitSpec, MergeOptions, PlanSpec,
+  AgentCallOptions, AgentResult, CallMetadata, CmdCallOptions, GitSpec, MergeOptions, PlanSpec,
   RunContext as PipelineRunContext, Worktree, WorktreeCreateOptions,
 } from "./pipeline-types.js";
 import type { CallFrame } from "./protocol.js";
@@ -92,7 +92,7 @@ type Dispatch = <Result>(call: Omit<CallFrame, "type" | "id">, controls?: CallCo
 
 type ExecutionOptions = { phase?: string; label?: string };
 
-function metadata(options: ExecutionOptions): ExecutionOptions {
+function metadata(options: CallMetadata): ExecutionOptions {
   const { phase, label } = options;
   return {
     ...(phase === undefined ? {} : { phase }),

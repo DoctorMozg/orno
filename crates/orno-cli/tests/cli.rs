@@ -1179,46 +1179,100 @@ fn middleware_declarations_are_published_in_schema_and_types() {
     let types = std::str::from_utf8(&types.get_output().stdout).unwrap();
     assert_eq!(types, include_str!("../src/orno.d.ts"));
     assert_eq!(types.matches("middleware?: MiddlewareConfig").count(), 2);
-    let plugins = schema["$defs"]["MiddlewareConfig"]["properties"]
-        .as_object()
-        .unwrap();
-    for plugin in plugins.keys() {
-        assert!(types.contains(&format!("{plugin}?:")));
-    }
-    let (_, middleware_types) = types.split_once("type PrivacyAction").unwrap();
-    let (middleware_types, _) = middleware_types
-        .split_once("interface AgentConfig")
-        .unwrap();
-    let declaration = middleware_types
-        .lines()
-        .filter(|line| !line.trim_start().starts_with("/**"))
-        .collect::<Vec<_>>()
-        .join(" ");
-    let expected = r#"
-        = "redact" | "block";
-        type PiiRecognizer =
-          | { id: string; action: PrivacyAction; kind: "email" | "luhn" }
-          | { id: string; action: PrivacyAction; kind: "regex"; pattern: string };
-        interface MiddlewareConfig {
-          command_filter?: Record<string, never> | false;
-          compression?: Record<string, never> | false;
-          context_budget?: {
-            window_tokens: number;
-            completion_reserve: number;
-            tools?: string[];
-          } | false;
-          pii?: {
-            fields?: { id: string; action: PrivacyAction; pointer: string }[];
-            recognizers?: PiiRecognizer[];
-          } | false;
-          cache_telemetry?: Record<string, never> | false;
-          prompt_cache?: { ttl?: "5m" | "1h" } | false;
+    let declaration_body = |name: &str| {
+        let (_, body) = types.split_once(&format!("interface {name} {{\n")).unwrap();
+        let (body, _) = body.split_once("\n}").unwrap();
+        let mut source = String::new();
+        let mut rest = body;
+        while let Some((before, comment)) = rest.split_once("/*") {
+            source.push_str(before);
+            rest = comment.split_once("*/").unwrap().1;
         }
-    "#;
+        source.push_str(rest);
+        source
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let alias = |name: &str| {
+        let (_, body) = types.split_once(&format!("type {name} = ")).unwrap();
+        body.split_once(';').unwrap().0
+    };
+    for consumer in ["AgentConfig", "PlanSpec"] {
+        assert!(declaration_body(consumer).contains("middleware?: MiddlewareConfig;"));
+    }
+    let defs = &schema["$defs"];
+    let plugins = defs["MiddlewareConfig"]["properties"].as_object().unwrap();
+    let middleware = declaration_body("MiddlewareConfig");
+    assert_eq!(middleware.matches(';').count(), plugins.len());
+
+    for (plugin, settings) in [
+        ("cache_telemetry", "CacheTelemetrySettings"),
+        ("command_filter", "CommandFilterSettings"),
+        ("compression", "CompressionSettings"),
+        ("context_budget", "ContextBudgetSettings"),
+        ("pii", "PiiSettings"),
+        ("prompt_cache", "PromptCacheSettings"),
+    ] {
+        let reference = plugins[plugin]["$ref"].as_str().unwrap();
+        let name = reference.strip_prefix("#/$defs/").unwrap();
+        assert!(middleware.contains(&format!("{plugin}?: {name};")));
+        assert_eq!(
+            defs[name]["anyOf"],
+            json!([
+                { "$ref": format!("#/$defs/{settings}") },
+                { "$ref": "#/$defs/DisabledMiddleware" }
+            ])
+        );
+        assert_eq!(alias(name), format!("{settings} | DisabledMiddleware"));
+    }
+    assert_eq!(plugins.len(), 6);
+    assert_eq!(alias("DisabledMiddleware"), "false");
+    for name in [
+        "CacheTelemetrySettings",
+        "CommandFilterSettings",
+        "CompressionSettings",
+    ] {
+        assert_eq!(alias(name), "Record<string, never>");
+    }
     assert_eq!(
-        declaration.split_whitespace().collect::<Vec<_>>(),
-        expected.split_whitespace().collect::<Vec<_>>()
+        declaration_body("ContextBudgetSettings"),
+        "completion_reserve: number; tools?: string[]; window_tokens: number;"
     );
+    assert_eq!(
+        declaration_body("PiiSettings"),
+        "fields?: PiiFieldRule[]; recognizers?: PiiRecognizer[];"
+    );
+    assert_eq!(
+        declaration_body("PiiFieldRule"),
+        "action: PrivacyAction; id: string; pointer: string;"
+    );
+    assert_eq!(
+        alias("PiiRecognizer"),
+        "BuiltinPiiRecognizer | RegexPiiRecognizer"
+    );
+    assert_eq!(
+        alias("BuiltinPiiRecognizer"),
+        "EmailPiiRecognizer | LuhnPiiRecognizer"
+    );
+    for (name, kind) in [
+        ("EmailPiiRecognizer", "email"),
+        ("LuhnPiiRecognizer", "luhn"),
+    ] {
+        assert_eq!(
+            declaration_body(name),
+            format!("kind: \"{kind}\"; action: PrivacyAction; id: string;")
+        );
+    }
+    assert_eq!(
+        declaration_body("RegexPiiRecognizer"),
+        r#"kind: "regex"; action: PrivacyAction; id: string; pattern: string;"#
+    );
+    assert_eq!(alias("PrivacyAction"), r#""redact" | "block""#);
+    assert_eq!(declaration_body("PromptCacheSettings"), "ttl?: CacheTtl;");
+    assert_eq!(alias("CacheTtl"), r#""5m" | "1h""#);
 }
 
 #[test]
