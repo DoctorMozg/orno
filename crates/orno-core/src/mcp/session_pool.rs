@@ -10,7 +10,7 @@ use tokio::time::Instant;
 use tracing::instrument;
 
 use super::{McpClient, McpTool, RmcpClient};
-use crate::error::{McpError, McpStartupTimeout};
+use crate::error::{McpAuthFailure, McpError, McpStartupTimeout};
 use crate::events::{Event, EventSink, Redactor};
 use crate::pipeline::{McpServerConfig, PipelineSpec, expand_agent_wildcards};
 use crate::tool::{McpToolHandler, McpToolHandlerConfig, ToolEffect, ToolHandler};
@@ -51,7 +51,7 @@ pub enum McpSessionStartError {
         server: String,
         /// Redacted summary suitable for a run failure event.
         reason: String,
-        /// The underlying failure, with payloads omitted in metadata-only mode.
+        /// Typed startup details with protected transport diagnostics.
         #[source]
         source: Box<dyn std::error::Error + Send + Sync>,
     },
@@ -76,6 +76,7 @@ impl McpSessionPool {
         config: McpSessionConfig,
         cancelled: impl Future<Output = ()>,
     ) -> Result<Self, McpSessionStartError> {
+        let startup_deadline = config.started_at + Duration::from_secs(spec.budget.timeout_secs);
         let mut pool = Self {
             config,
             clients: Vec::new(),
@@ -85,7 +86,7 @@ impl McpSessionPool {
         let result = tokio::select! {
             biased;
             () = &mut cancelled => Err(McpSessionStartError::Cancelled),
-            result = pool.initialize(spec) => result,
+            result = pool.initialize(spec, startup_deadline) => result,
         };
         match result {
             Ok(names) => {
@@ -111,7 +112,7 @@ impl McpSessionPool {
                 let mut drain = std::pin::pin!(async {
                     let _ = tokio::join!(
                         biased;
-                        tokio::time::timeout_at(deadline, sink.record(crash)),
+                        tokio::time::timeout_at(deadline.min(startup_deadline), sink.record(crash)),
                         pool.shutdown_until(deadline),
                     );
                 });
@@ -135,6 +136,7 @@ impl McpSessionPool {
     async fn initialize(
         &mut self,
         spec: &PipelineSpec,
+        deadline: Instant,
     ) -> Result<BTreeMap<String, Vec<String>>, McpSessionStartError> {
         let referenced = spec.referenced_mcp_servers();
         let mut names = BTreeMap::new();
@@ -143,43 +145,65 @@ impl McpSessionPool {
                 tracing::info!(mcp.server = %server, "skipping MCP server no agent references");
                 continue;
             }
-            let (client, tools) = match self.connect(spec, server, cfg).await {
-                Ok(result) => result,
-                Err(error) => return Err(self.start_error(server, error)),
+            let deadline_error = || run_deadline_error(server, spec.budget.timeout_secs);
+            let result = tokio::select! {
+                biased;
+                () = tokio::time::sleep_until(deadline) => Err(deadline_error()),
+                result = self.initialize_server(spec, server, cfg, deadline) => result,
             };
-            // Own the connected client before publishing anything that can await.
-            self.clients.push(Arc::clone(&client));
-            self.config
-                .sink
-                .record(Event::McpServerHandshaked {
-                    run_id: self.config.run_id.clone(),
-                    server: server.clone(),
-                    tool_count: u32::try_from(tools.len()).unwrap_or(u32::MAX),
+            let tool_names = result
+                .and_then(|names| {
+                    if Instant::now() < deadline {
+                        Ok(names)
+                    } else {
+                        Err(deadline_error())
+                    }
                 })
-                .await;
-            let effect = ToolEffect::from(cfg.effect());
-            tracing::debug!(mcp.server = %server, mcp.effect = ?effect, "binding MCP tools to the declared effect");
-            let mut tool_names = Vec::with_capacity(tools.len());
-            for tool in tools {
-                self.handlers.push(Arc::new(McpToolHandler::new(
-                    McpToolHandlerConfig {
-                        tool_name: format!("mcp.{server}.{}", tool.name),
-                        server: server.clone(),
-                        tool: tool.name.clone(),
-                        description: tool.description,
-                        schema: tool.schema,
-                        body_excerpt_max_bytes: self.config.body_excerpt_max_bytes,
-                        redactor: Arc::clone(&self.config.redactor),
-                        effect,
-                    },
-                    Arc::clone(&client),
-                    Arc::clone(&self.config.sink),
-                )));
-                tool_names.push(tool.name);
-            }
+                .map_err(|error| self.start_error(server, &error))?;
             names.insert(server.clone(), tool_names);
         }
         Ok(names)
+    }
+
+    async fn initialize_server(
+        &mut self,
+        spec: &PipelineSpec,
+        server: &str,
+        cfg: &McpServerConfig,
+        deadline: Instant,
+    ) -> Result<Vec<String>, McpError> {
+        let (client, tools) = self.connect(spec, server, cfg, deadline).await?;
+        // Own the connected client before publishing anything that can await.
+        self.clients.push(Arc::clone(&client));
+        self.config
+            .sink
+            .record(Event::McpServerHandshaked {
+                run_id: self.config.run_id.clone(),
+                server: server.to_owned(),
+                tool_count: u32::try_from(tools.len()).unwrap_or(u32::MAX),
+            })
+            .await;
+        let effect = ToolEffect::from(cfg.effect());
+        tracing::debug!(mcp.server = %server, mcp.effect = ?effect, "binding MCP tools to the declared effect");
+        let mut tool_names = Vec::with_capacity(tools.len());
+        for tool in tools {
+            self.handlers.push(Arc::new(McpToolHandler::new(
+                McpToolHandlerConfig {
+                    tool_name: format!("mcp.{server}.{}", tool.name),
+                    server: server.to_owned(),
+                    tool: tool.name.clone(),
+                    description: tool.description,
+                    schema: tool.schema,
+                    body_excerpt_max_bytes: self.config.body_excerpt_max_bytes,
+                    redactor: Arc::clone(&self.config.redactor),
+                    effect,
+                },
+                Arc::clone(&client),
+                Arc::clone(&self.config.sink),
+            )));
+            tool_names.push(tool.name);
+        }
+        Ok(tool_names)
     }
 
     #[instrument(skip_all, fields(mcp.server = %server))]
@@ -188,6 +212,7 @@ impl McpSessionPool {
         spec: &PipelineSpec,
         server: &str,
         cfg: &McpServerConfig,
+        deadline: Instant,
     ) -> Result<DiscoveredServer, McpError> {
         let transport = match cfg {
             McpServerConfig::Stdio(_) => "stdio",
@@ -202,6 +227,9 @@ impl McpSessionPool {
             })
             .await;
 
+        if Instant::now() >= deadline {
+            return Err(run_deadline_error(server, spec.budget.timeout_secs));
+        }
         let defaults = spec.mcp_defaults.as_ref();
         let client = match cfg {
             McpServerConfig::Stdio(cfg) => RmcpClient::new_stdio(server.to_owned(), cfg, defaults)?
@@ -210,44 +238,71 @@ impl McpSessionPool {
                 .with_redactor(Arc::clone(&self.config.redactor)),
         };
 
-        let limit_secs = spec.budget.timeout_secs;
-        let deadline = self.config.started_at + Duration::from_secs(limit_secs);
         let client = Arc::new(
             client
                 .with_run_deadline(deadline.into_std())
                 .with_metadata_only_tracing(self.config.metadata_only),
         );
-        let tools = tokio::time::timeout_at(deadline, client.initialize())
-            .await
-            .map_err(|_| McpError::HandshakeFailed {
-                server: server.to_owned(),
-                source: Box::new(McpStartupTimeout {
-                    server: server.to_owned(),
-                    limit_secs,
-                    limit: "budget.timeout_secs",
-                }),
-            })??;
+        if Instant::now() >= deadline {
+            return Err(run_deadline_error(server, spec.budget.timeout_secs));
+        }
+        let tools = client.initialize().await?;
         Ok((client, tools))
     }
 
-    fn start_error(&self, server: &str, error: McpError) -> McpSessionStartError {
-        let text = match std::error::Error::source(&error)
-            .and_then(|s| s.downcast_ref::<McpStartupTimeout>())
-        {
-            Some(timeout) => timeout.to_string(),
-            None => error.to_string(),
-        };
-        let reason = self.config.redactor.redact(&text).into_owned();
-        let source: Box<dyn std::error::Error + Send + Sync> = if self.config.metadata_only {
-            Box::new(std::io::Error::other(reason.clone()))
+    fn start_error(&self, server: &str, error: &McpError) -> McpSessionStartError {
+        let server = self.config.redactor.redact(server).into_owned();
+        let underlying = std::error::Error::source(error);
+        let source = self.safe_start_source(underlying, &server);
+        let reason = if source.is::<McpStartupTimeout>() {
+            source.to_string()
         } else {
-            Box::new(error)
+            self.config.redactor.redact(&error.to_string()).into_owned()
+        };
+        let source = if matches!(error, McpError::SpawnFailed { .. }) {
+            McpError::SpawnFailed {
+                server: server.clone(),
+                source,
+            }
+        } else {
+            McpError::HandshakeFailed {
+                server: server.clone(),
+                source,
+            }
         };
         McpSessionStartError::Server {
-            server: server.to_owned(),
+            server,
             reason,
-            source,
+            source: Box::new(source),
         }
+    }
+
+    fn safe_start_source(
+        &self,
+        source: Option<&(dyn std::error::Error + 'static)>,
+        server: &str,
+    ) -> Box<dyn std::error::Error + Send + Sync> {
+        if let Some(timeout) = source.and_then(|error| error.downcast_ref::<McpStartupTimeout>()) {
+            return Box::new(McpStartupTimeout {
+                server: server.to_owned(),
+                limit_secs: timeout.limit_secs,
+                limit: timeout.limit,
+            });
+        }
+        if let Some(auth) = source.and_then(|error| error.downcast_ref::<McpAuthFailure>()) {
+            return Box::new(McpAuthFailure {
+                phase: auth.phase,
+                detail: if self.config.metadata_only {
+                    "details omitted by privacy policy".to_owned()
+                } else {
+                    self.config.redactor.redact(&auth.detail).into_owned()
+                },
+            });
+        }
+        if let Some(io) = source.and_then(|error| error.downcast_ref::<std::io::Error>()) {
+            return Box::new(std::io::Error::from(io.kind()));
+        }
+        Box::new(std::io::Error::other("MCP transport details omitted"))
     }
 
     /// Close every session concurrently under a shared five-second deadline.
@@ -299,6 +354,17 @@ impl McpSessionPool {
                 tracing::warn!(cancelled = error.is_cancelled(), "MCP shutdown task failed");
             }
         }
+    }
+}
+
+fn run_deadline_error(server: &str, limit_secs: u64) -> McpError {
+    McpError::HandshakeFailed {
+        server: server.to_owned(),
+        source: Box::new(McpStartupTimeout {
+            server: server.to_owned(),
+            limit_secs,
+            limit: "budget.timeout_secs",
+        }),
     }
 }
 
@@ -485,6 +551,102 @@ if mode == "resist":
             spec.agents["a"].allowed_tools,
             ["mcp.first.*", "mcp.later.*"]
         );
+    }
+
+    struct StalledStartupSink {
+        inner: InMemorySink,
+        handshake: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl EventSink for StalledStartupSink {
+        async fn record(&self, event: Event) {
+            if (self.handshake && matches!(event, Event::McpServerHandshaked { .. }))
+                || (!self.handshake && matches!(event, Event::McpServerStarting { .. }))
+            {
+                std::future::pending::<()>().await;
+            }
+            self.inner.record(event).await;
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::starting(false)]
+    #[case::handshaked(true)]
+    #[tokio::test]
+    async fn startup_deadline_includes_lifecycle_publication(#[case] handshake: bool) {
+        if handshake && !python_available() {
+            return;
+        }
+        let command = if handshake {
+            server("normal")
+        } else {
+            json!({"transport":"stdio","command":["false"],"effect":"read_only"})
+        };
+        let mut spec = plan(&json!({"first":command}), &["mcp.first.*"], 1);
+        let sink = Arc::new(StalledStartupSink {
+            inner: InMemorySink::new(),
+            handshake,
+        });
+        let result = tokio::time::timeout(
+            Duration::from_secs(4),
+            McpSessionPool::start(&mut spec, config(sink.clone()), std::future::pending()),
+        )
+        .await
+        .expect("startup respects the run deadline");
+        let Err(error) = result else {
+            panic!("startup exceeded its deadline")
+        };
+        let source = std::error::Error::source(&error).unwrap();
+        let timeout = source
+            .source()
+            .unwrap()
+            .downcast_ref::<McpStartupTimeout>()
+            .unwrap();
+        assert_eq!(timeout.limit, "budget.timeout_secs");
+        assert_eq!(timeout.limit_secs, 1);
+        let events = lifecycle(&sink.inner);
+        assert!(events.contains(&("crashed", "first".into())));
+        assert_eq!(events.contains(&("exit", "first".into())), handshake);
+        assert_eq!(spec.agents["a"].allowed_tools, ["mcp.first.*"]);
+    }
+
+    #[rstest::rstest]
+    #[case::default(false)]
+    #[case::metadata_only(true)]
+    #[test]
+    fn pool_start_error_has_a_safe_typed_chain(#[case] metadata_only: bool) {
+        const CANARY: &str = "fixture-local-credential";
+        let mut config = config(Arc::new(InMemorySink::new()));
+        config.metadata_only = metadata_only;
+        config.redactor.register(CANARY);
+        let pool = McpSessionPool {
+            config,
+            clients: Vec::new(),
+            handlers: Vec::new(),
+        };
+        let error = pool.start_error(
+            "first",
+            &McpError::SpawnFailed {
+                server: "first".into(),
+                source: Box::new(std::io::Error::new(std::io::ErrorKind::NotFound, CANARY)),
+            },
+        );
+        let source = std::error::Error::source(&error).unwrap();
+        assert!(matches!(
+            source.downcast_ref::<McpError>(),
+            Some(McpError::SpawnFailed { .. })
+        ));
+        let io = source
+            .source()
+            .unwrap()
+            .downcast_ref::<std::io::Error>()
+            .unwrap();
+        assert_eq!(io.kind(), std::io::ErrorKind::NotFound);
+        assert!(!format!("{error:?}").contains(CANARY));
+        for err in [source, io] {
+            assert!(!err.to_string().contains(CANARY));
+        }
     }
 
     struct StalledCrashSink(InMemorySink);

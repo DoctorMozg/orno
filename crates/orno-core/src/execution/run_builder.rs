@@ -370,6 +370,7 @@ impl RunPreparation {
     ///
     /// # Errors
     /// On startup failure or cancellation, already-open sessions are drained.
+    /// Use [`ScriptRunner::run_replay`] for strict offline replay.
     #[expect(
         clippy::too_many_lines,
         reason = "one fallible handoff from validated setup to a live run"
@@ -387,6 +388,15 @@ impl RunPreparation {
             started_at,
             tape,
         } = bindings;
+        if tape
+            .replay
+            .as_ref()
+            .is_some_and(super::ReplayTape::is_offline)
+        {
+            return Err(RunPreparationError::Setup {
+                message: "strict offline replay requires ScriptRunner::run_replay".to_owned(),
+            });
+        }
         let sink = self.capture_sink(&tape);
         self.install_executors(&sink)?;
         let body_excerpt_max_bytes = self.config.max_output_bytes;
