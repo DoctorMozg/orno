@@ -102,7 +102,7 @@ provided, it replaces the inherited environment, including when you pass
 Python callbacks use the application's environment.
 
 When Orno reports a structured run failure, the SDK raises an `OrnoError`
-with `kind` and `details`. A run that exceeds its wall-clock budget has kind
+with `kind` and a read-only `details` mapping. A run that exceeds its wall-clock budget has kind
 `budget_exceeded` and a `budget_kind` of `wall_clock` in its details.
 A failed `ctx.agent` or `ctx.cmd` call raises one too: its details hold the
 call's `node_id` (`review#1`) and the node failure's fields, such as
@@ -115,9 +115,10 @@ redacted like any other diagnostic.
 session: its `path`, its `source` (`env` for `ORNO_BINARY`, `bundled`, or
 `path`), its `version`, the SDK's `sdk_version` (`orno.__version__`), and
 whether the two are `compatible`, which means the same major.minor. `run()`
-issues a `RuntimeWarning` when they differ. A source checkout without an
-installed distribution reports `0+unknown`, which is never compatible, and
-`run()` skips the warning.
+issues a `RuntimeWarning` when they differ. The SDK reads its generated
+version file when distribution metadata is absent. An unbuilt checkout
+reports `0+unknown` and skips the warning. If the worker is missing,
+`worker_info()` raises `FileNotFoundError`.
 
 ## Callback tools
 
@@ -141,7 +142,10 @@ result = await orno.run(plan, pipeline, tools={"lookup": lookup})
 ```
 
 A function may be synchronous or a coroutine function, typed as
-`orno.CallbackToolFn`. A string result goes to the model as is, and any other
+`orno.CallbackToolFn`. Declare a required second positional parameter of
+type `orno.CallbackToolContext` to read its `agent_node_id`. Handlers that
+accept a single argument are called with the tool arguments alone.
+A string result goes to the model as is, and any other
 JSON value as compact JSON. When the function raises, the model receives
 `<ExceptionType>: <message>` as a tool error and the SDK logs the exception with
 its traceback on the `orno._run` logger. A call that outlives `timeout_secs`

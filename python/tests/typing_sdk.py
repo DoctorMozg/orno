@@ -1,7 +1,7 @@
 """Compile-time checks for the public SDK without invoking the worker."""
 
 from collections.abc import Mapping
-from typing import Literal, assert_type
+from typing import Literal, TypedDict, assert_type
 
 import orno
 from orno import (
@@ -9,6 +9,7 @@ from orno import (
     AgentResult,
     AssistantMessage,
     BudgetKind,
+    CallbackToolContext,
     ChatMessage,
     ChatToolCall,
     CommandResult,
@@ -47,6 +48,32 @@ from orno import (
     run,
     worker_info,
 )
+
+
+class OutputRecord(TypedDict):
+    names: list[str]
+
+
+async def output_types() -> None:
+    def record(_ctx: RunContext) -> OutputRecord:
+        return {"names": ["ada"]}
+
+    def list_output(_ctx: RunContext) -> list[dict[str, str]]:
+        return [{"name": "ada"}]
+
+    assert_type(await run(plan, record), RunResult[OutputRecord])
+    assert_type(await run(plan, list_output), RunResult[list[dict[str, str]]])
+    assert_type(await run(plan, lambda _: ("ada", 2)), RunResult[tuple[str, int]])
+    await run(plan, lambda _: b"binary")  # type: ignore[arg-type,return-value]
+    await run(plan, lambda _: bytearray())  # type: ignore[arg-type,return-value]
+    await run(plan, lambda _: memoryview(b"binary"))  # type: ignore[arg-type,return-value]
+
+    def contextual_tool(
+        args: dict[str, JsonValue], context: CallbackToolContext
+    ) -> JsonValue:
+        return {"node": context.agent_node_id, "args": args}
+
+    await run(plan, record, tools={"contextual": contextual_tool})
 
 
 def plan(ctx: PlanContext) -> PlanSpec:

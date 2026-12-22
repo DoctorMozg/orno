@@ -53,6 +53,7 @@ class Dispatch(Protocol):
 
 class Ready(TypedDict):
     type: Literal["ready"]
+    protocol: Literal[1]
     run_id: str
     version: str
     capabilities: list[str]
@@ -278,8 +279,16 @@ def decode_frame(line: bytes) -> EngineFrame:
     value = json_object(decoded, "SDK message")
     match value.get("type"):
         case "ready":
+            protocol = value.get("protocol")
+            if type(protocol) is not int or protocol != 1:
+                raise OrnoError(
+                    "Expected Orno SDK protocol 1 in the ready frame",
+                    kind="protocol",
+                    details={"kind": "protocol", "field": "protocol"},
+                )
             return {
                 "type": "ready",
+                "protocol": 1,
                 "run_id": field(value, "run_id", str),
                 "version": field(value, "version", str),
                 "capabilities": _capabilities(value),
@@ -331,7 +340,12 @@ def decode_frame(line: bytes) -> EngineFrame:
                 "agent_node_id": field(value, "agent_node_id", str),
             }
         case "hook":
-            return _decode_hook(value)
+            try:
+                return _decode_hook(value)
+            except OrnoError as exc:
+                raise OrnoError(
+                    str(exc), kind="protocol", details={"kind": "protocol"}
+                ) from exc
         case "finished":
             if field(value, "ok", bool):
                 return {"type": "finished", "ok": True}
@@ -343,21 +357,40 @@ def decode_frame(line: bytes) -> EngineFrame:
     raise OrnoError("Orno sent an invalid SDK message")
 
 
-def _json_container(value: object) -> object:
-    if isinstance(value, Mapping):
-        return dict(value)
-    if isinstance(value, Sequence) and not isinstance(
-        value, (bytes, bytearray, memoryview)
+def _json_value(value: object, active: set[int]) -> JsonValue:
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    if isinstance(value, (bytes, bytearray, memoryview)) or not isinstance(
+        value, (Mapping, Sequence)
     ):
-        return list(value)
-    raise TypeError(f"{type(value).__name__} is not JSON serializable")
+        raise TypeError(f"{type(value).__name__} is not JSON serializable")
+    identity = id(value)
+    if identity in active:
+        raise ValueError("Circular reference detected")
+    active.add(identity)
+    try:
+        if isinstance(value, Mapping):
+            result: dict[str, JsonValue] = {}
+            for key, item in cast(Mapping[object, object], value).items():
+                if not isinstance(key, str):
+                    raise TypeError(
+                        f"JSON object keys must be strings, got {type(key).__name__}"
+                    )
+                result[key] = _json_value(item, active)
+            return result
+        return [_json_value(item, active) for item in cast(Sequence[object], value)]
+    finally:
+        active.remove(identity)
 
 
 def encode_frame(frame: Mapping[str, object]) -> bytes:
     data = json.dumps(
-        frame, allow_nan=False, default=_json_container, separators=(",", ":")
+        _json_value(frame, set()),
+        allow_nan=False,
+        ensure_ascii=False,
+        separators=(",", ":"),
     )
-    return (data + "\n").encode("ascii")
+    return (data + "\n").encode("utf-8")
 
 
 def call_error(value: JsonValue) -> OrnoError:

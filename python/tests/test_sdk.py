@@ -32,7 +32,7 @@ from orno import (
     secret,
 )
 from orno._context import create_run_context
-from orno._protocol import CallRequest, DeltaCallback
+from orno._protocol import CallRequest, DeltaCallback, encode_frame
 from orno.testing import FakeLlm, FakeToolCall, FakeUsage
 
 if TYPE_CHECKING:
@@ -44,6 +44,27 @@ def command_plan(*args: str) -> PlanSpec:
         "budget": {"max_agent_calls": 1, "timeout_secs": 5},
         "commands": {"python": {"argv": [sys.executable, *args]}},
     }
+
+
+def test_error_details_are_a_read_only_copy() -> None:
+    source: dict[str, JsonValue] = {"kind": "executor_error"}
+    error = OrnoError("failed", kind="executor_error", details=source)
+    source["kind"] = "cancelled"
+    assert isinstance(error.details, MappingProxyType)
+    assert error.details == {"kind": "executor_error"}
+
+
+def test_frame_encoding_preserves_utf8_on_the_wire() -> None:
+    frame = {"output": (MappingProxyType({"greeting": "שלום 世界"}),)}
+    encoded = encode_frame(frame)
+    assert "שלום 世界".encode() in encoded
+    assert json.loads(encoded) == {"output": [{"greeting": "שלום 世界"}]}
+
+
+@pytest.mark.parametrize("key", [1, True, 1.5, None, ("tuple",)])
+def test_frame_encoding_rejects_non_string_keys_in_nested_mappings(key: object) -> None:
+    with pytest.raises(TypeError, match="JSON object keys must be strings"):
+        encode_frame({"output": [({"good": MappingProxyType({key: 1})},)]})
 
 
 def test_callbacks_share_context_and_preserve_closures() -> None:
@@ -1690,3 +1711,92 @@ class TestAgentResultUsageParsing:
         engine.reply(effort="HIGH")
         with pytest.raises(OrnoError, match="effort"):
             _ask_review(ctx, "hello")
+
+
+@pytest.mark.skipif(
+    os.name != "posix", reason="POSIX inherited pipes and process groups"
+)
+@pytest.mark.parametrize(
+    "escaped", [False, True], ids=["worker-group", "escaped-group"]
+)
+def test_shutdown_drains_inherited_pipes_with_a_bound(
+    stub_worker: Callable[[str], Path], monkeypatch: pytest.MonkeyPatch, escaped: bool
+) -> None:
+    descendant = """
+import signal, sys, time
+from pathlib import Path
+def terminate(*_args):
+    Path("terminated").touch()
+    sys.exit(0)
+signal.signal(signal.SIGTERM, terminate)
+Path("child-ready").touch()
+while not Path("release-child").exists():
+    time.sleep(0.02)
+Path("child-exited").touch()
+"""
+    worker = stub_worker(
+        f"""
+import subprocess, sys, time
+from pathlib import Path
+subprocess.Popen([sys.executable, "-c", {descendant!r}], cwd=Path(__file__).parent,
+                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                 start_new_session={escaped!r})
+while not Path(__file__).with_name("child-ready").exists():
+    time.sleep(0.02)
+print('{{"type":"ready","run_id":"run_stub","version":"3.0.0","protocol":1}}', flush=True)
+sys.stdin.readline()
+print('{{"type":"started"}}', flush=True)
+sys.stdin.readline()
+print("worker final diagnostic", file=sys.stderr, flush=True)
+sys.exit(23)
+"""
+    )
+    monkeypatch.setattr("orno._run._SHUTDOWN_TIMEOUT", 0.2)
+    monkeypatch.setattr("orno._run._TERMINATE_TIMEOUT", 0.2)
+    monkeypatch.setattr("orno._run._KILL_TIMEOUT", 0.2)
+
+    async def scenario() -> None:
+        try:
+            async with asyncio.timeout(3):
+                with pytest.raises(OrnoError, match="worker final diagnostic"):
+                    await run(lambda _: command_plan(), lambda _: "done")
+            assert (worker / "child-ready").is_file()
+            assert (worker / "terminated").exists() is not escaped
+        finally:
+            (worker / "release-child").touch()
+            if escaped and (worker / "child-ready").exists():
+                async with asyncio.timeout(3):
+                    while not (worker / "child-exited").exists():
+                        await asyncio.sleep(0.02)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX stub worker")
+@pytest.mark.parametrize("user_failure", [False, True], ids=["finish", "fail"])
+def test_worker_diagnostic_wins_when_input_breaks(
+    stub_worker: Callable[[str], Path], user_failure: bool
+) -> None:
+    stub_worker(
+        """
+import os, sys, time
+print('{"type":"ready","run_id":"run_stub","version":"3.0.0","protocol":1}', flush=True)
+sys.stdin.readline()
+os.close(0)
+print('{"type":"started"}', flush=True)
+time.sleep(0.3)
+print("worker input failure diagnostic", file=sys.stderr, flush=True)
+sys.exit(9)
+"""
+    )
+    user_error = ValueError("callback failed")
+
+    async def callback(_ctx: RunContext) -> str:
+        await asyncio.sleep(0.1)
+        if user_failure:
+            raise user_error
+        return "done"
+
+    with pytest.raises(OrnoError, match="worker input failure diagnostic") as failed:
+        asyncio.run(run(lambda _: command_plan(), callback, timeout_secs=3))
+    assert failed.value.__cause__ is (user_error if user_failure else None)

@@ -17,6 +17,16 @@ def native_worker(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture
+def required_native_worker() -> Path:
+    configured = os.environ.get("ORNO_BINARY")
+    if not configured:
+        pytest.fail("ORNO_BINARY must point to the native Windows worker")
+    binary = Path(configured).resolve()
+    assert binary.is_file(), f"Native Windows worker is missing: {binary}"
+    return binary
+
+
+@pytest.fixture
 def stub_worker(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> Callable[[str], Path]:

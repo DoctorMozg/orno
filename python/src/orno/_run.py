@@ -5,6 +5,7 @@ import inspect
 import logging
 import math
 import os
+import signal
 import time
 import traceback
 import warnings
@@ -49,10 +50,23 @@ from ._types import (
 Plan: TypeAlias = Callable[[PlanContext], PlanSpec]
 RunCallback: TypeAlias = Callable[[RunContext], OutputT | Awaitable[OutputT]]
 EventCallback: TypeAlias = Callable[[EventEnvelope], None]
-# JsonValue is a recursive string alias, so the union stays a forward reference.
-CallbackToolFn: TypeAlias = Callable[
+
+
+@dataclass(frozen=True, slots=True)
+class CallbackToolContext:
+    """The agent node that requested a callback tool."""
+
+    agent_node_id: str
+
+
+# JsonValue is a recursive string alias, so the return union stays a forward reference.
+_LegacyCallbackTool: TypeAlias = Callable[
     [dict[str, JsonValue]], "JsonValue | Awaitable[JsonValue]"
 ]
+_ContextCallbackTool: TypeAlias = Callable[
+    [dict[str, JsonValue], CallbackToolContext], "JsonValue | Awaitable[JsonValue]"
+]
+CallbackToolFn: TypeAlias = _LegacyCallbackTool | _ContextCallbackTool
 EventErrorPolicy: TypeAlias = Literal["log", "raise"]
 PathInput: TypeAlias = str | PathLike[str]
 
@@ -62,20 +76,30 @@ _FRAME_LIMIT = 128 * 1024**2
 _STDERR_LIMIT = 8 * 1024
 _SHUTDOWN_TIMEOUT: float = 10
 _TERMINATE_TIMEOUT: float = 3
+_KILL_TIMEOUT: float = 3
 _HANDSHAKE_TIMEOUT: float = 30
 # The worker enforces the budget itself; this margin covers MCP setup and drain.
 _TIMEOUT_MARGIN = 60
 _DELTA_OUTCOME_POLL_SECS = 0.01
 
 
+class _WorkerInputError(OrnoError):
+    """The worker's stdin closed before a frame was delivered."""
+
+
 class _Worker:
-    def __init__(self, process: asyncio.subprocess.Process, spawned: float) -> None:
+    def __init__(
+        self, process: asyncio.subprocess.Process, spawned: float, grouped: bool
+    ) -> None:
         stdin, stdout, stderr = process.stdin, process.stdout, process.stderr
         assert stdin is not None and stdout is not None and stderr is not None
         self._process = process
         self._spawned = spawned
+        self._grouped = grouped
+        self._closed = False
         self._stdin = stdin
         self._stdout = stdout
+        self._stderr_tail = b""
         self._diagnostics = asyncio.create_task(self._read_diagnostics(stderr))
 
     @classmethod
@@ -83,6 +107,7 @@ class _Worker:
         cls, cwd: PathInput | None, worker_env: Mapping[str, str] | None
     ) -> "_Worker":
         spawned = time.monotonic()
+        grouped = os.name == "posix"
         try:
             binary = binary_path()
             process = await asyncio.create_subprocess_exec(
@@ -91,7 +116,7 @@ class _Worker:
                 cwd=cwd,
                 env=None if worker_env is None else dict(worker_env),
                 # Keep terminal signals away so only the SDK stops the worker.
-                start_new_session=os.name != "nt",
+                start_new_session=grouped,
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
@@ -101,18 +126,15 @@ class _Worker:
             _LOG.debug("Could not start Orno: %s", exc)
             raise OrnoError(f"Could not start Orno: {exc}") from exc
         _LOG.debug("Started Orno worker with PID %s", process.pid)
-        return cls(process, spawned)
+        return cls(process, spawned, grouped)
 
     def elapsed(self) -> float:
         """Seconds since the worker was spawned."""
         return time.monotonic() - self._spawned
 
-    @staticmethod
-    async def _read_diagnostics(stderr: asyncio.StreamReader) -> str:
-        tail = b""
+    async def _read_diagnostics(self, stderr: asyncio.StreamReader) -> None:
         while chunk := await stderr.read(_STDERR_LIMIT):
-            tail = (tail + chunk)[-_STDERR_LIMIT:]
-        return tail.decode("utf-8", errors="replace").strip()
+            self._stderr_tail = (self._stderr_tail + chunk)[-_STDERR_LIMIT:]
 
     async def read(self) -> EngineFrame | None:
         try:
@@ -141,17 +163,17 @@ class _Worker:
     def enqueue(self, frame: bytes) -> None:
         """Buffer a frame now, so it precedes any frame written after it."""
         if self._stdin.is_closing():
-            raise OrnoError("The Orno worker is disconnected")
+            raise _WorkerInputError("The Orno worker is disconnected")
         try:
             self._stdin.write(frame)
         except ConnectionError as exc:
-            raise OrnoError("The Orno worker closed its input") from exc
+            raise _WorkerInputError("The Orno worker closed its input") from exc
 
     async def drain(self) -> None:
         try:
             await self._stdin.drain()
         except ConnectionError as exc:
-            raise OrnoError("The Orno worker closed its input") from exc
+            raise _WorkerInputError("The Orno worker closed its input") from exc
 
     def disconnect(self) -> None:
         self._stdin.close()
@@ -170,37 +192,61 @@ class _Worker:
         except TimeoutError:
             return None
 
-    def _signal(self, send: Callable[[], None]) -> None:
+    def _signal(self, *, force: bool) -> None:
         try:
-            send()
+            if self._grouped:
+                os.killpg(
+                    self._process.pid, signal.SIGKILL if force else signal.SIGTERM
+                )
+            elif force:
+                self._process.kill()
+            else:
+                self._process.terminate()
         except ProcessLookupError:
             _LOG.debug("Orno worker PID %s already exited", self._process.pid)
 
-    async def close(self) -> int:
+    async def close(self) -> int | None:
         """Stop the worker: stdin EOF, then SIGTERM (POSIX), then SIGKILL."""
+        if self._closed:
+            return self._process.returncode
         pid = self._process.pid
         try:
             self.disconnect()
             status = await self._exit_within(_SHUTDOWN_TIMEOUT)
-            if status is None and os.name != "nt":
+            if status is None and self._grouped:
                 _LOG.warning(
                     "Orno worker PID %s ignored stdin EOF, sending SIGTERM", pid
                 )
-                self._signal(self._process.terminate)
+                self._signal(force=False)
                 status = await self._exit_within(_TERMINATE_TIMEOUT)
             if status is None:
                 _LOG.warning("Orno worker PID %s did not stop, killing it", pid)
-                self._signal(self._process.kill)
-                status = await self._drain_exit()
-            return status
-        except BaseException:
-            # A cancellation mid-shutdown must not leak the worker process.
-            self._signal(self._process.kill)
+                self._signal(force=True)
+                status = await self._exit_within(_KILL_TIMEOUT)
+            return status if status is not None else self._process.returncode
+        except asyncio.CancelledError:
+            self._signal(force=True)
             raise
+        finally:
+            self._closed = True
+            # A descendant can retain stdout/stderr after the worker exits.
+            # asyncio.Process has no public method to close its read pipes.
+            stdin_transport = self._stdin.transport
+            if stdin_transport.get_write_buffer_size():
+                stdin_transport.abort()
+            transport = cast(
+                asyncio.SubprocessTransport, getattr(self._process, "_transport")
+            )
+            transport.close()
+            self._diagnostics.cancel()
 
-    async def failure_message(self, status: int) -> str:
-        diagnostics = await self._diagnostics
-        return diagnostics or f"Orno stopped with exit code {status} before finishing"
+    def failure_message(self, status: int | None) -> str:
+        diagnostics = self._stderr_tail.decode("utf-8", errors="replace").strip()
+        if diagnostics:
+            return diagnostics
+        if status is None:
+            return "Orno worker did not exit during SDK shutdown"
+        return f"Orno stopped with exit code {status} before finishing"
 
 
 @dataclass(frozen=True, slots=True)
@@ -211,7 +257,7 @@ class _Options:
     on_event: EventCallback | None
     on_event_error: EventErrorPolicy
     timeout_secs: float | None
-    tools: Mapping[str, CallbackToolFn]
+    tools: Mapping[str, _ContextCallbackTool]
     hooks: LoopHooks
 
 
@@ -381,7 +427,7 @@ def _deliver_event(options: _Options, envelope: EventEnvelope) -> None:
         )
 
 
-def _check_tools(spec: PlanSpec, tools: Mapping[str, CallbackToolFn]) -> None:
+def _check_tools(spec: PlanSpec, tools: Mapping[str, _ContextCallbackTool]) -> None:
     """Every declared callback tool needs a handler, and every handler a declaration."""
     declared_tools = spec.get("callback_tools")
     declared = set(declared_tools) if isinstance(declared_tools, dict) else set()
@@ -408,14 +454,16 @@ class _Session:
         self._worker_version = ""
         self._warned_no_cancel = False
         self._callback_error: Exception | None = None
-        self._tools: Mapping[str, CallbackToolFn] = MappingProxyType({})
+        self._tools: Mapping[str, _ContextCallbackTool] = MappingProxyType({})
         self._tool_tasks: set[asyncio.Task[None]] = set()
         self._hooks = _HookRunner(hooks, worker.send)
 
     async def _call_tool(self, call: ToolCall) -> None:
         name = call["tool"]
         try:
-            candidate = self._tools[name](call["args"])
+            candidate = self._tools[name](
+                call["args"], CallbackToolContext(call["agent_node_id"])
+            )
             content = await candidate if isinstance(candidate, Awaitable) else candidate
             reply = encode_frame(
                 {
@@ -498,15 +546,14 @@ class _Session:
             error = _outcome(pending)
             if caller.done() or not drain.done():
                 return
-            # A failed drain wins over the reply, as when the caller awaited drain first.
-            if failure is not None:
-                caller.set_exception(failure)
-            elif drain.cancelled() or pending.cancelled():
+            if drain.cancelled() or pending.cancelled():
                 caller.cancel()
             elif error is not None:
                 caller.set_exception(error)
             elif pending.done():
                 caller.set_result(pending.result())
+            elif failure is not None:
+                caller.set_exception(failure)
 
         drain.add_done_callback(settle)
         pending.add_done_callback(settle)
@@ -518,6 +565,11 @@ class _Session:
             pending.cancel()
             self._delta_sinks.pop(call_id, None)
             self._cancel_call(request, call_id)
+            raise
+        except _WorkerInputError:
+            # The worker may have read the call before its input pipe closed.
+            pending.cancel()
+            self._delta_sinks.pop(call_id, None)
             raise
         except BaseException:
             self._pending.pop(call_id, None)
@@ -608,8 +660,11 @@ class _Session:
                     await candidate if isinstance(candidate, Awaitable) else candidate
                 )
                 frame = encode_frame({"type": "finish", "output": output})
+            except _WorkerInputError:
+                raise
             except Exception as exc:
                 self._callback_error = exc
+                self._hooks.stop()
                 # The worker keeps the stack's last lines, the innermost frames.
                 await self._worker.send(
                     {
@@ -620,10 +675,12 @@ class _Session:
                     }
                 )
                 return None
+            self._hooks.stop()
             await self._worker.write(frame)
             # Engine events contain a redacted copy. Preserve the caller's actual value.
             return (output,)
         except BaseException:
+            self._hooks.stop()
             self._worker.disconnect()
             raise
 
@@ -637,7 +694,7 @@ class _Session:
             raise _handshake_timeout(self._worker.elapsed()) from None
         if frame is None:
             status = await self._worker.close()
-            raise OrnoError(await self._worker.failure_message(status))
+            raise OrnoError(self._worker.failure_message(status))
         if frame["type"] == "hook":
             raise _hook_before_started()
         if frame["type"] != "ready":
@@ -692,7 +749,10 @@ class _Session:
         try:
             try:
                 async with deadline:
-                    await self._worker.send(start_frame)
+                    try:
+                        await self._worker.send(start_frame)
+                    except _WorkerInputError:
+                        self._worker.disconnect()
                     while frame := await self._worker.read():
                         match frame["type"]:
                             case "event":
@@ -746,15 +806,7 @@ class _Session:
             if terminal is not None and not terminal["ok"]:
                 message = terminal["error"]
             elif terminal is None or status != 0 or invocation is None:
-                if (
-                    not isinstance(kind, str)
-                    and invocation is not None
-                    and invocation.done()
-                    and not invocation.cancelled()
-                ):
-                    # A transport write error may be the reason the worker stopped.
-                    await invocation
-                message = await self._worker.failure_message(status)
+                message = self._worker.failure_message(status)
             else:
                 returned = await invocation
                 if returned is None:
@@ -789,13 +841,6 @@ class _Session:
             if invocation is not None:
                 await asyncio.gather(invocation, return_exceptions=True)
             await asyncio.gather(*tool_tasks, return_exceptions=True)
-            limit = deadline.when()
-            timeout = _SHUTDOWN_TIMEOUT
-            if limit is not None:
-                timeout = min(
-                    timeout, max(0.0, limit - asyncio.get_running_loop().time())
-                )
-            await self._hooks.wait(timeout)
 
 
 def _secret_map(secrets: object) -> dict[str, str]:
@@ -820,18 +865,41 @@ def _secret_map(secrets: object) -> dict[str, str]:
     return checked
 
 
-def _tool_map(tools: object) -> Mapping[str, CallbackToolFn]:
+def _adapt_tool(handler: CallbackToolFn) -> _ContextCallbackTool:
+    try:
+        signature = inspect.signature(handler)
+    except (TypeError, ValueError):
+        # Some built-ins expose no signature. Keep their original calling convention.
+        signature = None
+    if signature is not None:
+        try:
+            signature.bind({})
+        except TypeError:
+            signature.bind({}, CallbackToolContext(""))
+            return cast(_ContextCallbackTool, handler)
+
+    legacy = cast(_LegacyCallbackTool, handler)
+
+    def invoke(
+        args: dict[str, JsonValue], _context: CallbackToolContext
+    ) -> "JsonValue | Awaitable[JsonValue]":
+        return legacy(args)
+
+    return invoke
+
+
+def _tool_map(tools: object) -> Mapping[str, _ContextCallbackTool]:
     if not isinstance(tools, Mapping):
         raise TypeError(
             f"tools must map callback tool names to functions, got {type(tools).__name__}"
         )
-    checked: dict[str, CallbackToolFn] = {}
+    checked: dict[str, _ContextCallbackTool] = {}
     for name, handler in cast(Mapping[object, object], tools).items():
         if not isinstance(name, str):
             raise TypeError(f"tool names must be strings, got {type(name).__name__}")
         if not callable(handler):
             raise TypeError(f"tool {name!r} must be callable")
-        checked[name] = cast(CallbackToolFn, handler)
+        checked[name] = _adapt_tool(cast(CallbackToolFn, handler))
     return MappingProxyType(checked)
 
 

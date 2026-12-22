@@ -1,12 +1,14 @@
 """Public pipeline configuration and result types."""
 
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import (
     Generic,
     Literal,
     NotRequired,
+    Protocol,
     TypeAlias,
     TypeGuard,
     TypedDict,
@@ -18,9 +20,24 @@ from ._events import EffortResolution, MergeStatus, ReportedUsage, RunUsage
 JsonValue: TypeAlias = (
     "str | int | float | bool | None | list[JsonValue] | dict[str, JsonValue]"
 )
+
+
+class _ListOutput(Protocol):
+    # The sort signature distinguishes lists from binary sequences without invariance.
+    def sort(self, *, key: Callable[[object], int]) -> None: ...
+    def __iter__(self) -> Iterator[object]: ...
+
+
 # Mapping also admits TypedDict while preserving the callback's exact return type.
 OutputValue: TypeAlias = (
-    str | int | float | bool | None | Sequence[object] | Mapping[str, object]
+    str
+    | int
+    | float
+    | bool
+    | None
+    | _ListOutput
+    | tuple[object, ...]
+    | Mapping[str, object]
 )
 OutputT = TypeVar("OutputT", bound=OutputValue)
 
@@ -586,7 +603,9 @@ class OrnoError(RuntimeError):
     ) -> None:
         super().__init__(message)
         self.kind = kind
-        self.details = details
+        self.details: Mapping[str, JsonValue] | None = (
+            MappingProxyType(dict(details)) if details is not None else None
+        )
 
 
 def secret(name: str, *, prefix: str | None = None) -> SecretRef:
