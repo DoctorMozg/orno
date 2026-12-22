@@ -33,9 +33,9 @@ use crate::sandbox::probe_test::with_action;
 use crate::sandbox::probe_test::{Probe, with_heartbeat};
 use crate::sandbox::{Bwrap, SandboxBackend};
 #[cfg(unix)]
+use crate::tool::{BashHandler, SubagentHandler};
 use crate::tool::{
-    BashHandler, CommandToolHandler, SubagentHandler, ToolEffect, ToolHandler, ToolInvocation,
-    command_tool_handlers,
+    CommandToolHandler, ToolEffect, ToolHandler, ToolInvocation, command_tool_handlers,
 };
 
 fn spec(value: Value) -> CommandSpec {

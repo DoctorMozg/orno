@@ -22,8 +22,6 @@ use crate::error::{RecoverableKind, SandboxError, ToolError};
 use crate::events::{Redactor, ToolDenialCode, truncate_excerpt};
 use crate::middleware::command::{self, CapturedOutput, CommandIdentity, Termination};
 use crate::middleware::privacy::{self, Boundary, Disposition, Payload};
-#[cfg(all(test, unix))]
-use crate::pipeline::Root;
 use crate::pipeline::{BashEnv, RootMode};
 #[cfg(all(
     test,
@@ -771,6 +769,7 @@ async fn capture_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pipeline::Root;
 
     use serde_json::json;
     use tempfile::TempDir;
