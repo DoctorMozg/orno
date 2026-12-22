@@ -1443,7 +1443,8 @@ class Handler(BaseHTTPRequestHandler):
         msg = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         method = msg["method"]
         if method == "initialize":
-            result = {"protocolVersion": msg["params"]["protocolVersion"],
+            # This fixture exercises stateful DELETE. MCP 2026-07-28 removed sessions.
+            result = {"protocolVersion": "2025-11-25",
                       "capabilities": {"tools": {}},
                       "serverInfo": {"name": "fixture", "version": "1"}}
         else:
