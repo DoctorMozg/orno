@@ -12,13 +12,13 @@
 //! helper shared by the failure classifier and the agent loop's
 //! excerpt emission.
 
-pub mod event;
-pub mod failure;
+pub(crate) mod event;
+pub(crate) mod failure;
 pub mod git_sink;
-pub mod in_memory_sink;
-pub mod redactor;
-pub mod sink;
-pub mod streaming_sink;
+pub(crate) mod in_memory_sink;
+pub(crate) mod redactor;
+pub(crate) mod sink;
+pub(crate) mod streaming_sink;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -28,7 +28,7 @@ pub use event::{CallMetadata, Event, MergeStatus, RunUsage};
 pub use failure::{BudgetKind, LlmFailure, NodeFailure, RunFailure, ToolDenialCode};
 pub use git_sink::GitEventSink;
 pub use in_memory_sink::InMemorySink;
-pub use redactor::{DeltaRedactor, Redactor};
+pub use redactor::{DeltaRedactor, RedactionSnapshot, Redactor, valid_output_schema};
 pub use sink::EventSink;
 pub use streaming_sink::StreamingSink;
 

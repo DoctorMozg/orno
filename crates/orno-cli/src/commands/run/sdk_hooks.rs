@@ -1,72 +1,19 @@
 //! Host decisions for the loop hooks requested by an SDK session.
 
 use std::collections::{HashMap, HashSet};
+use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use async_trait::async_trait;
 use orno_core::agent::loop_agent::{AssistantTurn, HookAbort, HookContext, LlmCallKind, LoopHooks};
-use orno_core::llm::{OrnoChatMessage, OrnoChatToolCall, RawBlock, ReasoningPart};
-use serde::{Deserialize, Serialize};
+use orno_core::execution::sdk_protocol::{EngineFrame, HookKind, HookPayload, Turn};
+use orno_core::llm::{OrnoChatMessage, OrnoChatToolCall};
 use tokio::sync::oneshot;
 
 use super::{sdk, sdk_out::SdkOut};
 
 const HOST_DISCONNECTED: &str = "the SDK host disconnected";
-
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum HookKind {
-    BeforeLlmCall,
-    BeforeDispatch,
-    AfterResult,
-}
-
-#[derive(Serialize)]
-struct HookFrame<'a> {
-    #[serde(rename = "type")]
-    frame_type: &'static str,
-    id: u64,
-    node_id: &'a str,
-    agent_name: &'a str,
-    depth: u32,
-    iteration: u32,
-    #[serde(flatten)]
-    payload: HookPayload<'a>,
-}
-
-#[derive(Serialize)]
-#[serde(tag = "hook", rename_all = "snake_case")]
-enum HookPayload<'a> {
-    BeforeLlmCall {
-        llm_call: &'static str,
-    },
-    BeforeDispatch {
-        turn: Turn<'a>,
-    },
-    AfterResult {
-        call: &'a OrnoChatToolCall,
-        result: &'a OrnoChatMessage,
-    },
-}
-
-impl HookPayload<'_> {
-    fn kind(&self) -> HookKind {
-        match self {
-            Self::BeforeLlmCall { .. } => HookKind::BeforeLlmCall,
-            Self::BeforeDispatch { .. } => HookKind::BeforeDispatch,
-            Self::AfterResult { .. } => HookKind::AfterResult,
-        }
-    }
-}
-
-#[derive(Serialize)]
-struct Turn<'a> {
-    content: &'a str,
-    calls: &'a [OrnoChatToolCall],
-    reasoning: &'a [ReasoningPart],
-    raw: &'a [RawBlock],
-}
 
 type HookReply = oneshot::Sender<Option<String>>;
 
@@ -78,8 +25,8 @@ struct PendingHook {
 #[derive(Default)]
 struct HubState {
     admission: HookAdmission,
-    active: HashMap<u64, PendingHook>,
-    held: HashMap<u64, HookReply>,
+    active: HashMap<NonZeroU64, PendingHook>,
+    held: HashMap<NonZeroU64, HookReply>,
     cancelled_nodes: HashSet<String>,
 }
 
@@ -108,13 +55,13 @@ impl SdkHooks {
         }
     }
 
-    pub(super) fn resolve(&self, id: u64, abort: Option<String>) {
+    pub(super) fn resolve(&self, id: NonZeroU64, abort: Option<String>) {
         let Some(pending) = self.lock().active.remove(&id) else {
-            tracing::debug!(hook.id = id, "ignoring a result for no active SDK hook");
+            tracing::debug!(hook.id = %id, "ignoring a result for no active SDK hook");
             return;
         };
         if pending.reply.send(abort).is_err() {
-            tracing::debug!(hook.id = id, "the SDK hook stopped waiting for a result");
+            tracing::debug!(hook.id = %id, "the SDK hook stopped waiting for a result");
         }
     }
 
@@ -169,7 +116,12 @@ impl SdkHooks {
         if !self.registered.contains(&payload.kind()) {
             return Ok(());
         }
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let id = self
+            .next_id
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .ok()
+            .and_then(NonZeroU64::new)
+            .ok_or_else(|| HookAbort::new("SDK hook IDs exhausted"))?;
         let (reply, answer) = oneshot::channel();
         {
             let mut state = self.lock();
@@ -181,8 +133,7 @@ impl SdkHooks {
                 if state.admission == HookAdmission::Disconnected {
                     return Err(HookAbort::new(HOST_DISCONNECTED));
                 }
-                let frame = HookFrame {
-                    frame_type: "hook",
+                let frame = EngineFrame::Hook {
                     id,
                     node_id: ctx.node_id,
                     agent_name: ctx.agent_name,
@@ -215,7 +166,7 @@ impl SdkHooks {
 
 struct HookWaiter<'a> {
     hub: &'a SdkHooks,
-    id: u64,
+    id: NonZeroU64,
 }
 
 impl Drop for HookWaiter<'_> {
@@ -280,7 +231,7 @@ mod tests {
     use tokio::sync::oneshot;
     use tokio::time::timeout;
 
-    use super::{HookKind, SdkHooks};
+    use super::{HookKind, NonZeroU64, SdkHooks};
     use crate::commands::run::sdk::tests::{CapturedFrames, drain_captured_frames};
     use crate::commands::run::sdk_out::{Drain, SdkOut};
 
@@ -309,9 +260,12 @@ mod tests {
         (hooks, out, capture)
     }
 
-    fn hook_id(frame: &Value) -> u64 {
+    fn hook_id(frame: &Value) -> NonZeroU64 {
         assert_eq!(frame["type"], "hook", "{frame}");
-        frame["id"].as_u64().expect("hook id")
+        frame["id"]
+            .as_u64()
+            .and_then(NonZeroU64::new)
+            .expect("hook id")
     }
 
     #[tokio::test]
@@ -339,7 +293,7 @@ mod tests {
         assert_eq!(turn_frame["llm_call"], "turn");
         assert_eq!(summary_frame["llm_call"], "summary");
 
-        hooks.resolve(u64::MAX, Some("unknown".to_owned()));
+        hooks.resolve(NonZeroU64::MAX, Some("unknown".to_owned()));
         assert_eq!(poll_hook(&mut turn).await, Poll::Pending);
         assert_eq!(poll_hook(&mut summary).await, Poll::Pending);
         hooks.resolve(hook_id(turn_frame), None);
@@ -452,7 +406,7 @@ mod tests {
     }
 
     struct HeldReceipt {
-        frame: Option<oneshot::Sender<u64>>,
+        frame: Option<oneshot::Sender<NonZeroU64>>,
         release: mpsc::Receiver<()>,
     }
 

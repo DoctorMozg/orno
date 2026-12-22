@@ -1,6 +1,7 @@
 //! Recording, replay and resume of script runs, against a counting fake
 //! transport so "no new LLM call" is an assertion, not a hope.
 
+use super::tests::fixture_id;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -2751,7 +2752,7 @@ impl AdmissionRequest {
     }
 
     fn assert_reply(self, reply: &ExternalReply, rejected: bool) {
-        assert_eq!(reply.id, self.id);
+        assert_eq!(reply.id, fixture_id(self.id));
         if rejected || self.kind == HostKind::Agent {
             let kind = if rejected {
                 "duplicate_node_id"
@@ -3026,7 +3027,7 @@ async fn review_repair_queued_duplicate_releases_quota_while_slot_is_held(
     let follow_up =
         AdmissionRequest::agent(72, PRIVATE_SECOND, follow_up_seq, "privacy-refusal:72");
     let send = |attempt: AdmissionRequest| {
-        let call = HostCall::external(attempt.id, attempt.request(), reply_to.clone())
+        let call = HostCall::external(fixture_id(attempt.id), attempt.request(), reply_to.clone())
             .expect("valid external call");
         events.send(ScriptEvent::Call(call)).expect("submit call");
     };
@@ -3050,7 +3051,7 @@ async fn review_repair_queued_duplicate_releases_quota_while_slot_is_held(
         assert_eq!(before[3]["type"], "node_started");
         assert_eq!(before[3]["node_id"], "echo#1");
 
-        let call = HostCall::external_with_settlement(stale.id, stale.request(), candidate_to)
+        let call = HostCall::external_with_settlement(fixture_id(stale.id), stale.request(), candidate_to)
             .expect("valid queued agent call");
         events.send(ScriptEvent::Call(call)).expect("submit queued agent");
         // The FIFO duplicate reply proves the stale call reached admission with the slot held.
@@ -3133,7 +3134,7 @@ async fn custom_dequeue_preserves_admission_rejection_at_deadline(
     let first = AdmissionRequest::agent(71, PRIVATE_FIRST, 1, "privacy-refusal:71");
     assert!(
         driver
-            .admit(HostCall::external(71, first.request(), first_tx.clone()).unwrap())
+            .admit(HostCall::external(fixture_id(71), first.request(), first_tx.clone()).unwrap())
             .is_none()
     );
     finish_admission_call(&mut driver).await;
@@ -3261,7 +3262,7 @@ fn custom_dequeue_call(
     reply_tx: tokio::sync::mpsc::UnboundedSender<ExternalReply>,
 ) -> HostCall {
     HostCall::external_custom(
-        id,
+        fixture_id(id),
         crate::node::CustomNodeRequest {
             name: PRIVATE_SECOND.into(),
             payload: json!("input"),
@@ -3304,7 +3305,7 @@ fn assert_custom_dequeue_duplicate(
     let reply = replies
         .try_recv()
         .expect("dequeue sends a direct duplicate rejection");
-    assert_eq!(reply.id, 71);
+    assert_eq!(reply.id, fixture_id(71));
     assert!(!reply.ok);
     assert_eq!(reply.value["kind"], "duplicate_node_id");
     assert_eq!(reply.value["node_id"], "privacy-refusal:71");
@@ -3351,7 +3352,7 @@ async fn custom_dequeue_deadline_emits_one_wall_clock_terminal(#[case] go_live: 
     tokio::pin!(run);
     let caller = async {
         let submit = |call| send.send(ScriptEvent::Call(call)).unwrap();
-        submit(HostCall::external(71, first.request(), tx.clone()).unwrap());
+        submit(HostCall::external(fixture_id(71), first.request(), tx.clone()).unwrap());
         first.assert_reply(&replies.recv().await.unwrap(), false);
         submit(external_cmd_call(81, 1, "held", tx.clone()));
         hold.entered.notified().await;
@@ -3360,7 +3361,7 @@ async fn custom_dequeue_deadline_emits_one_wall_clock_terminal(#[case] go_live: 
         // This later rejection proves both queued calls reached admission.
         submit(external_cmd_call(83, 1, "barrier", tx.clone()));
         let barrier = replies.recv().await.unwrap();
-        assert_eq!(barrier.id, 83);
+        assert_eq!(barrier.id, fixture_id(83));
         assert_eq!(barrier.value["kind"], "duplicate_node_id");
         runner.redactor.register(PRIVATE_SECOND);
         hold.release.notify_one();
@@ -3467,14 +3468,18 @@ async fn coherent_admission_rejects_against_one_secret_view(#[case] registration
     let (reply_to, mut replies) = mpsc::unbounded_channel();
     let (candidate_to, mut candidates) = mpsc::unbounded_channel();
     let call = |attempt: AdmissionRequest| {
-        HostCall::external(attempt.id, attempt.request(), reply_to.clone()).expect("external call")
+        HostCall::external(fixture_id(attempt.id), attempt.request(), reply_to.clone())
+            .expect("external call")
     };
 
     assert!(driver.admit(call(first)).is_none());
     for attempt in [trigger, stale] {
-        let call =
-            HostCall::external_with_settlement(attempt.id, attempt.request(), candidate_to.clone())
-                .expect("external settlement");
+        let call = HostCall::external_with_settlement(
+            fixture_id(attempt.id),
+            attempt.request(),
+            candidate_to.clone(),
+        )
+        .expect("external settlement");
         assert!(driver.admit(call).is_none());
     }
     assert_eq!(driver.agent_calls, 3, "the queued calls exhaust the quota");
@@ -3507,7 +3512,7 @@ async fn coherent_admission_rejects_against_one_secret_view(#[case] registration
         let reply = replies
             .try_recv()
             .expect("incoming call duplicates the pending request");
-        assert_eq!(reply.id, incoming.id);
+        assert_eq!(reply.id, fixture_id(incoming.id));
         assert!(!reply.ok);
         assert_eq!(reply.value["kind"], "duplicate_node_id");
         assert_eq!(reply.value["node_id"], format!("{PRIVATE_SECOND}#1"));
@@ -3622,7 +3627,8 @@ async fn review_repair_changed_ordered_refusal_is_a_strict_replay_miss(#[case] c
     let (events, incoming) = mpsc::unbounded_channel();
     let (reply_to, mut replies) = mpsc::unbounded_channel();
     let first = AdmissionRequest::agent(81, PRIVATE_FIRST, 1, "privacy-refusal:81");
-    let call = HostCall::external(first.id, first.request(), reply_to.clone()).expect("first call");
+    let call = HostCall::external(fixture_id(first.id), first.request(), reply_to.clone())
+        .expect("first call");
     events
         .send(ScriptEvent::Call(call))
         .expect("submit first call");
@@ -3638,7 +3644,7 @@ async fn review_repair_changed_ordered_refusal_is_a_strict_replay_miss(#[case] c
 
         let mut request = recorded_next.request();
         request.payload["prompt"] = json!("changed privacy fixture");
-        let call = HostCall::external(changed_id, request, reply_to.clone()).expect("changed call");
+        let call = HostCall::external(fixture_id(changed_id), request, reply_to.clone()).expect("changed call");
         events.send(ScriptEvent::Call(call)).expect("submit changed call");
         tokio::select! {
             outcome = &mut run => outcome,
@@ -3775,8 +3781,9 @@ async fn drive_admission_requests(
     let caller = async {
         let mut answers = Vec::new();
         for &(attempt, rejected) in attempts {
-            let call = HostCall::external(attempt.id, attempt.request(), reply_to.clone())
-                .expect("valid external call");
+            let call =
+                HostCall::external(fixture_id(attempt.id), attempt.request(), reply_to.clone())
+                    .expect("valid external call");
             events.send(ScriptEvent::Call(call)).expect("submit call");
             let reply = replies.recv().await.expect("answer external call");
             attempt.assert_reply(&reply, rejected);
@@ -3910,7 +3917,7 @@ async fn queued_identity_uses_the_current_matcher(
     let mut driver = Driver::new(&runner, &inputs);
     let (reply_to, mut replies) = tokio::sync::mpsc::unbounded_channel();
     let request = AdmissionRequest::agent(71, PRIVATE_FIRST, 1, "unused").request();
-    let call = HostCall::external(71, request, reply_to).expect("external agent");
+    let call = HostCall::external(fixture_id(71), request, reply_to).expect("external agent");
     let expected_hash = driver.env.identity_refusal_hash(&call);
     assert!(driver.admit(call).is_none());
     if refresh {
@@ -4017,7 +4024,8 @@ async fn duplicate_external_settlements_send_one_reply_without_notifying_the_gat
     let (sender, mut candidates) = mpsc::unbounded_channel();
     let call = |id| {
         let request = AdmissionRequest::command(id, 1, "echo#1").request();
-        HostCall::external_with_settlement(id, request, sender.clone()).expect("external command")
+        HostCall::external_with_settlement(fixture_id(id), request, sender.clone())
+            .expect("external command")
     };
     assert!(driver.admit(call(81)).is_none());
     assert!(driver.start_ready().await.is_none());
@@ -4106,8 +4114,9 @@ async fn assert_admitted_settlement_finishes_once(
 fn directly_rejected_settlement_exposes_an_eventless_reply() {
     let (sender, mut candidates) = tokio::sync::mpsc::unbounded_channel();
     let request = AdmissionRequest::command(82, 1, "echo#1");
-    let call = HostCall::external_with_settlement(request.id, request.request(), sender)
-        .expect("external command");
+    let call =
+        HostCall::external_with_settlement(fixture_id(request.id), request.request(), sender)
+            .expect("external command");
     call.reject(
         &json!({"kind": "duplicate_node_id", "node_id": "echo#1", "message": "duplicate node ID"}),
     );
@@ -4930,7 +4939,7 @@ fn external_cmd_call(
         payload: json!({ "args": [arg] }),
         metadata: CallMetadata::default(),
     };
-    HostCall::external(id, request, reply_to).expect("external cmd call")
+    HostCall::external(fixture_id(id), request, reply_to).expect("external cmd call")
 }
 
 fn external_agent_call(
@@ -4947,7 +4956,7 @@ fn external_agent_call(
         payload: json!({ "prompt": prompt }),
         metadata: CallMetadata::default(),
     };
-    HostCall::external(id, request, reply_to).expect("external agent call")
+    HostCall::external(fixture_id(id), request, reply_to).expect("external agent call")
 }
 
 fn hashes_for_call(
@@ -5921,7 +5930,7 @@ async fn replay_accounts_for_cutoff_at_the_proved_boundary(
     }
     if !probe_miss {
         let reply = replies.try_recv().expect("the settled probe must reply");
-        assert_eq!(reply.id, 2);
+        assert_eq!(reply.id, fixture_id(2));
         assert!(reply.ok);
         assert_eq!(reply.value["stdout"], "probe");
     }
@@ -6496,7 +6505,7 @@ async fn strict_fifo_validates_started_slot_before_consumption(
         json!("input")
     };
     let call = HostCall::external_custom(
-        1,
+        fixture_id(1),
         CustomNodeRequest {
             name: "fixture".into(),
             payload,
@@ -6697,7 +6706,7 @@ async fn run_strict_structured_fixture(when: StructuredRegistration) {
     inputs.plan_value = plan;
     let (reply_to, mut replies) = mpsc::unbounded_channel();
     let call = HostCall::external(
-        41,
+        fixture_id(41),
         crate::script::CallRequest {
             kind: HostKind::Agent,
             name: PRIVATE_FIRST.into(),
@@ -7378,3 +7387,138 @@ fn assert_managed_deadline_terminal(
     assert_eq!(failed_nodes, &failed);
     assert_eq!(json!(error), json!(outcome.error));
 }
+// U20 external identity replay tests begin
+#[rstest::rstest]
+#[case::low_id(71)]
+#[case::wide_id(u64::from(u32::MAX) + 1)]
+#[tokio::test]
+async fn u20_strict_replay_recognizes_recorded_external_identity_refusals(#[case] id: u64) {
+    let dir = tmp();
+    let path = dir.path().join("external-refusal.ndjson");
+    let live = Arc::new(InMemorySink::new());
+    let recorder = tests::test_recorder(&path, live.clone()).await;
+    let redactor = Arc::new(Redactor::default());
+    redactor.register(PRIVATE_FIRST);
+    let live_executor = Arc::new(AdmissionExecutor::default());
+    let (runner, inputs) = admission_runner(
+        recorder.clone(),
+        ScriptTape {
+            recorder: Some(recorder.clone()),
+            replay: None,
+        },
+        &live_executor,
+        redactor,
+    );
+    u20_refused_external_call(id, &runner, inputs).await;
+    recorder.finish().await.expect("finish refusal recording");
+    let tape = std::fs::read_to_string(&path).expect("read refusal recording");
+    assert!(tape.contains(&format!("privacy-refusal:{id}")), "{tape}");
+    assert!(
+        !tape.contains(PRIVATE_FIRST),
+        "private identity appeared in the tape"
+    );
+    assert_eq!(live_executor.shell_calls.load(Ordering::SeqCst), 0);
+
+    let replayed = Arc::new(InMemorySink::new());
+    let replay_executor = Arc::new(AdmissionExecutor::default());
+    let (runner, inputs) = admission_runner(
+        replayed.clone(),
+        ScriptTape {
+            recorder: None,
+            replay: Some(ReplayTape::load(&path, OnMiss::Fail).expect("load recorded refusal")),
+        },
+        &replay_executor,
+        Arc::default(),
+    );
+    u20_refused_external_call(id, &runner, inputs).await;
+    assert_eq!(replay_executor.shell_calls.load(Ordering::SeqCst), 0);
+    let events = replayed.snapshot();
+    let terminal: Vec<_> = events
+        .iter()
+        .filter_map(|envelope| match &envelope.event {
+            Event::NodeFinished {
+                node_id,
+                ok,
+                failure,
+                ..
+            } => Some((node_id, ok, failure)),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        matches!(
+            terminal.as_slice(),
+            [(node_id, false, Some(NodeFailure::PrivacyBlocked))]
+                if node_id.as_str() == format!("privacy-refusal:{id}")
+        ),
+        "{terminal:?}"
+    );
+    assert_eq!(admission_events(&live), admission_events(&replayed));
+}
+
+async fn u20_refused_external_call(id: u64, runner: &ScriptRunner, inputs: ScriptRunInputs) {
+    let (events, incoming) = tokio::sync::mpsc::unbounded_channel();
+    let (settlements, mut candidates) = tokio::sync::mpsc::unbounded_channel();
+    let (reply_to, mut replies) = tokio::sync::mpsc::unbounded_channel();
+    let request = AdmissionRequest::agent(71, PRIVATE_FIRST, 1, "unused").request();
+    let external_id = serde_json::from_value(json!(id)).expect("Rust external ID supports u64");
+    let call = HostCall::external_with_settlement(external_id, request, settlements.clone())
+        .expect("external privacy fixture")
+        .with_immediate_replies(reply_to);
+    events.send(ScriptEvent::Call(call)).expect("submit call");
+    let executing = runner.run_with(inputs, |_| Ok(ScriptRun::external(incoming)));
+    tokio::pin!(executing);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let reply = tokio::select! {
+            outcome = &mut executing => panic!("strict external run ended before reply: {outcome:?}"),
+            candidate = candidates.recv() => panic!("unexpected provisional settlement: {}", candidate.is_some()),
+            reply = replies.recv() => reply.expect("immediate external reply"),
+        };
+        assert_eq!(json!(reply.id), id);
+        assert!(!reply.ok, "{reply:?}");
+        assert_eq!(reply.value["kind"], "privacy_blocked");
+        assert_eq!(reply.value["node_id"], format!("privacy-refusal:{id}"));
+        events.send(ScriptEvent::Finished(Ok(None))).expect("finish callback");
+        let outcome = executing.await;
+        assert!(outcome.ok, "{outcome:?}");
+        assert_eq!(outcome.failed_nodes, [format!("privacy-refusal:{id}")]);
+        assert!(replies.try_recv().is_err(), "one reply");
+        assert!(candidates.try_recv().is_err(), "zero candidates");
+    })
+    .await
+    .expect("external refusal settles");
+}
+
+#[test]
+fn u20_pre_admission_rejection_yields_one_eventless_candidate_with_wide_id() {
+    let id = u64::from(u32::MAX) + 1;
+    let external_id = serde_json::from_value(json!(id)).expect("Rust external ID supports u64");
+    let (settlements, mut candidates) = tokio::sync::mpsc::unbounded_channel();
+    let request = AdmissionRequest::command(71, 1, "echo#1").request();
+    let call = HostCall::external_with_settlement(external_id, request, settlements)
+        .expect("external command");
+    call.reject(&json!({"kind":"duplicate_node_id", "node_id":"echo#1"}));
+    let rejected = candidates
+        .try_recv()
+        .expect("eventless rejection candidate");
+    assert!(!rejected.has_terminal_event());
+    assert!(
+        rejected
+            .terminal_event(SettlementDisposition::Original)
+            .is_none()
+    );
+    assert!(
+        rejected
+            .terminal_event(SettlementDisposition::PrivacyBlocked)
+            .is_none()
+    );
+    let reply = rejected.into_reply();
+    assert_eq!(json!(reply.id), id);
+    assert!(!reply.ok);
+    assert_eq!(reply.value["kind"], "duplicate_node_id");
+    assert!(matches!(
+        candidates.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)
+    ));
+}
+// U20 external identity replay tests end

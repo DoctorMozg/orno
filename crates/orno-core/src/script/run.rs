@@ -6,6 +6,7 @@
 //! settles the promise. Nothing here knows what an agent or a command is.
 
 use std::collections::BTreeMap;
+use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::Duration;
@@ -96,16 +97,16 @@ enum Replier {
         requests: mpsc::Sender<Request>,
     },
     External {
-        id: u32,
+        id: NonZeroU64,
         replies: UnboundedSender<ExternalReply>,
     },
     Custom {
-        id: u32,
+        id: NonZeroU64,
         replies: UnboundedSender<ExternalReply>,
         timeout: Option<Duration>,
     },
     Settlement {
-        id: u32,
+        id: NonZeroU64,
         candidates: UnboundedSender<ExternalSettlement>,
         fallback_replies: Option<UnboundedSender<ExternalReply>>,
     },
@@ -114,7 +115,7 @@ enum Replier {
 /// The result sent back to an external callback client.
 #[derive(Debug)]
 pub struct ExternalReply {
-    pub id: u32,
+    pub id: NonZeroU64,
     pub ok: bool,
     pub value: Value,
 }
@@ -363,7 +364,7 @@ impl Drop for SettlementTerminal {
 impl HostCall {
     /// Create a host call from an external callback.
     pub fn external(
-        id: u32,
+        id: NonZeroU64,
         request: CallRequest,
         replies: UnboundedSender<ExternalReply>,
     ) -> Result<Self, ScriptError> {
@@ -374,7 +375,7 @@ impl HostCall {
     /// Live unrecorded runs offer candidates. For recording or replay, attach
     /// [`Self::with_immediate_replies`] to receive the direct reply.
     pub fn external_with_settlement(
-        id: u32,
+        id: NonZeroU64,
         request: CallRequest,
         candidates: UnboundedSender<ExternalSettlement>,
     ) -> Result<Self, ScriptError> {
@@ -406,7 +407,7 @@ impl HostCall {
     /// Rejects an invalid or reserved name, a zero sequence, or a zero timeout.
     #[must_use = "submit the resulting call to the runner"]
     pub fn external_custom(
-        id: u32,
+        id: NonZeroU64,
         request: CustomNodeRequest,
         seq: u32,
         timeout: Option<Duration>,
@@ -481,7 +482,7 @@ impl HostCall {
         }
     }
 
-    pub(crate) fn settlement(&self) -> Option<(u32, &UnboundedSender<ExternalSettlement>)> {
+    pub(crate) fn settlement(&self) -> Option<(NonZeroU64, &UnboundedSender<ExternalSettlement>)> {
         match &self.reply {
             Replier::Settlement { id, candidates, .. } => Some((*id, candidates)),
             _ => None,
@@ -547,20 +548,22 @@ impl HostCall {
 }
 
 impl Replier {
-    const fn id(&self) -> u32 {
+    fn id(&self) -> u64 {
         match self {
-            Self::Vm { id, .. }
-            | Self::External { id, .. }
-            | Self::Custom { id, .. }
-            | Self::Settlement { id, .. } => *id,
+            Self::Vm { id, .. } => u64::from(*id),
+            Self::External { id, .. } | Self::Custom { id, .. } | Self::Settlement { id, .. } => {
+                id.get()
+            },
         }
     }
 
     fn send(self, ok: bool, value: &Value) {
-        let id = self.id();
+        let correlation_id = self.id();
         let sent = match self {
             Self::Vm {
-                epoch, requests, ..
+                epoch,
+                id,
+                requests,
             } => requests
                 .send(Request::Reply(Reply {
                     epoch,
@@ -569,9 +572,10 @@ impl Replier {
                     json: value.to_string(),
                 }))
                 .is_ok(),
-            Self::External { replies, .. }
-            | Self::Custom { replies, .. }
+            Self::External { id, replies }
+            | Self::Custom { id, replies, .. }
             | Self::Settlement {
+                id,
                 fallback_replies: Some(replies),
                 ..
             } => replies
@@ -581,7 +585,7 @@ impl Replier {
                     value: value.clone(),
                 })
                 .is_ok(),
-            Self::Settlement { candidates, .. } if !ok => candidates
+            Self::Settlement { id, candidates, .. } if !ok => candidates
                 .send(ExternalSettlement::rejected(ExternalReply {
                     id,
                     ok,
@@ -592,7 +596,7 @@ impl Replier {
         };
         if !sent {
             tracing::debug!(
-                call.id = id,
+                call.id = correlation_id,
                 "the script runtime is gone; dropping a host-call answer"
             );
         }

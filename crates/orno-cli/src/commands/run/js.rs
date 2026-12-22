@@ -127,9 +127,8 @@ async fn run_sdk_session(out: SdkOut) -> Result<()> {
     );
     let declared: Vec<String> = request.secrets.keys().cloned().collect();
     let preliminary = secrets::preliminary_redactor(&request.plan, &request.secrets, &declared);
-    let flags = request
-        .run_flags()
-        .map_err(|err| secrets::redacted_error(&preliminary, err))?;
+    let flags =
+        sdk::run_flags(&request).map_err(|err| secrets::redacted_error(&preliminary, err))?;
     // The SDK sends values, so the worker never reads secrets from its environment.
     let secrets = request.secrets;
     let options = ValidationOptions::default()
@@ -661,6 +660,7 @@ mod tests {
 
     use orno_core::agent::loop_agent::{HookContext, LlmCallKind};
     use orno_core::error::ToolError;
+    use orno_core::execution::sdk_protocol::{HookKind, StartRequest};
     use orno_core::pipeline::BashEnv;
     use orno_core::tool::ToolHandler;
     use serde_json::{Value, json};
@@ -672,7 +672,6 @@ mod tests {
     use crate::commands::run::sdk::tests::{
         CapturedFrames, drain_captured_frames, invocation, lookup, signal_fixture_session,
     };
-    use crate::commands::run::sdk_hooks::HookKind;
     use crate::commands::run::sdk_out::{Drain, STDOUT_DRAIN_GRACE};
 
     const STEP_BOUND: Duration = Duration::from_secs(5);
@@ -941,7 +940,9 @@ mod tests {
         .await
         .expect("command finishes before SIGTERM");
         assert_eq!(candidate.node_id(), "failed#1");
-        assert_eq!(candidate.reply().id, 41);
+        // U20-T01 held SIGTERM candidate ID assertion begin
+        assert_eq!(candidate.reply().id, std::num::NonZeroU64::new(41).unwrap());
+        // U20-T01 held SIGTERM candidate ID assertion end
         assert_eq!(candidate.reply().value["exit_code"], 3);
         send_sigterm();
         let interrupted = timeout(STEP_BOUND, run)
@@ -978,7 +979,7 @@ mod tests {
     }
 
     fn failed_command_fixture(hub: Arc<CallbackHub>) -> (Prepared, RunFlags) {
-        let request: sdk::StartRequest = serde_json::from_value(json!({
+        let request: StartRequest = serde_json::from_value(json!({
             "plan": {
                 "budget": {"max_agent_calls": 1, "timeout_secs": 30},
                 "commands": {"failed": {"argv": ["sh", "-c", "printf 'sigterm fixture' >&2; exit 3"]}},
@@ -992,7 +993,7 @@ mod tests {
             "secrets": {},
         }))
         .expect("SDK fixture start request");
-        let flags = request.run_flags().expect("SDK fixture run limits");
+        let flags = sdk::run_flags(&request).expect("SDK fixture run limits");
         let plan = PipelineSpec::from_plan_value(request.plan, &[]).expect("run plan");
         (
             Prepared {
@@ -1209,7 +1210,7 @@ mod tests {
         let (events, script) = tokio::sync::mpsc::unbounded_channel();
         let (replies, mut answered) = tokio::sync::mpsc::unbounded_channel();
         let call = HostCall::external(
-            1,
+            std::num::NonZeroU64::MIN,
             CallRequest {
                 kind: HostKind::Agent,
                 name: "worker".to_owned(),

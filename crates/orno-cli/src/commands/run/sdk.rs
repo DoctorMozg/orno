@@ -1,9 +1,10 @@
 //! Private stdio protocol between SDK clients and the Rust runner.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::io::{self, BufRead, Write};
+use std::num::NonZeroU64;
 use std::ops::Range;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
@@ -13,9 +14,12 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use async_trait::async_trait;
 use orno_core::agent::{CancelHandle, cancel_pair};
 use orno_core::error::{CallAdmissionError, ScriptError};
-use orno_core::events::redactor::{RedactionSnapshot, valid_output_schema};
 use orno_core::events::{
-    CallMetadata, DeltaRedactor, Event, EventEnvelope, EventSink, NodeFailure, Redactor,
+    CallMetadata, DeltaRedactor, Event, EventEnvelope, EventSink, NodeFailure, RedactionSnapshot,
+    Redactor, valid_output_schema,
+};
+use orno_core::execution::sdk_protocol::{
+    CAPABILITIES, Call, ClientFrame as Incoming, EngineFrame, PROTOCOL, StartRequest,
 };
 use orno_core::execution::{RunnerConfig, ScriptRunOutcome, new_run_id};
 use orno_core::llm::{OrnoChatMessage, StreamDelta, StreamObserver};
@@ -28,14 +32,13 @@ use orno_core::script::{
     SettlementDisposition,
 };
 use orno_core::tool::{CallbackCall, CallbackHub, CallbackReply};
-use serde::de::Error as _;
-use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::{Number, Value, json};
+use serde::{Deserialize, Serialize};
+use serde_json::{Number, Value};
 use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout, timeout_at};
 
-use super::sdk_hooks::{HookKind, SdkHooks};
+use super::sdk_hooks::SdkHooks;
 use super::sdk_out::{STDOUT_DRAIN_GRACE, SdkOut, SettlementFrames};
 
 use super::{RunFlags, max_parallel_calls};
@@ -46,12 +49,6 @@ mod stdout;
 pub(super) fn open_stdout() -> io::Result<impl Write> {
     stdout::open()
 }
-
-/// Version of the frames below; the `ready` frame announces it.
-const PROTOCOL: u32 = 1;
-
-/// Optional features of this protocol version, announced in the `ready` frame.
-const CAPABILITIES: [&str; 3] = ["cancel", "deltas", "hooks"];
 
 /// How long `finish` or `fail` waits for cancelled calls to reply, so they end with
 /// their own `cancelled` reason rather than the run's teardown.
@@ -79,46 +76,25 @@ struct StructuredReply {
     policy: ResolvedMiddleware,
 }
 
-#[derive(Deserialize)]
-pub(super) struct StartRequest {
-    pub(super) plan: Value,
-    pub(super) env: BTreeMap<String, String>,
-    #[serde(deserialize_with = "secret_values")]
-    pub(super) secrets: BTreeMap<String, String>,
-    #[serde(default)]
-    pub(super) hooks: Vec<HookKind>,
-    #[serde(default)]
-    max_parallel: Option<Number>,
-    #[serde(default)]
-    excerpt_bytes: Option<Number>,
-    #[serde(default)]
-    max_node_output_bytes: Option<Number>,
-}
-
-impl StartRequest {
-    /// The run limits this session asked for, checked like the matching
-    /// `orno run` flags; unset ones take the runner defaults.
-    /// The run limits this session asked for, checked like the matching
-    /// `orno run` flags; unset ones take the runner defaults.
-    pub(super) fn run_flags(&self) -> Result<RunFlags> {
-        let defaults = RunnerConfig::default();
-        let max_parallel_calls = match option_count("max_parallel", self.max_parallel.as_ref())? {
-            Some(value) => max_parallel_calls(value)
-                .map_err(|reason| anyhow!("SDK option `max_parallel` {reason}"))?,
-            None => defaults.max_parallel_calls,
-        };
-        Ok(RunFlags {
-            max_output_bytes: option_bytes("excerpt_bytes", self.excerpt_bytes.as_ref())?
-                .unwrap_or(defaults.max_output_bytes),
-            max_node_output_bytes: option_bytes(
-                "max_node_output_bytes",
-                self.max_node_output_bytes.as_ref(),
-            )?
-            .unwrap_or(defaults.max_node_output_bytes),
-            max_parallel_calls,
-            ..RunFlags::default()
-        })
-    }
+/// Match the limits and defaults of the corresponding CLI flags.
+pub(super) fn run_flags(request: &StartRequest) -> Result<RunFlags> {
+    let defaults = RunnerConfig::default();
+    let max_parallel_calls = match option_count("max_parallel", request.max_parallel.as_ref())? {
+        Some(value) => max_parallel_calls(value)
+            .map_err(|reason| anyhow!("SDK option `max_parallel` {reason}"))?,
+        None => defaults.max_parallel_calls,
+    };
+    Ok(RunFlags {
+        max_output_bytes: option_bytes("excerpt_bytes", request.excerpt_bytes.as_ref())?
+            .unwrap_or(defaults.max_output_bytes),
+        max_node_output_bytes: option_bytes(
+            "max_node_output_bytes",
+            request.max_node_output_bytes.as_ref(),
+        )?
+        .unwrap_or(defaults.max_node_output_bytes),
+        max_parallel_calls,
+        ..RunFlags::default()
+    })
 }
 
 fn option_count(option: &str, value: Option<&Number>) -> Result<Option<u64>> {
@@ -138,99 +114,6 @@ fn option_bytes(option: &str, value: Option<&Number>) -> Result<Option<usize>> {
                 .with_context(|| format!("SDK option `{option}` is too large, got {bytes}"))
         })
         .transpose()
-}
-
-/// Secrets arrive by value. Errors name the offending secret, never its value,
-/// because they reach stderr and the SDK's exception text.
-fn secret_values<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeMap<String, String>, D::Error> {
-    let Value::Object(entries) = Value::deserialize(d)? else {
-        return Err(D::Error::custom(
-            "SDK secrets must be a map of secret names to values",
-        ));
-    };
-    entries
-        .into_iter()
-        .map(|(name, value)| {
-            if name.is_empty() {
-                return Err(D::Error::custom("an SDK secret name is empty"));
-            }
-            if name.contains('=') {
-                return Err(D::Error::custom(format!(
-                    "SDK secret name `{name}` contains `=`"
-                )));
-            }
-            match value {
-                Value::String(value) => Ok((name, value)),
-                _ => Err(D::Error::custom(format!(
-                    "SDK secret `{name}` must have a string value"
-                ))),
-            }
-        })
-        .collect()
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum Incoming {
-    Start(StartRequest),
-    Call(Call),
-    Finish {
-        #[serde(default, deserialize_with = "present_json")]
-        output: Option<Value>,
-    },
-    Fail {
-        message: String,
-        #[serde(default)]
-        error_type: String,
-        #[serde(default)]
-        stack: String,
-    },
-    ToolResult {
-        id: u64,
-        ok: bool,
-        #[serde(default)]
-        content: Value,
-    },
-    HookResult {
-        id: u64,
-        #[serde(default)]
-        abort: Option<String>,
-    },
-    Cancel {
-        id: u32,
-    },
-}
-
-#[derive(Deserialize)]
-struct Call {
-    id: u32,
-    kind: CallKind,
-    name: String,
-    payload: Value,
-    #[serde(default)]
-    stream: bool,
-    #[serde(flatten)]
-    metadata: CallMetadata,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum CallKind {
-    Agent,
-    Cmd,
-    Worktree,
-    Merge,
-}
-
-impl From<CallKind> for HostKind {
-    fn from(kind: CallKind) -> Self {
-        match kind {
-            CallKind::Agent => Self::Agent,
-            CallKind::Cmd => Self::Cmd,
-            CallKind::Worktree => Self::Worktree,
-            CallKind::Merge => Self::Merge,
-        }
-    }
 }
 
 impl Session {
@@ -271,13 +154,12 @@ impl Session {
             #[cfg(all(test, unix))]
             fixture_candidate: None,
         };
-        let ready = json!({
-            "type": "ready",
-            "run_id": session.run_id,
-            "version": env!("CARGO_PKG_VERSION"),
-            "protocol": PROTOCOL,
-            "capabilities": CAPABILITIES,
-        });
+        let ready = EngineFrame::Ready {
+            run_id: &session.run_id,
+            version: env!("CARGO_PKG_VERSION"),
+            protocol: PROTOCOL,
+            capabilities: CAPABILITIES,
+        };
         timeout(STDOUT_DRAIN_GRACE, async {
             wait_for_flush(send(&session.out, &ready)?).await
         })
@@ -318,7 +200,7 @@ impl Session {
         redactor: Arc<Redactor>,
         sink: Arc<SdkEventSink>,
     ) -> Result<ScriptRun> {
-        let started = StdoutFrame::json(&json!({"type": "started"}), FrameGate::None)?;
+        let started = StdoutFrame::json(&EngineFrame::Started, FrameGate::None)?;
         if let Err(error) = self.out.enqueue_line(started)
             && !self.out.is_broken()
         {
@@ -361,12 +243,12 @@ impl Session {
         Ok(ScriptRun::external(receiver))
     }
 
-    fn resolve_hook(&self, id: u64, abort: Option<String>) {
+    fn resolve_hook(&self, id: NonZeroU64, abort: Option<String>) {
         if let Some(hooks) = &self.hooks {
             hooks.resolve(id, abort);
         } else {
             tracing::debug!(
-                hook.id = id,
+                hook.id = %id,
                 "ignoring a result with no SDK hooks registered"
             );
         }
@@ -391,7 +273,7 @@ fn read_requests(incoming: &mpsc::Sender<Result<Incoming>>) -> bool {
     for line in io::stdin().lock().lines() {
         let message = line
             .context("reading an SDK run request")
-            .and_then(|line| serde_json::from_str(&line).context("invalid SDK run request"));
+            .and_then(|line| Incoming::decode(&line).map_err(Into::into));
         let invalid = message.is_err();
         let ends_run = matches!(message, Ok(Incoming::Finish { .. } | Incoming::Fail { .. }));
         if incoming.blocking_send(message).is_err() || invalid {
@@ -409,7 +291,7 @@ enum ReplySender {
 }
 
 impl ReplySender {
-    fn for_call(&self, id: u32) -> Self {
+    fn for_call(&self, id: NonZeroU64) -> Self {
         #[cfg(not(any(debug_assertions, feature = "test-transport")))]
         let _ = id;
         match self {
@@ -424,7 +306,7 @@ impl ReplySender {
         }
     }
 
-    fn host_call(self, id: u32, request: CallRequest) -> Result<HostCall, ScriptError> {
+    fn host_call(self, id: NonZeroU64, request: CallRequest) -> Result<HostCall, ScriptError> {
         match self {
             Self::Settlement(candidates) => {
                 HostCall::external_with_settlement(id, request, candidates)
@@ -526,7 +408,7 @@ async fn bridge_with_replies(
     let mut seq = HashMap::new();
     let mut in_flight = InFlight::default();
     let mut reply_count = 0;
-    loop {
+    let terminal = loop {
         match next_request(
             session,
             &mut in_flight,
@@ -538,37 +420,31 @@ async fn bridge_with_replies(
         {
             Incoming::Call(call) => {
                 let id = call.id;
-                let (call, pending) = call
-                    .prepare_with(&mut seq, sender.for_call(id), session, redactor)
-                    .map_err(|err| protocol_error(&err))?;
+                let (call, pending) =
+                    prepare_call(call, &mut seq, sender.for_call(id), session, redactor)
+                        .map_err(|err| protocol_error(&err))?;
                 in_flight.calls.insert(id, pending);
                 events
                     .send(ScriptEvent::Call(call))
                     .map_err(|_| ScriptError::Cancelled)?;
             },
-            Incoming::Finish { output } => {
-                in_flight
-                    .settle_replies(session, &mut replies, redactor)
-                    .await?;
-                return Ok(output);
-            },
+            Incoming::Finish { output } => break Ok(output),
             Incoming::Fail {
                 message,
                 error_type,
                 stack,
             } => {
-                in_flight
-                    .settle_replies(session, &mut replies, redactor)
-                    .await?;
                 let message = if error_type.is_empty() {
                     message
                 } else {
                     format!("{error_type}: {message}")
                 };
-                return Err(ScriptError::Exception { message, stack });
+                break Err(ScriptError::Exception { message, stack });
             },
             Incoming::ToolResult { id, ok, content } => {
-                session.callbacks.resolve(id, CallbackReply { ok, content });
+                session
+                    .callbacks
+                    .resolve(id.get(), CallbackReply { ok, content });
             },
             Incoming::HookResult { id, abort } => session.resolve_hook(id, abort),
             Incoming::Cancel { id } => {
@@ -579,8 +455,13 @@ async fn bridge_with_replies(
                     "SDK run was already started".to_string(),
                 ));
             },
+            _ => return Err(ScriptError::Engine("unsupported SDK request".to_owned())),
         }
-    }
+    };
+    in_flight
+        .settle_replies(session, &mut replies, redactor)
+        .await?;
+    terminal
 }
 
 async fn next_request(
@@ -629,13 +510,13 @@ async fn next_request(
 // Native regression hosts hold only the second call's real reply.
 #[cfg(any(debug_assertions, feature = "test-transport"))]
 fn test_reply_gate<T: Send + 'static>(
-    id: u32,
+    id: NonZeroU64,
     replies: mpsc::UnboundedSender<T>,
 ) -> mpsc::UnboundedSender<T> {
     use std::io::Read;
     use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 
-    if id != 2 {
+    if id.get() != 2 {
         return replies;
     }
     let Some(port) = std::env::var("ORNO_TEST_SDK_REPLY_GATE")
@@ -669,9 +550,9 @@ fn test_reply_gate<T: Send + 'static>(
 /// Calls whose replies have yet to be written, keyed by call id.
 #[derive(Default)]
 struct InFlight {
-    calls: HashMap<u32, PendingCall>,
+    calls: HashMap<NonZeroU64, PendingCall>,
     /// Calls the host cancelled whose `reply` is not written yet.
-    cancelled: BTreeSet<u32>,
+    cancelled: BTreeSet<NonZeroU64>,
     writing: Option<BridgeWrite>,
     settling: Option<ExternalSettlement>,
     reply_window: Arc<ReplyWindow>,
@@ -690,7 +571,7 @@ struct AgentCall {
 }
 
 struct BridgeWrite {
-    reply_id: Option<u32>,
+    reply_id: Option<NonZeroU64>,
     flushed: oneshot::Receiver<io::Result<bool>>,
 }
 
@@ -753,7 +634,7 @@ impl Drop for InFlight {
 }
 
 impl InFlight {
-    fn cancel(&mut self, id: u32, hub: &CallbackHub, hooks: Option<&SdkHooks>) {
+    fn cancel(&mut self, id: NonZeroU64, hub: &CallbackHub, hooks: Option<&SdkHooks>) {
         let Some(PendingCall {
             agent: Some(AgentCall { cancel, .. }),
             node_id,
@@ -913,7 +794,7 @@ impl InFlight {
         Ok(())
     }
 
-    fn reply_call(&self, id: u32) -> Result<&PendingCall, ScriptError> {
+    fn reply_call(&self, id: NonZeroU64) -> Result<&PendingCall, ScriptError> {
         let call = self
             .calls
             .get(&id)
@@ -1347,7 +1228,7 @@ fn keep_safe_reasoning(snapshot: &RedactionSnapshot<'_>, parts: Vec<Value>) -> V
 }
 
 struct SdkDeltas {
-    id: u32,
+    id: NonZeroU64,
     node_id: Arc<str>,
     out: SdkOut,
     redactor: Mutex<Option<DeltaRedactor>>,
@@ -1376,13 +1257,7 @@ impl SdkDeltas {
         }
         let line = encode_frame(
             snapshot,
-            &DeltaFrame {
-                id: self.id,
-                kind: "text",
-                node_id: &self.node_id,
-                text,
-                frame_type: "delta",
-            },
+            &EngineFrame::text_delta(self.id, &self.node_id, text),
             &["id", "kind", "text", "node_id", "type", "delta"],
         )?;
         Ok(line.map(|line| StdoutFrame::new(line, FrameGate::None)))
@@ -1436,14 +1311,14 @@ impl StreamObserver for SdkDeltas {
             *redactor = None;
         }
         if let Err(err) = admitted {
-            tracing::debug!(sdk.call_id = self.id, error = %err, "SDK delta encoding failed");
+            tracing::debug!(sdk.call_id = %self.id, error = %err, "SDK delta encoding failed");
         }
     }
 }
 
 /// The `tool_call` frame for `call`; `None` when nothing waits for it any more, as after
 /// its agent call was cancelled.
-fn callback_frame(hub: &CallbackHub, call: CallbackCall) -> Option<Value> {
+fn callback_frame(hub: &CallbackHub, call: CallbackCall) -> Option<EngineFrame<'static>> {
     if !hub.is_pending(call.id) {
         tracing::debug!(
             callback.id = call.id,
@@ -1451,94 +1326,80 @@ fn callback_frame(hub: &CallbackHub, call: CallbackCall) -> Option<Value> {
         );
         return None;
     }
-    Some(json!({
-        "type": "tool_call",
-        "id": call.id,
-        "tool": Value::String(call.tool),
-        "args": call.args,
-        "agent_node_id": Value::String(call.agent_node_id),
-    }))
+    Some(EngineFrame::ToolCall {
+        id: NonZeroU64::new(call.id).expect("callback hub issues positive IDs"),
+        tool: call.tool,
+        args: call.args,
+        agent_node_id: call.agent_node_id,
+    })
 }
 
-impl Call {
-    /// Prepare the host call and any agent controls the bridge needs through its reply.
-    #[cfg(test)]
-    fn prepare(
-        self,
-        seq: &mut HashMap<String, u32>,
-        replies: mpsc::UnboundedSender<ExternalReply>,
-        session: &Session,
-        redactor: &Arc<Redactor>,
-    ) -> Result<(HostCall, PendingCall)> {
-        self.prepare_with(seq, ReplySender::Legacy(replies), session, redactor)
+fn prepare_call(
+    call: Call,
+    seq: &mut HashMap<String, u32>,
+    replies: ReplySender,
+    session: &Session,
+    redactor: &Arc<Redactor>,
+) -> Result<(HostCall, PendingCall)> {
+    let kind = HostKind::from(call.kind);
+    ensure!(
+        kind == HostKind::Agent || !call.stream,
+        "only agent calls stream"
+    );
+    ensure!(
+        kind == HostKind::Cmd || call.payload.is_object(),
+        "SDK call payload must be an object"
+    );
+    if matches!(kind, HostKind::Worktree | HostKind::Merge) {
+        ensure!(call.name == kind.as_str(), "invalid SDK operation name");
     }
-
-    fn prepare_with(
-        self,
-        seq: &mut HashMap<String, u32>,
-        replies: ReplySender,
-        session: &Session,
-        redactor: &Arc<Redactor>,
-    ) -> Result<(HostCall, PendingCall)> {
-        let kind = HostKind::from(self.kind);
-        ensure!(
-            kind == HostKind::Agent || !self.stream,
-            "only agent calls stream"
-        );
-        ensure!(
-            self.payload.is_object(),
-            "SDK call payload must be an object"
-        );
-        if matches!(kind, HostKind::Worktree | HostKind::Merge) {
-            ensure!(self.name == kind.as_str(), "invalid SDK operation name");
-        }
-        let ordinal = seq.entry(self.name.clone()).or_default();
-        *ordinal += 1;
-        let request = CallRequest {
-            kind,
-            name: self.name,
-            seq: *ordinal,
-            payload: self.payload,
-            metadata: self.metadata,
-        };
-        let call = replies
-            .host_call(self.id, request)
-            .context("preparing SDK host call")?;
-        let mut pending = PendingCall {
-            kind,
-            node_id: Arc::from(call.node_id()),
-            structured_reply: None,
-            agent: None,
-        };
-        if kind != HostKind::Agent {
-            return Ok((call, pending));
-        }
-        pending.structured_reply = session.structured_replies.get(&call.name).cloned();
-        let (handle, signal) = cancel_pair();
-        let deltas = self.stream.then(|| {
-            Arc::new(SdkDeltas {
-                id: self.id,
-                node_id: Arc::clone(&pending.node_id),
-                out: session.out.clone(),
-                redactor: Mutex::new(Some(DeltaRedactor::new(Arc::clone(redactor)))),
-            })
-        });
-        let controls = CallControls {
-            cancel: Some(signal),
-            stream: deltas
-                .clone()
-                .map(|deltas| -> Arc<dyn StreamObserver> { deltas }),
-        };
-        pending.agent = Some(AgentCall {
-            cancel: handle,
-            deltas,
-        });
-        Ok((call.with_controls(controls), pending))
+    let ordinal = seq.entry(call.name.clone()).or_default();
+    *ordinal = ordinal
+        .checked_add(1)
+        .context("SDK call sequence exhausted")?;
+    let request = CallRequest {
+        kind,
+        name: call.name,
+        seq: *ordinal,
+        payload: call.payload,
+        metadata: CallMetadata {
+            phase: call.phase,
+            label: call.label,
+        },
+    };
+    let host_call = replies
+        .host_call(call.id, request)
+        .context("preparing SDK host call")?;
+    let mut pending = PendingCall {
+        kind,
+        node_id: Arc::from(host_call.node_id()),
+        structured_reply: None,
+        agent: None,
+    };
+    if kind != HostKind::Agent {
+        return Ok((host_call, pending));
     }
-}
-
-fn present_json<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
-    Value::deserialize(d).map(Some)
+    pending.structured_reply = session.structured_replies.get(&host_call.name).cloned();
+    let (handle, signal) = cancel_pair();
+    let deltas = call.stream.then(|| {
+        Arc::new(SdkDeltas {
+            id: call.id,
+            node_id: Arc::clone(&pending.node_id),
+            out: session.out.clone(),
+            redactor: Mutex::new(Some(DeltaRedactor::new(Arc::clone(redactor)))),
+        })
+    });
+    let controls = CallControls {
+        cancel: Some(signal),
+        stream: deltas
+            .clone()
+            .map(|deltas| -> Arc<dyn StreamObserver> { deltas }),
+    };
+    pending.agent = Some(AgentCall {
+        cancel: handle,
+        deltas,
+    });
+    Ok((host_call.with_controls(controls), pending))
 }
 
 fn protocol_error(err: &anyhow::Error) -> ScriptError {
@@ -1552,13 +1413,10 @@ fn stdout_stopped() -> ScriptError {
 
 pub(super) async fn send_finished(out: &SdkOut, outcome: &ScriptRunOutcome) -> Result<()> {
     let error = outcome.error.as_ref().map(ToString::to_string);
-    let mut finished = json!({"type": "finished", "ok": outcome.ok});
-    if let Some(output) = &outcome.output {
-        finished["output"] = output.clone();
-    }
-    if let Some(error) = error {
-        finished["error"] = Value::String(error);
-    }
+    let finished = EngineFrame::Finished {
+        ok: outcome.ok,
+        error: error.as_deref(),
+    };
     wait_for_flush(send(out, &finished)?).await.map(drop)
 }
 
@@ -1627,13 +1485,8 @@ impl SdkEventSink {
     }
 
     fn encode_event(envelope: &EventEnvelope) -> serde_json::Result<StdoutFrame> {
-        StdoutFrame::json(
-            &EventFrame {
-                frame_type: "event",
-                event: envelope,
-            },
-            FrameGate::None,
-        )
+        let event = serde_json::value::to_raw_value(envelope)?;
+        StdoutFrame::json(&EngineFrame::Event { event: &event }, FrameGate::None)
     }
 
     fn terminal(&self) -> MutexGuard<'_, TerminalEvents> {
@@ -1721,44 +1574,13 @@ pub(super) enum FrameGate {
     Callback { id: u64, hub: Arc<CallbackHub> },
 }
 
-#[derive(Serialize)]
-struct EventFrame<'a> {
-    #[serde(rename = "type")]
-    frame_type: &'static str,
-    event: &'a EventEnvelope,
-}
-
-#[derive(Serialize)]
-struct ReplyFrame<'a> {
-    id: u32,
-    ok: bool,
-    #[serde(rename = "type")]
-    frame_type: &'static str,
-    value: &'a Value,
-}
-
-#[derive(Serialize)]
-struct DeltaFrame<'a> {
-    id: u32,
-    kind: &'static str,
-    node_id: &'a str,
-    text: &'a str,
-    #[serde(rename = "type")]
-    frame_type: &'static str,
-}
-
 fn encode_reply(
     snapshot: &RedactionSnapshot<'_>,
     reply: &ExternalReply,
 ) -> Result<Option<Vec<u8>>> {
     encode_frame(
         snapshot,
-        &ReplyFrame {
-            id: reply.id,
-            ok: reply.ok,
-            frame_type: "reply",
-            value: &reply.value,
-        },
+        &EngineFrame::reply(reply.id, reply.ok, &reply.value),
         &["id", "ok", "type", "reply", "value"],
     )
 }
@@ -2223,6 +2045,7 @@ pub(in crate::commands::run) mod tests {
     use std::collections::{BTreeMap, HashMap};
     use std::future::Future;
     use std::io::{self, BufRead, BufReader, Write};
+    use std::num::NonZeroU64;
     use std::pin::Pin;
     use std::process::{Command, Stdio};
     use std::sync::{Arc, OnceLock};
@@ -2232,6 +2055,7 @@ pub(in crate::commands::run) mod tests {
     use orno_core::agent::{HookAbort, HookContext, LlmCallKind, LoopHooks, cancel_pair};
     use orno_core::error::{ScriptError, ToolError};
     use orno_core::events::{BudgetKind, InMemorySink, Redactor, RunFailure};
+    use orno_core::execution::sdk_protocol::HookKind;
     use orno_core::execution::{RunnerConfig, ScriptRunInputs, ScriptRunner, ScriptTape};
     use orno_core::node::NodeRegistry;
     use orno_core::pipeline::{BashEnv, CallbackToolSpec};
@@ -2249,7 +2073,7 @@ pub(in crate::commands::run) mod tests {
         ReplyPhase, ReplyWindow, STDOUT_STOPPED, SdkOut, Session, StdoutFrame, bridge,
         callback_frame, wait_for_flush,
     };
-    use crate::commands::run::sdk_hooks::{HookKind, SdkHooks};
+    use crate::commands::run::sdk_hooks::SdkHooks;
 
     type Invoke<'a> = Pin<Box<dyn Future<Output = Result<String, ToolError>> + Send + 'a>>;
 
@@ -2321,6 +2145,10 @@ pub(in crate::commands::run) mod tests {
         (call, invoke)
     }
 
+    pub(super) fn fixture_id(id: u64) -> NonZeroU64 {
+        NonZeroU64::new(id).expect("positive fixture ID")
+    }
+
     #[tokio::test]
     async fn callback_frame_is_the_tool_call_frame_of_a_pending_call() {
         let (hub, mut calls) = CallbackHub::new();
@@ -2329,7 +2157,7 @@ pub(in crate::commands::run) mod tests {
         let (call, _invoke) = queued_call(&handler, &bash_env, &mut calls).await;
         let id = call.id;
 
-        let frame = callback_frame(&hub, call);
+        let frame = callback_frame(&hub, call).map(|frame| serde_json::to_value(frame).unwrap());
 
         assert_eq!(
             frame,
@@ -2352,7 +2180,7 @@ pub(in crate::commands::run) mod tests {
 
         hub.cancel_node("helper#1");
 
-        assert_eq!(callback_frame(&hub, call), None);
+        assert!(callback_frame(&hub, call).is_none());
     }
 
     #[derive(Default)]
@@ -2767,7 +2595,7 @@ pub(in crate::commands::run) mod tests {
     fn register_agent(in_flight: &mut InFlight, node_id: &str) {
         let (cancel, _signal) = cancel_pair();
         in_flight.calls.insert(
-            1,
+            fixture_id(1),
             PendingCall {
                 kind: HostKind::Agent,
                 node_id: Arc::from(node_id),
@@ -3193,7 +3021,7 @@ pub(in crate::commands::run) mod tests {
         let (mut session, _frames) = session(&hub, calls);
         let mut in_flight = InFlight::default();
         register_agent(&mut in_flight, "drafter#1");
-        in_flight.cancel(1, &hub, None);
+        in_flight.cancel(fixture_id(1), &hub, None);
         let mut sibling = handler.invoke(invocation(&bash_env), json!({"q": "ada"}));
         queue(&mut sibling).await;
         let (reply_tx, mut replies) = mpsc::unbounded_channel();
@@ -3207,7 +3035,7 @@ pub(in crate::commands::run) mod tests {
             assert_run_ended(&beside(settle.as_mut(), "settlement", late).await);
             reply_tx
                 .send(ExternalReply {
-                    id: 1,
+                    id: fixture_id(1),
                     ok: false,
                     value: json!({"kind": "cancelled", "reason": "cancelled by the embedder"}),
                 })
@@ -3252,7 +3080,7 @@ pub(in crate::commands::run) mod tests {
         assert!(hub.is_pending(holder_id), "sent callback is pending");
         let mut in_flight = InFlight::default();
         register_agent(&mut in_flight, "drafter#1");
-        in_flight.cancel(1, &hub, None);
+        in_flight.cancel(fixture_id(1), &hub, None);
         let (reply_tx, mut replies) = mpsc::unbounded_channel();
 
         let redactor = Redactor::default();
@@ -3271,7 +3099,7 @@ pub(in crate::commands::run) mod tests {
         }
         reply_tx
             .send(ExternalReply {
-                id: 1,
+                id: fixture_id(1),
                 ok: false,
                 value: json!({"kind": "cancelled", "reason": "cancelled by the embedder"}),
             })
@@ -3311,7 +3139,7 @@ pub(in crate::commands::run) mod tests {
         write_callback(&session.out, &hub, holder_call).await;
         let mut in_flight = InFlight::default();
         register_agent(&mut in_flight, "drafter#1");
-        in_flight.cancel(1, &hub, None);
+        in_flight.cancel(fixture_id(1), &hub, None);
         // The sender stays alive, so only the grace can end the wait for call 1's reply.
         let (_reply_tx, mut replies) = mpsc::unbounded_channel::<ExternalReply>();
         let started = Instant::now();
@@ -3339,7 +3167,7 @@ pub(in crate::commands::run) mod tests {
             started.elapsed()
         );
         assert!(
-            in_flight.cancelled.contains(&1),
+            in_flight.cancelled.contains(&fixture_id(1)),
             "call 1 never replied, yet settlement recorded its reply"
         );
         assert!(
@@ -3355,7 +3183,7 @@ pub(in crate::commands::run) mod tests {
         let (mut session, _frames) = session(&hub, calls);
         let mut in_flight = InFlight::default();
         register_agent(&mut in_flight, "cancelled#1");
-        in_flight.cancel(1, &hub, None);
+        in_flight.cancel(fixture_id(1), &hub, None);
         let (reply_tx, mut replies) = mpsc::unbounded_channel();
         session.out = SdkOut::stdout().expect("SDK stdout");
         let out = session.out.clone();
@@ -3363,7 +3191,7 @@ pub(in crate::commands::run) mod tests {
         let payload =
             json!({"ok": true, "stdout": "x".repeat(SLOW_HOST_REPLY_BYTES), "stderr": ""});
         in_flight.calls.insert(
-            2,
+            fixture_id(2),
             PendingCall {
                 kind: HostKind::Cmd,
                 node_id: Arc::from("command#1"),
@@ -3376,7 +3204,7 @@ pub(in crate::commands::run) mod tests {
         } else {
             reply_tx
                 .send(ExternalReply {
-                    id: 2,
+                    id: fixture_id(2),
                     ok: true,
                     value: payload,
                 })
@@ -3389,7 +3217,7 @@ pub(in crate::commands::run) mod tests {
             .expect("settlement succeeded");
         let elapsed = started.elapsed();
         assert!(
-            in_flight.cancelled.contains(&1),
+            in_flight.cancelled.contains(&fixture_id(1)),
             "the cancelled call never replied"
         );
         writeln!(io::stderr().lock(), "settled {}", elapsed.as_micros())
@@ -3426,7 +3254,7 @@ pub(in crate::commands::run) mod tests {
                 out,
                 redactor,
                 ExternalReply {
-                    id: 1,
+                    id: fixture_id(1),
                     ok: false,
                     value: json!({"kind": "cancelled", "reason": "cancelled by the embedder"}),
                 },
@@ -3719,13 +3547,13 @@ pub(in crate::commands::run) mod tests {
                 json!({"type": "call", "id": 41, "kind": "agent", "name": "helper",
                 "payload": {"prompt": "Find Ada"}}),
             ),
-            Ok(Incoming::Cancel { id: 41 }),
+            Ok(Incoming::Cancel { id: fixture_id(41) }),
             Ok(Incoming::HookResult {
-                id: held_frame["id"].as_u64().expect("held hook ID"),
+                id: fixture_id(held_frame["id"].as_u64().expect("held hook ID")),
                 abort: Some("late".into()),
             }),
             Ok(Incoming::HookResult {
-                id: sibling_frame["id"].as_u64().expect("sibling hook ID"),
+                id: fixture_id(sibling_frame["id"].as_u64().expect("sibling hook ID")),
                 abort: None,
             }),
         ] {
@@ -3775,7 +3603,7 @@ pub(in crate::commands::run) mod tests {
 
     struct PausedSettlementWriter {
         captured: CapturedFrames,
-        reply_id: Option<u32>,
+        reply_id: Option<u64>,
         gate: Option<(oneshot::Sender<()>, std::sync::mpsc::Receiver<()>)>,
     }
 
@@ -3790,7 +3618,7 @@ pub(in crate::commands::run) mod tests {
         }
 
         fn start_holding(
-            reply_id: Option<u32>,
+            reply_id: Option<u64>,
         ) -> (
             SdkOut,
             CapturedFrames,
@@ -4170,10 +3998,11 @@ pub(in crate::commands::run) mod tests {
     }
 
     fn prepare_failed_command(
-        id: u32,
+        id: u64,
         seq: u32,
         settlement: mpsc::UnboundedSender<super::ExternalSettlement>,
     ) -> (super::HostCall, InFlight) {
+        let id = fixture_id(id);
         let call = super::HostCall::external_with_settlement(
             id,
             super::CallRequest {
@@ -4245,7 +4074,7 @@ pub(in crate::commands::run) mod tests {
         assert_eq!(*sink.seq.lock().await, seq_before);
         assert_eq!(sink.failed_nodes(), failed_before);
         complete_duplicate_sdk_flush(&mut in_flight, &sink, &redactor, release_duplicate).await;
-        assert!(!in_flight.calls.contains_key(&42));
+        assert!(!in_flight.calls.contains_key(&fixture_id(42)));
         assert_eq!(*sink.seq.lock().await, seq_before);
         assert_eq!(sink.failed_nodes(), failed_before);
 
@@ -4266,7 +4095,7 @@ pub(in crate::commands::run) mod tests {
         redactor: &Redactor,
         duplicate: super::ExternalSettlement,
     ) -> String {
-        assert_eq!(duplicate.reply().id, 42);
+        assert_eq!(duplicate.reply().id, fixture_id(42));
         assert!(!duplicate.reply().ok);
         assert_eq!(duplicate.reply().value["kind"], "duplicate_node_id");
         assert_eq!(duplicate.reply().value["node_id"], "failed#1");
@@ -4302,7 +4131,7 @@ pub(in crate::commands::run) mod tests {
             );
         }
         assert!(
-            in_flight.calls.contains_key(&42),
+            in_flight.calls.contains_key(&fixture_id(42)),
             "ID stays live during flush"
         );
     }
@@ -4647,7 +4476,7 @@ pub(in crate::commands::run) mod tests {
         let candidate = beside(run.as_mut(), "run", candidates.recv())
             .await
             .expect("completed call");
-        assert_eq!(candidate.reply().id, 41);
+        assert_eq!(candidate.reply().id, fixture_id(41));
         assert!(candidate.reply().ok);
         if !wall_clock {
             beside(run.as_mut(), "run", charge.started.notified()).await;
@@ -4759,7 +4588,7 @@ pub(in crate::commands::run) mod tests {
         settlement: mpsc::UnboundedSender<super::ExternalSettlement>,
     ) {
         let sibling = super::HostCall::external_with_settlement(
-            42,
+            fixture_id(42),
             super::CallRequest {
                 kind: HostKind::Agent,
                 name: "helper".into(),
@@ -5038,7 +4867,7 @@ pub(in crate::commands::run) mod tests {
         let candidate = beside(run.as_mut(), "run", candidates.recv())
             .await
             .expect("completed call");
-        assert_eq!(candidate.reply().id, 41);
+        assert_eq!(candidate.reply().id, fixture_id(41));
         assert!(candidate.reply().ok);
         beside(run.as_mut(), "run", sibling.transport.started.notified()).await;
         tokio::time::timeout(STEP_BOUND, first_flush)
@@ -5186,9 +5015,9 @@ pub(in crate::commands::run) mod tests {
             .as_ref()
             .and_then(|agent| agent.deltas.clone());
         let mut in_flight = InFlight::default();
-        in_flight.calls.insert(41, pending);
+        in_flight.calls.insert(fixture_id(41), pending);
         let call = super::HostCall::external_with_settlement(
-            41,
+            fixture_id(41),
             super::CallRequest {
                 kind: HostKind::Agent,
                 name: "helper".into(),
@@ -5412,19 +5241,15 @@ pub(in crate::commands::run) mod tests {
         }
         let captured = CapturedFrames::default();
         let value = json!({"ok": true, "stdout": stdout, "stderr": "y".repeat(1500)});
-        let canonical = serde_json::to_string(&super::ReplyFrame {
-            id: 41,
-            ok: true,
-            frame_type: "reply",
-            value: &value,
-        })
-        .unwrap();
+        let canonical =
+            serde_json::to_string(&super::EngineFrame::reply(fixture_id(41), true, &value))
+                .unwrap();
         assert!(late_tokens.iter().any(|token| canonical.contains(token)));
         // Allow the newline and one alternate scalar escape above the compact reply size.
         let out = SdkOut::new(captured.clone(), canonical.len() + 6).expect("start writer");
         let mut in_flight = InFlight::default();
         in_flight.calls.insert(
-            41,
+            fixture_id(41),
             PendingCall {
                 kind: HostKind::Cmd,
                 node_id: Arc::from("fixture#1"),
@@ -5437,7 +5262,7 @@ pub(in crate::commands::run) mod tests {
                 &out,
                 &redactor,
                 ExternalReply {
-                    id: 41,
+                    id: fixture_id(41),
                     ok: true,
                     value: value.clone(),
                 },
@@ -5655,13 +5480,13 @@ pub(in crate::commands::run) mod tests {
         }
 
         let mut in_flight = InFlight::default();
-        in_flight.calls.insert(41, call);
+        in_flight.calls.insert(fixture_id(41), call);
         in_flight
             .queue_reply(
                 &out,
                 &redactor,
                 ExternalReply {
-                    id: 41,
+                    id: fixture_id(41),
                     ok: true,
                     value: json!({"text": "*** tail"}),
                 },
@@ -5713,13 +5538,13 @@ pub(in crate::commands::run) mod tests {
             });
 
             let mut in_flight = InFlight::default();
-            in_flight.calls.insert(41, call);
+            in_flight.calls.insert(fixture_id(41), call);
             in_flight
                 .queue_reply(
                     &out,
                     &redactor,
                     ExternalReply {
-                        id: 41,
+                        id: fixture_id(41),
                         ok: true,
                         value: json!({"text": "safe reply", "state": {}}),
                     },
@@ -5761,14 +5586,14 @@ pub(in crate::commands::run) mod tests {
         let mut in_flight = InFlight::default();
         in_flight
             .calls
-            .insert(41, prepare_test_agent(&out, &redactor, false));
+            .insert(fixture_id(41), prepare_test_agent(&out, &redactor, false));
         redactor.register("cancelled");
         in_flight
             .queue_reply(
                 &out,
                 &redactor,
                 ExternalReply {
-                    id: 41,
+                    id: fixture_id(41),
                     ok: false,
                     value: json!({
                         "kind": "cancelled", "reason": "host decision", "message": "host decision",
@@ -5803,13 +5628,13 @@ pub(in crate::commands::run) mod tests {
             observer.on_delta(delta);
         }
         let mut in_flight = InFlight::default();
-        in_flight.calls.insert(41, call);
+        in_flight.calls.insert(fixture_id(41), call);
         in_flight
             .queue_reply(
                 &out,
                 &redactor,
                 ExternalReply {
-                    id: 41,
+                    id: fixture_id(41),
                     ok: true,
                     value: json!({"text": "visible answer", "state": {}}),
                 },
@@ -5894,9 +5719,14 @@ pub(in crate::commands::run) mod tests {
         .expect("agent call");
         let (session, _requests) = session_with_output(out.clone());
         let (replies, _receiver) = mpsc::unbounded_channel();
-        let (_, pending) = call
-            .prepare(&mut HashMap::new(), replies, &session, redactor)
-            .expect("prepare agent call");
+        let (_, pending) = super::prepare_call(
+            call,
+            &mut HashMap::new(),
+            super::ReplySender::Legacy(replies),
+            &session,
+            redactor,
+        )
+        .expect("prepare agent call");
         pending
     }
 
@@ -5975,7 +5805,7 @@ pub(in crate::commands::run) mod tests {
             .expect("agent call");
             requests.try_send(Ok(call)).expect("queue call");
             requests
-                .try_send(Ok(Incoming::Cancel { id: 1 }))
+                .try_send(Ok(Incoming::Cancel { id: fixture_id(1) }))
                 .expect("queue cancel");
             requests
                 .try_send(Ok(terminal))
@@ -6010,7 +5840,7 @@ pub(in crate::commands::run) mod tests {
 // BEGIN U5 RUST CUSTOM SDK TESTS
 #[cfg(test)]
 mod rust_custom_tests {
-    use super::tests::{CapturedFrames, drain_captured_frames};
+    use super::tests::{CapturedFrames, drain_captured_frames, fixture_id};
     use super::{InFlight, PendingCall, SdkOut};
     use orno_core::error::ScriptError;
     use orno_core::events::Redactor;
@@ -6037,6 +5867,7 @@ mod rust_custom_tests {
                 }),
             ),
         ] {
+            let id = fixture_id(id);
             in_flight.calls.insert(
                 id,
                 PendingCall {

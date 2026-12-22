@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::future::{Future, poll_fn};
+use std::num::NonZeroU64;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -432,6 +433,10 @@ impl Run {
     }
 }
 
+fn fixture_id(id: u32) -> NonZeroU64 {
+    NonZeroU64::new(u64::from(id)).expect("positive fixture ID")
+}
+
 struct Client {
     events: mpsc::UnboundedSender<ScriptEvent>,
     replies: mpsc::UnboundedSender<ExternalReply>,
@@ -442,7 +447,7 @@ impl Client {
     fn custom(&self, id: u32, node: (&str, u32), payload: Value, timeout: Option<Duration>) {
         let (name, seq) = node;
         let request = HostCall::external_custom(
-            id,
+            fixture_id(id),
             CustomNodeRequest {
                 name: name.into(),
                 payload,
@@ -459,7 +464,7 @@ impl Client {
 
     fn command(&self, id: u32, name: &str, seq: u32) {
         let call = HostCall::external(
-            id,
+            fixture_id(id),
             CallRequest {
                 kind: HostKind::Cmd,
                 name: name.into(),
@@ -477,7 +482,7 @@ impl Client {
 
     async fn reply(&mut self, id: u32) -> ExternalReply {
         let reply = self.received.recv().await.expect("call reply");
-        assert_eq!(reply.id, id);
+        assert_eq!(reply.id, fixture_id(id));
         reply
     }
 
@@ -787,7 +792,7 @@ async fn declared_agent_has_priority_over_a_colliding_custom_call() {
                 "duplicate_node_id",
             );
             let agent = HostCall::external(
-                37,
+                fixture_id(37),
                 CallRequest {
                     kind: HostKind::Agent,
                     name: "custom/overlapAgent".into(),
@@ -863,7 +868,7 @@ async fn malformed_custom_invocation_names_never_reach_execution_or_node_events(
         .drive(async |client| {
             for (id, name) in [(74, "bad/name"), (75, "9leadingDigit"), (76, "écho")] {
                 let request = HostCall::external_custom(
-                    id,
+                    fixture_id(id),
                     CustomNodeRequest {
                         name: name.into(),
                         payload: json!("invalid"),
@@ -997,7 +1002,7 @@ fn custom_host_call_rejects_zero_sequence_and_timeout() {
     let (replies, mut received) = mpsc::unbounded_channel();
     for (seq, timeout) in [(0, None), (1, Some(Duration::ZERO))] {
         let refused = HostCall::external_custom(
-            35,
+            fixture_id(35),
             CustomNodeRequest {
                 name: "ok".into(),
                 payload: json!(null),
@@ -1367,7 +1372,7 @@ async fn custom_executor_panic_settles_with_a_generic_diagnostic(#[case] panic_o
     assert_eq!(finished["failure"], failure);
 
     let reply = reply.expect("executor panic settles with a reply");
-    assert_eq!(reply.id, 49);
+    assert_eq!(reply.id, fixture_id(49));
     assert!(replies.try_recv().is_err(), "expected only one reply");
     assert!(!reply.ok);
     assert_eq!(outcome.failed_nodes, [NODE_ID]);
