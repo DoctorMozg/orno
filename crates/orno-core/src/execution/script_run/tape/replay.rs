@@ -265,7 +265,7 @@ impl ReplayTape {
         }
         node_id
             .strip_prefix(HostCall::IDENTITY_REFUSAL_PREFIX)?
-            .parse::<u32>()
+            .parse::<u64>()
             .ok()?;
         let (_, line) = self.calls.get(node_id)?;
         line.entry

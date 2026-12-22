@@ -1,3 +1,4 @@
+use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -112,6 +113,10 @@ pub(super) fn spec_json(budget: &Value) -> Value {
             "fail": { "argv": ["sh", "-c", "echo oops >&2; exit 3"] },
         },
     })
+}
+
+pub(super) fn fixture_id(id: u32) -> NonZeroU64 {
+    NonZeroU64::new(u64::from(id)).expect("positive fixture ID")
 }
 
 pub(super) fn budget(max_agent_calls: u32, timeout_secs: u64) -> Value {
@@ -1302,7 +1307,7 @@ fn queue_sdk_call(
     let (events, receiver) = tokio::sync::mpsc::unbounded_channel();
     let (replies, mut reply) = tokio::sync::mpsc::unbounded_channel::<ExternalReply>();
     let call = HostCall::external(
-        1,
+        fixture_id(1),
         CallRequest {
             kind: HostKind::Agent,
             name: "lens".to_string(),
@@ -1365,7 +1370,7 @@ async fn sdk_external_settlement_accounts_for_the_admitted_outcome_once() {
     .await;
     let (events, receiver) = tokio::sync::mpsc::unbounded_channel();
     let (settlements, mut candidates) = tokio::sync::mpsc::unbounded_channel();
-    let call = sdk_lens_settlement_call(settlements);
+    let call = sdk_lens_settlement_call(fixture_id(41), settlements);
     events.send(ScriptEvent::Call(call)).expect("send call");
     let mut executing = std::pin::pin!(
         run.runner
@@ -1375,7 +1380,7 @@ async fn sdk_external_settlement_accounts_for_the_admitted_outcome_once() {
         outcome = &mut executing => panic!("run ended before settlement: {outcome:?}"),
         candidate = candidates.recv() => candidate.expect("SDK settlement candidate"),
     };
-    assert_eq!(candidate.reply().id, 41);
+    assert_eq!(candidate.reply().id, fixture_id(41));
     assert!(candidate.reply().ok);
     assert_eq!(candidate.reply().value["text"], "echo: go");
     assert_eq!(candidate.node_id(), "lens#1");
@@ -1397,10 +1402,11 @@ async fn sdk_external_settlement_accounts_for_the_admitted_outcome_once() {
 }
 
 fn sdk_lens_settlement_call(
+    id: NonZeroU64,
     settlements: tokio::sync::mpsc::UnboundedSender<ExternalSettlement>,
 ) -> HostCall {
     HostCall::external_with_settlement(
-        41,
+        id,
         CallRequest {
             kind: HostKind::Agent,
             name: "lens".to_string(),
@@ -1508,7 +1514,7 @@ fn sdk_lens_call(
     replies: &tokio::sync::mpsc::UnboundedSender<ExternalReply>,
 ) -> HostCall {
     HostCall::external(
-        id,
+        fixture_id(id),
         CallRequest {
             kind: HostKind::Agent,
             name: "lens".to_string(),
@@ -1682,7 +1688,7 @@ async fn sdk_cancel_settles_behind_a_live_queued_call(#[case] over_budget: bool)
         admitted.await.expect("the driver is waiting");
         handle.cancel();
         let answer = reply.recv().await.expect("the cancellation is answered");
-        assert_eq!(answer.id, 3);
+        assert_eq!(answer.id, fixture_id(3));
         assert!(!answer.ok);
         assert_eq!(answer.value["kind"], "cancelled");
         assert_eq!(answer.value["node_id"], "lens#3");
@@ -1696,7 +1702,7 @@ async fn sdk_cancel_settles_behind_a_live_queued_call(#[case] over_budget: bool)
             agent.release.notify_one();
             for id in [1, 2] {
                 let answer = reply.recv().await.expect("live call answered");
-                assert_eq!(answer.id, id);
+                assert_eq!(answer.id, fixture_id(id));
                 assert!(answer.ok, "{answer:?}");
             }
             events
@@ -3195,6 +3201,8 @@ async fn runner_preserves_shell_timeout_reply_and_terminal_failure() {
     assert_eq!(finished["failure"]["stderr_tail"], "partial-err\n");
 }
 
+const RECORDED_EXTERNAL_ID: NonZeroU64 = NonZeroU64::new(1 << 32).unwrap();
+
 #[tokio::test]
 async fn recorded_external_call_uses_immediate_settlement() {
     let mut spec = spec_json(&budget(1, 15));
@@ -3226,7 +3234,7 @@ async fn recorded_external_call_uses_immediate_settlement() {
         "reason_code": "not_listed",
         "reason": crate::events::failure::NOT_LISTED_REASON,
     });
-    assert_eq!(live_reply.id, 41);
+    assert_eq!(live_reply.id, RECORDED_EXTERNAL_ID);
     assert!(!live_reply.ok);
     assert_eq!(live_reply.value["kind"], failure["kind"]);
     assert_eq!(live_reply.value["tool_name"], failure["tool_name"]);
@@ -3270,7 +3278,8 @@ async fn run_recorded_external(
     let (events, receiver) = tokio::sync::mpsc::unbounded_channel();
     let (settlements, mut candidates) = tokio::sync::mpsc::unbounded_channel();
     let (replies, mut reply_rx) = tokio::sync::mpsc::unbounded_channel();
-    let call = sdk_lens_settlement_call(settlements.clone()).with_immediate_replies(replies);
+    let call = sdk_lens_settlement_call(RECORDED_EXTERNAL_ID, settlements.clone())
+        .with_immediate_replies(replies);
     events
         .send(ScriptEvent::Call(call))
         .expect("send recorded call");
@@ -3780,7 +3789,7 @@ mod u11_nested_cutoff {
                 .expect("queue witness");
             let progress = tokio::time::timeout(Duration::from_secs(3), reply.recv()).await;
             sink.release.notify_one();
-            let answers = if matches!(&progress, Ok(Some(answer)) if answer.id == 2) {
+            let answers = if matches!(&progress, Ok(Some(answer)) if answer.id == fixture_id(2)) {
                 let answer = reply
                     .recv()
                     .await
@@ -3814,14 +3823,15 @@ mod u11_nested_cutoff {
                 .expect("a second call must get the sole execution slot while publication is held")
                 .expect("the driver answers the witness");
             assert_eq!(
-                witness.id, 2,
+                witness.id,
+                fixture_id(2),
                 "the affected reply waits for terminal publication"
             );
             assert!(witness.ok, "{witness:?}");
             assert_eq!(witness.value["text"], "slot available");
             let (answer, published) = answers.expect("affected reply and publication");
             assert!(published, "node publication precedes its reply");
-            assert_eq!(answer.id, 1);
+            assert_eq!(answer.id, fixture_id(1));
             assert!(!answer.ok);
             assert_eq!(answer.value["kind"], reply_kind);
             assert!(outcome.ok, "{outcome:?}");
@@ -4311,7 +4321,7 @@ mod u11_nested_cutoff {
             .recv()
             .await
             .expect("the SDK receives the call result");
-        assert_eq!(answer.id, 1);
+        assert_eq!(answer.id, fixture_id(1));
         assert!(!answer.ok);
         assert_eq!(answer.value["kind"], "timed_out");
         assert_eq!(answer.value["limit_secs"], 1);
@@ -4483,3 +4493,237 @@ mod u11_nested_cutoff {
 }
 // END U11 nested callback cutoff pairing
 // End U11 grouped repair 1 test region
+
+// U20 Rust host boundary tests begin
+#[derive(Default)]
+struct U20ShellProbe {
+    calls: Mutex<Vec<crate::node::ShellNodeRequest>>,
+}
+
+#[async_trait::async_trait]
+impl NodeExecutor for U20ShellProbe {
+    async fn execute(
+        &self,
+        _: &str,
+        _: &str,
+        request: NodeRequest,
+    ) -> Result<NodeResponse, NodeError> {
+        panic!("unexpected dispatch: {request:?}");
+    }
+
+    async fn run_shell(
+        &self,
+        _: &str,
+        _: &str,
+        request: crate::node::ShellNodeRequest,
+    ) -> Result<crate::node::ShellOutput, NodeError> {
+        self.calls.lock().expect("probe requests").push(request);
+        Ok(crate::node::ShellOutput {
+            stdout: "probe executed".into(),
+            stderr: String::new(),
+            exit_code: Some(0),
+            signal: None,
+            timed_out: false,
+        })
+    }
+}
+
+fn u20_shell_plan() -> Value {
+    let mut plan = spec_json(&budget(1, 10));
+    plan["commands"]["echo"]["env"] = json!({"ORNO_TEST_PAYLOAD":"configured"});
+    plan["commands"]["echo"]["timeout_secs"] = json!(4);
+    plan
+}
+
+async fn u20_external_reply(
+    request: CallRequest,
+    transport: Arc<FakeTransport>,
+    setup: TapeSetup,
+) -> ExternalReply {
+    let fixture = script(&u20_shell_plan(), "return null;");
+    let (run, inputs) = TestRun::new(&fixture, transport, RunnerConfig::default(), setup).await;
+    let (events, incoming) = tokio::sync::mpsc::unbounded_channel();
+    let (reply_to, mut replies) = tokio::sync::mpsc::unbounded_channel();
+    let id = serde_json::from_value(json!(7)).expect("nonzero external ID");
+    let call = HostCall::external(id, request, reply_to).expect("external call");
+    events.send(ScriptEvent::Call(call)).expect("submit call");
+    let executing = run
+        .runner
+        .run_with(inputs, |_| Ok(ScriptRun::external(incoming)));
+    tokio::pin!(executing);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let reply = tokio::select! {
+            outcome = &mut executing => panic!("runner exited before reply: {outcome:?}"),
+            reply = replies.recv() => reply.expect("external reply"),
+        };
+        events
+            .send(ScriptEvent::Finished(Ok(None)))
+            .expect("finish callback");
+        assert!(executing.await.ok);
+        reply
+    })
+    .await
+    .expect("callback settles")
+}
+
+fn u20_external_request(kind: HostKind, name: &str, payload: Value) -> CallRequest {
+    CallRequest {
+        kind,
+        name: name.into(),
+        seq: 1,
+        payload,
+        metadata: CallMetadata::default(),
+    }
+}
+
+#[rstest::rstest]
+#[case::non_object(json!([]), "payload")]
+#[case::env_wrong_kind(json!({"env": []}), "env")]
+#[case::env_value_wrong_kind(json!({"env": {"ORNO_TEST_PAYLOAD": 5}}), "env")]
+#[case::env_key_empty(json!({"env": {"": "fixture"}}), "env")]
+#[case::env_key_equals(json!({"env": {"ORNO=FIXTURE": "fixture"}}), "env")]
+#[case::env_key_nul(json!({"env": {"ORNO\0FIXTURE": "fixture"}}), "env")]
+#[case::stdin_wrong_kind(json!({"stdin": 5}), "stdin")]
+#[case::args_wrong_kind(json!({"args": "argument"}), "args")]
+#[case::args_element_wrong_kind(json!({"args": ["argument", 5]}), "args")]
+#[tokio::test]
+async fn u20_external_shell_rejects_malformed_payload_before_dispatch(
+    #[case] payload: Value,
+    #[case] option: &str,
+) {
+    let probe = Arc::new(U20ShellProbe::default());
+    let reply = u20_external_reply(
+        u20_external_request(HostKind::Cmd, "echo", payload),
+        FakeTransport::echo(),
+        TapeSetup {
+            shell_executor: Some(probe.clone()),
+            ..TapeSetup::default()
+        },
+    )
+    .await;
+    assert!(
+        probe.calls.lock().expect("probe requests").is_empty(),
+        "{option} reached the shell"
+    );
+    assert!(!reply.ok, "{reply:?}");
+    assert_eq!(reply.value["kind"], "executor_error");
+    assert!(reply.value.to_string().contains(option), "{reply:?}");
+}
+
+#[rstest::rstest]
+#[case::omitted(json!({}), "configured", 4, None)]
+#[case::null(json!({"env":null, "args":null, "stdin":null}), "configured", 4, None)]
+#[case::override_values(json!({"env":{"ORNO_TEST_PAYLOAD":"override"}, "args":["arg"], "stdin":"in", "timeout_secs":2}), "override", 2, Some("in"))]
+#[tokio::test]
+async fn u20_external_shell_passes_default_or_explicit_options_to_the_executor(
+    #[case] payload: Value,
+    #[case] env: &str,
+    #[case] timeout: u64,
+    #[case] stdin: Option<&str>,
+) {
+    let probe = Arc::new(U20ShellProbe::default());
+    let reply = u20_external_reply(
+        u20_external_request(HostKind::Cmd, "echo", payload),
+        FakeTransport::echo(),
+        TapeSetup {
+            shell_executor: Some(probe.clone()),
+            ..TapeSetup::default()
+        },
+    )
+    .await;
+    assert!(reply.ok, "{reply:?}");
+    let calls = probe.calls.lock().expect("probe requests");
+    let [request] = calls.as_slice() else {
+        panic!("expected one executor call, got {}", calls.len());
+    };
+    assert_eq!(request.env["ORNO_TEST_PAYLOAD"], env);
+    assert_eq!(request.timeout, Some(Duration::from_secs(timeout)));
+    assert_eq!(request.stdin.as_deref(), stdin);
+    assert_eq!(
+        request.args,
+        if stdin.is_some() {
+            &["arg"][..]
+        } else {
+            &[][..]
+        }
+    );
+}
+
+#[rstest::rstest]
+#[case::zero(json!(0))]
+#[case::negative(json!(-1))]
+#[case::fractional(json!(0.5))]
+#[case::out_of_range(json!(18_446_744_073_709_551_616.0_f64))]
+#[case::string(json!("2"))]
+#[case::null(json!(null))]
+#[tokio::test]
+async fn u20_external_run_rejects_invalid_timeout_before_dispatch(#[case] timeout: Value) {
+    let transport = FakeTransport::echo();
+    let probe = Arc::new(U20ShellProbe::default());
+    for (kind, name) in [(HostKind::Agent, "lens"), (HostKind::Cmd, "echo")] {
+        let reply = u20_external_reply(
+            u20_external_request(
+                kind,
+                name,
+                json!({"prompt":"fixture", "timeout_secs":timeout}),
+            ),
+            transport.clone(),
+            TapeSetup {
+                shell_executor: Some(probe.clone()),
+                ..TapeSetup::default()
+            },
+        )
+        .await;
+        assert!(!reply.ok, "{kind:?} accepted {timeout}: {reply:?}");
+        assert_eq!(reply.value["kind"], "executor_error");
+        assert!(
+            reply.value.to_string().contains("timeout_secs"),
+            "{reply:?}"
+        );
+    }
+    assert!(transport.prompts().is_empty());
+    assert!(probe.calls.lock().expect("probe requests").is_empty());
+}
+
+#[rstest::rstest]
+#[case::zero("0")]
+#[case::negative("-1")]
+#[case::fractional("0.5")]
+#[case::out_of_range("2 ** 64")]
+#[case::string("'2'")]
+#[case::null("null")]
+#[tokio::test]
+async fn u20_js_run_rejects_invalid_timeouts_on_both_call_kinds(#[case] value: &str) {
+    let fixture = script(&u20_shell_plan(), &format!(
+        "const options = {{timeout_secs: {value}}};
+         const results = await Promise.allSettled([Promise.resolve().then(() => ctx.agent.lens('fixture', options)), Promise.resolve().then(() => ctx.cmd.echo([], options))]);
+         return results.map(result => result.status === 'rejected' ? result.reason.message : 'accepted');"
+    ));
+    let transport = FakeTransport::echo();
+    let probe = Arc::new(U20ShellProbe::default());
+    let result = run_script_with(
+        &fixture,
+        transport.clone(),
+        2,
+        TapeSetup {
+            shell_executor: Some(probe.clone()),
+            ..TapeSetup::default()
+        },
+    )
+    .await;
+    assert!(result.outcome.ok, "{:?}", result.outcome);
+    let output = result.outcome.output.expect("script results");
+    let replies = output.as_array().expect("per-call outcomes");
+    assert_eq!(replies.len(), 2);
+    for reply in replies {
+        assert!(
+            reply
+                .as_str()
+                .is_some_and(|value| value.contains("timeout_secs")),
+            "{output}"
+        );
+    }
+    assert!(transport.prompts().is_empty());
+    assert!(probe.calls.lock().expect("probe requests").is_empty());
+}
+// U20 Rust host boundary tests end

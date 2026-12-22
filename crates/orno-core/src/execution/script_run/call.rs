@@ -30,8 +30,8 @@ use crate::node::{
     AgentNodeRequest, CustomNodeRequest, MergeBranch, MergeNodeRequest, NodeExecutor, NodeRegistry,
     NodeRequest, NodeResponse, ShellNodeRequest, ShellOutput, WorktreeNodeRequest,
 };
-use crate::pipeline::PipelineSpec;
 use crate::pipeline::checks::mcp_tool_parts;
+use crate::pipeline::{CommandSpec, PipelineSpec};
 use crate::script::{HostCall, HostKind};
 use crate::tool::{CutOffCause, CutoffPublication};
 use crate::util::canonical_json;
@@ -909,7 +909,7 @@ impl CallEnv {
     /// checked against the worktrees this run created.
     async fn merge_request(&self, call: &HostCall) -> Result<MergeNodeRequest, NodeFailure> {
         let verify = match call.payload["verify"].as_str() {
-            Some(name) => Some(self.shell_request(name, &Value::Null, None).await?.0),
+            Some(name) => Some(self.shell_request(name, &json!({}), None).await?.0),
             None => None,
         };
         let mut branches = Vec::new();
@@ -1131,7 +1131,10 @@ impl CallEnv {
         cancellation: &AgentCancellation,
     ) -> CallOutput {
         let node_id = call.node_id();
-        let limit = timeout_of(&call.payload);
+        let limit = match Self::timeout_of(&call.payload) {
+            Ok(limit) => limit,
+            Err(failure) => return CallOutput::rejected(failure),
+        };
         let started = Instant::now();
         if let NodeRequest::Agent(agent) = &mut request
             && let Some(limit) = limit
@@ -1178,6 +1181,30 @@ impl CallEnv {
         }
     }
 
+    fn invalid_option(field: &str, expected: &str) -> NodeFailure {
+        NodeFailure::ExecutorError {
+            error: format!("{field} must be {expected}"),
+        }
+    }
+
+    fn timeout_of(payload: &Value) -> Result<Option<Duration>, NodeFailure> {
+        let Some(value) = payload.get("timeout_secs") else {
+            return Ok(None);
+        };
+        let limit = value
+            .as_u64()
+            .filter(|&seconds| seconds > 0)
+            .map(Duration::from_secs)
+            .filter(|&limit| Instant::now().checked_add(limit).is_some())
+            .ok_or_else(|| {
+                Self::invalid_option(
+                    "timeout_secs",
+                    "a positive integer within the supported duration range",
+                )
+            })?;
+        Ok(Some(limit))
+    }
+
     /// The shell request for declared command `name` called with `payload`,
     /// and the limit it runs under.
     async fn shell_request(
@@ -1191,25 +1218,25 @@ impl CallEnv {
             .commands
             .get(name)
             .ok_or_else(|| unknown("command", name))?;
-        let mut argv = spec.argv.clone();
-        argv.extend(string_list(&payload["args"]));
-        let program = argv.remove(0);
-
-        let mut env = BTreeMap::new();
-        for (key, value) in &spec.env {
-            let text = value.expose().map_err(|err| NodeFailure::ExecutorError {
-                error: err.to_string(),
-            })?;
-            env.insert(key.clone(), text.to_string());
+        if !payload.is_object() {
+            return Err(Self::invalid_option("command payload", "an object"));
         }
-        if let Some(extra) = payload["env"].as_object() {
-            for (key, value) in extra {
-                if let Some(value) = value.as_str() {
-                    env.insert(key.clone(), value.to_string());
-                }
+        let limit = Self::timeout_of(payload)?.or(spec.timeout_secs.map(Duration::from_secs));
+        let mut argv = spec.argv.clone();
+        if !payload["args"].is_null() {
+            let invalid_args = || Self::invalid_option("args", "an array of strings");
+            for arg in payload["args"].as_array().ok_or_else(invalid_args)? {
+                argv.push(arg.as_str().ok_or_else(invalid_args)?.to_owned());
             }
         }
-        let limit = timeout_of(payload).or(spec.timeout_secs.map(Duration::from_secs));
+        let stdin = match &payload["stdin"] {
+            Value::Null => None,
+            Value::String(text) => Some(text.clone()),
+            _ => return Err(Self::invalid_option("stdin", "a string")),
+        };
+        let program = argv.remove(0);
+
+        let env = Self::shell_env(spec, &payload["env"])?;
         let sandbox = match (&spec.sandbox, &cwd) {
             (Some(sandbox), Some(dir)) => {
                 let (mut sandbox, dir) = (sandbox.clone(), dir.clone());
@@ -1230,12 +1257,41 @@ impl CallEnv {
             cwd,
             command: program,
             args: argv,
-            stdin: payload["stdin"].as_str().map(str::to_string),
+            stdin,
             env,
             timeout: limit,
         };
         self.check_shell_effects(name, payload, &request)?;
         Ok((request, limit))
+    }
+
+    fn shell_env(
+        spec: &CommandSpec,
+        overrides: &Value,
+    ) -> Result<BTreeMap<String, String>, NodeFailure> {
+        let mut env = BTreeMap::new();
+        for (key, value) in &spec.env {
+            let text = value.expose().map_err(|err| NodeFailure::ExecutorError {
+                error: err.to_string(),
+            })?;
+            env.insert(key.clone(), text.to_string());
+        }
+        if !overrides.is_null() {
+            let invalid_env = || Self::invalid_option("env", "an object of strings");
+            for (key, value) in overrides.as_object().ok_or_else(invalid_env)? {
+                if key.is_empty() || key.contains(['=', '\0']) {
+                    return Err(Self::invalid_option(
+                        "env key",
+                        "a non-empty name without '=' or NUL",
+                    ));
+                }
+                env.insert(
+                    key.clone(),
+                    value.as_str().ok_or_else(invalid_env)?.to_owned(),
+                );
+            }
+        }
+        Ok(env)
     }
 
     fn check_shell_effects(
@@ -1919,20 +1975,4 @@ fn readable_reasoning(part: &Value) -> Option<Value> {
         },
         _ => Some(part.clone()),
     }
-}
-
-fn timeout_of(payload: &Value) -> Option<Duration> {
-    payload["timeout_secs"].as_u64().map(Duration::from_secs)
-}
-
-fn string_list(value: &Value) -> Vec<String> {
-    value
-        .as_array()
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|v| v.as_str().map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default()
 }

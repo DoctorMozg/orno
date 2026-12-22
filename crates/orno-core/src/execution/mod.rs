@@ -11,6 +11,8 @@ mod failure;
 mod run_builder;
 #[cfg(feature = "script")]
 mod script_run;
+#[cfg(feature = "script")]
+pub mod sdk_protocol;
 
 #[cfg(feature = "script")]
 pub use run_builder::{

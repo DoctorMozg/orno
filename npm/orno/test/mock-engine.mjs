@@ -394,7 +394,7 @@ for await (const line of lines) {
         lines.close();
         break;
       }
-      const output = typeof message.output === "string" ? "redacted" : message.output;
+      const output = typeof message.output === "string" ? "redacted" : message.output ?? undefined;
       if (runFinished !== "omit") {
         send({
           type: "event",
@@ -406,11 +406,7 @@ for await (const line of lines) {
           },
         });
       }
-      send({
-        type: "finished",
-        ok: true,
-        output,
-      });
+      send({ type: "finished", ok: true });
       // Keep logging actual input until EOF when an in-flight hook outlives the run.
       if (pendingHooks.size === 0) lines.close();
       pendingHooks.clear();

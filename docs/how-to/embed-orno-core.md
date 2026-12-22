@@ -150,6 +150,7 @@ A custom `orno_core::node::WorkspaceProvider` can resolve handles and return the
 With the `script` feature enabled, register a trusted in-process `NodeExecutor` under a custom name. It receives a `NodeRequest::Custom` with a bare name and an opaque JSON payload and returns its JSON in `NodeResponse.output`. Use `ScriptRunner::run_with` and an external event channel to submit the call. In this example, `score_executor` implements `NodeExecutor`, and `inputs` contains the admitted `ScriptRunInputs`, including a resolved spec and run budget.
 
 ```rust
+use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -165,8 +166,9 @@ let runner = ScriptRunner::new(sink, Arc::new(registry), redactor, RunnerConfig:
 let (events, incoming) = mpsc::unbounded_channel();
 let (reply_tx, mut replies) = mpsc::unbounded_channel();
 
+let call_id = NonZeroU64::MIN;
 let call = HostCall::external_custom(
-    1,
+    call_id,
     CustomNodeRequest { name: "score".into(), payload: json!({ "score": 17 }) },
     1,
     Some(Duration::from_secs(2)),
@@ -178,7 +180,8 @@ let (outcome, reply) = tokio::join!(
     runner.run_with(inputs, |_| Ok(ScriptRun::external(incoming))),
     async move {
         let reply = replies.recv().await;
-        if reply.is_some() {
+        if let Some(answer) = &reply {
+            assert_eq!(answer.id, call_id);
             let _ = events.send(ScriptEvent::Finished(Ok(None)));
         }
         reply
