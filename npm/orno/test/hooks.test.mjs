@@ -245,6 +245,31 @@ for (const outcome of ["allows", "aborts"]) {
   });
 }
 
+test("cancelling one call retires its in-flight hook and ignores its late result", timeout, async (t) => {
+  const worker = mockWorker(t, { ORNO_TEST_CANCEL_HOOK: "1" });
+  const attemptedFrameKinds = observeSentFrameKinds(t);
+  const controller = new AbortController();
+  let completeHook;
+  const pending = new Promise((resolve) => { completeHook = resolve; });
+  const result = await worker.run(async (ctx) => {
+    await assert.rejects(ctx.agent.hooked("Look up Ada", { signal: controller.signal }), {
+      name: "OrnoError", kind: "cancelled",
+    });
+    completeHook();
+    await setImmediate();
+    return "cancelled";
+  }, {
+    hooks: {
+      async beforeLlmCall() {
+        controller.abort();
+        await pending;
+      },
+    },
+  });
+  assert.equal(result.output, "cancelled");
+  assert.deepEqual(attemptedFrameKinds(), ["start", "call", "cancel", "finish"]);
+});
+
 test("HookAbort sends only the caller's reason and rejects that agent call", timeout, async (t) => {
   const worker = mockWorker(t);
   let abort;
@@ -424,7 +449,7 @@ test("beforeDispatch preserves primitive JSON and requires fn_arguments", timeou
 
   await assert.rejects(malformedWorker.run(agentText, {
     hooks: { beforeDispatch: (...args) => { malformedSeen.push(args); } },
-  }), /malformed SDK frame/i);
+  }), { name: "OrnoError", kind: "protocol", message: /malformed SDK frame/i });
 
   assert.deepEqual(malformedSeen, []);
 });
@@ -492,7 +517,7 @@ for (const [label, handler, frame] of malformedHooks) {
 
     await assert.rejects(worker.run(agentText, {
       hooks: { [handler]: () => { called = true; } },
-    }), /malformed SDK frame/i);
+    }), { name: "OrnoError", kind: "protocol", message: /malformed SDK frame/i });
 
     assert.equal(called, false);
     assert.ok(!attemptedFrameKinds().includes("hook_result"));
@@ -516,7 +541,7 @@ test("the real worker allows streaming through a hook and keeps raw blocks and r
     };
     writeFileSync(tape, JSON.stringify([turn, turn]));
     const plan = () => ({
-      budget: { max_agent_calls: 2, timeout_secs: 30 },
+      budget: { max_agent_calls: 3, timeout_secs: 30 },
       agents: { helper: {
         model: "m", provider: "anthropic", allowed_tools: [],
         policy: {
@@ -527,17 +552,32 @@ test("the real worker allows streaming through a hook and keeps raw blocks and r
     });
     const deltas = [];
     const seen = [];
+    const controller = new AbortController();
+    let releaseHook;
+    const pending = new Promise((resolve) => { releaseHook = resolve; });
 
     const { output: { streamed, unstreamed } } = await withBinary(streamingBinary, () => run(plan, async (ctx) => {
       const streamed = await ctx.agent.helper("Tell me the answer", { onDelta: (delta) => deltas.push(delta) });
       const unstreamed = await ctx.agent.helper("Tell me the answer");
+      await assert.rejects(ctx.agent.helper("Cancel during the hook", { signal: controller.signal }), {
+        name: "OrnoError", kind: "cancelled",
+      });
+      releaseHook();
       return { streamed, unstreamed };
     }, {
       cwd, signal: t.signal,
       workerEnv: {
         PATH: process.env.PATH ?? "", ORNO_TEST_LLM_TRANSPORT: "scripted", ORNO_TEST_SCRIPTED_TAPE: tape,
       },
-      hooks: { beforeLlmCall: (context, kind) => { seen.push({ context, kind }); } },
+      hooks: {
+        beforeLlmCall(context, kind) {
+          seen.push({ context, kind });
+          if (context.nodeId === "helper#3") {
+            controller.abort();
+            return pending;
+          }
+        },
+      },
     }));
 
     assert.equal(streamed.text, answerText);
@@ -552,7 +592,7 @@ test("the real worker allows streaming through a hook and keeps raw blocks and r
     assert.deepEqual(unstreamed.transcript.find((message) => message.role === "assistant"), {
       role: "assistant", content: answerText, reasoning: hookReasoning, raw,
     });
-    assert.deepEqual(seen, [1, 2].map((n) => ({
+    assert.deepEqual(seen, [1, 2, 3].map((n) => ({
       context: { nodeId: `helper#${n}`, agentName: "helper", depth: 0, iteration: 0 }, kind: "turn",
     })));
   });

@@ -29,9 +29,9 @@ export interface AssistantTurn {
 export type ToolResultMessage = Extract<ChatMessage, { role: "tool_result" }>;
 
 export interface LoopHooks {
-  beforeLlmCall?(ctx: HookContext, kind: LlmCallKind): void | Promise<void>;
-  beforeDispatch?(ctx: HookContext, turn: AssistantTurn): void | Promise<void>;
-  afterResult?(ctx: HookContext, call: ChatToolCall, result: ToolResultMessage): void | Promise<void>;
+  beforeLlmCall?: ((ctx: HookContext, kind: LlmCallKind) => void | Promise<void>) | undefined;
+  beforeDispatch?: ((ctx: HookContext, turn: AssistantTurn) => void | Promise<void>) | undefined;
+  afterResult?: ((ctx: HookContext, call: ChatToolCall, result: ToolResultMessage) => void | Promise<void>) | undefined;
 }
 
 const hookKinds = {
@@ -65,6 +65,7 @@ export function registerHooks(hooks: unknown): HookRegistry {
   for (const key of keys) {
     if (!isHookName(key)) throw new TypeError(`unknown hooks key ${String(key)}`);
     const handler = hooks[key];
+    if (handler === undefined) continue;
     if (typeof handler !== "function") throw new TypeError(`hooks.${key} must be a function`);
     handlers[key] = Function.prototype.bind.call(handler, hooks);
     kinds.push(hookKinds[key]);

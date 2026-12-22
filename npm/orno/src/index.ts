@@ -4,15 +4,18 @@ import { compatible, version } from "./binary.js";
 import {
   createRunContext, type CallControls, type PlanContext, type RunContext, type StreamDelta,
 } from "./context.js";
+import { OrnoError, protocolError, type OrnoErrorDetails, type WorkerTimeoutDetails } from "./errors.js";
 import { EngineProcess } from "./process.js";
 import type { RunUsage } from "./events.js";
 import { hookAbortReason, hookInvocation, registerHooks, type HookInvocation, type HookKind, type LoopHooks } from "./hooks.js";
 import {
-  isRecord, isRunUsage, readFrame, type CallFrame, type DeltaFrame, type EngineFrame, type EventEnvelope,
+  errorDetails, isRecord, isRunUsage, readFrame, stringMap, type CallFrame, type DeltaFrame, type EngineFrame, type EventEnvelope,
   type FailFrame, type HookFrame, type JsonValue, type StartFrame, type ToolCallFrame,
 } from "./protocol.js";
-import type { OrnoError as PipelineCallError, PlanSpec, SecretRef } from "./pipeline-types.js";
+import type { PlanSpec, SecretRef } from "./pipeline-types.js";
 
+export { OrnoError } from "./errors.js";
+export type { OrnoErrorDetails, ProtocolErrorDetails, UnknownErrorDetails, WorkerErrorDetails, WorkerTimeoutDetails } from "./errors.js";
 export { version, workerInfo, type WorkerInfo, type WorkerSource } from "./binary.js";
 
 export type * from "./pipeline-types.js";
@@ -40,8 +43,13 @@ type JsonData<T> =
 
 type ValidReturn<T> = [Awaited<T>] extends [JsonData<Awaited<T>> | void] ? unknown : never;
 
-/** Serves the plan's `callback_tools` entry of the same name; agents call it as `callback.<name>`. */
-export type CallbackToolFn = (args: Record<string, JsonValue>) => JsonValue | Promise<JsonValue>;
+/** Identifies the agent node that called the tool. */
+export interface CallbackToolContext {
+  readonly agentNodeId: string;
+}
+
+/** Serves the plan's matching `callback_tools` entry. */
+export type CallbackToolFn = (args: Record<string, JsonValue>, context: CallbackToolContext) => JsonValue | Promise<JsonValue>;
 
 export interface RunSignal {
   readonly aborted: boolean;
@@ -50,28 +58,28 @@ export interface RunSignal {
 }
 
 export interface RunOptions {
-  cwd?: string;
-  env?: Readonly<Record<string, string>>;
-  workerEnv?: Readonly<Record<string, string>>;
+  cwd?: string | undefined;
+  env?: Readonly<Record<string, string>> | undefined;
+  workerEnv?: Readonly<Record<string, string>> | undefined;
   /** Declared secret names mapped to their values; values never appear in events. */
-  secrets?: Readonly<Record<string, string>>;
-  signal?: RunSignal;
+  secrets?: Readonly<Record<string, string>> | undefined;
+  signal?: RunSignal | undefined;
   /** Called synchronously for each event; an `async` function is rejected. */
-  onEvent?: (event: EventEnvelope) => void;
+  onEvent?: ((event: EventEnvelope) => void) | undefined;
   /** `"log"` (default) reports an `onEvent` exception as a warning; `"raise"` aborts the run. */
-  onEventError?: "log" | "raise";
+  onEventError?: "log" | "raise" | undefined;
   /** Bounds a hung worker. Defaults to the plan's `budget.timeout_secs` plus 60 seconds. */
-  timeoutSecs?: number;
+  timeoutSecs?: number | undefined;
   /** `orno run --max-parallel`. */
-  maxParallel?: number;
+  maxParallel?: number | undefined;
   /** `orno run --stderr-tail-bytes`: the cap on diagnostic and event excerpts. */
-  excerptBytes?: number;
+  excerptBytes?: number | undefined;
   /** `orno run --max-node-output-bytes`. */
-  maxNodeOutputBytes?: number;
+  maxNodeOutputBytes?: number | undefined;
   /** One function per entry of the plan's `callback_tools`; the keys must match exactly. */
-  tools?: Readonly<Record<string, CallbackToolFn>>;
+  tools?: Readonly<Record<string, CallbackToolFn>> | undefined;
   /** A handler allows the agent loop to continue by returning, or aborts it by throwing. */
-  hooks?: LoopHooks;
+  hooks?: LoopHooks | undefined;
 }
 
 export interface RunResult<Result> {
@@ -79,45 +87,6 @@ export interface RunResult<Result> {
   readonly output: Result;
   /** What the whole run spent, as `run_finished.usage` reports it. */
   readonly usage: RunUsage;
-}
-
-export interface OrnoErrorDetails {
-  readonly kind: string;
-  /** A failed run's spend, from `run_finished.usage`; call errors carry none. */
-  readonly spend?: RunUsage;
-  readonly [key: string]: unknown;
-}
-
-/** `OrnoError.details` of kind `worker_timeout`; seconds count from the worker's spawn. */
-export interface WorkerTimeoutDetails extends OrnoErrorDetails {
-  readonly kind: "worker_timeout";
-  readonly phase: "handshake" | "run";
-  readonly timeout_secs: number;
-  readonly elapsed_secs: number;
-  /** Run phase only: the plan's `budget.timeout_secs`. */
-  readonly budget_secs?: number;
-  /** Run phase only: the slack added to the budget for MCP setup and drain. */
-  readonly margin_secs?: number;
-}
-
-// The worker's call-error fields remain available directly on the exception.
-export interface OrnoError extends Omit<PipelineCallError, keyof Error | "kind"> {}
-
-export class OrnoError extends Error {
-  override readonly name = "OrnoError";
-  readonly kind: string;
-  readonly details: OrnoErrorDetails;
-
-  constructor(message: string, details: OrnoErrorDetails, options?: ErrorOptions) {
-    super(message, options);
-    this.kind = details.kind;
-    this.details = Object.freeze({ ...details });
-    for (const [key, value] of Object.entries(this.details)) {
-      if (!(key in this)) {
-        Object.defineProperty(this, key, { value, enumerable: true, configurable: true, writable: true });
-      }
-    }
-  }
 }
 
 export function secret(name: string, options: { prefix?: string } = {}): SecretRef {
@@ -146,6 +115,7 @@ interface PendingCall {
   reject: (error: Error) => void;
   onDelta?: (delta: StreamDelta) => void;
   signal?: RunSignal;
+  nodeId?: string;
 }
 
 function missingCapability(capability: string, feature: string, workerVersion: string): OrnoError {
@@ -314,7 +284,9 @@ function warnOnVersionMismatch(workerVersion: string): void {
 
 function failFrame(error: unknown): FailFrame {
   if (!(error instanceof Error)) return { type: "fail", message: String(error), error_type: typeof error, stack: "" };
-  const stack = typeof error.stack === "string" ? error.stack.split("\n").slice(0, STACK_LINES).join("\n") : "";
+  const header = Error.prototype.toString.call(error);
+  const stack = typeof error.stack === "string" && error.stack.startsWith(header + "\n")
+    ? error.stack.slice(header.length + 1).split("\n").slice(0, STACK_LINES).join("\n") : "";
   return { type: "fail", message: error.message, error_type: error.name, stack };
 }
 
@@ -331,15 +303,12 @@ function startFrame(plan: PlanSpec, env: Readonly<Record<string, string>>, secre
   };
 }
 
-function isErrorDetails(value: unknown): value is OrnoErrorDetails {
-  return isRecord(value) && typeof value.kind === "string";
-}
-
-function callError(detail: unknown): Error {
-  if (!isErrorDetails(detail) || typeof detail.message !== "string") {
-    return new Error("Orno emitted a malformed call error");
+function callError(detail: unknown): OrnoError {
+  const details = errorDetails(detail, "node");
+  if (details === undefined || !isRecord(detail) || typeof detail.message !== "string") {
+    throw protocolError("Orno emitted a malformed call error");
   }
-  return new OrnoError(detail.message, detail);
+  return new OrnoError(detail.message, details);
 }
 
 // `source` names what produced the value, `run()` or a callback tool, in the error messages.
@@ -392,11 +361,22 @@ export async function run<P extends PlanSpec>(
   const tools = toolMap(options.tools);
   const hooks = registerHooks(options.hooks);
   checkOnEvent(options.onEvent, options.onEventError);
-  const env = Object.freeze({ ...options.env });
+  const env = stringMap(options.env, "env") ?? Object.freeze({});
+  const workerEnv = stringMap(options.workerEnv, "workerEnv");
   const spawnedAt = performance.now();
   const elapsedSecs = (): number => (performance.now() - spawnedAt) / 1000;
-  const engine = new EngineProcess(options.cwd, options.workerEnv);
+  if (options.cwd !== undefined && typeof options.cwd !== "string") throw new TypeError("cwd must be a string");
+  const engine = new EngineProcess(options.cwd, workerEnv);
   const pending = new Map<number, PendingCall>();
+  const tasks = new Set<Promise<void>>();
+  const callbacks = new Map<number, string>();
+  const pendingHooks = new Map<number, string>();
+  const ordinals = new Map<string, number>();
+  const cancelledNodes = new Set<string>();
+  const retireNode = (nodeId: string): void => {
+    for (const [id, node] of pendingHooks) if (node === nodeId) pendingHooks.delete(id);
+    for (const [id, node] of callbacks) if (node === nodeId) callbacks.delete(id);
+  };
   let id = 0;
   let stopped = false;
   let handshake: { ctx: RunContext<P>; runId: string; version: string; capabilities: readonly string[] } | undefined;
@@ -405,7 +385,7 @@ export async function run<P extends PlanSpec>(
   let runFailure: OrnoErrorDetails | undefined;
   let runUsage: RunUsage | undefined;
   let returned: { output: unknown } | undefined;
-  let callbackError: unknown;
+  let taskFailure: { error: unknown } | undefined;
   let thrownByCallback: { error: unknown } | undefined;
   let timedOut: OrnoError | undefined;
   let deadline: ReturnType<typeof setTimeout> | undefined;
@@ -419,6 +399,8 @@ export async function run<P extends PlanSpec>(
     stopped = true;
     stopReason = cause;
     engine.closeInput();
+    callbacks.clear();
+    pendingHooks.clear();
     const error = endedError();
     for (const request of pending.values()) request.reject(error);
     pending.clear();
@@ -427,6 +409,18 @@ export async function run<P extends PlanSpec>(
   const abandon = (cause?: unknown): void => {
     stop(cause);
     engine.lines.close();
+  };
+  const track = (task: Promise<void>): void => {
+    tasks.add(task);
+    void task.then(() => { tasks.delete(task); }, (error: unknown) => {
+      tasks.delete(task);
+      if (stopped) return;
+      if (engine.isTransportFailure(error)) stop(error);
+      else {
+        taskFailure = { error };
+        abandon(error);
+      }
+    });
   };
   const arm = (ms: number, expired: () => OrnoError): void => {
     clearTimeout(deadline);
@@ -444,7 +438,7 @@ export async function run<P extends PlanSpec>(
     const callSignal = controls.signal;
     // Nothing has reached the worker yet, so an aborted call needs no capability.
     if (callSignal?.aborted) {
-      return Promise.reject(new OrnoError("Orno call was cancelled before it started", { kind: "cancelled" }));
+      return Promise.reject(new OrnoError("Orno call was cancelled before it started", { kind: "cancelled", reason: "cancelled before the call started" }));
     }
     if (callSignal !== undefined && handshake?.capabilities.includes("cancel") !== true) {
       return Promise.reject(missingCapability("cancel", "per-call cancel", handshake?.version ?? "unknown"));
@@ -461,6 +455,11 @@ export async function run<P extends PlanSpec>(
       const sendCancel = (): void => {
         if (cancelSent || stopped) return;
         cancelSent = true;
+        const nodeId = pending.get(callId)?.nodeId;
+        if (nodeId !== undefined) {
+          cancelledNodes.add(nodeId);
+          retireNode(nodeId);
+        }
         try {
           engine.send({ type: "cancel", id: callId });
         } catch {
@@ -492,6 +491,11 @@ export async function run<P extends PlanSpec>(
         if (nativeSignal !== undefined) subscription = addAbortListener(nativeSignal, onCallAbort);
         else callSignal?.addEventListener("abort", onCallAbort, { once: true });
         engine.send({ ...call, type: "call", id: callId, ...(onDelta === undefined ? {} : { stream: true }) });
+        // The worker allocates its per-name ordinal in wire order.
+        const ordinal = (ordinals.get(call.name) ?? 0) + 1;
+        ordinals.set(call.name, ordinal);
+        const request = pending.get(callId);
+        if (request !== undefined) request.nodeId = `${call.name}#${ordinal}`;
       } catch (error) {
         pending.delete(callId);
         release();
@@ -509,146 +513,173 @@ export async function run<P extends PlanSpec>(
     try {
       const handler = tools[call.tool];
       if (handler === undefined) throw new Error(`no handler for callback tool ${call.tool}`);
-      const result = (await handler(call.args)) ?? null;
+      const result = (await handler(call.args, Object.freeze({ agentNodeId: call.agentNodeId }))) ?? null;
+      if (!callbacks.has(call.id)) return;
       reply = { ok: true, content: jsonOutput(result, `callback tool ${call.tool}`, new Set()) };
     } catch (error) {
+      if (!callbacks.has(call.id)) return;
       console.error(`Orno callback tool ${call.tool} threw; the model receives the error:`, error);
       const reason = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
       reply = { ok: false, content: reason };
     }
-    if (stopped) return;
-    try {
-      engine.send({ type: "tool_result", id: call.id, ...reply });
-    } catch {
-      // Only a disconnected worker lands here, as the reply is already JSON; the run's own
-      // error reports that.
-    }
+    if (callbacks.delete(call.id)) engine.send({ type: "tool_result", id: call.id, ...reply });
   };
 
   const runHook = async (frame: HookFrame, handler: HookInvocation): Promise<void> => {
     const abort = await hookAbortReason(handler, frame.hook);
-    if (stopped) return;
-    try {
+    if (pendingHooks.delete(frame.id)) {
       engine.send({ type: "hook_result", id: frame.id, ...(abort === undefined ? {} : { abort }) });
-    } catch {
-      // The run reports a disconnected worker.
     }
   };
 
   const invoke = async (context: RunContext<P>): Promise<void> => {
+    let value: unknown;
+    let frame: { type: "finish"; output?: JsonValue };
     try {
-      const value = await callback(context);
-      if (!stopped) {
-        engine.send(value === undefined ? { type: "finish" }
-          : { type: "finish", output: jsonOutput(value, "run()", new Set()) });
-        returned = { output: value };
-      }
+      value = await callback(context);
+      if (stopped) return;
+      frame = value === undefined ? { type: "finish" }
+        : { type: "finish", output: jsonOutput(value, "run()", new Set()) };
     } catch (error) {
       if (stopped) return;
+      if (engine.isTransportFailure(error)) throw error;
       thrownByCallback = { error };
       engine.send(failFrame(error));
+      return;
     }
+    engine.send(frame);
+    returned = { output: value };
   };
 
   try {
-    for await (const line of engine.lines) {
-      if (signal?.aborted) throw abortError();
-      const frame = readFrame(line);
-      switch (frame.type) {
-        case "ready": {
-          if (handshake !== undefined) throw new Error("Orno sent a repeated ready frame");
-          warnOnVersionMismatch(frame.version);
-          if (hooks.kinds.length > 0 && !frame.capabilities.includes("hooks")) {
-            throw missingCapability("hooks", "loop hooks", frame.version);
-          }
-          const base = Object.freeze({ env, run: Object.freeze({ id: frame.runId }) });
-          const value = plan(base);
-          if (!isRecord(value) || typeof value.then === "function") {
-            const error = new TypeError("plan() must return a plan object synchronously");
-            if (isRecord(value)) {
-              // The invalid asynchronous plan may still reject after this run stops.
-              void Promise.resolve(value).catch((cause: unknown) => { error.cause = cause; });
+    try {
+      frames: for await (const line of engine.lines) {
+        if (signal?.aborted) throw abortError();
+        const frame = readFrame(line);
+        if (handshake === undefined && frame.type !== "ready") {
+          throw protocolError("Orno sent an SDK frame before ready");
+        }
+        switch (frame.type) {
+          case "ready": {
+            if (handshake !== undefined) throw protocolError("Orno sent a repeated ready frame");
+            warnOnVersionMismatch(frame.version);
+            if (hooks.kinds.length > 0 && !frame.capabilities.includes("hooks")) {
+              throw missingCapability("hooks", "loop hooks", frame.version);
             }
-            throw error;
-          }
-          checkTools(value, tools);
-          handshake = {
-            ctx: createRunContext<P>(base, value, dispatch), runId: frame.runId,
-            version: frame.version, capabilities: frame.capabilities,
-          };
-          engine.send(startFrame(value, env, secrets, options, hooks.kinds));
-          const runPhase = runDeadline(value, timeoutSecs, elapsedSecs());
-          arm(runPhase.ms, () => runTimeout(runPhase, elapsedSecs()));
-          break;
-        }
-        case "started":
-          if (handshake === undefined || started) throw new Error("Orno started out of sequence");
-          started = true;
-          void invoke(handshake.ctx).catch((error: unknown) => {
-            callbackError = error;
-            stop(new Error("Orno could not send the callback result", { cause: error }));
-          });
-          break;
-        case "event": {
-          const { event } = frame.event;
-          const finished = event.type === "run_finished";
-          if (finished && event.ok === false && isErrorDetails(event.error)) runFailure = { ...event.error };
-          const usage = finished && isRunUsage(event.usage) ? { ...event.usage } : undefined;
-          deliverEvent(options, frame.event);
-          if (finished) {
-            // A failed run's own failure is the more useful error; the bad usage only adds context.
-            if (usage === undefined) {
-              throw new OrnoError("Orno emitted a run_finished event without valid usage", runFailure ?? PROTOCOL);
+            const base = Object.freeze({ env, run: Object.freeze({ id: frame.runId }) });
+            const value = plan(base);
+            if (!isRecord(value) || typeof value.then === "function") {
+              const error = new TypeError("plan() must return a plan object synchronously");
+              if (isRecord(value)) {
+                // The invalid asynchronous plan may still reject after this run stops.
+                void Promise.resolve(value).catch((cause: unknown) => { error.cause = cause; });
+              }
+              throw error;
             }
-            runUsage = usage;
+            checkTools(value, tools);
+            handshake = {
+              ctx: createRunContext<P>(base, value, dispatch), runId: frame.runId,
+              version: frame.version, capabilities: frame.capabilities,
+            };
+            engine.send(startFrame(value, env, secrets, options, hooks.kinds));
+            const runPhase = runDeadline(value, timeoutSecs, elapsedSecs());
+            arm(runPhase.ms, () => runTimeout(runPhase, elapsedSecs()));
+            break;
           }
-          break;
-        }
-        case "reply": {
-          const request = pending.get(frame.id);
-          if (request === undefined) throw new Error(`Orno replied to unknown SDK call ${frame.id}`);
-          pending.delete(frame.id);
-          if (frame.ok) request.resolve(frame.value);
-          else request.reject(callError(frame.value));
-          break;
-        }
-        case "finished":
-          terminal = frame;
-          stop();
-          break;
-        case "tool_call":
-          if (!started) throw new Error("Orno sent a tool call before the run started");
-          void callTool(frame);
-          break;
-        case "hook": {
-          if (!started) throw new OrnoError("Orno sent a hook before the run started", PROTOCOL);
-          const handler = hookInvocation(hooks.handlers, frame);
-          if (handler === undefined) throw new OrnoError(`Orno sent an unregistered hook ${frame.hook}`, PROTOCOL);
-          void runHook(frame, handler);
-          break;
-        }
-        case "delta": {
-          const request = pending.get(frame.id);
-          if (request?.onDelta !== undefined) {
-            // A structural signal can report abort before it notifies the listener.
-            if (request.signal?.aborted === true) delete request.onDelta;
-            else deliverDelta(request.onDelta, frame);
+          case "started":
+            if (handshake === undefined || started) throw protocolError("Orno started out of sequence");
+            started = true;
+            track(invoke(handshake.ctx));
+            break;
+          case "event": {
+            const { event } = frame.event;
+            const finished = event.type === "run_finished";
+            if (finished && event.ok === false) runFailure = errorDetails(event.error, "run");
+            const usage = finished && isRunUsage(event.usage) ? { ...event.usage } : undefined;
+            deliverEvent(options, frame.event);
+            if (finished) {
+              // A failed run's own failure is the more useful error; the bad usage only adds context.
+              if (usage === undefined) {
+                throw new OrnoError("Orno emitted a run_finished event without valid usage", runFailure ?? PROTOCOL);
+              }
+              runUsage = usage;
+            }
+            break;
           }
-          break;
+          case "reply": {
+            const request = pending.get(frame.id);
+            if (request === undefined) {
+              if (stopped) break;
+              throw protocolError(`Orno replied to unknown SDK call ${frame.id}`);
+            }
+            const error = frame.ok ? undefined : callError(frame.value);
+            pending.delete(frame.id);
+            if (request.nodeId !== undefined) retireNode(request.nodeId);
+            if (error === undefined) request.resolve(frame.value);
+            else request.reject(error);
+            break;
+          }
+          case "finished":
+            terminal = frame;
+            stop();
+            break frames;
+          case "tool_call":
+            if (!started) throw protocolError("Orno sent a tool call before the run started");
+            if (stopped || cancelledNodes.has(frame.agentNodeId)) break;
+            if (callbacks.has(frame.id)) throw protocolError("Orno repeated an active callback tool id");
+            callbacks.set(frame.id, frame.agentNodeId);
+            track(callTool(frame));
+            break;
+          case "hook": {
+            if (!started) throw protocolError("Orno sent a hook before the run started");
+            if (stopped || cancelledNodes.has(frame.nodeId)) break;
+            if (pendingHooks.has(frame.id)) throw protocolError("Orno repeated an active hook id");
+            const handler = hookInvocation(hooks.handlers, frame);
+            if (handler === undefined) throw protocolError(`Orno sent an unregistered hook ${frame.hook}`);
+            pendingHooks.set(frame.id, frame.nodeId);
+            track(runHook(frame, handler));
+            break;
+          }
+          case "delta": {
+            const request = pending.get(frame.id);
+            if (request?.onDelta !== undefined) {
+              // A structural signal can report abort before it notifies the listener.
+              if (request.signal?.aborted === true) delete request.onDelta;
+              else deliverDelta(request.onDelta, frame);
+            }
+            break;
+          }
         }
       }
+    } catch (error) {
+      if (!engine.isTransportFailure(error)) throw error;
+      stop(error);
     }
 
     if (signal?.aborted) throw abortError();
     if (timedOut !== undefined) throw timedOut;
+    clearTimeout(deadline);
+    stop();
     const exit = await engine.terminate(SHUTDOWN_GRACE_MS);
-    if (callbackError !== undefined) throw callbackError;
-    if (!terminal || !terminal.ok || exit.code !== 0 || !handshake || !returned) {
-      const error = terminal?.ok === false ? new Error(terminal.error) : engine.failure(exit);
+    if (signal?.aborted) throw abortError();
+    if (taskFailure !== undefined) throw taskFailure.error;
+    if (terminal?.ok !== true || exit.code !== 0) {
+      const error = engine.failure(exit);
+      const message = terminal?.ok === false ? terminal.error : error.message;
       const cause = thrownByCallback === undefined ? error.cause : thrownByCallback.error;
-      if (!runFailure) throw error;
-      const details = runUsage === undefined ? runFailure : { ...runFailure, spend: runUsage };
-      throw new OrnoError(error.message, details, { cause });
+      if (runFailure !== undefined) {
+        const details = runUsage === undefined ? runFailure : { ...runFailure, spend: runUsage };
+        throw new OrnoError(message, details, { cause });
+      }
+      if (terminal?.ok === false) throw new OrnoError(message, error.details, { cause });
+      if (exit.code === 0 && engine.diagnostic() === undefined && stopReason === undefined) {
+        throw protocolError(handshake === undefined ? "Orno closed without a ready frame"
+          : "Orno closed without a finished frame");
+      }
+      throw error;
+    }
+    if (handshake === undefined || returned === undefined) {
+      throw protocolError("Orno finished before the run callback returned");
     }
     if (runUsage === undefined) throw new OrnoError("Orno finished without a run_finished event", PROTOCOL);
     // The callback runs locally. Orno's protected copy is available through onEvent.
@@ -658,5 +689,7 @@ export async function run<P extends PlanSpec>(
     signal?.removeEventListener("abort", onAbort);
     stop();
     await engine.terminate(SHUTDOWN_GRACE_MS);
+    // Arbitrary user promises can outlive shutdown; their rejection handlers stay attached.
+    tasks.clear();
   }
 }
