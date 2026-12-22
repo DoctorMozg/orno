@@ -30,7 +30,7 @@ use crate::tool::{
     command_tool_handlers,
 };
 
-use super::script_run::{DeferredRun, InterruptStage};
+use super::script_run::{DeferredRun, InterruptStage, QueuedCall};
 use super::{
     RunnerConfig, ScriptRunInputs, ScriptRunOutcome, ScriptRunner, ScriptTape, TapeRecorder,
 };
@@ -194,23 +194,35 @@ impl RunBuilder {
         let setup = |message: String| RunPreparationError::Setup {
             message: redactor.redact(&message).into_owned(),
         };
+        let host_workspace = self.registry.workspace_provider().is_some();
+        if host_workspace && self.plan.git.is_some() {
+            return Err(setup(
+                "managed Git cannot be combined with a host workspace provider".to_owned(),
+            ));
+        }
         let plan_value = self
             .plan
             .to_plan_value()
             .map_err(|error| setup(error.to_string()))?;
-        let mut spec = self.resolve_spec(secrets)?;
-        let sandbox = prepare_sandboxes(&mut spec, &self.base_dir)
-            .map_err(|error| setup(format!("the run needs a sandbox it cannot set up: {error}")))?;
-        let repo = spec
+        let repo = self
+            .plan
             .git
             .as_ref()
             .map(|git| git.check_repo(&self.base_dir))
-            .transpose()
-            .map_err(|error| {
-                setup(format!(
-                    "the run needs a git repository it cannot find: {error}"
-                ))
-            })?;
+            .transpose();
+        let options = self.validation_options(
+            host_workspace,
+            repo.as_ref().ok().and_then(Option::as_deref),
+        );
+        let mut spec = self.resolve_spec(secrets, &options)?;
+        let sandbox = prepare_sandboxes(&mut spec, &self.base_dir)
+            .map_err(|error| setup(format!("the run needs a sandbox it cannot set up: {error}")))?;
+        // Keep sandbox setup diagnostics ahead of a missing repository.
+        let repo = repo.map_err(|error| {
+            setup(format!(
+                "the run needs a git repository it cannot find: {error}"
+            ))
+        })?;
         let transport = if let Some(transport) = self.transport {
             transport
         } else {
@@ -236,21 +248,29 @@ impl RunBuilder {
         })
     }
 
+    fn validation_options(&self, host_workspace: bool, repo: Option<&Path>) -> ValidationOptions {
+        let options = self.validation.clone().with_masked_schema_errors();
+        if self.plan.git.is_some() {
+            options
+                .with_git_only_workspaces()
+                .with_workspace_paths(&self.base_dir, repo)
+        } else if host_workspace {
+            options
+        } else {
+            options.with_git_only_workspaces()
+        }
+    }
+
     fn resolve_spec(
         &self,
         secrets: &BTreeMap<String, String>,
+        options: &ValidationOptions,
     ) -> Result<PipelineSpec, RunPreparationError> {
         let setup = |message: String| RunPreparationError::Setup {
             message: self.redactor.redact(&message).into_owned(),
         };
-        let options = self.validation.clone().with_masked_schema_errors();
-        let options = if self.registry.workspace_provider().is_none() {
-            options.with_git_only_workspaces()
-        } else {
-            options
-        };
         self.plan
-            .validate_with(&options)
+            .validate_with(options)
             .map_err(|error| setup(error.to_string()))?;
         let spec = self
             .plan
@@ -390,7 +410,7 @@ impl RunPreparation {
             biased;
             () = cancelled => {
                 let recording_error = finish_recording(tape.recorder.as_deref(), &self.redactor,
-                    Some(InterruptStage::BeforeScript)).await.err();
+                    Some(InterruptStage::BeforeScript), Vec::new()).await.err();
                 return Err(RunPreparationError::Cancelled { recording_error });
             },
             () = std::future::ready(()) => {},
@@ -506,10 +526,14 @@ async fn start_mcp(
     match McpSessionPool::start(spec, config, cancelled).await {
         Ok(pool) => Ok(pool),
         Err(McpSessionStartError::Cancelled) => {
-            let recording_error =
-                finish_recording(recorder, &redactor, Some(InterruptStage::BeforeScript))
-                    .await
-                    .err();
+            let recording_error = finish_recording(
+                recorder,
+                &redactor,
+                Some(InterruptStage::BeforeScript),
+                Vec::new(),
+            )
+            .await
+            .err();
             Err(RunPreparationError::Cancelled { recording_error })
         },
         Err(error @ McpSessionStartError::Server { .. }) => {
@@ -519,7 +543,7 @@ async fn start_mcp(
             let McpSessionStartError::Server { server, reason, .. } = error else {
                 unreachable!()
             };
-            if let Err(error) = finish_recording(recorder, &redactor, None).await {
+            if let Err(error) = finish_recording(recorder, &redactor, None, Vec::new()).await {
                 tracing::error!(%error, "recording finalization failed");
             }
             Err(RunPreparationError::Mcp {
@@ -568,7 +592,7 @@ impl PreparedRun {
             DeferredRun::before_script(false)
         } else {
             self.runner
-                .run_deferred(&self.inputs, start, Some(cancel), stop)
+                .run_deferred(&self.inputs, start, Some(cancel), Some(stop))
                 .await
         };
         self.drain().await;
@@ -581,6 +605,7 @@ impl PreparedRun {
             self.inputs.tape.recorder.as_deref(),
             &self.redactor,
             run.stage,
+            std::mem::take(&mut run.queued),
         )
         .await
         .err();
@@ -612,7 +637,13 @@ impl PreparedRun {
     /// Returns the redacted error if its recording cannot be synchronized.
     pub async fn shutdown(mut self) -> Result<(), RunRecordingError> {
         self.drain().await;
-        finish_recording(self.inputs.tape.recorder.as_deref(), &self.redactor, None).await
+        finish_recording(
+            self.inputs.tape.recorder.as_deref(),
+            &self.redactor,
+            None,
+            Vec::new(),
+        )
+        .await
     }
 
     async fn drain(&mut self) {
@@ -629,9 +660,10 @@ async fn finish_recording(
     recorder: Option<&TapeRecorder>,
     redactor: &Redactor,
     stage: Option<InterruptStage>,
+    queued: Vec<QueuedCall>,
 ) -> Result<(), RunRecordingError> {
     if let Some(recorder) = recorder {
-        recorder.record_terminal(stage);
+        recorder.record_terminal(stage, queued);
         recorder.finish().await.map_err(|error| RunRecordingError {
             message: redactor
                 .redact(&super::render_error_chain(&error))

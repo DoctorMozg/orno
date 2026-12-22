@@ -679,6 +679,24 @@ impl Redactor {
         admit(&RedactionSnapshot(&patterns))
     }
 
+    /// Prepare without a read guard and commit only under the same matcher.
+    #[cfg(feature = "script")]
+    pub(crate) fn with_stable_matcher<T, R>(
+        &self,
+        mut prepare: impl FnMut() -> T,
+        commit: impl FnOnce(T, &RedactionSnapshot<'_>) -> R,
+    ) -> Option<R> {
+        for _ in 0..3 {
+            let before = self.current();
+            let prepared = prepare();
+            let current = self.read_patterns();
+            if Arc::ptr_eq(&before, &current) {
+                return Some(commit(prepared, &RedactionSnapshot(&current)));
+            }
+        }
+        None
+    }
+
     /// Freeze the matcher for Read's blocking page sizing. Admission uses the live matcher.
     pub(crate) fn snapshot_for_read(&self) -> ReadMatcher {
         ReadMatcher(self.current())

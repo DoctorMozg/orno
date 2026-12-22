@@ -310,6 +310,38 @@ pub(crate) struct CallLine {
     pub(super) terminal_succeeded: bool,
 }
 
+/// Evidence of a call that was admitted but never started.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct QueuedCall {
+    node_hash: String,
+    request_hash: String,
+}
+
+impl QueuedCall {
+    pub(super) fn new(node_id: &str, request_hash: String) -> Self {
+        Self {
+            node_hash: Self::node_hash(node_id),
+            request_hash,
+        }
+    }
+
+    pub(super) fn matches_node(&self, node_id: &str) -> bool {
+        self.node_hash == Self::node_hash(node_id)
+    }
+
+    pub(super) fn request_hash(&self) -> &str {
+        &self.request_hash
+    }
+
+    fn node_hash(node_id: &str) -> String {
+        blake3::Hasher::new_derive_key("orno queued node identity v1")
+            .update(node_id.as_bytes())
+            .finalize()
+            .to_hex()
+            .to_string()
+    }
+}
+
 /// One line of a recording.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -320,6 +352,8 @@ pub(crate) enum TapeLine {
     Interrupted {
         stage: InterruptStage,
         run_started: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        queued: Vec<QueuedCall>,
     },
 }
 
