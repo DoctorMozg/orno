@@ -2003,23 +2003,25 @@ impl<'a> Driver<'a> {
     }
 
     async fn start_call(&mut self, pending: PendingCall) -> Option<End> {
+        let kind = pending.call.kind;
         let pending = if self
             .replay
             .as_ref()
             .is_some_and(ReplayTape::has_after_script_queue)
         {
-            pending
+            Some(pending)
         } else {
-            self.refresh_pending_call(pending)?
+            self.refresh_pending_call(pending)
         };
-        if let Some(end) = self.custom_wall_clock(&pending.call) {
+        // A rejected custom call still stops the FIFO if the deadline is due.
+        if let Some(end) = self.custom_wall_clock(kind) {
             return Some(end);
         }
         let PendingCall {
             call,
             admission,
             cancel_watch,
-        } = pending;
+        } = pending?;
         if let Some(watch) = &cancel_watch {
             watch.abort();
         }
@@ -2478,7 +2480,7 @@ impl<'a> Driver<'a> {
                 return Some(End::Internal(format!("a call task failed: {error}")));
             },
         };
-        if let Some(end) = self.custom_wall_clock(&completed.call) {
+        if let Some(end) = self.custom_wall_clock(completed.call.kind) {
             self.finish_task_at_cutoff(Ok((id, completed)), &end.reason())
                 .await;
             return Some(end);
@@ -2512,7 +2514,7 @@ impl<'a> Driver<'a> {
         };
         let _cutoff_publication = output.cutoff_publication.take();
         self.retain_refused_worktree(&call, output.failure.as_ref());
-        let cutoff = self.custom_wall_clock(&call);
+        let cutoff = self.custom_wall_clock(call.kind);
         let recheck = self.rechecks_custom_output(&call);
         let terminal_failure = TerminalOutcome {
             failure: output.failure.as_ref(),
@@ -2576,7 +2578,7 @@ impl<'a> Driver<'a> {
         call: &HostCall,
         cutoff: Option<End>,
     ) -> (Option<End>, Option<CallResult>) {
-        if let Some(end) = cutoff.or_else(|| self.custom_wall_clock(call)) {
+        if let Some(end) = cutoff.or_else(|| self.custom_wall_clock(call.kind)) {
             return (Some(end), Some(CallResult::Unsettled));
         }
         // Call-block replay can charge later completions first. The interruption
@@ -2843,8 +2845,8 @@ impl<'a> Driver<'a> {
         }
     }
 
-    fn custom_wall_clock(&mut self, call: &HostCall) -> Option<End> {
-        if call.kind != HostKind::Custom {
+    fn custom_wall_clock(&mut self, kind: HostKind) -> Option<End> {
+        if kind != HostKind::Custom {
             return None;
         }
         let observed_at = Instant::now();
