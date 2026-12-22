@@ -1179,33 +1179,12 @@ fn middleware_declarations_are_published_in_schema_and_types() {
     let types = std::str::from_utf8(&types.get_output().stdout).unwrap();
     assert_eq!(types, include_str!("../src/orno.d.ts"));
     assert_eq!(types.matches("middleware?: MiddlewareConfig").count(), 2);
-    let declaration_body = |name: &str| {
-        let (_, body) = types.split_once(&format!("interface {name} {{\n")).unwrap();
-        let (body, _) = body.split_once("\n}").unwrap();
-        let mut source = String::new();
-        let mut rest = body;
-        while let Some((before, comment)) = rest.split_once("/*") {
-            source.push_str(before);
-            rest = comment.split_once("*/").unwrap().1;
-        }
-        source.push_str(rest);
-        source
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty())
-            .collect::<Vec<_>>()
-            .join(" ")
-    };
-    let alias = |name: &str| {
-        let (_, body) = types.split_once(&format!("type {name} = ")).unwrap();
-        body.split_once(';').unwrap().0
-    };
     for consumer in ["AgentConfig", "PlanSpec"] {
-        assert!(declaration_body(consumer).contains("middleware?: MiddlewareConfig;"));
+        assert!(interface_body(types, consumer).contains("middleware?: MiddlewareConfig;"));
     }
     let defs = &schema["$defs"];
     let plugins = defs["MiddlewareConfig"]["properties"].as_object().unwrap();
-    let middleware = declaration_body("MiddlewareConfig");
+    let middleware = interface_body(types, "MiddlewareConfig");
     assert_eq!(middleware.matches(';').count(), plugins.len());
 
     for (plugin, settings) in [
@@ -1226,35 +1205,65 @@ fn middleware_declarations_are_published_in_schema_and_types() {
                 { "$ref": "#/$defs/DisabledMiddleware" }
             ])
         );
-        assert_eq!(alias(name), format!("{settings} | DisabledMiddleware"));
+        assert_eq!(
+            type_alias(types, name),
+            format!("{settings} | DisabledMiddleware")
+        );
     }
     assert_eq!(plugins.len(), 6);
-    assert_eq!(alias("DisabledMiddleware"), "false");
+    assert_eq!(type_alias(types, "DisabledMiddleware"), "false");
+    assert_middleware_settings(types);
+}
+
+fn interface_body(types: &str, name: &str) -> String {
+    let (_, body) = types.split_once(&format!("interface {name} {{\n")).unwrap();
+    let (body, _) = body.split_once("\n}").unwrap();
+    let mut source = String::new();
+    let mut rest = body;
+    while let Some((before, comment)) = rest.split_once("/*") {
+        source.push_str(before);
+        rest = comment.split_once("*/").unwrap().1;
+    }
+    source.push_str(rest);
+    source
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn type_alias<'a>(types: &'a str, name: &str) -> &'a str {
+    let (_, body) = types.split_once(&format!("type {name} = ")).unwrap();
+    body.split_once(';').unwrap().0
+}
+
+fn assert_middleware_settings(types: &str) {
     for name in [
         "CacheTelemetrySettings",
         "CommandFilterSettings",
         "CompressionSettings",
     ] {
-        assert_eq!(alias(name), "Record<string, never>");
+        assert_eq!(type_alias(types, name), "Record<string, never>");
     }
     assert_eq!(
-        declaration_body("ContextBudgetSettings"),
+        interface_body(types, "ContextBudgetSettings"),
         "completion_reserve: number; tools?: string[]; window_tokens: number;"
     );
     assert_eq!(
-        declaration_body("PiiSettings"),
+        interface_body(types, "PiiSettings"),
         "fields?: PiiFieldRule[]; recognizers?: PiiRecognizer[];"
     );
     assert_eq!(
-        declaration_body("PiiFieldRule"),
+        interface_body(types, "PiiFieldRule"),
         "action: PrivacyAction; id: string; pointer: string;"
     );
     assert_eq!(
-        alias("PiiRecognizer"),
+        type_alias(types, "PiiRecognizer"),
         "BuiltinPiiRecognizer | RegexPiiRecognizer"
     );
     assert_eq!(
-        alias("BuiltinPiiRecognizer"),
+        type_alias(types, "BuiltinPiiRecognizer"),
         "EmailPiiRecognizer | LuhnPiiRecognizer"
     );
     for (name, kind) in [
@@ -1262,17 +1271,20 @@ fn middleware_declarations_are_published_in_schema_and_types() {
         ("LuhnPiiRecognizer", "luhn"),
     ] {
         assert_eq!(
-            declaration_body(name),
+            interface_body(types, name),
             format!("kind: \"{kind}\"; action: PrivacyAction; id: string;")
         );
     }
     assert_eq!(
-        declaration_body("RegexPiiRecognizer"),
+        interface_body(types, "RegexPiiRecognizer"),
         r#"kind: "regex"; action: PrivacyAction; id: string; pattern: string;"#
     );
-    assert_eq!(alias("PrivacyAction"), r#""redact" | "block""#);
-    assert_eq!(declaration_body("PromptCacheSettings"), "ttl?: CacheTtl;");
-    assert_eq!(alias("CacheTtl"), r#""5m" | "1h""#);
+    assert_eq!(type_alias(types, "PrivacyAction"), r#""redact" | "block""#);
+    assert_eq!(
+        interface_body(types, "PromptCacheSettings"),
+        "ttl?: CacheTtl;"
+    );
+    assert_eq!(type_alias(types, "CacheTtl"), r#""5m" | "1h""#);
 }
 
 #[test]
