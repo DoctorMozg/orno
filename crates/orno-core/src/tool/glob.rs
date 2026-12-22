@@ -1,7 +1,8 @@
 //! `Glob` tool — list files matching a glob. Read-only effect.
 
+use std::collections::BinaryHeap;
 use std::fmt::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 use schemars::JsonSchema;
@@ -10,7 +11,7 @@ use serde_json::Value;
 use tracing::{debug, instrument};
 
 use super::path_guard::{Access, jail_path};
-use super::search_util::{PathMatcher, display_path, push_skipped_line, run_search, search_files};
+use super::search_util::{PathMatcher, display_path, push_skipped_line, run_search, visit_files};
 use super::{ToolEffect, ToolHandler, ToolInvocation, protect_jail_diagnostic};
 use crate::error::ToolError;
 use crate::middleware::privacy::{BlockReason, Decision, Disposition};
@@ -104,22 +105,20 @@ impl ToolHandler for GlobHandler {
             requested,
             search_root,
             move |search_root, primary_root| {
-                let walk = || search_files(search_root, policy, Some(&matcher));
-                let (paths, skipped) = if protected {
+                let walk = || {
+                    let mut paths = BinaryHeap::new();
+                    let mut total = 0;
+                    let skipped = visit_files(search_root, policy, Some(&matcher), |file| {
+                        total += 1;
+                        retain_path(&mut paths, (display_path(&file, primary_root), file));
+                    });
+                    Ok((paths.into_sorted_vec(), skipped, total))
+                };
+                if protected {
                     tracing::dispatcher::with_default(&tracing::Dispatch::none(), walk)
                 } else {
                     walk()
-                };
-                let mut paths: Vec<_> = paths
-                    .into_iter()
-                    .map(|file| (display_path(&file, primary_root), file))
-                    .collect();
-                paths.sort_unstable_by(|left, right| {
-                    left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1))
-                });
-                let total = paths.len();
-                paths.truncate(MAX_PATHS);
-                Ok((paths, skipped, total))
+                }
             },
         )
         .await
@@ -151,6 +150,16 @@ fn check_path_identity(inv: &ToolInvocation<'_>, path: &Path) -> Result<(), Tool
         },
     })?;
     inv.check_effect_identity(text)
+}
+
+fn retain_path(paths: &mut BinaryHeap<(String, PathBuf)>, path: (String, PathBuf)) {
+    if paths.len() < MAX_PATHS {
+        paths.push(path);
+    } else if let Some(mut largest) = paths.peek_mut()
+        && path < *largest
+    {
+        *largest = path;
+    }
 }
 
 fn render(paths: &[String], total: usize) -> String {
@@ -209,6 +218,25 @@ mod tests {
         assert_eq!(out, expected);
     }
 
+    #[test]
+    fn retains_only_the_smallest_paths_after_each_insert() {
+        let mut paths = BinaryHeap::new();
+        for i in (0..20_000).rev() {
+            let shown = format!("nested/f{i:05}.txt");
+            let file = PathBuf::from(&shown);
+            retain_path(&mut paths, (shown, file));
+            assert!(paths.len() <= 2000, "retained {} paths", paths.len());
+        }
+
+        let expected: Vec<_> = (0..2000).map(|i| format!("nested/f{i:05}.txt")).collect();
+        let shown: Vec<_> = paths
+            .into_sorted_vec()
+            .into_iter()
+            .map(|(shown, _)| shown)
+            .collect();
+        assert_eq!(shown, expected);
+    }
+
     #[tokio::test]
     async fn output_is_capped_with_a_note() {
         let tmp = TempDir::new().unwrap();
@@ -229,6 +257,50 @@ mod tests {
             "{}",
             lines[2000]
         );
+    }
+
+    #[rstest]
+    #[case::empty(0)]
+    #[case::exact_cap(2000)]
+    #[case::above_cap(2001)]
+    #[tokio::test]
+    async fn nested_output_sorts_rendered_paths_at_the_cap(#[case] total: usize) {
+        let tmp = TempDir::new().unwrap();
+        let mut paths = Vec::new();
+        if total > 0 {
+            paths.extend([Path::new("a").join("z.txt"), "a-z.txt".into()]);
+            paths.extend(
+                (0..total - 2)
+                    .rev()
+                    .map(|i| Path::new("0").join(format!("f{i:04}.txt"))),
+            );
+            for dir in ["0", "a"] {
+                std::fs::create_dir(tmp.path().join(dir)).unwrap();
+            }
+            for path in &paths {
+                std::fs::write(tmp.path().join(path), "").unwrap();
+            }
+        }
+
+        let out = glob(&roots_of(&[&tmp]), json!({"pattern": "**/*.txt"}))
+            .await
+            .unwrap();
+
+        let mut rendered: Vec<_> = paths
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect();
+        rendered.sort_unstable();
+        rendered.truncate(2000);
+        let expected = match total {
+            0 => "No files matched.".to_string(),
+            2001 => format!(
+                "{}\n[truncated: showing first 2000 of 2001 matches; narrow `pattern` or `path`]",
+                rendered.join("\n")
+            ),
+            _ => rendered.join("\n"),
+        };
+        assert_eq!(out, expected);
     }
 
     #[rstest]

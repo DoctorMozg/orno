@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
+use std::sync::OnceLock;
 
 use tracing::instrument;
 
@@ -71,6 +72,8 @@ pub struct ReplayTape {
     header: TapeHeader,
     /// Keyed by node id, with each entry's line order for tie-breaking.
     calls: HashMap<String, (usize, CallLine)>,
+    /// Built on the first full-hash fallback from the remaining replayable calls.
+    fallback: OnceLock<HashMap<String, VecDeque<String>>>,
     run_events: Vec<(TapePhase, Event)>,
     interruption: Option<(InterruptStage, bool)>,
     queued: VecDeque<QueuedCall>,
@@ -114,6 +117,7 @@ impl ReplayTape {
         Ok(Self {
             header,
             calls,
+            fallback: OnceLock::new(),
             run_events,
             interruption,
             queued,
@@ -274,6 +278,49 @@ impl ReplayTape {
         std::mem::take(&mut self.publications)
     }
 
+    fn can_replay(&self, result: &CallResult) -> bool {
+        result.has_reply()
+            || self.is_during_script_interruption()
+            || (self.is_legacy_single_reply_queue() && matches!(result, CallResult::Unsettled))
+    }
+
+    fn fallback_id(&self, hash: &str) -> Option<String> {
+        let queues = self.fallback.get_or_init(|| {
+            let mut entries: Vec<_> = self
+                .calls
+                .values()
+                .filter(|(_, line)| self.can_replay(&line.entry.result))
+                .collect();
+            entries.sort_unstable_by_key(|(order, _)| *order);
+            let mut queues = HashMap::<_, VecDeque<_>>::new();
+            for (_, line) in entries {
+                queues
+                    .entry(line.entry.request_hash.clone())
+                    .or_default()
+                    .push_back(line.entry.node_id.clone());
+            }
+            queues
+        });
+        queues.get(hash)?.front().cloned()
+    }
+
+    fn remove_call(&mut self, id: &str) -> Option<CallLine> {
+        let (_, line) = self.calls.remove(id)?;
+        if let Some(queued) = self
+            .fallback
+            .get_mut()
+            .and_then(|queues| queues.get_mut(&line.entry.request_hash))
+        {
+            while queued
+                .front()
+                .is_some_and(|id| !self.calls.contains_key(id))
+            {
+                drop(queued.pop_front());
+            }
+        }
+        Some(line)
+    }
+
     /// Decide how to answer the call `node_id` with request `hash`.
     pub(crate) fn decide(
         &mut self,
@@ -281,7 +328,7 @@ impl ReplayTape {
         hash: &str,
         ordered_node: Option<&str>,
     ) -> Decision {
-        self.decide_matching(node_id, ordered_node, |recorded| recorded == hash)
+        self.decide_matching(node_id, ordered_node, Some(hash), false)
     }
 
     /// Strict replay uses the historical raw key, while resume needs admitted input evidence.
@@ -292,14 +339,11 @@ impl ReplayTape {
         admitted_key: Option<&str>,
         ordered_node: Option<&str>,
     ) -> Decision {
-        let offline = self.is_offline();
-        self.decide_matching(node_id, ordered_node, |recorded| {
-            if offline {
-                Self::custom_raw_hash(recorded) == raw_hash
-            } else {
-                admitted_key == Some(recorded)
-            }
-        })
+        if self.is_offline() {
+            self.decide_matching(node_id, ordered_node, Some(raw_hash), true)
+        } else {
+            self.decide_matching(node_id, ordered_node, admitted_key, false)
+        }
     }
 
     fn custom_raw_hash(recorded: &str) -> &str {
@@ -314,14 +358,7 @@ impl ReplayTape {
         ordered_node: Option<&str>,
         custom: bool,
     ) -> Result<&CallEntry, &'static str> {
-        let key = self.matching_key(node_id, ordered_node, |recorded| {
-            let recorded = if custom {
-                Self::custom_raw_hash(recorded)
-            } else {
-                recorded
-            };
-            recorded == hash
-        })?;
+        let key = self.matching_key(node_id, ordered_node, Some(hash), custom)?;
         Ok(&self.calls[&key].1.entry)
     }
 
@@ -329,23 +366,27 @@ impl ReplayTape {
         &self,
         node_id: &str,
         ordered_node: Option<&str>,
-        matches: impl Fn(&str) -> bool,
+        hash: Option<&str>,
+        custom_raw: bool,
     ) -> Result<String, &'static str> {
         let recorded_id = ordered_node.unwrap_or(node_id);
         if self.has_after_script_queue() && recorded_id != node_id {
             return Err(Self::MISSING_CALL);
         }
         let own = self.calls.get(recorded_id).map(|(_, line)| &line.entry);
-        let own_matches = own.is_some_and(|entry| matches(&entry.request_hash));
-        let can_replay = |result: &CallResult| {
-            result.has_reply()
-                || self.is_during_script_interruption()
-                || (self.is_legacy_single_reply_queue() && matches!(result, CallResult::Unsettled))
+        let matches = |recorded: &str| {
+            let recorded = if custom_raw {
+                Self::custom_raw_hash(recorded)
+            } else {
+                recorded
+            };
+            hash == Some(recorded)
         };
+        let own_matches = own.is_some_and(|entry| matches(&entry.request_hash));
         let lacks_reply = ordered_node.is_none()
             && own_matches
             && own.is_some_and(|entry| {
-                !(can_replay(&entry.result)
+                !(self.can_replay(&entry.result)
                     || (self.is_after_script_interruption()
                         && matches!(entry.result, CallResult::Unsettled)))
             });
@@ -361,13 +402,18 @@ impl ReplayTape {
         } else if ordered_node.is_some() || lacks_reply || self.has_after_script_queue() {
             None
         } else {
-            self.calls
-                .iter()
-                .filter(|(_, (_, line))| {
-                    matches(&line.entry.request_hash) && can_replay(&line.entry.result)
-                })
-                .min_by_key(|(_, (order, _))| *order)
-                .map(|(id, _)| id.clone())
+            match hash {
+                Some(_) if custom_raw => self
+                    .calls
+                    .iter()
+                    .filter(|(_, (_, line))| {
+                        matches(&line.entry.request_hash) && self.can_replay(&line.entry.result)
+                    })
+                    .min_by_key(|(_, (order, _))| *order)
+                    .map(|(id, _)| id.clone()),
+                Some(hash) => self.fallback_id(hash),
+                None => None,
+            }
         };
         key.ok_or(reason)
     }
@@ -376,15 +422,16 @@ impl ReplayTape {
         &mut self,
         node_id: &str,
         ordered_node: Option<&str>,
-        matches: impl Fn(&str) -> bool,
+        hash: Option<&str>,
+        custom_raw: bool,
     ) -> Decision {
         if self.closed {
             return Decision::Live;
         }
-        let reason = match self.matching_key(node_id, ordered_node, matches) {
+        let reason = match self.matching_key(node_id, ordered_node, hash, custom_raw) {
             Err(reason) => reason,
             Ok(key) => {
-                let (_, mut line) = self.calls.remove(&key).expect("matched recording entry");
+                let mut line = self.remove_call(&key).expect("matched recording entry");
                 let entry = &mut line.entry;
                 if entry.node_id != node_id {
                     tracing::debug!(
@@ -400,7 +447,7 @@ impl ReplayTape {
             },
         };
         if !self.has_after_script_queue() {
-            self.calls.remove(ordered_node.unwrap_or(node_id));
+            self.remove_call(ordered_node.unwrap_or(node_id));
         }
         match self.on_miss {
             OnMiss::Fail => Decision::Miss(reason.to_string()),
@@ -610,5 +657,117 @@ fn header_error(path: &str, reason: impl Into<String>) -> TapeError {
         path: path.to_string(),
         expected: TAPE_FORMAT_VERSION,
         reason: reason.into(),
+    }
+}
+
+#[cfg(test)]
+mod tape_tests {
+    use serde_json::json;
+
+    use super::super::{CallLine, CallResult, ScriptRef};
+    use super::*;
+
+    fn load_tape(on_miss: OnMiss, replyless_first: bool) -> ReplayTape {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("run.ndjson");
+        let header = TapeLine::Header(TapeHeader {
+            format_version: TAPE_FORMAT_VERSION,
+            script: ScriptRef {
+                path: "pipeline.js".to_string(),
+                blake3: "test".to_string(),
+            },
+            run_id: "test".to_string(),
+            clock_ms: 0.0,
+            env: Default::default(),
+            policy_digest: Some("test".to_string()),
+        });
+        let mut lines = vec![header];
+        for (ordinal, hash) in [(1, "H"), (2, "K"), (3, "H"), (4, "H")] {
+            let start = (ordinal - 1) * 2;
+            lines.push(TapeLine::Call(CallLine {
+                entry: CallEntry {
+                    node_id: format!("cmd#{ordinal}"),
+                    metadata: Default::default(),
+                    request_hash: hash.to_string(),
+                    failure: None,
+                    result: if ordinal == 1 && replyless_first {
+                        CallResult::Unsettled
+                    } else {
+                        CallResult::Resolved(json!(ordinal))
+                    },
+                    usage: Default::default(),
+                    events: Vec::new(),
+                },
+                order: Some(vec![start, start + 1]),
+                terminal_succeeded: false,
+            }));
+        }
+        let contents = lines
+            .iter()
+            .map(|line| serde_json::to_string(line).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(&path, contents + "\n").unwrap();
+        ReplayTape::load(&path, on_miss).unwrap()
+    }
+
+    #[test]
+    fn exact_match_takes_priority_then_fallback_uses_remaining_tape_order() {
+        let mut tape = load_tape(OnMiss::GoLive, false);
+        for (id, expected) in [("cmd#3", 3), ("cmd#5", 1), ("cmd#6", 4)] {
+            let Decision::Replay(entry) = tape.decide(id, "H", None) else {
+                panic!("expected a recorded reply for {id}");
+            };
+            assert_eq!(entry.entry.node_id, id);
+            assert!(
+                matches!(entry.entry.result, CallResult::Resolved(value) if value == json!(expected))
+            );
+        }
+        assert_eq!(tape.unused(), 1);
+    }
+
+    #[test]
+    fn interrupted_fallback_can_inspect_an_unsettled_entry_before_using_it() {
+        let mut tape = load_tape(OnMiss::Fail, true);
+        tape.interruption = Some((InterruptStage::DuringScript, true));
+
+        let entry = tape.matching_entry("cmd#5", "H", None, false).unwrap();
+        assert_eq!(entry.node_id, "cmd#1");
+        assert!(matches!(entry.result, CallResult::Unsettled));
+        let Decision::Replay(line) = tape.decide("cmd#5", "H", None) else {
+            panic!("expected to replay the inspected entry");
+        };
+        assert_eq!(line.entry.node_id, "cmd#5");
+        assert!(matches!(line.entry.result, CallResult::Unsettled));
+
+        assert!(matches!(
+            tape.decide("cmd#3", "H", None),
+            Decision::Replay(_)
+        ));
+        let Decision::Replay(line) = tape.decide("cmd#6", "H", None) else {
+            panic!("expected the remaining reply");
+        };
+        assert!(matches!(line.entry.result, CallResult::Resolved(value) if value == json!(4)));
+    }
+
+    #[test]
+    fn exact_replyless_match_closes_resume_even_when_fallback_has_a_reply() {
+        let mut tape = load_tape(OnMiss::GoLive, true);
+        assert!(matches!(tape.decide("cmd#1", "H", None), Decision::Live));
+        assert!(matches!(tape.decide("cmd#3", "H", None), Decision::Live));
+    }
+
+    #[test]
+    fn ordered_match_does_not_fall_back_across_positions() {
+        let mut tape = load_tape(OnMiss::Fail, true);
+        assert_eq!(tape.take_publications().len(), 8);
+        let Decision::Replay(entry) = tape.decide("cmd#1", "H", Some("cmd#1")) else {
+            panic!("expected the ordered reply-less entry");
+        };
+        assert!(matches!(entry.entry.result, CallResult::Unsettled));
+        assert!(matches!(
+            tape.decide("cmd#2", "H", Some("cmd#2")),
+            Decision::Miss(_)
+        ));
     }
 }

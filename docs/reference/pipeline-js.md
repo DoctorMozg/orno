@@ -462,13 +462,15 @@ An agent that is only used as a subagent can still be called directly. The `time
 | `state`         | `Record<string, unknown>`  | What the agent wrote with `SetState`, or `{}` when nothing.     |
 | `usage`         | `{ input_tokens, output_tokens, cost_usd? }` | Across the call and its subagents. `cost_usd` appears when the agent has a `price`. |
 | `finish_reason` | string or `null`           | The provider's normalized reason, such as `stop`.               |
-| `transcript`    | `ChatMessage[]`, optional  | The messages this call added. Pass it as `history` to continue. Absent from custom executors and from recordings made before transcripts existed. |
+| `transcript`    | `ChatMessage[]`, optional  | The messages this call added. Pass it as `history` to continue. Custom executors and older recordings can omit it. |
 
 #### Multi-turn calls
 
 ```js
 const first = await ctx.agent.chat("Summarize notes.txt.");
+if (first.transcript === undefined) throw new Error('Missing first transcript');
 const second = await ctx.agent.chat("Now list the open questions.", { history: first.transcript });
+if (second.transcript === undefined) throw new Error('Missing second transcript');
 const third = await ctx.agent.chat("Which one is most urgent?", {
   history: [...first.transcript, ...second.transcript],
 });
@@ -782,7 +784,9 @@ Script behavior depends on its declared inputs, local modules and data files, an
 
 `orno run x.js --record run.ndjson` writes one NDJSON line per finished call, as it ends, so a killed run leaves a usable file. It creates the file with mode 0600 and fails if it exists. The header holds the format version, the script path and its BLAKE3 hash, the run id, the clock `Date` read, and the declared `env`. Per call, a line holds the node id, a request hash, how the promise settled, the tokens and cost charged, the failure, and every event the call emitted. MCP lifecycle events go in as run-level lines.
 
-The request hash covers the call's payload (an agent call's `history` included) and the agent or command entry from `plan()` (secrets as handles), including model, effort, system prompt and argv where applicable. Agent calls include the effort settings of reachable subagents. When input admission prepares a protected prompt, the hash uses that prompt. Privacy refusals of input or call identity cannot reuse the corresponding live result.
+The request hash covers the call's payload (an agent call's `history` included) and the agent or command entry from `plan()` (secrets as handles), including model, effort, system prompt and argv where applicable. Parent agent calls also hash the declarations of all reachable subagents. When input admission prepares a protected prompt, the hash uses that prompt. Privacy refusals of input or call identity cannot reuse the corresponding live result.
+
+After a recording passes the policy digest check, a parent call can still miss if the recording predates hashing full subagent declarations. On that miss, strict replay ends with `replay_miss`. Resume runs that call and all later calls live.
 
 Strict offline replay uses recorded start positions when a configured tape has complete ordering data. At each start it requires the request hash of that recorded call. Resume and tapes without usable ordering data use call blocks. They prefer a reply with the same node ID and request hash, then the earliest unused reply with the same hash. If the current ID and hash match an entry without a reply, that is a miss. A reply found under another ID has its events re-stamped with the current call ID.
 

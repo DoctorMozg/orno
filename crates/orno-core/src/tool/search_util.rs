@@ -31,6 +31,25 @@ pub(super) struct Skipped {
     pub(super) capped: bool,
 }
 
+/// Visit all matches without sorting or collecting them.
+pub(super) fn visit_files(
+    root: &Path,
+    policy: SearchPolicy,
+    matcher: Option<&PathMatcher>,
+    mut visit: impl FnMut(PathBuf),
+) -> Skipped {
+    Search {
+        root,
+        matcher,
+        policy,
+    }
+    .walk(false, SKIPPED_COUNT_CAP, |path| {
+        visit(path);
+        true
+    })
+}
+
+#[cfg(test)]
 /// Select files with one normal walk and optionally count matches under ignored paths.
 /// Callers sort the selected paths in their output order.
 pub(super) fn search_files(
@@ -56,6 +75,7 @@ pub(super) fn visit_ordered_files(
     .walk(true, SKIPPED_COUNT_CAP, visit)
 }
 
+#[cfg(test)]
 fn search_files_capped(
     root: &Path,
     policy: SearchPolicy,

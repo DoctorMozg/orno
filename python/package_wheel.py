@@ -52,18 +52,18 @@ def extract_binary(archive: Path, executable: Path) -> None:
     with executable.open("wb") as destination:
         if archive.suffix == ".zip":
             with (
-                zipfile.ZipFile(archive) as bundle,
-                bundle.open(executable.name) as source,
+                zipfile.ZipFile(archive) as zip_bundle,
+                zip_bundle.open(executable.name) as zip_source,
             ):
-                shutil.copyfileobj(source, destination)
+                shutil.copyfileobj(zip_source, destination)
         else:
-            with tarfile.open(archive, "r:gz") as bundle:
-                member = bundle.getmember(executable.name)
-                source = bundle.extractfile(member) if member.isfile() else None
-                if source is None:
+            with tarfile.open(archive, "r:gz") as tar_bundle:
+                member = tar_bundle.getmember(executable.name)
+                tar_source = tar_bundle.extractfile(member) if member.isfile() else None
+                if tar_source is None:
                     raise ValueError(f"missing regular executable in {archive.name}")
-                with source:
-                    shutil.copyfileobj(source, destination)
+                with tar_source:
+                    shutil.copyfileobj(tar_source, destination)
     executable.chmod(0o755)
 
 
@@ -72,23 +72,28 @@ def build_wheel(executable: Path | None, platform_tag: str, destination: Path) -
     env.pop("ORNO_WHEEL_BINARY", None)
     if executable is not None:
         env["ORNO_WHEEL_BINARY"] = str(executable)
-    subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "build",
-            "--wheel",
-            "--outdir",
-            destination,
-            PYTHON_PROJECT,
-        ],
-        check=True,
-        env=env,
-    )
-    wheels = list(destination.glob(f"orno-*-py3-none-{platform_tag}.whl"))
-    if len(wheels) != 1:
-        raise RuntimeError(f"expected one Orno wheel with tag {platform_tag}")
-    return wheels[0]
+    with tempfile.TemporaryDirectory(prefix="orno-wheel-build-") as staging:
+        output = Path(staging)
+        subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "build",
+                "--wheel",
+                "--outdir",
+                output,
+                PYTHON_PROJECT,
+            ],
+            check=True,
+            env=env,
+        )
+        wheels = list(output.glob(f"orno-*-py3-none-{platform_tag}.whl"))
+        if len(wheels) != 1:
+            raise RuntimeError(f"expected one Orno wheel with tag {platform_tag}")
+        destination.mkdir(parents=True, exist_ok=True)
+        wheel = destination / wheels[0].name
+        shutil.copyfile(wheels[0], wheel)
+        return wheel
 
 
 def require_static_elf(executable: Path) -> None:

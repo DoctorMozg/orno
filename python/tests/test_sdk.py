@@ -571,11 +571,18 @@ def test_on_event_error_raise_aborts_the_run() -> None:
 
 
 STUB_WORKER = """\
-import json, os, sys
+import json, os, sys, time
+pid_path = os.environ.get("ORNO_TEST_STALLED_START_PID")
+if pid_path is not None:
+    with open(pid_path, "w") as pid_file:
+        pid_file.write(str(os.getpid()))
 def send(message):
     sys.stdout.write(json.dumps(message) + "\\n")
     sys.stdout.flush()
 send({"type": "ready", "run_id": "run_stub", "version": "0.0.0", "protocol": 1})
+if pid_path is not None:
+    time.sleep(10)
+    sys.exit(0)
 start = json.loads(sys.stdin.readline())
 with open(os.environ["ORNO_TEST_START_FILE"], "w") as record:
     json.dump(start, record)
@@ -620,6 +627,16 @@ def start_frame(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     return frame
 
 
+@pytest.fixture
+def stalled_start_worker(
+    start_frame: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> Path:
+    pid_file = tmp_path / "worker.pid"
+    monkeypatch.setenv("ORNO_TEST_STALLED_START_PID", str(pid_file))
+    monkeypatch.setattr("orno._run._SHUTDOWN_TIMEOUT", 0.3)
+    return pid_file
+
+
 def read_frame(path: Path) -> dict[str, JsonValue]:
     frame: JsonValue = json.loads(path.read_text())
     assert isinstance(frame, dict)
@@ -628,6 +645,28 @@ def read_frame(path: Path) -> dict[str, JsonValue]:
 
 @pytest.mark.skipif(os.name == "nt", reason="shebang stub worker")
 class TestStartFrame:
+    def test_run_timeout_includes_blocked_start_write(
+        self, stalled_start_worker: Path
+    ) -> None:
+        async def scenario() -> None:
+            with pytest.raises(OrnoError) as failure:
+                await asyncio.wait_for(
+                    run(
+                        lambda _: command_plan("x" * (1024 * 1024)),
+                        never_called,
+                        timeout_secs=0.1,
+                    ),
+                    timeout=3,
+                )
+
+            assert failure.value.kind == "worker_timeout"
+            assert failure.value.details is not None
+            assert failure.value.details["phase"] == "run"
+            assert failure.value.details["timeout_secs"] == 0.1
+            await assert_process_gone(stalled_start_worker)
+
+        asyncio.run(scenario())
+
     def test_run_options_are_forwarded(self, start_frame: Path) -> None:
         asyncio.run(
             run(
@@ -687,13 +726,23 @@ class RunFinishedStub:
         self._monkeypatch = monkeypatch
         self.events: list[EventEnvelope] = []
 
-    def run(self, *, mode: str = "ok", usage: str | None = None) -> RunResult[str]:
+    def run(
+        self,
+        *,
+        mode: str = "ok",
+        usage: str | None = None,
+        on_event: Callable[[EventEnvelope], None] | None = None,
+    ) -> RunResult[str]:
         self._monkeypatch.setenv("ORNO_TEST_RUN_FINISHED", mode)
         if usage is not None:
             self._monkeypatch.setenv("ORNO_TEST_RUN_USAGE", usage)
-        return asyncio.run(
-            run(budget_plan, lambda _: "done", on_event=self.events.append)
-        )
+
+        def deliver(envelope: EventEnvelope) -> None:
+            self.events.append(envelope)
+            if on_event is not None:
+                on_event(envelope)
+
+        return asyncio.run(run(budget_plan, lambda _: "done", on_event=deliver))
 
     def saw_run_finished(self) -> bool:
         return any(e["event"]["type"] == "run_finished" for e in self.events)
@@ -728,11 +777,69 @@ INVALID_USAGES = [
     ),
     pytest.param(json.dumps({**VALID_USAGE, "cost_usd": "0.1"}), id="string-cost"),
     pytest.param(json.dumps({**VALID_USAGE, "cost_usd": -0.5}), id="negative-cost"),
+    pytest.param(json.dumps({**VALID_USAGE, "cost_usd": 10**400}), id="oversized-cost"),
 ]
 
 
 @pytest.mark.skipif(os.name == "nt", reason="shebang stub worker")
 class TestRunFinishedProtocol:
+    def test_usage_isolated_from_event_callback_mutation(
+        self, run_finished_stub: RunFinishedStub
+    ) -> None:
+        zero_usage = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
+
+        def mutate(envelope: EventEnvelope) -> None:
+            event = envelope["event"]
+            if event["type"] == "run_finished":
+                usage = event["usage"]
+                assert isinstance(usage, dict)
+                usage["input_tokens"] = 42
+                usage["output_tokens"] = 42
+                usage["total_tokens"] = 42
+
+        result = run_finished_stub.run(usage=json.dumps(zero_usage), on_event=mutate)
+
+        event = run_finished_stub.events[-1]["event"]
+        assert event["type"] == "run_finished"
+        usage = event["usage"]
+        assert isinstance(usage, dict)
+        assert usage == dict.fromkeys(zero_usage, 42)
+        assert dict(result.usage) == zero_usage
+        usage["total_tokens"] = 84
+        assert dict(result.usage) == zero_usage
+
+    @pytest.mark.parametrize(
+        ("mode", "kind"), [("ok", "protocol"), ("failed", "budget_exceeded")]
+    )
+    def test_invalid_usage_cannot_be_repaired_by_event_callback(
+        self, run_finished_stub: RunFinishedStub, mode: str, kind: str
+    ) -> None:
+        original_totals: list[JsonValue] = []
+
+        def repair(envelope: EventEnvelope) -> None:
+            event = envelope["event"]
+            if event["type"] == "run_finished":
+                usage = event["usage"]
+                assert isinstance(usage, dict)
+                original_totals.append(usage["total_tokens"])
+                usage["total_tokens"] = 23
+
+        with pytest.raises(OrnoError) as failure:
+            run_finished_stub.run(
+                mode=mode,
+                usage=json.dumps({**VALID_USAGE, "total_tokens": -1}),
+                on_event=repair,
+            )
+
+        assert original_totals == [-1]
+        assert failure.value.kind == kind
+        assert "usage" in str(failure.value)
+        if mode == "failed":
+            assert failure.value.details == {
+                "kind": "budget_exceeded",
+                "budget_kind": "tokens",
+            }
+
     def test_missing_run_finished_is_a_protocol_error(
         self, run_finished_stub: RunFinishedStub
     ) -> None:
@@ -760,6 +867,9 @@ class TestRunFinishedProtocol:
             pytest.param(NO_USAGE, id="absent"),
             pytest.param(
                 json.dumps({**VALID_USAGE, "total_tokens": -1}), id="negative-total"
+            ),
+            pytest.param(
+                json.dumps({**VALID_USAGE, "cost_usd": 10**400}), id="oversized-cost"
             ),
             pytest.param(
                 json.dumps({**VALID_USAGE, "cost_usd": "0.1"}), id="string-cost"

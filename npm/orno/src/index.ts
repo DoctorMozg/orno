@@ -593,13 +593,14 @@ export async function run<P extends PlanSpec>(
           const { event } = frame.event;
           const finished = event.type === "run_finished";
           if (finished && event.ok === false && isErrorDetails(event.error)) runFailure = { ...event.error };
+          const usage = finished && isRunUsage(event.usage) ? { ...event.usage } : undefined;
           deliverEvent(options, frame.event);
           if (finished) {
             // A failed run's own failure is the more useful error; the bad usage only adds context.
-            if (!isRunUsage(event.usage)) {
+            if (usage === undefined) {
               throw new OrnoError("Orno emitted a run_finished event without valid usage", runFailure ?? PROTOCOL);
             }
-            runUsage = event.usage;
+            runUsage = usage;
           }
           break;
         }
