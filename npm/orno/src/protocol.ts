@@ -1,6 +1,9 @@
+import { protocolError, type OrnoErrorDetails } from "./errors.js";
 import type { ReportedUsage, RunUsage } from "./events.js";
 import type { AssistantTurn, HookContext, HookKind, LlmCallKind, ToolResultMessage } from "./hooks.js";
-import type { ChatToolCall, ImagePart, PlanSpec, RawBlock } from "./pipeline-types.js";
+import type { BudgetKind, ToolDenialCode, ChatToolCall, ImagePart, PlanSpec, RawBlock } from "./pipeline-types.js";
+
+const SDK_PROTOCOL = 1;
 
 export type JsonValue =
   | null | boolean | number | string
@@ -124,6 +127,24 @@ export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+export function stringMap(value: unknown, option: string): Readonly<Record<string, string>> | undefined {
+  if (value === undefined) return undefined;
+  if (!isRecord(value) || ![Object.prototype, null].includes(Object.getPrototypeOf(value))) {
+    throw new TypeError(`${option} must be a plain object mapping environment names to strings`);
+  }
+  if (Object.getOwnPropertySymbols(value).some((key) => Object.prototype.propertyIsEnumerable.call(value, key))) {
+    throw new TypeError(`${option} contains an invalid environment name`);
+  }
+  const entries = Object.entries(value);
+  for (const [name, item] of entries) {
+    if (name === "" || /[=\0]/.test(name)) {
+      throw new TypeError(`${option} contains an invalid environment name`);
+    }
+    if (typeof item !== "string") throw new TypeError(`${option} entry ${JSON.stringify(name)} must be a string`);
+  }
+  return Object.freeze(Object.fromEntries(entries) as Record<string, string>);
+}
+
 function isEvent(value: unknown): value is EventEnvelope {
   return isRecord(value) && Number.isSafeInteger(value.schema_version)
     && Number.isSafeInteger(value.seq) && typeof value.timestamp === "string"
@@ -193,14 +214,20 @@ export function readFrame(line: string): EngineFrame {
   let data: unknown;
   try {
     data = JSON.parse(line);
-  } catch (error) {
-    throw new Error("Orno emitted invalid SDK JSON", { cause: error });
+  } catch {
+    throw protocolError("Orno emitted invalid SDK JSON");
   }
-  if (!isRecord(data)) throw new Error("Orno emitted a malformed SDK frame");
+  if (!isRecord(data)) throw protocolError("Orno emitted a malformed SDK frame");
   switch (data.type) {
     case "ready":
-      // A worker older than capability negotiation omits the key.
-      if (typeof data.run_id === "string" && typeof data.version === "string"
+      if (typeof data.protocol !== "number" || !Number.isSafeInteger(data.protocol)) {
+        throw protocolError("Orno emitted a ready frame without a valid SDK protocol");
+      }
+      if (data.protocol !== SDK_PROTOCOL) {
+        throw protocolError(`Orno SDK protocol ${data.protocol} is unsupported (expected ${SDK_PROTOCOL})`);
+      }
+      if (typeof data.run_id === "string" && data.run_id.length > 0
+          && typeof data.version === "string" && data.version.length > 0
           && (data.capabilities === undefined || isStringArray(data.capabilities))) {
         return { type: "ready", runId: data.run_id, version: data.version, capabilities: data.capabilities ?? [] };
       }
@@ -243,5 +270,56 @@ export function readFrame(line: string): EngineFrame {
       }
       break;
   }
-  throw new Error("Orno emitted a malformed SDK frame");
+  throw protocolError("Orno emitted a malformed SDK frame");
+}
+
+type FieldCheck = (value: unknown) => boolean;
+
+const string: FieldCheck = (value) => typeof value === "string";
+const nullableNumber: FieldCheck = (value) => value === null || Number.isSafeInteger(value);
+const nullableString: FieldCheck = (value) => value === null || string(value);
+const budgetKinds = new Set<unknown>([
+  "agent_calls", "cmd_calls", "tokens", "tool_calls", "wall_clock", "cost", "worktrees",
+] satisfies readonly BudgetKind[]);
+const denialCodes = new Set<unknown>([
+  "not_listed", "effect_disallowed", "domain_blocked", "domain_not_allowed", "scheme_not_permitted",
+  "blocked_address", "dns_failed", "outside_roots", "read_only_root", "invalid_path", "symlink",
+  "no_roots", "sandbox_unavailable", "subagent_root_escape",
+] satisfies readonly ToolDenialCode[]);
+const budgetKind: FieldCheck = (value) => budgetKinds.has(value);
+
+const nodeFields: Readonly<Record<string, Readonly<Record<string, FieldCheck>>>> = {
+  no_executor_registered: { node_kind: string },
+  executor_error: { error: string },
+  node_payload_failure: { exit_code: nullableNumber, signal: nullableNumber, stderr_tail: nullableString },
+  iteration_limit_exceeded: { max_iterations: isCount },
+  budget_exceeded: { budget_kind: budgetKind },
+  tool_denied: { tool_name: string, reason: string, reason_code: (value) => denialCodes.has(value) },
+  output_schema_violation: { errors: isStringArray },
+  privacy_blocked: {},
+  context_overflow: { reason: string },
+  timed_out: { limit_secs: isCount, stderr_tail: (value) => value === undefined || nullableString(value) },
+  cancelled: { reason: string },
+};
+
+const runFields: Readonly<Record<string, Readonly<Record<string, FieldCheck>>>> = {
+  exception: { message: string, stack_tail: string },
+  budget_exceeded: { budget_kind: budgetKind },
+  invalid_output: { reason: string },
+  memory_limit: { limit_bytes: isCount },
+  internal: { message: string },
+  replay_miss: { node_id: string, reason: string },
+  mcp_server_failed: { server: string, reason: string },
+};
+
+export function errorDetails(value: unknown, source: "node" | "run"): OrnoErrorDetails | undefined {
+  if (!isRecord(value) || typeof value.kind !== "string") return undefined;
+  if (value.node_id !== undefined && typeof value.node_id !== "string") return undefined;
+  const fields = source === "node" ? nodeFields : runFields;
+  const schema = Object.hasOwn(fields, value.kind) ? fields[value.kind] : undefined;
+  if (schema === undefined || !Object.entries(schema).every(([key, check]) => check(value[key]))) {
+    return { ...value, kind: "unknown", worker_kind: value.kind };
+  }
+  // The selected protocol variant's fields passed their wire checks.
+  return { ...value } as OrnoErrorDetails;
 }

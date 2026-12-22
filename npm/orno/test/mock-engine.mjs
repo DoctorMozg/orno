@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-import { execFileSync } from "node:child_process";
-import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
+import { execFileSync, spawn } from "node:child_process";
+import { appendFileSync, closeSync, readFileSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 
 function send(message) {
@@ -184,6 +184,15 @@ if (process.argv[2] === "--signal-probe") {
   process.stdout.write(`group: ${group}\n`);
   await new Promise(() => {});
 }
+if (process.argv[2] === "--group-member") {
+  process.on("SIGTERM", () => {
+    writeFileSync(process.env.ORNO_TEST_GROUP_SIGNAL, "SIGTERM");
+    process.exit(0);
+  });
+  send({ type: "started" });
+  setInterval(() => {}, 1000);
+  await new Promise(() => {});
+}
 if (process.argv[2] !== "sdk-run") {
   throw new Error("expected sdk-run");
 }
@@ -218,6 +227,8 @@ let heldStreamer;
 await new Promise((resolve) => setTimeout(resolve, Number(process.env.ORNO_TEST_READY_DELAY_MS ?? 0)));
 // Created after the delay: readline can drop lines that arrive before iteration starts.
 const lines = createInterface({ input: process.stdin });
+const protocol = process.env.ORNO_TEST_PROTOCOL;
+if (protocol === "eof") process.exit(0);
 if (process.env.ORNO_TEST_SILENT === "1") {
   // Never open the session; exit once the SDK closes stdin.
   writeFileSync(process.env.ORNO_TEST_PID_FILE, String(process.pid));
@@ -226,7 +237,7 @@ if (process.env.ORNO_TEST_SILENT === "1") {
     type: "ready",
     run_id: "run_sdk_test",
     version: process.env.ORNO_TEST_READY_VERSION ?? packageVersion(),
-    protocol: 1,
+    ...(protocol === "absent" ? {} : { protocol: protocol === undefined ? 1 : JSON.parse(protocol) }),
     ...(capabilities === undefined ? {} : { capabilities }),
   });
 }
@@ -237,6 +248,20 @@ for await (const line of lines) {
     case "start":
       startFrame = message;
       timeout = message.plan.budget.timeout_secs;
+      if (process.env.ORNO_TEST_GROUP_SIGNAL) {
+        spawn(process.execPath, [process.argv[1], "--group-member"], { stdio: ["ignore", "inherit", "inherit"] }).unref();
+        break;
+      }
+      if (process.env.ORNO_TEST_BROKEN_PIPE === "1") {
+        lines.close();
+        process.stdin.pause();
+        closeSync(0);
+        send({ type: "started" });
+        setTimeout(() => {
+          process.stderr.write("worker reported its diagnostic after stdin closed\n", () => process.exit(7));
+        }, 30);
+        break;
+      }
       if (process.env.ORNO_TEST_HANG === "1") {
         hang();
         send({ type: "started" });
@@ -311,10 +336,20 @@ for await (const line of lines) {
       }
       if (message.name === "hooked") {
         if (injectedHook && !hookBeforeStarted) send(injectedHook);
+        const nodeId = `hooked#${++hookedCount}`;
+        if (process.env.ORNO_TEST_CANCEL_HOOK === "1") awaitingCancel.set(message.id, nodeId);
         sendNextHook({
-          id: message.id, nodeId: `hooked#${++hookedCount}`,
+          id: message.id, nodeId,
           hooks: injectedHook ? [] : [...(startFrame.hooks ?? [])],
         });
+        break;
+      }
+      if (message.name === "callback") {
+        send({ type: "tool_call", id: message.id, tool: "lookup", args: { name: "Ada" }, agent_node_id: "callback#1" });
+        break;
+      }
+      if (message.name === "future_failure") {
+        send({ type: "reply", id: message.id, ok: false, value: { kind: "future_kind", message: "future failure", data: 7 } });
         break;
       }
       if (message.name === "echo") {
@@ -367,6 +402,9 @@ for await (const line of lines) {
         }
       }
       break;
+    case "tool_result":
+      send({ type: "reply", id: message.id, ok: true, value: { text: message.content } });
+      break;
     case "hook_result": {
       const active = pendingHooks.get(message.id);
       if (!active) break;
@@ -375,12 +413,10 @@ for await (const line of lines) {
       if (message.abort === undefined) {
         sendNextHook(call);
       } else {
+        const error = `hook \`${hook}\` aborted the agent run: ${message.abort}`;
         send({
           type: "reply", id: call.id, ok: false,
-          value: {
-            kind: "executor_error", node_id: call.nodeId,
-            message: `hook \`${hook}\` aborted the agent run: ${message.abort}`,
-          },
+          value: { kind: "executor_error", node_id: call.nodeId, message: error, error },
         });
       }
       break;
@@ -394,7 +430,7 @@ for await (const line of lines) {
         lines.close();
         break;
       }
-      const output = typeof message.output === "string" ? "redacted" : message.output ?? undefined;
+      const output = typeof message.output === "string" ? "redacted" : message.output;
       if (runFinished !== "omit") {
         send({
           type: "event",
@@ -402,11 +438,19 @@ for await (const line of lines) {
             schema_version: 10,
             seq: 2,
             timestamp: "2026-12-06T00:00:01Z",
-            event: { type: "run_finished", run_id: "run_sdk_test", ok: true, failed_nodes: [], output, usage },
+            event: {
+              type: "run_finished", run_id: "run_sdk_test", ok: true, failed_nodes: [],
+              ...(output == null ? {} : { output }), usage,
+            },
           },
         });
       }
       send({ type: "finished", ok: true });
+      if (process.env.ORNO_TEST_DRAIN === "1") {
+        await new Promise((resolve, reject) => {
+          process.stdout.write(" ".repeat(4 * 1024 * 1024), (error) => error ? reject(error) : resolve());
+        });
+      }
       // Keep logging actual input until EOF when an in-flight hook outlives the run.
       if (pendingHooks.size === 0) lines.close();
       pendingHooks.clear();

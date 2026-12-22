@@ -1,3 +1,4 @@
+import { OrnoError } from "./errors.js";
 import { execFile } from "node:child_process";
 import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
@@ -44,15 +45,15 @@ function workerLocation(): { path: string; source: WorkerSource } {
   const target = `${process.platform}-${process.arch}`;
   const name = targets[target];
   if (name === undefined) {
-    throw new Error(`Orno does not ship a binary for ${target}. Set ORNO_BINARY to a local build.`);
+    throw new OrnoError(`Orno does not ship a binary for ${target}. Set ORNO_BINARY to a local build.`, { kind: "worker" });
   }
   const executable = process.platform === "win32" ? "orno.exe" : "orno";
   try {
     return { path: join(dirname(require.resolve(`${name}/package.json`)), executable), source: "bundled" };
   } catch (error) {
-    throw new Error(
+    throw new OrnoError(
       `Orno binary package ${name} is missing. Install with optional dependencies or set ORNO_BINARY.`,
-      { cause: error },
+      { kind: "worker" }, { cause: error },
     );
   }
 }
@@ -68,11 +69,11 @@ export async function workerInfo(): Promise<WorkerInfo> {
   try {
     ({ stdout } = await promisify(execFile)(path, ["--version"], { timeout: VERSION_TIMEOUT_MS }));
   } catch (error) {
-    throw new Error(`Could not read the version of the Orno worker ${path}`, { cause: error });
+    throw new OrnoError(`Could not read the version of the Orno worker ${path}`, { kind: "worker" }, { cause: error });
   }
   const [name, workerVersion] = stdout.trim().split(" ");
   if (name !== "orno" || !workerVersion) {
-    throw new Error(`The Orno worker ${path} printed an unexpected version ${JSON.stringify(stdout.trim())}`);
+    throw new OrnoError(`The Orno worker ${path} printed an unexpected version`, { kind: "protocol" });
   }
   return { path, source, version: workerVersion, sdkVersion: version, compatible: compatible(workerVersion) };
 }

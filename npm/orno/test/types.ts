@@ -1,6 +1,6 @@
 import {
   EVENT_TYPES, HookAbort, isEvent, isReportedUsage, OrnoError, run, version, workerInfo, type AgentConfig, type AgentResult,
-  type AssistantTurn, type BudgetKind, type ChatMessage, type ChatToolCall, type Effort, type EffortResolution,
+  type AssistantTurn, type BudgetKind, type ChatMessage, type ChatToolCall, type CmdCallOptions, type CallbackToolFn, type Effort, type EffortResolution,
   type EventEnvelope, type EventType, type HookContext, type KnownEvent, type LlmCallKind, type LoopHooks,
   type McpDefaults, type MiddlewareConfig, type NodeFailureDetails, type RawBlock, type ReasoningPart, type ReportedUsage,
   type RunOptions, type RunResult, type RunUsage, type TokenUsage, type ToolDenialCode, type Plan, type PlanContext,
@@ -74,7 +74,15 @@ function inspectFailure(error: unknown): string | undefined {
   // @ts-expect-error Failure detail values need narrowing before use.
   const budgetKind: string = error.details.budget_kind;
   void budgetKind;
-  return tool ?? error.kind;
+  if (error.details.kind === "tool_denied") {
+    const reasonCode: ToolDenialCode = error.details.reason_code;
+    return reasonCode;
+  }
+  if (error.details.kind === "protocol") return error.details.capability;
+  if (error.details.kind === "worker") return error.details.signal ?? undefined;
+  if (error.details.kind === "exception") return error.details.stack_tail;
+  const node: string | undefined = error.node_id;
+  return tool ?? node ?? error.kind;
 }
 void inspectFailure;
 
@@ -492,3 +500,29 @@ async function callWithUndefinedOptions(ctx: PipelineRunContext): Promise<void> 
   if (tree) await ctx.merge?.({ into: "combined", branches: [tree], verify: undefined, message: undefined, phase: undefined });
 }
 void callWithUndefinedOptions;
+
+const omittedRunOptions: RunOptions = {
+  cwd: undefined, env: undefined, workerEnv: undefined, secrets: undefined, signal: undefined,
+  onEvent: undefined, onEventError: undefined, timeoutSecs: undefined, maxParallel: undefined,
+  excerptBytes: undefined, maxNodeOutputBytes: undefined, tools: undefined, hooks: undefined,
+};
+
+void run(() => ({ ...middlewarePlan(), commands: { greet: { argv: ["echo"] } } }), async (ctx) => {
+  const agentOptions: SdkAgentCallOptions = {
+    phase: undefined, label: undefined, timeout_secs: undefined, history: undefined,
+    input: undefined, workspace: undefined, signal: undefined, onDelta: undefined,
+  };
+  const cmdOptions: CmdCallOptions = {
+    phase: undefined, label: undefined, env: undefined, timeout_secs: undefined, workspace: undefined,
+  };
+  await ctx.agent.review("hello", agentOptions);
+  await ctx.cmd.greet([], cmdOptions);
+}, omittedRunOptions);
+
+const contextualTool: CallbackToolFn = (args, context) => {
+  // @ts-expect-error The agent node ID is supplied by the SDK.
+  context.agentNodeId = "another#1";
+  return args.name ?? context.agentNodeId;
+};
+const oneArgumentTool: CallbackToolFn = (args) => args.name ?? null;
+void contextualTool, oneArgumentTool;

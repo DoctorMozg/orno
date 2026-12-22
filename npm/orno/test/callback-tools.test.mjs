@@ -426,3 +426,42 @@ for (const [label, declared, tools, named] of [
     assert.equal(existsSync(startFile), false, "the start frame was sent before the tool check");
   });
 }
+
+test("callback tools receive frozen agent context while single-argument handlers still work", async () => {
+  const previous = process.env.ORNO_BINARY;
+  process.env.ORNO_BINARY = fileURLToPath(new URL("./mock-engine.mjs", import.meta.url));
+  const plan = () => ({
+    budget: { max_agent_calls: 1, timeout_secs: 30 }, agents: { callback: {} }, callback_tools: { lookup: {} },
+  });
+  try {
+    const inspect = await run(plan, async (ctx) => (await ctx.agent.callback("who?")).text, {
+      tools: {
+        lookup(args, context) {
+          assert.deepEqual(context, { agentNodeId: "callback#1" });
+          assert.ok(Object.isFrozen(context));
+          return args.name;
+        },
+      },
+    });
+    assert.equal(inspect.output, "Ada");
+    const oneArg = await run(plan, async (ctx) => (await ctx.agent.callback("who?")).text, {
+      tools: { lookup: (args) => args.name },
+    });
+    assert.equal(oneArg.output, "Ada");
+
+    let reject;
+    const pending = new Promise((_, fail) => { reject = fail; });
+    let entered;
+    const started = new Promise((resolve) => { entered = resolve; });
+    const result = await run(plan, async (ctx) => {
+      const call = ctx.agent.callback("who?");
+      return Promise.race([started.then(() => "entered"), call.then(() => "early reply", () => "early failure")]);
+    }, { tools: { lookup: () => { entered(); return pending; } } });
+    assert.equal(result.output, "entered");
+    reject(new Error("callback rejected after retirement"));
+    await new Promise((resolve) => setImmediate(resolve));
+  } finally {
+    if (previous === undefined) delete process.env.ORNO_BINARY;
+    else process.env.ORNO_BINARY = previous;
+  }
+});
