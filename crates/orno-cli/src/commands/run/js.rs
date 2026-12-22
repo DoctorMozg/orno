@@ -242,7 +242,8 @@ async fn run_managed(
     let (file_out, sdk_out) = match &runtime {
         Runtime::File { .. } => (
             Some(Arc::new(
-                FileOutput::stdout().context("starting the file stdout writer")?,
+                FileOutput::stdout(shutdown.signal.clone())
+                    .context("starting the file stdout writer")?,
             )),
             None,
         ),
