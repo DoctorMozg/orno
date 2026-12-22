@@ -1,10 +1,11 @@
 """Generate the SDK event types from schemas/events.schema.json.
 
-Writes python/src/orno/_events.py and npm/orno/src/events.ts. With --check,
-exits 1 instead of writing when a generated file differs from the schema.
+Writes the Python and TypeScript event types and syncs Python's event exports.
+With --check, reports drift without writing any files.
 """
 
 import argparse
+import ast
 import json
 import sys
 from collections.abc import Callable
@@ -16,6 +17,7 @@ ROOT = Path(__file__).resolve().parent.parent
 SCHEMA = ROOT / "schemas" / "events.schema.json"
 PYTHON_OUT = ROOT / "python" / "src" / "orno" / "_events.py"
 TS_OUT = ROOT / "npm" / "orno" / "src" / "events.ts"
+INIT_OUT = PYTHON_OUT.with_name("__init__.py")
 HEADER = "Generated from schemas/events.schema.json by scripts/generate_event_types.py."
 
 Json: TypeAlias = "dict[str, Json] | list[Json] | str | int | float | bool | None"
@@ -77,7 +79,7 @@ def text(schema: Schema) -> str:
     return doc if isinstance(doc, str) else ""
 
 
-def struct(name: str, schema: Schema) -> Struct:
+def struct(name: str, schema: Schema, tag: str | None = None) -> Struct:
     properties = obj(schema.get("properties", {}), name)
     required = schema.get("required", [])
     if not isinstance(required, list):
@@ -87,7 +89,7 @@ def struct(name: str, schema: Schema) -> Struct:
         for key, value in properties.items()
     ]
     # Wire order puts the discriminator first, then the declared fields.
-    fields.sort(key=lambda f: (f.name not in ("type", "kind"), f.name))
+    fields.sort(key=lambda f: (f.name != tag, f.name))
     return Struct(name, text(schema), fields)
 
 
@@ -116,12 +118,12 @@ def build_model(schema: Schema) -> Model:
         elif name == "Event":
             for option in options:
                 tag = tag_of(option, "type", name)
-                model.events.append(struct(f"{pascal(tag)}Event", option))
+                model.events.append(struct(f"{pascal(tag)}Event", option, "type"))
         else:
             members = []
             for option in options:
                 member = name + pascal(tag_of(option, "kind", name))
-                model.structs.append(struct(member, option))
+                model.structs.append(struct(member, option, "kind"))
                 members.append(member)
             model.unions.append(Union(name, text(definition), members))
     if not model.events:
@@ -171,7 +173,7 @@ PY = Lang(
         "boolean": "bool",
         "null": "None",
     },
-    lambda value: f'Literal["{value}"]',
+    lambda value: f"Literal[{json.dumps(value)}]",
     lambda item: f"list[{item}]",
     # Quoted: _types imports this module, so JsonValue exists only for checkers.
     '"JsonValue"',
@@ -184,8 +186,12 @@ TS = Lang(
         "boolean": "boolean",
         "null": "null",
     },
-    lambda value: f'"{value}"',
-    lambda item: f"readonly {item}[]",
+    json.dumps,
+    lambda item: (
+        f"readonly ({item})[]"
+        if " | " in item or item.startswith("readonly ")
+        else f"readonly {item}[]"
+    ),
     "JsonValue",
 )
 
@@ -216,14 +222,19 @@ def py_struct(item: Struct) -> list[str]:
 
 
 def py_alias(name: str, members: list[str]) -> list[str]:
-    one_line = f"{name}: TypeAlias = {' | '.join(members)}"
+    joined = " | ".join(members)
+    one_line = f"{name}: TypeAlias = {joined}"
     if len(one_line) <= 88:
         return ["", "", one_line]
     return [
         "",
         "",
         f"{name}: TypeAlias = (",
-        *[f"    {m}" if i == 0 else f"    | {m}" for i, m in enumerate(members)],
+        *(
+            [f"    {joined}"]
+            if len(joined) <= 84
+            else [f"    {m}" if i == 0 else f"    | {m}" for i, m in enumerate(members)]
+        ),
         ")",
     ]
 
@@ -259,15 +270,18 @@ def py_overload(event: Struct) -> list[str]:
     ]
 
 
-def render_python(model: Model) -> str:
-    events = [e.name for e in model.events]
-    names = sorted(
+def public_names(model: Model) -> list[str]:
+    return sorted(
         [x.name for x in model.literals]
         + [x.name for x in model.structs]
         + [x.name for x in model.unions]
-        + events
+        + [e.name for e in model.events]
         + ["EventType", "KnownEvent", "is_event"]
     )
+
+
+def render_python(model: Model) -> str:
+    events = [e.name for e in model.events]
     out = [
         f'"""{HEADER}',
         "",
@@ -289,7 +303,7 @@ def render_python(model: Model) -> str:
         "    from ._types import JsonValue",
         "",
         "__all__ = [",
-        *[f'    "{n}",' for n in names],
+        *[f'    "{n}",' for n in public_names(model)],
         "]",
     ]
     for literal in model.literals:
@@ -386,6 +400,51 @@ def render_typescript(model: Model) -> str:
     return "\n".join(out) + "\n"
 
 
+def replace_section(
+    source: str, section: str, body: str, comment: str, *, gap: str = ""
+) -> str:
+    begin = f"{comment} BEGIN GENERATED {section}\n"
+    end = f"{comment} END GENERATED {section}\n"
+    before, sep, remainder = source.partition(begin)
+    _, close, after = remainder.partition(end)
+    if not sep or not close or begin in after or end in before:
+        raise ValueError(f"missing or duplicate markers for {section}")
+    return f"{before}{begin}{body.rstrip()}\n{gap}{end}{after}"
+
+
+def sync_init(source: str, module: str, names: list[str]) -> str:
+    imports = "\n".join(
+        [f"from .{module} import (", *[f"    {n}," for n in names], ")"]
+    )
+    source = replace_section(source, f"{module} imports", imports, "#", gap="\n")
+    exported = {
+        alias.asname or alias.name
+        for node in ast.parse(source).body
+        if isinstance(node, ast.ImportFrom) and node.level == 1
+        for alias in node.names
+    }
+    exported.discard("sdk_version")
+    exports = "\n".join(
+        ["__all__ = [", *[f'    "{n}",' for n in sorted(exported)], "]"]
+    )
+    return replace_section(source, "public exports", exports, "#")
+
+
+def sync_outputs(outputs: dict[Path, str], check: bool, generator: str) -> int:
+    stale = [
+        path
+        for path, content in outputs.items()
+        if not path.exists() or path.read_bytes() != content.encode()
+    ]
+    if check:
+        for path in stale:
+            print(f"{path} is stale; run {generator}", file=sys.stderr)
+        return int(bool(stale))
+    for path in stale:
+        path.write_bytes(outputs[path].encode())
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -393,22 +452,12 @@ def main() -> int:
     )
     args = parser.parse_args()
     model = build_model(obj(json.loads(SCHEMA.read_text()), str(SCHEMA)))
-    outputs = {PYTHON_OUT: render_python(model), TS_OUT: render_typescript(model)}
-    stale = [
-        path
-        for path, content in outputs.items()
-        if not path.exists() or path.read_text() != content
-    ]
-    if args.check:
-        for path in stale:
-            print(
-                f"{path.relative_to(ROOT)} is stale; run scripts/generate_event_types.py",
-                file=sys.stderr,
-            )
-        return 1 if stale else 0
-    for path in stale:
-        path.write_text(outputs[path])
-    return 0
+    outputs = {
+        PYTHON_OUT: render_python(model),
+        TS_OUT: render_typescript(model),
+        INIT_OUT: sync_init(INIT_OUT.read_text(), "_events", public_names(model)),
+    }
+    return sync_outputs(outputs, args.check, "scripts/generate_event_types.py")
 
 
 if __name__ == "__main__":
