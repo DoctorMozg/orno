@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use orno_core::agent::CancelSignal;
 use orno_core::events::{Event, EventSink, ORNO_VERSION, RunFailure, RunUsage, StreamingSink};
 use orno_core::execution::{PreparedRun, RunPreparationError};
 #[cfg(all(test, unix))]
@@ -21,14 +22,16 @@ pub(super) struct FileOutput {
     sink: StreamingSink,
     runtime: Option<Runtime>,
     terminal_timed_out: AtomicBool,
+    shutdown: CancelSignal,
 }
 
 impl FileOutput {
-    pub(super) fn stdout() -> std::io::Result<Self> {
+    pub(super) fn stdout(shutdown: CancelSignal) -> std::io::Result<Self> {
         Ok(Self {
             sink: StreamingSink::stdout(),
             runtime: Some(Builder::new_current_thread().build()?),
             terminal_timed_out: AtomicBool::new(false),
+            shutdown,
         })
     }
 
@@ -52,12 +55,17 @@ impl EventSink for FileOutput {
             record.as_mut().poll(cx)
         });
         if terminal {
-            if tokio::time::timeout(FILE_TERMINAL_GRACE, write)
-                .await
-                .is_err()
-            {
-                self.terminal_timed_out.store(true, Ordering::Relaxed);
-                tracing::warn!("timed out publishing the file run terminal event");
+            let shutdown_grace = async {
+                self.shutdown.cancelled().await;
+                tokio::time::sleep(FILE_TERMINAL_GRACE).await;
+            };
+            tokio::select! {
+                biased;
+                () = write => {},
+                () = shutdown_grace => {
+                    self.terminal_timed_out.store(true, Ordering::Relaxed);
+                    tracing::warn!("timed out publishing the file run terminal event");
+                }
             }
         } else {
             write.await;
