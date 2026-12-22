@@ -89,6 +89,7 @@ from ._events import (
 # END GENERATED _events imports
 from ._hooks import AssistantTurn, HookAbort, HookContext, LlmCallKind, LoopHooks
 from ._run import (
+    CallbackToolContext,
     CallbackToolFn,
     EventCallback,
     EventErrorPolicy,
@@ -207,6 +208,7 @@ __all__ = [
     "CacheTelemetrySettings",
     "CacheTelemetrySettingsDeclaration",
     "CacheTtl",
+    "CallbackToolContext",
     "CallbackToolFn",
     "CallbackToolSpec",
     "ChatMessage",

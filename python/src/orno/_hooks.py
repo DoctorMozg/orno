@@ -116,6 +116,8 @@ class _HookRunner:
         self._stopped = False
 
     def start(self, frame: Hook) -> None:
+        if self._stopped:
+            return
         kind = frame["hook"]
         if kind not in self._hooks:
             raise OrnoError(
@@ -155,11 +157,15 @@ class _HookRunner:
                 raise
             reason = _exception_reason(exc)
             failure_locations = _hook_failure_locations(exc)
+        if self._stopped:
+            if failure_locations is not None:
+                _LOG.debug(
+                    "Retired hook %r raised: %s", frame["hook"], failure_locations
+                )
+            return
         if failure_locations is not None:
             # A logging failure must not chain to the original hook exception.
             _warn_hook_failure(frame["hook"], failure_locations)
-        if self._stopped:
-            return
         reply: dict[str, int | str] = {"type": "hook_result", "id": frame["id"]}
         if reason is not None:
             # The worker accepts Unicode scalars; preserve lone surrogates as text.
@@ -170,15 +176,8 @@ class _HookRunner:
             _LOG.debug("Orno ended before hook %r answered", frame["hook"])
 
     def stop(self) -> None:
+        if self._stopped:
+            return
         self._stopped = True
         for task in self._tasks:
             task.cancel()
-
-    async def wait(self, timeout: float) -> None:
-        if not self._tasks:
-            return
-        _, pending = await asyncio.wait(self._tasks, timeout=timeout)
-        if pending:
-            _LOG.warning(
-                "%d SDK hook task(s) did not finish during shutdown", len(pending)
-            )

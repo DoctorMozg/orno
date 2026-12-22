@@ -276,6 +276,24 @@ jobs:
           grep -Eq '^test .*::edit_windows_file_mutations_commit_in_rw_and_preserve_ro_sentinel \.\.\. ok$' windows-runtime.log
           grep -Eq '^test result: ok\. 2 passed;' windows-runtime.log
 
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+      - run: python -m pip install pytest==9.0.3
+      - run: cargo build -p orno --locked
+      - name: Exercise Windows Python worker teardown
+        shell: pwsh
+        run: |
+          $env:ORNO_BINARY = Join-Path $env:GITHUB_WORKSPACE 'target/debug/orno.exe'
+          $env:PYTHONPATH = 'python/src'
+          python -m pytest -v --junitxml=windows-python.xml python/tests/test_cli.py::test_windows_keyboard_interrupt_waits_for_worker python/tests/test_cancel.py::test_windows_native_worker_teardown
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          [xml]$report = Get-Content -Raw windows-python.xml
+          $suite = $report.testsuites.testsuite
+          if ($suite.tests -ne '2' -or $suite.skipped -ne '0') {
+            throw 'Expected both Windows Python worker tests to run'
+          }
+
   build-matrix:
     name: build (${{ matrix.os }})
     runs-on: ${{ matrix.os }}

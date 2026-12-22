@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sysconfig
 from dataclasses import dataclass
+from importlib import import_module
 from pathlib import Path
 from typing import Literal, NamedTuple, TypeAlias
 
@@ -43,11 +44,20 @@ class WorkerInfo:
 
 
 def sdk_version() -> str:
-    """The installed ``orno`` distribution's version, or ``0+unknown``."""
+    """The distribution or generated source version, or ``0+unknown``."""
     try:
         return importlib.metadata.version("orno")
     except importlib.metadata.PackageNotFoundError:
-        return UNKNOWN_VERSION
+        module_name = f"{__package__}._version"
+        try:
+            version: object = import_module(module_name).VERSION
+        except ModuleNotFoundError as exc:
+            if exc.name != module_name:
+                raise
+            return UNKNOWN_VERSION
+        if not isinstance(version, str):
+            raise TypeError("orno._version.VERSION must be a string")
+        return version
 
 
 def compatible(sdk: str, worker: str) -> bool:
@@ -69,6 +79,8 @@ def worker_info() -> WorkerInfo:
             text=True,
             timeout=_VERSION_TIMEOUT,
         )
+    except FileNotFoundError:
+        raise
     except (OSError, subprocess.SubprocessError) as exc:
         raise OrnoError(
             f"Could not read the version of the Orno worker {location.path}: {exc}"
