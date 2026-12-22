@@ -1257,8 +1257,8 @@ impl<'a> Driver<'a> {
         self.replay.as_ref().is_some_and(|tape| {
             tape.has_after_script_queue()
                 && (tape.unused() > 0
-                    || !self.publications.is_empty()
-                    || tape.next_queued_call().is_some())
+                    || tape.next_queued_call().is_some()
+                    || (!self.publications.is_empty() && !self.ordered_cutoff_pending()))
         }) && self.tasks.is_empty()
             && self.pending_publications.is_empty()
             && self.settlements.pending.is_empty()
@@ -1830,9 +1830,6 @@ impl<'a> Driver<'a> {
                 Err(miss) => return Some(End::ReplayMiss(miss)),
                 Ok(false) => {},
             }
-            if let Some(end) = self.custom_wall_clock(&call.call) {
-                return Some(end);
-            }
             if let Some(end) = self.start_call(call).await {
                 return Some(end);
             }
@@ -2015,6 +2012,9 @@ impl<'a> Driver<'a> {
         } else {
             self.refresh_pending_call(pending)?
         };
+        if let Some(end) = self.custom_wall_clock(&pending.call) {
+            return Some(end);
+        }
         let PendingCall {
             call,
             admission,

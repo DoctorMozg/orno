@@ -3106,6 +3106,131 @@ async fn review_repair_queued_duplicate_releases_quota_while_slot_is_held(
     assert_queued_admission_tape(&path, &memory, [first, shell, follow_up]).await;
 }
 
+#[rstest::rstest]
+#[case::external_at_deadline(false, true, true)]
+#[case::go_live_at_deadline(true, true, true)]
+#[case::before_deadline(false, false, true)]
+#[case::refusal_id_available_at_deadline(false, true, false)]
+#[tokio::test]
+async fn custom_dequeue_preserves_admission_rejection_at_deadline(
+    #[case] go_live: bool,
+    #[case] due: bool,
+    #[case] duplicate: bool,
+) {
+    use tokio::sync::mpsc;
+
+    use crate::node::CustomNodeRequest;
+
+    let dir = tmp();
+    let path = dir.path().join("go-live.ndjson");
+    write_tape_entries(&[synthetic_header()], &path);
+    let tape = ScriptTape {
+        recorder: None,
+        replay: go_live.then(|| ReplayTape::load(&path, OnMiss::GoLive).unwrap()),
+    };
+    let sink = Arc::new(InMemorySink::new());
+    let redactor = Arc::new(Redactor::default());
+    redactor.register(PRIVATE_FIRST);
+    let executor = Arc::new(AdmissionExecutor {
+        shell_hold: Some(ShellHold::default()),
+        ..AdmissionExecutor::default()
+    });
+    let (mut runner, inputs) = admission_runner(sink.clone(), tape, &executor, redactor.clone());
+    Arc::get_mut(&mut runner.registry)
+        .unwrap()
+        .register_custom(PRIVATE_SECOND, executor.clone())
+        .unwrap();
+    let mut driver = Driver::new(&runner, &inputs);
+    let (first_tx, mut first_rx) = mpsc::unbounded_channel();
+    let first = AdmissionRequest::agent(71, PRIVATE_FIRST, 1, "privacy-refusal:71");
+    assert!(
+        driver
+            .admit(HostCall::external(71, first.request(), first_tx.clone()).unwrap())
+            .is_none()
+    );
+    finish_admission_call(&mut driver).await;
+    first.assert_reply(&first_rx.try_recv().unwrap(), false);
+
+    let hold = executor.shell_hold.as_ref().unwrap();
+    assert!(
+        driver
+            .admit(external_cmd_call(81, 1, "held", first_tx))
+            .is_none()
+    );
+    assert!(driver.start_ready().await.is_none());
+    tokio::time::timeout(Duration::from_secs(2), hold.entered.notified())
+        .await
+        .unwrap();
+
+    let id = if duplicate { 71 } else { 72 };
+    let (reply_tx, mut replies) = mpsc::unbounded_channel();
+    let call = HostCall::external_custom(
+        id,
+        CustomNodeRequest {
+            name: PRIVATE_SECOND.into(),
+            payload: json!("input"),
+        },
+        1,
+        None,
+        reply_tx,
+    )
+    .unwrap();
+    let requested = call.node_id();
+    assert!(driver.admit(call).is_none());
+    assert_eq!(driver.pending.by_id.len(), 1);
+    assert_eq!(driver.admissions.claimed.get(&requested), Some(&false));
+    assert_eq!(driver.cmd_calls, 2);
+    redactor.register(PRIVATE_SECOND);
+    hold.release.notify_one();
+    let complete = tokio::time::timeout(Duration::from_secs(2), driver.tasks.join_next_with_id())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(driver.complete(complete).await.is_none());
+    assert!(first_rx.try_recv().unwrap().ok);
+
+    let before = admission_events(&sink);
+    let (events, incoming) = mpsc::unbounded_channel();
+    if due {
+        driver.deadline_at = Instant::now();
+    } else {
+        events.send(ScriptEvent::Finished(Ok(None))).unwrap();
+    }
+    let end = tokio::time::timeout(
+        Duration::from_secs(2),
+        driver.drive(|_| Ok(ScriptRun::external(incoming)), &inputs, None),
+    )
+    .await
+    .unwrap();
+    if duplicate {
+        let reply = replies
+            .try_recv()
+            .expect("dequeue sends a direct duplicate rejection");
+        assert_eq!(reply.id, id);
+        assert!(!reply.ok);
+        assert_eq!(reply.value["kind"], "duplicate_node_id");
+        assert_eq!(reply.value["node_id"], "privacy-refusal:71");
+        assert_eq!(driver.cmd_calls, 1, "refund the pending admission once");
+        assert!(!driver.admissions.claimed.contains_key(&requested));
+        assert!(driver.admissions.claimed.contains_key("privacy-refusal:71"));
+    } else {
+        assert_eq!(driver.cmd_calls, 2);
+    }
+    assert!(matches!(
+        replies.try_recv(),
+        Err(mpsc::error::TryRecvError::Disconnected)
+    ));
+    assert!(driver.pending.is_empty());
+    assert!(driver.tasks.is_empty() && driver.running.is_empty());
+    assert_eq!(admission_events(&sink), before, "no custom start or finish");
+    assert_eq!(executor.shell_calls.load(Ordering::SeqCst), 1);
+    if due {
+        assert!(matches!(end, End::Breach(BudgetKind::WallClock)));
+    } else {
+        assert!(matches!(end, End::Script(Ok(None), _)));
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Registration {
     BeforeAdmission,
@@ -5422,6 +5547,8 @@ enum CutoffReplay {
     QueueOmitted,
     QueueExact,
     InterleavedPrefix,
+    ChannelClosure { ordered: bool },
+    Deadline { ordered: bool },
 }
 
 #[rstest::rstest]
@@ -5433,6 +5560,10 @@ enum CutoffReplay {
 #[case::strict_omission(CutoffReplay::QueueOmitted, Some("after_script"), true)]
 #[case::strict_exact(CutoffReplay::QueueExact, Some("after_script"), true)]
 #[case::strict_interleaved(CutoffReplay::InterleavedPrefix, Some("after_script"), true)]
+#[case::ordered_closure(CutoffReplay::ChannelClosure { ordered: true }, Some("after_script"), true)]
+#[case::ordered_deadline(CutoffReplay::Deadline { ordered: true }, Some("after_script"), true)]
+#[case::orderless_closure(CutoffReplay::ChannelClosure { ordered: false }, Some("after_script"), true)]
+#[case::orderless_deadline(CutoffReplay::Deadline { ordered: false }, Some("after_script"), true)]
 #[tokio::test]
 async fn replay_accounts_for_cutoff_at_the_proved_boundary(
     #[case] scenario: CutoffReplay,
@@ -5452,7 +5583,25 @@ async fn replay_accounts_for_cutoff_at_the_proved_boundary(
     let (reply_tx, mut replies) = tokio::sync::mpsc::unbounded_channel();
     let cutoff = external_agent_call(1, PRIVATE_FIRST, 1, "cutoff", reply_tx.clone());
     let probe = external_cmd_call(2, 1, "probe", reply_tx.clone());
-    let queued = external_cmd_call(3, 2, "queue", reply_tx.clone());
+    let external_terminal = matches!(
+        scenario,
+        CutoffReplay::ChannelClosure { .. } | CutoffReplay::Deadline { .. }
+    );
+    let ordered = !matches!(
+        scenario,
+        CutoffReplay::ChannelClosure { ordered: false } | CutoffReplay::Deadline { ordered: false }
+    );
+    let (queue_tx, mut queue_replies) = tokio::sync::mpsc::unbounded_channel();
+    let queued = external_cmd_call(
+        3,
+        2,
+        "queue",
+        if external_terminal {
+            queue_tx
+        } else {
+            reply_tx.clone()
+        },
+    );
     let (cutoff_hash, _) = hashes_for_call(&runner, &inputs, &cutoff);
     let (probe_hash, _) = hashes_for_call(&runner, &inputs, &probe);
     let (queued_hash, _) = hashes_for_call(&runner, &inputs, &queued);
@@ -5462,13 +5611,19 @@ async fn replay_accounts_for_cutoff_at_the_proved_boundary(
     let probe_pos = if interleaved { 3 } else { 2 };
     let mut tape = vec![
         synthetic_header(),
-        synthetic_simple_call(
-            "echo#1",
-            &probe_hash,
-            json!({"resolved": {"stdout": "probe", "stderr": "", "exit_code": 0, "signal": null, "timed_out": false, "ok": true}}),
-            None,
-            Some(vec![1, probe_pos]),
-        ),
+        synthetic_call_line(SyntheticCallSpec {
+            node_id: "echo#1",
+            request_hash: &probe_hash,
+            result: json!({"resolved": {"stdout": "probe", "stderr": "", "exit_code": 0, "signal": null, "timed_out": false, "ok": true}}),
+            failure: None,
+            usage: CallUsage {
+                total_tokens: 2,
+                input_tokens: 2,
+                ..CallUsage::default()
+            },
+            events: vec![],
+            order: ordered.then_some(vec![1, probe_pos]),
+        }),
         synthetic_call_line(SyntheticCallSpec {
             node_id: &cutoff_id,
             request_hash: &cutoff_hash,
@@ -5489,7 +5644,7 @@ async fn replay_accounts_for_cutoff_at_the_proved_boundary(
                 system_excerpt: None,
                 effort: None,
             }],
-            order: Some(vec![0, cutoff_pos, 4]),
+            order: ordered.then_some(vec![0, cutoff_pos, 4]),
         }),
     ];
     if let Some(stage) = stage {
@@ -5502,6 +5657,12 @@ async fn replay_accounts_for_cutoff_at_the_proved_boundary(
     write_tape_entries(&tape, &path);
     inputs.tape.replay = Some(ReplayTape::load(&path, OnMiss::Fail).unwrap());
 
+    if matches!(scenario, CutoffReplay::Deadline { .. }) {
+        inputs.plan_value["budget"]["timeout_secs"] = json!(1);
+        inputs.spec =
+            Arc::new(PipelineSpec::from_plan_value(inputs.plan_value.clone(), &[]).unwrap());
+        inputs.started_at = Instant::now();
+    }
     let (events, incoming) = tokio::sync::mpsc::unbounded_channel();
     events.send(ScriptEvent::Call(cutoff)).unwrap();
     let probe_miss = scenario == CutoffReplay::ProbeMismatch;
@@ -5520,18 +5681,37 @@ async fn replay_accounts_for_cutoff_at_the_proved_boundary(
                 reply_tx,
             )))
             .unwrap(),
-        CutoffReplay::QueueExact | CutoffReplay::InterleavedPrefix => {
+        CutoffReplay::QueueExact
+        | CutoffReplay::InterleavedPrefix
+        | CutoffReplay::ChannelClosure { .. }
+        | CutoffReplay::Deadline { .. } => {
             events.send(ScriptEvent::Call(queued)).unwrap();
         },
         CutoffReplay::ProbeMismatch | CutoffReplay::QueueOmitted => {},
     }
-    events.send(ScriptEvent::Finished(Ok(None))).unwrap();
-    let outcome = tokio::time::timeout(
-        Duration::from_secs(2),
-        runner.run_with(inputs, |_| Ok(ScriptRun::external(incoming))),
-    )
+    let run = runner.run_with(inputs, |_| Ok(ScriptRun::external(incoming)));
+    tokio::pin!(run);
+    let outcome = tokio::time::timeout(Duration::from_secs(3), async {
+        if external_terminal {
+            tokio::select! {
+                reply = queue_replies.recv() => assert!(reply.is_none(), "FIFO witness must not reply"),
+                outcome = &mut run => panic!("run ended before consuming the FIFO: {outcome:?}"),
+            }
+            assert_eq!(admission_events(&sink).len(), 4, "only the started prefix is public");
+        }
+        match scenario {
+            CutoffReplay::ChannelClosure { .. } => drop(events),
+            CutoffReplay::Deadline { .. } => {
+                let outcome = run.await;
+                drop(events);
+                return outcome;
+            },
+            _ => events.send(ScriptEvent::Finished(Ok(None))).unwrap(),
+        }
+        run.await
+    })
     .await
-    .expect("replay must settle or report its miss without waiting for a deadline");
+    .expect("replay must settle at the selected terminal");
 
     let (interrupted, miss) = match scenario {
         CutoffReplay::ProbeMismatch => (false, Some(("echo#1", ReplayTape::REQUEST_DIFFERS))),
@@ -5544,6 +5724,7 @@ async fn replay_accounts_for_cutoff_at_the_proved_boundary(
             )),
         ),
         CutoffReplay::QueueExact | CutoffReplay::InterleavedPrefix => (true, None),
+        CutoffReplay::ChannelClosure { .. } | CutoffReplay::Deadline { .. } => (false, None),
     };
     match (&outcome.error, miss) {
         (
@@ -5555,7 +5736,15 @@ async fn replay_accounts_for_cutoff_at_the_proved_boundary(
                 (expected_id, expected_reason)
             );
         },
-        (None, None) => {},
+        (Some(RunFailure::Internal { .. }), None)
+            if matches!(scenario, CutoffReplay::ChannelClosure { .. }) => {},
+        (
+            Some(RunFailure::BudgetExceeded {
+                budget_kind: BudgetKind::WallClock,
+            }),
+            None,
+        ) if matches!(scenario, CutoffReplay::Deadline { .. }) => {},
+        (None, None) if !external_terminal => {},
         _ => panic!("unexpected replay disposition: {outcome:?}"),
     }
     if !probe_miss {
@@ -5571,10 +5760,11 @@ async fn replay_accounts_for_cutoff_at_the_proved_boundary(
     assert_eq!(executor.shell_calls.load(Ordering::SeqCst), 0);
 
     let recorded_cutoff = (probe_miss && !fifo) || interrupted;
+    let prefix_charge = if probe_miss { 0 } else { 2 };
     let expected_charge = if recorded_cutoff {
-        (3, 2, 5)
+        (3 + prefix_charge, 2, 5 + prefix_charge)
     } else {
-        (0, 0, 0)
+        (prefix_charge, 0, prefix_charge)
     };
     let observed = sink.snapshot();
     let order: Vec<_> = observed
@@ -5600,10 +5790,11 @@ async fn replay_accounts_for_cutoff_at_the_proved_boundary(
                 failure: Some(NodeFailure::Cancelled { reason }),
                 ..
             } if node_id == &cutoff_id => {
-                let expected = if recorded_cutoff {
-                    "recorded cutoff"
-                } else {
-                    "the recording could not answer a call"
+                let expected = match scenario {
+                    CutoffReplay::ChannelClosure { .. } => "the run failed internally",
+                    CutoffReplay::Deadline { .. } => "the run's wall_clock budget was exceeded",
+                    _ if recorded_cutoff => "recorded cutoff",
+                    _ => "the recording could not answer a call",
                 };
                 assert_eq!(reason, expected, "cutoff finish provenance");
                 "cutoff finished"
@@ -5624,7 +5815,10 @@ async fn replay_accounts_for_cutoff_at_the_proved_boundary(
                     failed.push("<interrupted>".into());
                 }
                 assert_eq!(failed_nodes, &failed);
-                assert_eq!(error.is_some(), miss.is_some());
+                assert_eq!(
+                    serde_json::to_value(error).unwrap(),
+                    serde_json::to_value(&outcome.error).unwrap()
+                );
                 "run finished"
             },
             event => panic!("unexpected replay publication {event:?}"),
