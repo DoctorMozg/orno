@@ -255,8 +255,8 @@ mod managed {
     #[cfg(feature = "sandbox")]
     use orno_core::execution::RunPreparation;
     use orno_core::execution::{
-        InterruptStage, OnMiss, ReplayTape, ScriptRef, TAPE_FORMAT_VERSION, TapeHeader,
-        TapeIoHooks, TapePhase, TapeRecorder,
+        InterruptStage, OnMiss, PreparedRun, ReplayTape, ScriptRef, TAPE_FORMAT_VERSION,
+        TapeHeader, TapeIoHooks, TapePhase, TapeRecorder,
     };
     use tokio::sync::{Notify, oneshot};
     use tokio::time::timeout;
@@ -317,6 +317,7 @@ mod managed {
 
     struct NoReplySink {
         events: InMemorySink,
+        entered: Notify,
         release: Notify,
     }
 
@@ -324,6 +325,7 @@ mod managed {
     impl EventSink for NoReplySink {
         async fn record(&self, event: Event) {
             if matches!(&event, Event::NodeFinished { node_id, .. } if node_id == "local#1") {
+                self.entered.notify_one();
                 self.release.notified().await;
             }
             self.events.record(event).await;
@@ -379,19 +381,13 @@ mod managed {
         }
     }
 
-    #[tokio::test]
-    async fn managed_failures_follow_terminal_publication_order() {
-        use std::future::{Future, poll_fn};
-        use std::task::Poll;
-
-        use orno_core::script::{ScriptEvent, ScriptRun};
-        use tokio::sync::mpsc::unbounded_channel;
-
+    async fn prepare_settlement_run() -> (PreparedRun, Arc<NoReplySink>) {
         let mut declaration = plan(&agent("openai", &[]));
         declaration["commands"] = json!({"local": {"argv": ["false"]}});
         let spec = PipelineSpec::from_plan_value(declaration, &[]).unwrap();
         let sink = Arc::new(NoReplySink {
             events: InMemorySink::new(),
+            entered: Notify::new(),
             release: Notify::new(),
         });
         let run = RunBuilder::new(spec, sink.clone(), Arc::default())
@@ -400,6 +396,18 @@ mod managed {
             .start(bindings(new_run_id(), ScriptTape::default()), pending())
             .await
             .unwrap();
+        (run, sink)
+    }
+
+    #[tokio::test]
+    async fn managed_failures_follow_terminal_publication_order() {
+        use std::future::{Future, poll_fn};
+        use std::task::Poll;
+
+        use orno_core::script::{ScriptEvent, ScriptRun};
+        use tokio::sync::mpsc::unbounded_channel;
+
+        let (run, sink) = prepare_settlement_run().await;
         let (calls, events) = unbounded_channel();
         let (publish, mut settlements) = unbounded_channel();
         let (_, signal) = cancel_pair();
@@ -437,6 +445,57 @@ mod managed {
         }
         assert_eq!(published, ["local#2", "local#1"]);
         assert_eq!(result.outcome.failed_nodes, published);
+    }
+
+    #[tokio::test]
+    async fn managed_cancellation_retires_settlements_while_publication_waits() {
+        use orno_core::script::ScriptRun;
+        use tokio::sync::mpsc::unbounded_channel;
+
+        let (run, sink) = prepare_settlement_run().await;
+        let (calls, events) = unbounded_channel();
+        let (publish, mut settlements) = unbounded_channel();
+        let (cancel, signal) = cancel_pair();
+        let (stop, stopped) = oneshot::channel();
+        let mut completion = std::pin::pin!(run.run_with(
+            |_| Ok(ScriptRun::external(events)),
+            &signal,
+            || stop.send(()).expect("stop receiver alive"),
+        ));
+        send_settlement_calls(&calls, &publish);
+        let mut candidates = Vec::new();
+        while candidates.len() < 2 {
+            tokio::select! {
+                result = &mut completion => panic!("run ended before settlement: {result:?}"),
+                candidate = timeout(STEP, settlements.recv()) => candidates.push(candidate.unwrap().unwrap()),
+            }
+        }
+        candidates.sort_by(|a, b| a.node_id().cmp(b.node_id()));
+        let held = candidates.pop().unwrap();
+        drop(candidates);
+        tokio::select! {
+            result = &mut completion => panic!("run ended before sink waited: {result:?}"),
+            entered = timeout(STEP, sink.entered.notified()) => entered.unwrap(),
+        }
+        cancel.cancel();
+        tokio::select! {
+            result = &mut completion => panic!("run ended before sink released: {result:?}"),
+            stopped = timeout(STEP, stopped) => stopped.unwrap().unwrap(),
+        }
+        assert!(
+            !held
+                .commit(|_| -> Result<_, std::convert::Infallible> {
+                    panic!("retired settlement must not publish a reply")
+                })
+                .unwrap()
+        );
+        sink.release.notify_one();
+        let result = timeout(STEP, completion).await.unwrap();
+        assert_eq!(result.interrupt_stage, Some(InterruptStage::DuringScript));
+        assert_eq!(
+            result.outcome.failed_nodes,
+            ["local#1", "local#2", "<interrupted>"]
+        );
     }
 
     const STEP: Duration = Duration::from_secs(4);
@@ -921,7 +980,7 @@ for line in sys.stdin:
 
     struct Fixture {
         vm: ScriptVm,
-        run: orno_core::execution::PreparedRun,
+        run: PreparedRun,
         sink: Arc<DrainGate>,
         tape: PathBuf,
         _dir: tempfile::TempDir,

@@ -13,8 +13,8 @@ mod call;
 mod tape;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::future::poll_fn;
-use std::pin::pin;
+use std::future::{Future, poll_fn};
+use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
@@ -875,11 +875,14 @@ struct PendingSettlement {
     _cutoff_publication: Option<CutoffPublication>,
 }
 
+type SettlementPublication = Pin<Box<dyn Future<Output = Option<String>> + Send>>;
+
 struct Settlements {
     gate: Arc<SettlementGate>,
     notices: tokio::sync::mpsc::UnboundedReceiver<SettlementNotice>,
     pending: BTreeMap<u64, PendingSettlement>,
     abandoned: VecDeque<PendingSettlement>,
+    publishing: Option<SettlementPublication>,
     next_key: u64,
 }
 
@@ -891,6 +894,7 @@ impl Settlements {
             notices: receiver,
             pending: BTreeMap::new(),
             abandoned: VecDeque::new(),
+            publishing: None,
             next_key: 0,
         }
     }
@@ -1154,7 +1158,9 @@ impl<'a> Driver<'a> {
                 script.abort();
                 return End::Interrupted(InterruptStage::DuringScript);
             }
-            if let Some(end) = self.start_ready().await {
+            self.start_abandoned_publication();
+            let publishing = self.settlements.publishing.is_some();
+            if !publishing && let Some(end) = self.start_ready().await {
                 script.abort();
                 return end;
             }
@@ -1178,25 +1184,30 @@ impl<'a> Driver<'a> {
                     return end;
                 },
                 Some(notice) = self.settlements.notices.recv() => {
-                    self.account_settlement(notice).await;
+                    self.account_settlement(&notice);
                     if let Some(kind) = self.budget.over_limit() {
                         script.abort();
                         return End::Breach(kind);
                     }
                 },
-                Some(joined) = self.tasks.join_next_with_id() => {
+                // Commits can publish while the runner's sink has no capacity.
+                failed = async { self.settlements.publishing.as_mut().expect("active publication").await }, if publishing => {
+                    self.settlements.publishing = None;
+                    self.failed.extend(failed);
+                },
+                Some(joined) = self.tasks.join_next_with_id(), if !publishing => {
                     if let Some(end) = self.complete(joined).await {
                         script.abort();
                         return end;
                     }
                 },
-                Some(joined) = self.pending_publications.join_next_with_id() => {
+                Some(joined) = self.pending_publications.join_next_with_id(), if !publishing => {
                     if let Some(end) = self.complete(joined).await {
                         script.abort();
                         return end;
                     }
                 },
-                Some(cancelled) = self.queued_cancels.join_next() => {
+                Some(cancelled) = self.queued_cancels.join_next(), if !publishing => {
                     if let Some(end) = self.settle_queued_cancel(cancelled).await {
                         script.abort();
                         return end;
@@ -1209,7 +1220,7 @@ impl<'a> Driver<'a> {
                         tape_tests::before_accept_replay_event(&event.event).await;
                     }
                     event
-                } => {
+                }, if !publishing => {
                     let Some(event) = event else {
                         if self.waiting_on_unresolved_replay_evidence() {
                             return End::ReplayMiss(ReplayMiss {
@@ -1846,8 +1857,7 @@ impl<'a> Driver<'a> {
         if let Some(end) = self.replay_ready().await {
             return Some(end);
         }
-        while self.tasks.len() + self.settlements.pending.len() + self.settlements.abandoned.len()
-            < self.max_parallel
+        while self.tasks.len() + self.settlements.pending.len() < self.max_parallel
             && let Some((_, call)) = self.pending.by_id.pop_first()
         {
             match self.commit_replay_queue(&call.call, &call.admission) {
@@ -2490,16 +2500,13 @@ impl<'a> Driver<'a> {
         Ok((offline, decision))
     }
 
-    async fn start_node(&self, running: &Running) {
-        self.runner
-            .sink
-            .record(Event::NodeStarted {
-                run_id: self.run_id.clone(),
-                node_id: running.node_id.clone(),
-                node_kind: running.node_kind.clone(),
-                metadata: running.metadata.clone(),
-            })
-            .await;
+    fn start_node(&self, running: &Running) -> impl Future<Output = ()> + Send + use<'a> {
+        self.runner.sink.record(Event::NodeStarted {
+            run_id: self.run_id.clone(),
+            node_id: running.node_id.clone(),
+            node_kind: running.node_kind.clone(),
+            metadata: running.metadata.clone(),
+        })
     }
 
     /// Publish a finished call and answer the script if the run is within budget.
@@ -2554,8 +2561,7 @@ impl<'a> Driver<'a> {
             self.running.insert(publisher.id(), running);
             return self.budget.over_limit().map(End::Breach);
         }
-        self.prepare_completed_custom(&mut running, completed.custom)
-            .await;
+        Self::prepare_completed_custom(&self.env, &mut running, completed.custom).await;
         self.settle(&running, completed.call, completed.output, false)
             .await
     }
@@ -2716,7 +2722,7 @@ impl<'a> Driver<'a> {
         None
     }
 
-    async fn account_settlement(&mut self, notice: SettlementNotice) {
+    fn account_settlement(&mut self, notice: &SettlementNotice) {
         let Some(mut pending) = self.settlements.pending.remove(&notice.key) else {
             return;
         };
@@ -2736,13 +2742,26 @@ impl<'a> Driver<'a> {
         } else if pending.failure.is_some() {
             self.failed.push(pending.running.node_id);
         }
-        // A dropped candidate requests publication. Wait for outstanding
-        // commits before writing its event through the runner's separate sink.
-        if self.settlements.pending.is_empty() {
-            while let Some(pending) = self.settlements.abandoned.pop_front() {
-                self.finish_node(&pending.running, pending.failure.as_ref(), true)
-                    .await;
-            }
+    }
+
+    fn start_abandoned_publication(&mut self) {
+        if self.settlements.publishing.is_none()
+            && let Some(pending) = self.settlements.abandoned.pop_front()
+        {
+            let mut event = self.node_finished(&pending.running, pending.failure.as_ref());
+            self.env.redactor.with_snapshot(|snapshot| {
+                ExternalSettlement::protect_terminal_fields(&mut event, snapshot);
+            });
+            let sink = Arc::clone(&self.runner.sink);
+            self.settlements.publishing = Some(Box::pin(async move {
+                sink.record(event).await;
+                let failed = pending
+                    .failure
+                    .as_ref()
+                    .map(|_| pending.running.node_id.clone());
+                drop(pending);
+                failed
+            }));
         }
     }
 
@@ -2925,14 +2944,18 @@ impl<'a> Driver<'a> {
 
     async fn drain_settlements(&mut self) {
         while let Ok(notice) = self.settlements.notices.try_recv() {
-            self.account_settlement(notice).await;
+            self.account_settlement(&notice);
         }
         while let Some((&key, _)) = self.settlements.pending.first_key_value() {
-            self.account_settlement(SettlementNotice {
+            self.account_settlement(&SettlementNotice {
                 key,
                 disposition: None,
-            })
-            .await;
+            });
+        }
+        self.start_abandoned_publication();
+        while let Some(publication) = self.settlements.publishing.take() {
+            self.failed.extend(publication.await);
+            self.start_abandoned_publication();
         }
     }
 
@@ -2951,8 +2974,7 @@ impl<'a> Driver<'a> {
         let aborted;
         let failure = match joined {
             Ok((_, completed)) if completed.call.kind == HostKind::Custom => {
-                self.prepare_completed_custom(&mut running, completed.custom)
-                    .await;
+                Self::prepare_completed_custom(&self.env, &mut running, completed.custom).await;
                 self.finish_custom_at_cutoff(&running, completed.output)
                     .await;
                 return;
@@ -2973,7 +2995,7 @@ impl<'a> Driver<'a> {
                     && error.is_cancelled()
                 {
                     let elapsed = at.saturating_duration_since(timing.started_at);
-                    self.record_custom_timeout(&running, Some(elapsed)).await;
+                    Self::record_custom_timeout(&self.env, &running, Some(elapsed)).await;
                     timing.failure()
                 } else {
                     NodeFailure::Cancelled {
@@ -3010,7 +3032,7 @@ impl<'a> Driver<'a> {
     }
 
     async fn prepare_completed_custom(
-        &self,
+        env: &CallEnv,
         running: &mut Running,
         completed: Option<CustomCompletion>,
     ) {
@@ -3020,14 +3042,12 @@ impl<'a> Driver<'a> {
         if let Some(input_hash) = completed.input_hash {
             running.request_hash = custom_tape_key(&running.request_hash, input_hash);
         }
-        self.record_custom_timeout(running, completed.timeout_elapsed)
-            .await;
+        Self::record_custom_timeout(env, running, completed.timeout_elapsed).await;
     }
 
-    async fn record_custom_timeout(&self, running: &Running, elapsed: Option<Duration>) {
+    async fn record_custom_timeout(env: &CallEnv, running: &Running, elapsed: Option<Duration>) {
         if let (Some(timing), Some(elapsed)) = (running.custom_timing, elapsed) {
-            self.env
-                .record_timeout(&running.node_id, timing.limit, elapsed)
+            env.record_timeout(&running.node_id, timing.limit, elapsed)
                 .await;
         }
     }

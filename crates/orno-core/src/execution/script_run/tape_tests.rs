@@ -4252,7 +4252,7 @@ async fn assert_admitted_settlement_finishes_once(
         notice.disposition,
         Some(SettlementDisposition::Original)
     ));
-    driver.account_settlement(notice).await;
+    driver.account_settlement(&notice);
     assert!(matches!(
         driver.settlements.notices.try_recv(),
         Err(TryRecvError::Empty)
