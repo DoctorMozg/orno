@@ -302,6 +302,12 @@ impl McpSessionPool {
         if let Some(io) = source.and_then(|error| error.downcast_ref::<std::io::Error>()) {
             return Box::new(std::io::Error::from(io.kind()));
         }
+        if !self.config.metadata_only
+            && let Some(protocol) = source.and_then(super::protocol_error)
+        {
+            let message = self.config.redactor.redact(protocol.message).into_owned();
+            return Box::new(std::io::Error::other(message));
+        }
         Box::new(std::io::Error::other("MCP transport details omitted"))
     }
 
