@@ -18,6 +18,7 @@ pub use schema::{
 pub use secret::{SecretRef, SecretString, credential_env_key};
 pub use spec::{
     CallbackToolSpec, CommandSpec, CommandTool, PipelineSpec, SpecBudget, ValidationOptions,
+    is_valid_workflow,
 };
 pub use wildcards::expand_agent_wildcards;
 

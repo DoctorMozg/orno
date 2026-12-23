@@ -28,7 +28,7 @@ pub(crate) use failure::typed_agent_failure;
 pub use script_run::{
     CallEntry, CallResult, CallUsage, InterruptStage, OnMiss, ReplayTape, ScriptRef,
     ScriptRunInputs, ScriptRunOutcome, ScriptRunner, ScriptTape, TAPE_FORMAT_VERSION, TapeHeader,
-    TapePhase, TapeRecorder, digest_of, masked_secrets,
+    TapeHost, TapePhase, TapeRecorder, digest_of, masked_secrets,
 };
 
 #[cfg(feature = "script")]

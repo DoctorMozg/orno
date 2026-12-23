@@ -361,6 +361,7 @@ class PlanSpec(TypedDict):
     mcp_servers: NotRequired[dict[str, McpServerConfig]]
     middleware: NotRequired[MiddlewareConfig]
     retry: NotRequired[RetryPolicy | None]
+    workflow: NotRequired[str | None]
 
 
 ToggleMiddlewareSettings: TypeAlias = (

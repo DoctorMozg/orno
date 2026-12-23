@@ -202,6 +202,7 @@ async fn legacy_replay_answers_calls_numbered_in_a_different_completion_order() 
     for line in &mut legacy_lines {
         line.as_object_mut().expect("tape line").remove("order");
     }
+    assert_no_drain_line(&legacy_lines);
     let legacy = dir.path().join("orderless.ndjson");
     write_tape_entries(&legacy_lines, &legacy);
     let setup = TapeSetup {
@@ -225,6 +226,16 @@ async fn legacy_replay_answers_calls_numbered_in_a_different_completion_order() 
             _ => {},
         }
     }
+}
+
+/// A stripped tape replays as call blocks only while it holds no positioned shutdown event.
+fn assert_no_drain_line(lines: &[Value]) {
+    assert!(
+        !lines
+            .iter()
+            .any(|line| line["type"] == "run_event" && line["phase"] == "drain"),
+        "stripped fixture holds a shutdown event"
+    );
 }
 
 fn write_tape_entries(lines: &[Value], path: &Path) {
@@ -333,8 +344,12 @@ async fn overlapping_tape_recorder(
 ) -> Arc<TapeRecorder> {
     let header = TapeHeader {
         format_version: TAPE_FORMAT_VERSION,
-        script: ScriptRef::for_recording(&script.dir.path().join("pipeline.js"), path)
-            .expect("recorded script path"),
+        host: TapeHost::Cli,
+        workflow: None,
+        script: Some(
+            ScriptRef::for_recording(&script.dir.path().join("pipeline.js"), path)
+                .expect("recorded script path"),
+        ),
         run_id: OVERLAP_RUN_ID.to_string(),
         clock_ms: OVERLAP_CLOCK_MS,
         env: BTreeMap::new(),
@@ -485,6 +500,7 @@ async fn assert_orderless_replay(
     for entry in &mut entries {
         entry.as_object_mut().expect("tape entry").remove("order");
     }
+    assert_no_drain_line(&entries);
     write_tape_entries(&entries, legacy);
     let offline = run_overlapping_tape(script, None, Some(legacy)).await;
     assert!(offline.outcome.ok, "{:?}", offline.outcome);
@@ -669,8 +685,12 @@ async fn tape_race_recording(
     let recorder = if replay_mode.is_none() {
         let header = TapeHeader {
             format_version: TAPE_FORMAT_VERSION,
-            script: ScriptRef::for_recording(&script.dir.path().join("pipeline.js"), path)
-                .expect("recorded script path"),
+            host: TapeHost::Cli,
+            workflow: None,
+            script: Some(
+                ScriptRef::for_recording(&script.dir.path().join("pipeline.js"), path)
+                    .expect("recorded script path"),
+            ),
             run_id: OVERLAP_RUN_ID.to_string(),
             clock_ms: OVERLAP_CLOCK_MS,
             env: BTreeMap::new(),
@@ -1212,25 +1232,24 @@ fn recorded_fixture(name: &str) -> (Script, PathBuf) {
     (script, dir.join("tape.ndjson"))
 }
 
-#[tokio::test]
-async fn a_2_3_0_tape_misses_at_its_first_agent_call() {
-    // Recorded by orno 2.3.0. Its pipeline is migrated to `max_parse_retries`,
-    // but 3.0 agent request hashes differ, so only the command call replays.
-    let (s, tape) = recorded_fixture("tape_2_3_0");
-    let silent = FakeTransport::new(|_| panic!("replay reached the model"));
+#[test]
+fn a_2_3_0_tape_is_refused_at_its_header() {
+    // Recorded by orno 2.3.0; format 2 keeps no reader for it.
+    let (_, tape) = recorded_fixture("tape_2_3_0");
 
-    let done = replay(&s, silent.clone(), &tape, OnMiss::Fail).await;
+    let err = ReplayTape::load(&tape, OnMiss::Fail).expect_err("format 1 is refused");
 
-    assert!(!done.outcome.ok, "{:?}", done.outcome);
-    match &done.outcome.error {
-        Some(RunFailure::ReplayMiss { node_id, .. }) => assert_eq!(node_id, "lens#1"),
-        other => panic!("expected a replay miss, got {other:?}"),
-    }
-    assert!(silent.prompts().is_empty());
+    let TapeError::Header { reason, .. } = &err else {
+        panic!("expected a header refusal, got {err:?}");
+    };
+    assert!(reason.contains("it is version 1"), "{err}");
+    assert!(reason.contains("record the run again"), "{err}");
+    let resume = ReplayTape::load(&tape, OnMiss::GoLive).expect_err("resume refuses it too");
+    assert!(matches!(resume, TapeError::Header { .. }), "{resume}");
 }
 
 #[test]
-fn call_usage_writes_total_tokens_and_reads_the_2_3_0_tokens_name() {
+fn call_usage_requires_total_tokens() {
     let usage = CallUsage {
         total_tokens: 16,
         input_tokens: 12,
@@ -1244,11 +1263,14 @@ fn call_usage_writes_total_tokens_and_reads_the_2_3_0_tokens_name() {
         wire,
         json!({ "total_tokens": 16, "input_tokens": 12, "output_tokens": 4, "cost_usd": 0.02 })
     );
-    let old: CallUsage = serde_json::from_value(
+    let old = serde_json::from_value::<CallUsage>(
         json!({ "tokens": 16, "input_tokens": 12, "output_tokens": 4, "cost_usd": 0.02 }),
     )
-    .expect("a 2.3.0 call usage still reads");
-    assert_eq!(old, usage);
+    .expect_err("the 2.3.0 `tokens` name no longer reads");
+    assert!(
+        old.to_string().contains("missing field `total_tokens`"),
+        "{old}"
+    );
 }
 
 #[test]
@@ -2801,7 +2823,7 @@ mod loading {
 
     fn header_line() -> String {
         json!({
-            "type": "header", "format_version": TAPE_FORMAT_VERSION,
+            "type": "header", "format_version": TAPE_FORMAT_VERSION, "host": "cli",
             "script": { "path": "p.js", "blake3": "ab" },
             "run_id": "run_x", "clock_ms": 1.0, "env": {},
         })
@@ -2811,7 +2833,7 @@ mod loading {
     fn call_line(node_id: &str) -> String {
         json!({
             "type": "call", "node_id": node_id, "request_hash": "h", "failure": null,
-            "result": { "resolved": 1 }, "usage": { "tokens": 0, "input_tokens": 0, "output_tokens": 0 },
+            "result": { "resolved": 1 }, "usage": { "total_tokens": 0, "input_tokens": 0, "output_tokens": 0 },
             "events": [],
         })
         .to_string()
@@ -2840,12 +2862,123 @@ mod loading {
     #[test]
     fn another_format_version_is_refused() {
         let dir = tmp();
-        let text = header_line().replace(
-            &format!("\"format_version\":{TAPE_FORMAT_VERSION}"),
-            "\"format_version\":99",
+        let version = format!("\"format_version\":{TAPE_FORMAT_VERSION}");
+        for (replacement, shown) in [("99", "99"), ("\"x\"", "unknown")] {
+            let text =
+                header_line().replace(&version, &format!("\"format_version\":{replacement}"));
+            let err =
+                ReplayTape::load(&write(dir.path(), &text), OnMiss::Fail).expect_err("version");
+            let TapeError::Header { reason, .. } = &err else {
+                panic!("expected a header refusal, got {err:?}");
+            };
+            assert_eq!(
+                reason,
+                &format!("it is version {shown}; record the run again with this build")
+            );
+            assert!(err.to_string().contains("not a version 2"), "{err}");
+        }
+    }
+
+    /// The format a refused header asks for, and why it was refused.
+    fn header_refusal(text: &str) -> (u32, String) {
+        let dir = tmp();
+        let err = ReplayTape::load(&write(dir.path(), text), OnMiss::Fail)
+            .expect_err("header must be refused");
+        let TapeError::Header {
+            expected, reason, ..
+        } = err
+        else {
+            panic!("expected a header refusal, got {err:?}");
+        };
+        (expected, reason)
+    }
+
+    fn header_reason(text: &str) -> String {
+        let (expected, reason) = header_refusal(text);
+        assert_eq!(expected, 2);
+        reason
+    }
+
+    fn not_a_header() -> [String; 2] {
+        let torn = header_line();
+        [
+            format!("{}\n", call_line("a#1")),
+            torn[..torn.len() - 3].to_owned(),
+        ]
+    }
+
+    #[test]
+    fn header_h1_cases_stay_refused() {
+        for text in not_a_header() {
+            let (expected, reason) = header_refusal(&text);
+            assert_eq!(expected, TAPE_FORMAT_VERSION, "{text}");
+            assert_eq!(reason, "the first line is not a header", "{text}");
+        }
+
+        let dir = tmp();
+        let tape = ReplayTape::load(&write(dir.path(), &header_line()), OnMiss::Fail)
+            .expect("a whole header without a newline loads");
+        assert_eq!(tape.unused(), 0);
+    }
+
+    #[test]
+    fn a_line_that_is_not_a_header_asks_for_format_2() {
+        for text in not_a_header() {
+            assert_eq!(header_refusal(&text).0, 2, "{text}");
+        }
+    }
+
+    #[test]
+    fn format_2_header_rules_are_enforced() {
+        let header = || -> Value { serde_json::from_str(&header_line()).expect("header JSON") };
+        let mut cases = Vec::new();
+        for host in ["python", "node"] {
+            let mut line = header();
+            line["host"] = json!(host);
+            cases.push((line, format!("a {host} recording must not name a script")));
+        }
+        let mut bad_name = header();
+        bad_name["workflow"] = json!("bad name");
+        cases.push((bad_name, "its workflow name is not valid".to_owned()));
+        let mut no_host = header();
+        no_host
+            .as_object_mut()
+            .expect("header object")
+            .remove("host");
+        cases.push((no_host, "its header is malformed".to_owned()));
+        let mut ruby = header();
+        ruby["host"] = json!("ruby");
+        cases.push((ruby, "its header is malformed".to_owned()));
+        let mut scriptless = header();
+        scriptless
+            .as_object_mut()
+            .expect("header object")
+            .remove("script");
+        cases.push((
+            scriptless,
+            "a cli recording must name its script".to_owned(),
+        ));
+
+        for (line, expected) in cases {
+            let text = format!("{line}\n{}\n", call_line("a#1"));
+            let reason = header_reason(&text);
+            assert_eq!(reason, expected, "{line}");
+            assert!(!reason.contains("ruby"), "{reason}");
+        }
+    }
+
+    #[test]
+    fn a_format_1_header_with_a_torn_tail_is_refused_at_its_header() {
+        let v1 = json!({
+            "type": "header", "format_version": 1,
+            "script": { "path": "p.js", "blake3": "ab" },
+            "run_id": "run_x", "clock_ms": 1.0, "env": {},
+        });
+        let reason = header_reason(&format!("{v1}\n{{\"type\":\"call\",\"nod"));
+        assert_eq!(
+            reason,
+            "it is version 1; record the run again with this build"
         );
-        let err = ReplayTape::load(&write(dir.path(), &text), OnMiss::Fail).expect_err("version");
-        assert!(err.to_string().contains("version 1"), "{err}");
     }
 
     #[test]
@@ -2968,10 +3101,12 @@ async fn duplicate_admission_leaves_unused_identity_and_budget_for_strict_replay
         &path,
         TapeHeader {
             format_version: TAPE_FORMAT_VERSION,
-            script: ScriptRef {
+            host: TapeHost::Cli,
+            workflow: None,
+            script: Some(ScriptRef {
                 path: "external.js".into(),
                 blake3: "0".repeat(64),
-            },
+            }),
             run_id: ADMISSION_RUN.into(),
             clock_ms: 0.0,
             env: BTreeMap::new(),
@@ -3048,24 +3183,7 @@ async fn duplicate_admission_leaves_unused_identity_and_budget_for_strict_replay
 async fn ordered_replay_rejects_a_renumbered_refusal_collision() {
     let directory = tmp();
     let path = directory.path().join("ordered-refusals.ndjson");
-    let memory = Arc::new(InMemorySink::new());
-    let recorder = TapeRecorder::create(
-        &path,
-        TapeHeader {
-            format_version: TAPE_FORMAT_VERSION,
-            script: ScriptRef {
-                path: "external.js".into(),
-                blake3: "0".repeat(64),
-            },
-            run_id: ADMISSION_RUN.into(),
-            clock_ms: 0.0,
-            env: BTreeMap::new(),
-            policy_digest: Some("0".repeat(64)),
-        },
-        memory,
-    )
-    .await
-    .expect("record refusals");
+    let recorder = new_admission_recorder(&path, Arc::new(InMemorySink::new())).await;
     let original_calls = [
         (
             AdmissionRequest::agent(71, PRIVATE_FIRST, 1, "privacy-refusal:71"),
@@ -3114,10 +3232,12 @@ async fn new_admission_recorder(path: &Path, sink: Arc<InMemorySink>) -> Arc<Tap
         path,
         TapeHeader {
             format_version: TAPE_FORMAT_VERSION,
-            script: ScriptRef {
+            host: TapeHost::Cli,
+            workflow: None,
+            script: Some(ScriptRef {
                 path: "external.js".into(),
                 blake3: "0".repeat(64),
-            },
+            }),
             run_id: ADMISSION_RUN.into(),
             clock_ms: 0.0,
             env: BTreeMap::new(),
@@ -4138,6 +4258,7 @@ async fn marked_strict_replay_checks_request_before_call_limit(#[case] call_bloc
         for entry in &mut recorded {
             entry.as_object_mut().unwrap().remove("order");
         }
+        assert_no_drain_line(&recorded);
     }
     recorded.push(json!({"type":"interrupted", "stage":"after_script", "run_started":true}));
     let contents = recorded
@@ -4348,7 +4469,7 @@ async fn unconfigured_tape_preserves_promise_race_and_all_publication() {
     assert!(second.last() < first.last());
     let offline = run_overlapping_tape(&fixture, None, Some(&tape)).await;
     same_stream(&recorded, &offline);
-    assert_partial_order_fallback(&fixture, dir.path(), &tape_lines).await;
+    assert_partial_order_gap_is_refused(dir.path(), &tape_lines);
     assert_orderless_replay(
         &fixture,
         tape_lines,
@@ -4358,7 +4479,7 @@ async fn unconfigured_tape_preserves_promise_race_and_all_publication() {
     .await;
 }
 
-async fn assert_partial_order_fallback(fixture: &Script, dir: &Path, tape_lines: &[Value]) {
+fn assert_partial_order_gap_is_refused(dir: &Path, tape_lines: &[Value]) {
     use std::io::Write as _;
 
     let interrupted = dir.join("partial-order.ndjson");
@@ -4374,25 +4495,25 @@ async fn assert_partial_order_fallback(fixture: &Script, dir: &Path, tape_lines:
         .expect("open interrupted tape")
         .write_all(b"{\"type\":\"call\",")
         .expect("write torn final record");
+    let missing = tape_lines
+        .iter()
+        .find(|line| line["node_id"] == "lens#1")
+        .expect("lens#1 line")["order"][0]
+        .as_u64()
+        .expect("lens#1 start position");
 
-    let mut tape = ReplayTape::load(&interrupted, OnMiss::Fail).expect("gapped tape is readable");
+    let err =
+        ReplayTape::load(&interrupted, OnMiss::Fail).expect_err("strict replay refuses a gap");
+    assert!(
+        err.to_string()
+            .contains(&format!("position {missing} is missing")),
+        "{err}"
+    );
+    let resume = ReplayTape::load(&interrupted, OnMiss::GoLive).expect("resume reads the gap");
     assert_eq!(
-        tape.unused(),
+        resume.unused(),
         2,
         "worktree and finished lens#2 are complete"
-    );
-    assert!(
-        tape.take_publications().is_empty(),
-        "gap requires call-block replay"
-    );
-    let replay = run_overlapping_tape(fixture, None, Some(&interrupted)).await;
-    assert!(
-        matches!(
-            replay.outcome.error,
-            Some(RunFailure::ReplayMiss { ref node_id, .. }) if node_id == "lens#1"
-        ),
-        "{:?}",
-        replay.outcome
     );
 }
 
@@ -4634,7 +4755,9 @@ async fn recording_header_uses_the_loaded_entry_after_disk_replacement() {
         .expect("recording script reference");
     let header = TapeHeader {
         format_version: TAPE_FORMAT_VERSION,
-        script,
+        host: TapeHost::Cli,
+        workflow: None,
+        script: Some(script),
         run_id: OVERLAP_RUN_ID.to_string(),
         clock_ms: OVERLAP_CLOCK_MS,
         env: BTreeMap::new(),
@@ -4646,11 +4769,21 @@ async fn recording_header_uses_the_loaded_entry_after_disk_replacement() {
     recorder.finish().await.expect("finish recording");
     let replay = ReplayTape::load(&path, OnMiss::Fail).expect("read finished recording");
     assert_eq!(
-        replay.header().script.blake3,
+        replay
+            .header()
+            .script
+            .as_ref()
+            .expect("cli recording")
+            .blake3,
         blake3::hash(&original).to_hex().as_str()
     );
     assert_ne!(
-        replay.header().script.blake3,
+        replay
+            .header()
+            .script
+            .as_ref()
+            .expect("cli recording")
+            .blake3,
         blake3::hash(replacement).to_hex().as_str()
     );
 }
@@ -4710,10 +4843,9 @@ async fn async_replay_tape_load_keeps_the_scheduler_ticking() {
         .expect("complete tape records survive the crash tail");
     assert!(writer.join().expect("join writer"));
     assert_eq!(replay.header().run_id, reference.header().run_id);
-    assert_eq!(
-        replay.header().script.blake3,
-        reference.header().script.blake3
-    );
+    let replay_script = replay.header().script.as_ref().expect("cli recording");
+    let reference_script = reference.header().script.as_ref().expect("cli recording");
+    assert_eq!(replay_script.blake3, reference_script.blake3);
     assert_eq!(replay.unused(), 1);
 
     let count = off_scheduler_schedule_length(&schedule, scheduler_thread);
@@ -4877,10 +5009,12 @@ async fn recorder_with_hooks(
         path,
         TapeHeader {
             format_version: TAPE_FORMAT_VERSION,
-            script: ScriptRef {
+            host: TapeHost::Cli,
+            workflow: None,
+            script: Some(ScriptRef {
                 path: "pipeline.js".to_string(),
                 blake3: "0".repeat(64),
-            },
+            }),
             run_id: OVERLAP_RUN_ID.to_string(),
             clock_ms: OVERLAP_CLOCK_MS,
             env: BTreeMap::new(),
@@ -5035,6 +5169,7 @@ fn synthetic_header() -> Value {
     json!({
         "type": "header",
         "format_version": TAPE_FORMAT_VERSION,
+        "host": "cli",
         "script": { "path": "external.js", "blake3": "0".repeat(64) },
         "run_id": ADMISSION_RUN,
         "clock_ms": 0.0,
@@ -5312,21 +5447,6 @@ async fn after_script_queue_timeline_classification_and_unresolved_frontiers() {
             ],
         ),
         (
-            "gap_in_positions",
-            vec![
-                synthetic_header(),
-                synthetic_simple_call("echo#1", &h1, resolved.clone(), None, Some(vec![0, 1])),
-                synthetic_simple_call(
-                    "echo#2",
-                    &h2,
-                    json!("unsettled"),
-                    cancelled.clone(),
-                    Some(vec![3, 4]),
-                ),
-                marker_q1.clone(),
-            ],
-        ),
-        (
             "duplicate_intra_vector_position",
             vec![
                 synthetic_header(),
@@ -5438,6 +5558,28 @@ async fn after_script_queue_timeline_classification_and_unresolved_frontiers() {
             ],
         ),
     ];
+
+    // A missing position is refused at load, before any timeline classification.
+    {
+        let path = dir.path().join("gap_in_positions.ndjson");
+        write_tape_entries(
+            &[
+                synthetic_header(),
+                synthetic_simple_call("echo#1", &h1, resolved.clone(), None, Some(vec![0, 1])),
+                synthetic_simple_call(
+                    "echo#2",
+                    &h2,
+                    json!("unsettled"),
+                    cancelled.clone(),
+                    Some(vec![3, 4]),
+                ),
+                marker_q1.clone(),
+            ],
+            &path,
+        );
+        let err = ReplayTape::load(&path, OnMiss::Fail).expect_err("a gap is refused");
+        assert!(err.to_string().contains("position 2 is missing"), "{err}");
+    }
 
     for (name, tape_lines) in invalid_cases {
         let path = dir.path().join(format!("{name}.ndjson"));
@@ -5893,23 +6035,28 @@ enum CutoffReplay {
 }
 
 #[rstest::rstest]
-#[case::during_script(CutoffReplay::ProbeMismatch, Some("during_script"), false)]
-#[case::after_script_without_fifo(CutoffReplay::ProbeMismatch, Some("after_script"), false)]
-#[case::unmarked(CutoffReplay::ProbeMismatch, None, false)]
-#[case::strict_probe(CutoffReplay::ProbeMismatch, Some("after_script"), true)]
-#[case::strict_queue(CutoffReplay::QueueMismatch, Some("after_script"), true)]
-#[case::strict_omission(CutoffReplay::QueueOmitted, Some("after_script"), true)]
-#[case::strict_exact(CutoffReplay::QueueExact, Some("after_script"), true)]
-#[case::strict_interleaved(CutoffReplay::InterleavedPrefix, Some("after_script"), true)]
-#[case::ordered_closure(CutoffReplay::ChannelClosure { ordered: true }, Some("after_script"), true)]
-#[case::ordered_deadline(CutoffReplay::Deadline { ordered: true }, Some("after_script"), true)]
-#[case::orderless_closure(CutoffReplay::ChannelClosure { ordered: false }, Some("after_script"), true)]
-#[case::orderless_deadline(CutoffReplay::Deadline { ordered: false }, Some("after_script"), true)]
+#[case::during_script(CutoffReplay::ProbeMismatch, Some("during_script"), false, false)]
+#[case::after_script_without_fifo(CutoffReplay::ProbeMismatch, Some("after_script"), false, false)]
+#[case::unmarked(CutoffReplay::ProbeMismatch, None, false, false)]
+#[case::strict_probe(CutoffReplay::ProbeMismatch, Some("after_script"), true, false)]
+#[case::strict_queue(CutoffReplay::QueueMismatch, Some("after_script"), true, false)]
+#[case::strict_omission(CutoffReplay::QueueOmitted, Some("after_script"), true, false)]
+#[case::strict_exact(CutoffReplay::QueueExact, Some("after_script"), true, false)]
+#[case::strict_interleaved(CutoffReplay::InterleavedPrefix, Some("after_script"), true, false)]
+#[case::ordered_closure(CutoffReplay::ChannelClosure { ordered: true }, Some("after_script"), true, false)]
+#[case::ordered_deadline(CutoffReplay::Deadline { ordered: true }, Some("after_script"), true, false)]
+#[case::orderless_closure(CutoffReplay::ChannelClosure { ordered: false }, Some("after_script"), true, false)]
+#[case::orderless_deadline(CutoffReplay::Deadline { ordered: false }, Some("after_script"), true, false)]
+#[case::strict_exact_run_event(CutoffReplay::QueueExact, Some("after_script"), true, true)]
+#[case::ordered_deadline_run_event(CutoffReplay::Deadline { ordered: true }, Some("after_script"), true, true)]
+#[case::ordered_closure_run_event(CutoffReplay::ChannelClosure { ordered: true }, Some("after_script"), true, true)]
+#[case::during_script_run_event(CutoffReplay::ProbeMismatch, Some("during_script"), false, true)]
 #[tokio::test]
 async fn replay_accounts_for_cutoff_at_the_proved_boundary(
     #[case] scenario: CutoffReplay,
     #[case] stage: Option<&str>,
     #[case] fifo: bool,
+    #[case] run_event: bool,
 ) {
     let dir = tmp();
     let path = dir.path().join("cutoff-boundary.ndjson");
@@ -5985,9 +6132,21 @@ async fn replay_accounts_for_cutoff_at_the_proved_boundary(
                 system_excerpt: None,
                 effort: None,
             }],
-            order: ordered.then_some(vec![0, cutoff_pos, 4]),
+            // A shutdown event at 3 moves the cutoff's recorded event and finish one later.
+            order: ordered.then_some(if run_event {
+                vec![0, 4, 5]
+            } else {
+                vec![0, cutoff_pos, 4]
+            }),
         }),
     ];
+    if run_event {
+        tape.push(json!({
+            "type": "run_event", "phase": "drain", "position": 3,
+            "event": {"type": "mcp_server_starting", "run_id": ADMISSION_RUN,
+                "server": "probe", "transport": "stdio"},
+        }));
+    }
     if let Some(stage) = stage {
         let queue = fifo.then(|| QueuedCall::new("echo#2", queued_hash));
         tape.push(json!({
@@ -6125,6 +6284,7 @@ async fn replay_accounts_for_cutoff_at_the_proved_boundary(
                 prompt_excerpt,
                 ..
             } if node_id == &cutoff_id && prompt_excerpt == "cutoff" => "cutoff event",
+            Event::McpServerStarting { .. } => "run event",
             Event::NodeFinished {
                 node_id,
                 ok: false,
@@ -6172,6 +6332,10 @@ async fn replay_accounts_for_cutoff_at_the_proved_boundary(
             expected.push("cutoff event");
         }
         expected.push("probe finished");
+    }
+    // Only a replay that proved the FIFO cutoff reaches the shutdown event before it.
+    if run_event && scenario == CutoffReplay::QueueExact {
+        expected.push("run event");
     }
     if recorded_cutoff && !interleaved {
         expected.push("cutoff event");
@@ -7682,3 +7846,1717 @@ fn u20_pre_admission_rejection_yields_one_eventless_candidate_with_wide_id() {
     ));
 }
 // U20 external identity replay tests end
+
+mod positions {
+    use super::*;
+    use crate::agent::{CancelHandle, CancelSignal, cancel_pair};
+
+    const ONE: &str = "return (await ctx.cmd.echo([\"a\"])).stdout;";
+    const TWO: &str = "const a = await ctx.cmd.echo([\"a\"]);\n\
+        const b = await ctx.cmd.echo([\"b\"]);\n\
+        return [a.stdout, b.stdout];";
+    const THREE: &str = "const out = [];\n\
+        for (const arg of [\"a\", \"b\", \"c\"]) out.push((await ctx.cmd.echo([arg])).stdout);\n\
+        return out;";
+    const UNUSED: &str = "run() finished before consuming the recorded calls";
+    /// A safety bound only: every replay here settles from recorded positions.
+    const SETTLE: Duration = Duration::from_secs(10);
+
+    fn echo_result(stdout: &str) -> Value {
+        json!({"resolved": {"stdout": stdout, "stderr": "", "exit_code": 0, "signal": null,
+            "timed_out": false, "ok": true}})
+    }
+
+    fn event_line(phase: &str, position: Option<u64>, event: &Value) -> Value {
+        let mut line = json!({ "type": "run_event", "phase": phase, "event": event });
+        if let Some(position) = position {
+            line["position"] = json!(position);
+        }
+        line
+    }
+
+    fn starting(server: &str) -> Value {
+        json!({ "type": "mcp_server_starting", "run_id": ADMISSION_RUN, "server": server,
+            "transport": "stdio" })
+    }
+
+    fn mcp(kind: &str, server: &str) -> Value {
+        json!({ "type": kind, "run_id": ADMISSION_RUN, "server": server })
+    }
+
+    /// The shutdown event these recordings hold, published as `probe starting`.
+    fn drain(position: Option<u64>) -> Value {
+        event_line("drain", position, &starting("probe"))
+    }
+
+    fn call(node_id: &str, order: Option<Vec<u64>>) -> Value {
+        synthetic_simple_call(node_id, "h", json!({"resolved": 1}), None, order)
+    }
+
+    fn write(dir: &Path, lines: &[Value], torn: Option<&str>) -> PathBuf {
+        use std::io::Write as _;
+
+        let path = dir.join("r.ndjson");
+        let mut all = vec![synthetic_header()];
+        all.extend_from_slice(lines);
+        write_tape_entries(&all, &path);
+        if let Some(torn) = torn {
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .expect("open tape")
+                .write_all(torn.as_bytes())
+                .expect("write torn final record");
+        }
+        path
+    }
+
+    /// The strict refusal text; the same file still loads for resume.
+    fn strict_refusal(lines: &[Value], torn: Option<&str>) -> String {
+        let dir = tmp();
+        let path = write(dir.path(), lines, torn);
+        ReplayTape::load(&path, OnMiss::GoLive).expect("resume loads a strict refusal");
+        let err = ReplayTape::load(&path, OnMiss::Fail).expect_err("strict replay refuses it");
+        let message = err.to_string();
+        assert!(
+            message.contains("cannot be replayed in its recorded order"),
+            "{message}"
+        );
+        // The random tempdir path must not trip the node-name checks of `assert_masked`.
+        let shown = path.display().to_string();
+        assert!(message.contains(&shown), "{message}");
+        message.replace(&shown, "<recording>")
+    }
+
+    fn load(lines: &[Value], torn: Option<&str>, on_miss: OnMiss) -> ReplayTape {
+        let dir = tmp();
+        let path = write(dir.path(), lines, torn);
+        ReplayTape::load(&path, on_miss).expect("recording loads")
+    }
+
+    fn assert_masked(message: &str) {
+        for name in ["echo", "cmd", "probe", "lens"] {
+            assert!(!message.contains(name), "{message}");
+        }
+    }
+
+    #[derive(Default)]
+    struct StopSink {
+        events: InMemorySink,
+        stop: std::sync::Mutex<Option<(String, CancelHandle)>>,
+    }
+
+    impl StopSink {
+        fn cancel_after(&self, node_id: &str, handle: CancelHandle) {
+            *self.stop.lock().unwrap() = Some((node_id.to_owned(), handle));
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl EventSink for StopSink {
+        async fn record(&self, event: Event) {
+            let hit = matches!(&event, Event::NodeFinished { node_id, .. }
+                if self.stop.lock().unwrap().as_ref().is_some_and(|(id, _)| id == node_id));
+            self.events.record(event).await;
+            if hit && let Some((_, handle)) = self.stop.lock().unwrap().take() {
+                handle.cancel();
+            }
+        }
+    }
+
+    fn labels(sink: &InMemorySink) -> Vec<String> {
+        sink.snapshot()
+            .into_iter()
+            .map(|entry| match entry.event {
+                Event::RunStarted { .. } => "run started".to_owned(),
+                Event::RunFinished { .. } => "run finished".to_owned(),
+                Event::NodeStarted { node_id, .. } => format!("{node_id} started"),
+                Event::NodeFinished {
+                    node_id, ok: true, ..
+                } => format!("{node_id} finished"),
+                Event::NodeFinished {
+                    node_id,
+                    failure: Some(NodeFailure::Cancelled { .. }),
+                    ..
+                } => format!("{node_id} cancelled"),
+                Event::NodeFinished { node_id, .. } => format!("{node_id} failed"),
+                Event::McpServerStarting { server, .. } => format!("{server} starting"),
+                Event::McpServerShuttingDown { server, .. } => format!("{server} shutting down"),
+                Event::McpServerExited { server, .. } => format!("{server} exited"),
+                other => serde_json::to_value(&other).expect("event JSON")["type"]
+                    .as_str()
+                    .expect("event type")
+                    .to_owned(),
+            })
+            .collect()
+    }
+
+    struct Replayed {
+        outcome: ScriptRunOutcome,
+        cancelled: bool,
+        labels: Vec<String>,
+    }
+
+    impl Replayed {
+        fn has(&self, label: &str) -> bool {
+            self.labels.iter().any(|seen| seen == label)
+        }
+
+        fn assert_miss(&self, node: &str, reason: Option<&str>) {
+            let Some(RunFailure::ReplayMiss {
+                node_id,
+                reason: got,
+            }) = &self.outcome.error
+            else {
+                panic!("expected a replay miss at {node}: {:?}", self.outcome);
+            };
+            assert_eq!(node_id, node);
+            if let Some(reason) = reason {
+                assert_eq!(got, reason);
+            }
+        }
+
+        fn interrupted(&self) -> bool {
+            self.outcome
+                .failed_nodes
+                .iter()
+                .any(|id| id == "<interrupted>")
+        }
+    }
+
+    /// A managed VM replayed against hand-written recordings of `echo` calls.
+    struct Vm {
+        executor: Arc<AdmissionExecutor>,
+        sink: Arc<StopSink>,
+        runner: ScriptRunner,
+        inputs: ScriptRunInputs,
+        fixture: Script,
+        dir: tempfile::TempDir,
+    }
+
+    impl Vm {
+        fn new(body: &str) -> Self {
+            let mut plan = spec_json(&budget(1, 30));
+            plan["budget"]["max_cmd_calls"] = json!(4);
+            let agent = plan["agents"]["lens"].clone();
+            plan["agents"] = json!({ (PRIVATE_FIRST): agent });
+            let fixture = script(&plan, body);
+            let executor = Arc::new(AdmissionExecutor::default());
+            let sink = Arc::new(StopSink::default());
+            let mut registry = NodeRegistry::new();
+            registry.register("agent", executor.clone());
+            registry.register("shell", executor.clone());
+            let config = RunnerConfig {
+                max_parallel_calls: 2,
+                ..RunnerConfig::default()
+            };
+            let runner =
+                ScriptRunner::new(sink.clone(), Arc::new(registry), Arc::default(), config);
+            let inputs = ScriptRunInputs {
+                run_id: ADMISSION_RUN.into(),
+                spec: Arc::new(fixture.spec.clone()),
+                env: BTreeMap::new(),
+                clock_ms: 0.0,
+                plan_value: plan,
+                tape: ScriptTape::default(),
+                started_at: Instant::now(),
+            };
+            Self {
+                executor,
+                sink,
+                runner,
+                inputs,
+                fixture,
+                dir: tmp(),
+            }
+        }
+
+        fn hash(&self, call: &HostCall) -> String {
+            hashes_for_call(&self.runner, &self.inputs, call).0
+        }
+
+        fn echo(&self, seq: u32, arg: &str, order: Option<Vec<u64>>) -> Value {
+            let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+            let hash = self.hash(&external_cmd_call(seq, seq, arg, tx));
+            synthetic_simple_call(&format!("echo#{seq}"), &hash, echo_result(arg), None, order)
+        }
+
+        fn unsettled(&self, seq: u32, arg: &str, order: Vec<u64>) -> Value {
+            let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+            let hash = self.hash(&external_cmd_call(seq, seq, arg, tx));
+            synthetic_simple_call(
+                &format!("echo#{seq}"),
+                &hash,
+                json!("unsettled"),
+                Some(json!({"kind": "cancelled", "reason": "recorded cutoff"})),
+                Some(order),
+            )
+        }
+
+        fn tape(mut self, lines: &[Value], torn: Option<&str>) -> Self {
+            let path = write(self.dir.path(), lines, torn);
+            self.inputs.tape.replay =
+                Some(ReplayTape::load(&path, OnMiss::Fail).expect("strict recording loads"));
+            self
+        }
+
+        async fn replay(self) -> Replayed {
+            let (_handle, signal) = cancel_pair();
+            self.replay_with(&signal).await
+        }
+
+        async fn replay_with(self, signal: &CancelSignal) -> Replayed {
+            let (outcome, cancelled) = tokio::time::timeout(
+                SETTLE,
+                self.runner
+                    .run_replay(&self.fixture.vm, self.inputs, signal),
+            )
+            .await
+            .expect("strict replay settles");
+            assert_eq!(self.executor.shell_calls.load(Ordering::SeqCst), 0);
+            Replayed {
+                outcome,
+                cancelled,
+                labels: labels(&self.sink.events),
+            }
+        }
+
+        /// `run_cancelable` drives the VM without phased run-event publication.
+        async fn standalone(self) -> Replayed {
+            let (_handle, signal) = cancel_pair();
+            let outcome = tokio::time::timeout(
+                SETTLE,
+                self.runner
+                    .run_cancelable(&self.fixture.vm, self.inputs, &signal),
+            )
+            .await
+            .expect("standalone replay settles");
+            assert_eq!(self.executor.shell_calls.load(Ordering::SeqCst), 0);
+            Replayed {
+                outcome,
+                cancelled: false,
+                labels: labels(&self.sink.events),
+            }
+        }
+
+        async fn external(self, calls: Vec<ScriptEvent>) -> Replayed {
+            let (events, incoming) = tokio::sync::mpsc::unbounded_channel();
+            for call in calls {
+                events.send(call).expect("queue external event");
+            }
+            let outcome = tokio::time::timeout(
+                SETTLE,
+                self.runner
+                    .run_with(self.inputs, |_| Ok(ScriptRun::external(incoming))),
+            )
+            .await
+            .expect("external replay settles");
+            drop(events);
+            assert_eq!(self.executor.shell_calls.load(Ordering::SeqCst), 0);
+            Replayed {
+                outcome,
+                cancelled: false,
+                labels: labels(&self.sink.events),
+            }
+        }
+    }
+
+    fn two_calls_around_an_event(vm: &Vm, second: &str) -> Vec<Value> {
+        vec![
+            vm.echo(1, "a", Some(vec![0, 1])),
+            drain(Some(2)),
+            vm.echo(2, second, Some(vec![3, 4])),
+        ]
+    }
+
+    fn two_calls_then_an_event(vm: &Vm) -> Vec<Value> {
+        vec![
+            vm.echo(1, "a", Some(vec![0, 1])),
+            vm.echo(2, "b", Some(vec![2, 3])),
+            drain(Some(4)),
+        ]
+    }
+
+    fn cmd_node(finished: bool) -> Event {
+        let (run_id, node_id, node_kind) = ("run_test".into(), "cmd#1".into(), "cmd".into());
+        if finished {
+            Event::NodeFinished {
+                run_id,
+                node_id,
+                node_kind,
+                metadata: CallMetadata::default(),
+                ok: true,
+                failure: None,
+            }
+        } else {
+            Event::NodeStarted {
+                run_id,
+                node_id,
+                node_kind,
+                metadata: CallMetadata::default(),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn recorder_positions_a_drain_run_event() {
+        use super::super::tape::FinishedCall;
+
+        let dir = tmp();
+        let path = dir.path().join("positions.ndjson");
+        let recorder = tests::test_recorder(&path, Arc::new(InMemorySink::new())).await;
+        recorder
+            .record(Event::RunStarted {
+                run_id: "run_test".into(),
+                orno_version: "test".into(),
+            })
+            .await;
+        recorder.record(cmd_node(false)).await;
+        recorder
+            .record(Event::McpServerStarting {
+                run_id: "run_test".into(),
+                server: "probe".into(),
+                transport: "stdio".into(),
+            })
+            .await;
+        recorder.record(cmd_node(true)).await;
+        recorder.complete(FinishedCall {
+            node_id: "cmd#1".into(),
+            metadata: CallMetadata::default(),
+            request_hash: "h".into(),
+            failure: None,
+            result: CallResult::Resolved(json!(null)),
+            usage: CallUsage::default(),
+            terminal_succeeded: false,
+        });
+        recorder
+            .record(Event::RunFinished {
+                run_id: "run_test".into(),
+                ok: true,
+                failed_nodes: Vec::new(),
+                output: None,
+                error: None,
+                kept_worktrees: Vec::new(),
+                usage: RunUsage::default(),
+            })
+            .await;
+        recorder.finish().await.expect("write tape");
+
+        let lines = crate::util::read_tape::<Value>(&path).expect("read tape");
+        let event = lines
+            .iter()
+            .find(|line| line["type"] == "run_event")
+            .expect("run event line");
+        assert_eq!(event["phase"], "drain");
+        assert_eq!(event["position"], 1);
+        let call = lines
+            .iter()
+            .find(|line| line["type"] == "call")
+            .expect("call line");
+        assert_eq!(call["order"], json!([0, 2]));
+    }
+
+    #[tokio::test]
+    async fn strict_replay_places_a_mid_run_event_between_calls() {
+        let vm = Vm::new(TWO);
+        let lines = two_calls_around_an_event(&vm, "b");
+
+        let done = vm.tape(&lines, None).replay().await;
+
+        assert!(done.outcome.ok, "{:?}", done.outcome);
+        assert_eq!(
+            done.labels,
+            [
+                "run started",
+                "echo#1 started",
+                "echo#1 finished",
+                "probe starting",
+                "echo#2 started",
+                "echo#2 finished",
+                "run finished",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn mid_run_event_publishes_before_the_finish_it_precedes() {
+        let vm = Vm::new(
+            "const [a, b] = await Promise.all([ctx.cmd.echo([\"a\"]), ctx.cmd.echo([\"b\"])]);\n\
+             return [a.stdout, b.stdout];",
+        );
+        let lines = vec![
+            vm.echo(1, "a", Some(vec![0, 2])),
+            vm.echo(2, "b", Some(vec![1, 4])),
+            drain(Some(3)),
+        ];
+
+        let done = vm.tape(&lines, None).replay().await;
+
+        assert!(done.outcome.ok, "{:?}", done.outcome);
+        assert_eq!(done.outcome.output, Some(json!(["a", "b"])));
+        assert_eq!(
+            done.labels,
+            [
+                "run started",
+                "echo#1 started",
+                "echo#2 started",
+                "echo#1 finished",
+                "probe starting",
+                "echo#2 finished",
+                "run finished",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn standalone_replay_drops_mid_run_events_and_still_completes() {
+        let vm = Vm::new(TWO);
+        let lines = two_calls_around_an_event(&vm, "b");
+
+        let done = vm.tape(&lines, None).standalone().await;
+
+        assert!(done.outcome.ok, "{:?}", done.outcome);
+        assert_eq!(
+            done.labels,
+            [
+                "run started",
+                "echo#1 started",
+                "echo#1 finished",
+                "echo#2 started",
+                "echo#2 finished",
+                "run finished",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn early_miss_never_publishes_a_later_mid_run_event() {
+        let vm = Vm::new(&TWO.replacen("[\"a\"]", "[\"changed\"]", 1));
+        let lines = two_calls_around_an_event(&vm, "b");
+
+        let done = vm.tape(&lines, None).replay().await;
+
+        done.assert_miss("echo#1", None);
+        assert!(!done.has("probe starting"), "{:?}", done.labels);
+    }
+
+    #[tokio::test]
+    async fn miss_after_a_started_call_never_publishes_a_later_mid_run_event() {
+        let vm = Vm::new(
+            "return await Promise.all([ctx.cmd.echo([\"a\"]), ctx.cmd.echo([\"changed\"])]);",
+        );
+        let lines = vec![
+            vm.echo(1, "a", Some(vec![0, 2])),
+            vm.echo(2, "b", Some(vec![1, 4])),
+            drain(Some(3)),
+        ];
+
+        let done = vm.tape(&lines, None).replay().await;
+
+        done.assert_miss("echo#2", None);
+        assert!(done.has("echo#1 cancelled"), "{:?}", done.labels);
+        assert!(!done.has("probe starting"), "{:?}", done.labels);
+    }
+
+    #[tokio::test]
+    async fn trailing_event_publishes_after_a_complete_replay() {
+        let vm = Vm::new(TWO);
+        let lines = two_calls_then_an_event(&vm);
+        let vm = vm.tape(&lines, None);
+        let tape = vm.inputs.tape.replay.as_ref().expect("loaded tape");
+        assert_eq!(tape.run_events(TapePhase::Drain).count(), 1);
+
+        let done = vm.replay().await;
+
+        assert!(done.outcome.ok, "{:?}", done.outcome);
+        assert_eq!(
+            done.labels,
+            [
+                "run started",
+                "echo#1 started",
+                "echo#1 finished",
+                "echo#2 started",
+                "echo#2 finished",
+                "probe starting",
+                "run finished",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn trailing_event_is_withheld_after_a_second_call_miss() {
+        let vm = Vm::new(&TWO.replacen("[\"b\"]", "[\"changed\"]", 1));
+        let lines = two_calls_then_an_event(&vm);
+
+        let done = vm.tape(&lines, None).replay().await;
+
+        done.assert_miss("echo#2", None);
+        assert!(!done.has("probe starting"), "{:?}", done.labels);
+    }
+
+    #[tokio::test]
+    async fn trailing_event_is_withheld_after_a_script_error_with_unused_calls() {
+        let vm = Vm::new("await ctx.cmd.echo([\"a\"]); throw new Error(\"boom\");");
+        let lines = two_calls_then_an_event(&vm);
+
+        let done = vm.tape(&lines, None).replay().await;
+
+        assert!(
+            matches!(&done.outcome.error, Some(RunFailure::Exception { message, .. })
+                if message.contains("boom")),
+            "{:?}",
+            done.outcome
+        );
+        assert!(!done.has("probe starting"), "{:?}", done.labels);
+    }
+
+    #[tokio::test]
+    async fn local_cancel_after_every_recorded_finish_withholds_the_trailing_event() {
+        let vm = Vm::new(
+            "await ctx.cmd.echo([\"a\"]); await ctx.cmd.echo([\"b\"]); await new Promise(() => {});",
+        );
+        let lines = two_calls_then_an_event(&vm);
+        let vm = vm.tape(&lines, None);
+        let (handle, signal) = cancel_pair();
+        vm.sink.cancel_after("echo#2", handle);
+
+        let done = vm.replay_with(&signal).await;
+
+        assert!(done.cancelled, "{:?}", done.outcome);
+        assert!(done.interrupted(), "{:?}", done.outcome);
+        assert!(done.has("echo#1 finished"), "{:?}", done.labels);
+        assert!(done.has("echo#2 finished"), "{:?}", done.labels);
+        assert!(!done.has("probe starting"), "{:?}", done.labels);
+        assert_eq!(done.labels.last().map(String::as_str), Some("run finished"));
+    }
+
+    /// The `strict_exact_run_event` tape with a managed VM in place of the external host.
+    fn reached_fifo_tape(vm: &Vm) -> Vec<Value> {
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let cutoff = external_agent_call(1, PRIVATE_FIRST, 1, "cutoff", tx.clone());
+        let queued = external_cmd_call(3, 2, "queue", tx);
+        let cutoff_id = cutoff.node_id();
+        vec![
+            vm.echo(1, "probe", Some(vec![1, 2])),
+            drain(Some(3)),
+            synthetic_call_line(SyntheticCallSpec {
+                node_id: &cutoff_id,
+                request_hash: &vm.hash(&cutoff),
+                result: json!("unsettled"),
+                failure: Some(json!({"kind": "cancelled", "reason": "recorded cutoff"})),
+                usage: CallUsage::default(),
+                events: vec![Event::LlmRequestStarted {
+                    run_id: ADMISSION_RUN.into(),
+                    node_id: cutoff_id.clone(),
+                    provider: "fixture".into(),
+                    model: "fixture".into(),
+                    prompt_excerpt: "cutoff".into(),
+                    system_excerpt: None,
+                    effort: None,
+                }],
+                order: Some(vec![0, 4, 5]),
+            }),
+            json!({
+                "type": "interrupted", "stage": "after_script", "run_started": true,
+                "queued": [QueuedCall::new("echo#2", vm.hash(&queued))],
+            }),
+        ]
+    }
+
+    fn reached_fifo_vm() -> Vm {
+        Vm::new(&format!(
+            "void ctx.agent.{PRIVATE_FIRST}('cutoff');\n\
+             const reply = await ctx.cmd.echo(['probe']);\n\
+             void ctx.cmd.echo(['queue']);\n\
+             return reply.stdout;"
+        ))
+    }
+
+    #[tokio::test]
+    async fn reached_fifo_publishes_the_run_event_without_a_cancel() {
+        let vm = reached_fifo_vm();
+        let lines = reached_fifo_tape(&vm);
+
+        let done = vm.tape(&lines, None).replay().await;
+
+        assert!(!done.cancelled, "{:?}", done.outcome);
+        assert!(done.interrupted(), "{:?}", done.outcome);
+        let at = |label: &str| {
+            done.labels
+                .iter()
+                .position(|seen| seen == label)
+                .unwrap_or_else(|| panic!("{label} missing: {:?}", done.labels))
+        };
+        assert!(
+            at("echo#1 finished") < at("probe starting"),
+            "{:?}",
+            done.labels
+        );
+        assert!(
+            at("probe starting") < at(&format!("{PRIVATE_FIRST}#1 cancelled")),
+            "{:?}",
+            done.labels
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_signal_at_the_reached_fifo_withholds_the_run_event() {
+        let vm = reached_fifo_vm();
+        let lines = reached_fifo_tape(&vm);
+        let vm = vm.tape(&lines, None);
+        let (handle, signal) = cancel_pair();
+        vm.sink.cancel_after("echo#1", handle);
+
+        let done = vm.replay_with(&signal).await;
+
+        assert!(done.cancelled, "{:?}", done.outcome);
+        assert!(done.interrupted(), "{:?}", done.outcome);
+        assert!(
+            done.has(&format!("{PRIVATE_FIRST}#1 cancelled")),
+            "{:?}",
+            done.labels
+        );
+        assert!(!done.has("probe starting"), "{:?}", done.labels);
+    }
+
+    #[tokio::test]
+    async fn unproven_cutoff_never_publishes_a_head_run_event() {
+        let vm = Vm::new(ONE);
+        let lines = vec![
+            drain(Some(0)),
+            vm.unsettled(1, "a", vec![1, 2]),
+            json!({ "type": "interrupted", "stage": "during_script", "run_started": true }),
+        ];
+
+        let done = vm
+            .tape(&lines, None)
+            .external(vec![ScriptEvent::Finished(Ok(None))])
+            .await;
+
+        done.assert_miss("<run>", None);
+        assert!(!done.has("probe starting"), "{:?}", done.labels);
+        assert!(!done.has("echo#1 started"), "{:?}", done.labels);
+    }
+
+    fn before_script_shutdown() -> Vec<Value> {
+        vec![
+            event_line("drain", Some(0), &mcp("mcp_server_shutting_down", "probe")),
+            event_line("drain", Some(1), &mcp("mcp_server_exited", "probe")),
+            json!({ "type": "interrupted", "stage": "before_script", "run_started": true }),
+        ]
+    }
+
+    #[tokio::test]
+    async fn before_script_started_tape_publishes_its_shutdown_events() {
+        let done = Vm::new(ONE)
+            .tape(&before_script_shutdown(), None)
+            .replay()
+            .await;
+
+        assert!(done.interrupted(), "{:?}", done.outcome);
+        assert_eq!(
+            done.labels,
+            [
+                "run started",
+                "probe shutting down",
+                "probe exited",
+                "run finished"
+            ]
+        );
+    }
+
+    #[test]
+    fn before_script_and_call_less_tapes_are_not_exempt_from_gaps() {
+        let before_script = [
+            event_line("drain", Some(0), &mcp("mcp_server_shutting_down", "probe")),
+            event_line("drain", Some(2), &mcp("mcp_server_exited", "probe")),
+            json!({ "type": "interrupted", "stage": "before_script", "run_started": true }),
+        ];
+        let refusal = strict_refusal(&before_script, None);
+        assert!(refusal.contains("position 1 is missing"), "{refusal}");
+        assert_masked(&refusal);
+
+        let call_less = [drain(Some(1))];
+        let refusal = strict_refusal(&call_less, None);
+        assert!(refusal.contains("position 0 is missing"), "{refusal}");
+        assert_masked(&refusal);
+    }
+
+    #[tokio::test]
+    async fn prestart_cancel_withholds_before_script_shutdown_events() {
+        let vm = Vm::new(ONE).tape(&before_script_shutdown(), None);
+        let (handle, signal) = cancel_pair();
+        handle.cancel();
+
+        let done = vm.replay_with(&signal).await;
+
+        assert!(done.interrupted(), "{:?}", done.outcome);
+        assert_eq!(done.labels, ["run started", "run finished"]);
+    }
+
+    #[test]
+    fn unpositioned_drain_event_is_refused() {
+        let lines = [call("cmd#1", Some(vec![0, 1])), drain(None)];
+        let refusal = strict_refusal(&lines, None);
+        assert!(
+            refusal.contains("a shutdown event has no position"),
+            "{refusal}"
+        );
+        assert_masked(&refusal);
+    }
+
+    #[test]
+    fn unpositioned_before_and_after_events_still_load_strictly() {
+        let lines = [
+            event_line("before", None, &starting("probe")),
+            call("cmd#1", Some(vec![0, 1])),
+            event_line("after", None, &starting("probe")),
+        ];
+        let tape = load(&lines, None, OnMiss::Fail);
+        assert_eq!(tape.run_events(TapePhase::Before).count(), 1);
+        assert_eq!(tape.run_events(TapePhase::After).count(), 1);
+    }
+
+    #[test]
+    fn positioned_event_outside_drain_is_refused() {
+        let lines = [
+            event_line("before", Some(0), &starting("probe")),
+            call("cmd#1", Some(vec![1, 2])),
+        ];
+        let refusal = strict_refusal(&lines, None);
+        assert!(
+            refusal.contains("a positioned event is outside the shutdown phase"),
+            "{refusal}"
+        );
+    }
+
+    #[test]
+    fn duplicate_position_is_refused() {
+        let beside = [call("cmd#1", Some(vec![0, 1])), drain(Some(1))];
+        assert!(strict_refusal(&beside, None).contains("position 1 is used twice"));
+
+        let twice = [
+            call("cmd#1", Some(vec![0, 1])),
+            drain(Some(2)),
+            drain(Some(2)),
+        ];
+        assert!(strict_refusal(&twice, None).contains("position 2 is used twice"));
+    }
+
+    #[test]
+    fn event_order_gap_is_refused() {
+        let between = [
+            call("cmd#1", Some(vec![0, 1])),
+            drain(Some(3)),
+            call("cmd#2", Some(vec![4, 5])),
+        ];
+        let refusal = strict_refusal(&between, None);
+        assert!(refusal.contains("position 2 is missing"), "{refusal}");
+        assert_masked(&refusal);
+
+        let trailing = [
+            call("cmd#1", Some(vec![0, 1])),
+            call("cmd#2", Some(vec![2, 3])),
+            drain(Some(5)),
+        ];
+        let refusal = strict_refusal(&trailing, None);
+        assert!(refusal.contains("position 4 is missing"), "{refusal}");
+        assert_masked(&refusal);
+    }
+
+    #[tokio::test]
+    async fn orderless_calls_follow_the_position_invariant() {
+        let vm = Vm::new(TWO);
+        let orderless = vec![vm.echo(1, "a", None), vm.echo(2, "b", None)];
+        let mut tape = load(&orderless, None, OnMiss::Fail);
+        assert!(tape.take_publications().is_empty());
+        let done = vm.tape(&orderless, None).replay().await;
+        assert!(done.outcome.ok, "{:?}", done.outcome);
+
+        let vm = Vm::new(TWO);
+        let mut control = vec![vm.echo(1, "a", None), vm.echo(2, "b", None)];
+        control.push(event_line(
+            "drain",
+            Some(0),
+            &mcp("mcp_server_shutting_down", "probe"),
+        ));
+        control.push(event_line(
+            "drain",
+            Some(1),
+            &mcp("mcp_server_exited", "probe"),
+        ));
+        let drained: Vec<_> = load(&control, None, OnMiss::Fail)
+            .run_events(TapePhase::Drain)
+            .map(|event| serde_json::to_value(event).expect("event JSON")["type"].clone())
+            .collect();
+        assert_eq!(
+            drained,
+            [
+                json!("mcp_server_shutting_down"),
+                json!("mcp_server_exited")
+            ]
+        );
+        let done = vm.tape(&control, None).replay().await;
+        assert!(done.outcome.ok, "{:?}", done.outcome);
+        assert_eq!(
+            done.labels,
+            [
+                "run started",
+                "echo#1 started",
+                "echo#1 finished",
+                "echo#2 started",
+                "echo#2 finished",
+                "probe shutting down",
+                "probe exited",
+                "run finished",
+            ]
+        );
+
+        let calls = [call("cmd#1", None), call("cmd#2", None)];
+        for (positions, expected) in [
+            ([4, 5], "position 0 is missing"),
+            ([0, 2], "position 1 is missing"),
+            ([0, 0], "position 0 is used twice"),
+        ] {
+            let mut lines = calls.to_vec();
+            lines.extend(positions.map(|position| drain(Some(position))));
+            let refusal = strict_refusal(&lines, None);
+            assert!(refusal.contains(expected), "{refusal}");
+            assert_masked(&refusal);
+        }
+    }
+
+    #[tokio::test]
+    async fn orderless_calls_withhold_positioned_events() {
+        let vm = Vm::new(TWO);
+        let lines = vec![
+            vm.echo(1, "a", Some(vec![0, 1])),
+            drain(Some(2)),
+            vm.echo(2, "b", None),
+        ];
+        for on_miss in [OnMiss::Fail, OnMiss::GoLive] {
+            let tape = load(&lines, None, on_miss);
+            assert_eq!(tape.run_events(TapePhase::Drain).count(), 0, "{on_miss:?}");
+        }
+
+        let done = vm.tape(&lines, None).replay().await;
+
+        assert!(done.outcome.ok, "{:?}", done.outcome);
+        assert_eq!(
+            done.labels,
+            [
+                "run started",
+                "echo#1 started",
+                "echo#1 finished",
+                "echo#2 started",
+                "echo#2 finished",
+                "run finished",
+            ]
+        );
+    }
+
+    #[test]
+    fn malformed_call_order_withholds_positioned_events() {
+        let lines = [
+            call("cmd#1", Some(vec![0])),
+            drain(Some(1)),
+            call("cmd#2", Some(vec![2, 3])),
+        ];
+        let tape = load(&lines, None, OnMiss::Fail);
+        assert_eq!(tape.unused(), 2);
+        assert_eq!(tape.run_events(TapePhase::Drain).count(), 0);
+    }
+
+    /// Collects the `withheld` field of each warning.
+    struct Withheld(Arc<std::sync::Mutex<Vec<u64>>>);
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Withheld {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            if *event.metadata().level() != tracing::Level::WARN {
+                return;
+            }
+            let mut count = None;
+            event.record(
+                &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                    if field.name() == "withheld" {
+                        count = format!("{value:?}").parse().ok();
+                    }
+                },
+            );
+            if let Some(count) = count {
+                self.0.lock().unwrap().push(count);
+            }
+        }
+    }
+
+    fn withheld_warnings(lines: &[Value]) -> Vec<u64> {
+        use tracing_subscriber::prelude::*;
+
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::registry().with(Withheld(seen.clone()));
+        tracing::subscriber::with_default(subscriber, || load(lines, None, OnMiss::Fail));
+        Arc::try_unwrap(seen)
+            .expect("the subscriber is dropped")
+            .into_inner()
+            .expect("warnings lock")
+    }
+
+    #[test]
+    fn withheld_shutdown_events_are_logged_with_their_count() {
+        let partial = [
+            call("cmd#1", Some(vec![0, 1])),
+            drain(Some(2)),
+            drain(Some(3)),
+            call("cmd#2", None),
+        ];
+        assert_eq!(withheld_warnings(&partial), [2]);
+
+        let ordered = [
+            call("cmd#1", Some(vec![0, 1])),
+            drain(Some(2)),
+            call("cmd#2", Some(vec![3, 4])),
+        ];
+        assert!(withheld_warnings(&ordered).is_empty());
+    }
+
+    const TORN_SECOND: &str = "{\"type\":\"call\",\"node_id\":\"echo#2\",\"or";
+
+    #[tokio::test]
+    async fn torn_final_call_keeps_complete_entries_and_withholds_trailing_events() {
+        let lines_for = |vm: &Vm| vec![vm.echo(1, "a", Some(vec![0, 1])), drain(Some(2))];
+        let vm = Vm::new(TWO);
+        let tape = load(&lines_for(&vm), Some(TORN_SECOND), OnMiss::Fail);
+        assert_eq!(tape.unused(), 1);
+        assert_eq!(tape.run_events(TapePhase::Drain).count(), 0);
+
+        let lines = lines_for(&vm);
+        let two = vm.tape(&lines, Some(TORN_SECOND)).replay().await;
+        two.assert_miss("echo#2", None);
+        assert!(!two.has("probe starting"), "{:?}", two.labels);
+
+        let vm = Vm::new(ONE);
+        let lines = lines_for(&vm);
+        let one = vm.tape(&lines, Some(TORN_SECOND)).replay().await;
+        assert!(one.outcome.ok, "{:?}", one.outcome);
+        assert!(!one.has("probe starting"), "{:?}", one.labels);
+    }
+
+    #[test]
+    fn torn_final_call_after_a_retained_gap_is_refused() {
+        let lines = [call("echo#2", Some(vec![1, 3])), drain(Some(2))];
+        let torn = Some("{\"type\":\"call\",\"node_id\":\"echo#1\",\"or");
+        let refusal = strict_refusal(&lines, torn);
+        assert!(refusal.contains("position 0 is missing"), "{refusal}");
+        assert_masked(&refusal);
+        assert_eq!(load(&lines, torn, OnMiss::GoLive).unused(), 1);
+    }
+
+    #[rstest::rstest]
+    #[case::between_calls(vec![("cmd#1", Some(vec![0, 1])), ("cmd#2", Some(vec![3, 4]))], 2)]
+    #[case::before_the_first_call(vec![("cmd#1", Some(vec![1, 2]))], 0)]
+    #[case::partial_order(
+        vec![("cmd#1", Some(vec![0, 1])), ("cmd#2", None), ("cmd#3", Some(vec![4, 5]))],
+        2
+    )]
+    #[case::malformed_order(vec![("cmd#1", Some(vec![0, 1])), ("cmd#2", Some(vec![5, 3]))], 2)]
+    fn call_only_position_gap_is_refused(
+        #[case] calls: Vec<(&str, Option<Vec<u64>>)>,
+        #[case] missing: u64,
+    ) {
+        let lines: Vec<_> = calls
+            .into_iter()
+            .map(|(id, order)| call(id, order))
+            .collect();
+        let refusal = strict_refusal(&lines, None);
+        assert!(
+            refusal.contains(&format!("position {missing} is missing")),
+            "{refusal}"
+        );
+        assert_masked(&refusal);
+    }
+
+    #[test]
+    fn call_only_torn_tail_after_a_retained_gap_is_refused() {
+        let lines = [call("cmd#2", Some(vec![1, 2]))];
+        let torn = Some("{\"type\":\"call\",\"node_id\":\"cmd#1\",\"or");
+        let refusal = strict_refusal(&lines, torn);
+        assert!(refusal.contains("position 0 is missing"), "{refusal}");
+        assert_eq!(load(&lines, torn, OnMiss::GoLive).unused(), 1);
+    }
+
+    #[tokio::test]
+    async fn torn_tail_after_a_contiguous_call_prefix_still_replays() {
+        let torn = Some("{\"type\":\"call\",\"node_id\":\"echo#3\",\"or");
+        let lines_for = |vm: &Vm| {
+            vec![
+                vm.echo(1, "a", Some(vec![0, 1])),
+                vm.echo(2, "b", Some(vec![2, 3])),
+            ]
+        };
+        let vm = Vm::new(TWO);
+        let mut tape = load(&lines_for(&vm), torn, OnMiss::Fail);
+        assert_eq!(tape.unused(), 2);
+        assert_eq!(tape.take_publications().len(), 4);
+
+        let lines = lines_for(&vm);
+        let two = vm.tape(&lines, torn).replay().await;
+        assert!(two.outcome.ok, "{:?}", two.outcome);
+
+        let vm = Vm::new(THREE);
+        let lines = lines_for(&vm);
+        let three = vm.tape(&lines, torn).replay().await;
+        three.assert_miss("echo#3", None);
+        assert!(three.has("echo#2 finished"), "{:?}", three.labels);
+    }
+
+    #[tokio::test]
+    async fn a_gapped_recording_resumes_live_from_the_gap() {
+        let make = || script(&spec_json(&budget(8, 30)), LOOP);
+        let dir = tmp();
+        let full = dir.path().join("full.ndjson");
+        let recorded = record(&make(), FakeTransport::echo(), &full).await;
+        assert!(recorded.outcome.ok, "{:?}", recorded.outcome);
+        let all = entries(&full);
+        let second = all
+            .iter()
+            .find(|line| line["node_id"] == "lens#2")
+            .expect("second call");
+        let gap = second["order"][0].as_u64().expect("start position");
+        let kept: Vec<_> = all
+            .iter()
+            .filter(|line| line["node_id"] != "lens#2")
+            .cloned()
+            .collect();
+        let gapped = dir.path().join("gapped.ndjson");
+        write_tape_entries(&kept, &gapped);
+
+        let err = ReplayTape::load(&gapped, OnMiss::Fail).expect_err("a gap is refused");
+        assert!(
+            err.to_string()
+                .contains(&format!("position {gap} is missing")),
+            "{err}"
+        );
+
+        let transport = FakeTransport::echo();
+        let out = dir.path().join("out.ndjson");
+        let setup = TapeSetup {
+            record_to: Some(out.clone()),
+            replay: Some(ReplayTape::load(&gapped, OnMiss::GoLive).expect("resume loads it")),
+            ..TapeSetup::default()
+        };
+        let resumed = run_script_with(&make(), transport.clone(), 1, setup).await;
+        assert!(resumed.outcome.ok, "{:?}", resumed.outcome);
+        assert_eq!(transport.prompts().len(), 2, "lens#2 and lens#3 run live");
+        let ids: Vec<_> = entries(&out)
+            .iter()
+            .filter_map(|line| line["node_id"].as_str().map(str::to_owned))
+            .collect();
+        assert_eq!(ids, ["lens#1", "lens#2", "lens#3"]);
+
+        let silent = FakeTransport::new(|_| panic!("strict replay reached the model"));
+        let again = replay(&make(), silent.clone(), &out, OnMiss::Fail).await;
+        assert!(again.outcome.ok, "{:?}", again.outcome);
+        assert!(silent.prompts().is_empty());
+    }
+
+    #[tokio::test]
+    async fn cleared_schedule_withholds_positioned_events() {
+        let vm = Vm::new(TWO);
+        let lines = vec![
+            vm.echo(1, "a", Some(vec![0, 1])),
+            drain(Some(2)),
+            vm.unsettled(2, "b", vec![3, 4]),
+            json!({
+                "type": "interrupted", "stage": "after_script", "run_started": false,
+                "queued": [QueuedCall::new("echo#3", "h".into())],
+            }),
+        ];
+
+        let done = vm.tape(&lines, None).external(Vec::new()).await;
+
+        done.assert_miss(
+            "<run>",
+            Some("the recording cannot establish the call order for queued replay"),
+        );
+        assert!(!done.has("probe starting"), "{:?}", done.labels);
+    }
+
+    #[test]
+    fn resume_load_drops_recorded_run_events() {
+        let lines = [
+            event_line("before", None, &starting("first")),
+            call("cmd#1", Some(vec![0, 1])),
+            event_line("drain", Some(2), &starting("mid")),
+            call("cmd#2", Some(vec![3, 4])),
+            event_line("drain", Some(5), &mcp("mcp_server_exited", "tail")),
+            event_line("after", None, &starting("last")),
+        ];
+
+        let resume = load(&lines, None, OnMiss::GoLive);
+        for phase in [TapePhase::Before, TapePhase::Drain, TapePhase::After] {
+            assert_eq!(resume.run_events(phase).count(), 0, "{phase:?}");
+        }
+
+        let strict = load(&lines, None, OnMiss::Fail);
+        assert_eq!(strict.run_events(TapePhase::Before).count(), 1);
+        assert_eq!(strict.run_events(TapePhase::After).count(), 1);
+        let drained: Vec<_> = strict.run_events(TapePhase::Drain).collect();
+        assert!(
+            matches!(drained.as_slice(), [Event::McpServerExited { server, .. }] if server == "tail"),
+            "{drained:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn strict_replay_with_unused_calls_is_a_replay_miss() {
+        let vm = Vm::new(ONE);
+        let lines = vec![
+            vm.echo(1, "a", Some(vec![0, 1])),
+            vm.echo(2, "b", Some(vec![2, 3])),
+        ];
+
+        let done = vm.tape(&lines, None).replay().await;
+
+        done.assert_miss("<run>", Some(UNUSED));
+        assert_eq!(
+            done.labels,
+            [
+                "run started",
+                "echo#1 started",
+                "echo#1 finished",
+                "run finished"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn strict_replay_script_error_with_unused_calls_keeps_the_exception() {
+        let vm = Vm::new("await ctx.cmd.echo([\"a\"]); throw new Error(\"boom\");");
+        let lines = vec![
+            vm.echo(1, "a", Some(vec![0, 1])),
+            vm.echo(2, "b", Some(vec![2, 3])),
+        ];
+
+        let done = vm.tape(&lines, None).replay().await;
+
+        assert!(
+            matches!(&done.outcome.error, Some(RunFailure::Exception { message, .. })
+                if message.contains("boom")),
+            "{:?}",
+            done.outcome
+        );
+    }
+
+    #[tokio::test]
+    async fn strict_replay_unawaited_started_call_is_not_unused() {
+        let vm = Vm::new("ctx.cmd.echo([\"a\"]); return \"early\";");
+        let lines = vec![vm.echo(1, "a", Some(vec![0, 1]))];
+
+        let done = vm.tape(&lines, None).replay().await;
+
+        assert!(done.outcome.ok, "{:?}", done.outcome);
+        assert_eq!(done.outcome.output, Some(json!("early")));
+        let echo: Vec<_> = done
+            .labels
+            .iter()
+            .filter(|label| label.starts_with("echo#1"))
+            .collect();
+        assert_eq!(echo, ["echo#1 started", "echo#1 finished"]);
+    }
+
+    #[tokio::test]
+    async fn two_call_tape_consumed_completes() {
+        let vm = Vm::new(TWO);
+        let lines = vec![
+            vm.echo(1, "a", Some(vec![0, 1])),
+            vm.echo(2, "b", Some(vec![2, 3])),
+        ];
+
+        let done = vm.tape(&lines, None).replay().await;
+
+        assert!(done.outcome.ok, "{:?}", done.outcome);
+        assert_eq!(done.outcome.output, Some(json!(["a", "b"])));
+    }
+
+    #[tokio::test]
+    async fn before_script_tape_with_unconsumed_calls_withholds_its_shutdown_events() {
+        let marker =
+            json!({ "type": "interrupted", "stage": "before_script", "run_started": true });
+        let vm = Vm::new(ONE);
+        let lines = vec![
+            vm.echo(1, "a", Some(vec![0, 1])),
+            event_line("drain", Some(2), &mcp("mcp_server_exited", "probe")),
+            marker.clone(),
+        ];
+
+        let done = vm.tape(&lines, None).replay().await;
+
+        assert!(!done.has("probe exited"), "{:?}", done.labels);
+        assert_eq!(done.labels, ["run started", "run finished"]);
+
+        // The same event and marker without a recorded call still publish.
+        let control = [
+            event_line("drain", Some(0), &mcp("mcp_server_exited", "probe")),
+            marker,
+        ];
+        let done = Vm::new(ONE).tape(&control, None).replay().await;
+        assert!(done.interrupted(), "{:?}", done.outcome);
+        assert_eq!(done.labels, ["run started", "probe exited", "run finished"]);
+    }
+
+    #[test]
+    fn shared_call_position_beside_shutdown_events_is_refused() {
+        for (orders, expected) in [
+            ([vec![0, 2], vec![1, 2]], "position 2 is used twice"),
+            ([vec![0, 1], vec![0, 2]], "position 0 is used twice"),
+        ] {
+            let [first, second] = orders;
+            let calls = [call("cmd#1", Some(first)), call("cmd#2", Some(second))];
+            let mut lines = calls.to_vec();
+            lines.push(drain(Some(3)));
+
+            let refusal = strict_refusal(&lines, None);
+            assert!(refusal.contains(expected), "{refusal}");
+            assert_masked(&refusal);
+
+            // Without shutdown events the shared position keeps loading strictly.
+            assert_eq!(load(&calls, None, OnMiss::Fail).unused(), 2, "{expected}");
+            assert_eq!(load(&lines, None, OnMiss::GoLive).unused(), 2, "{expected}");
+        }
+    }
+
+    /// One distinct call, then the same request twice.
+    const SAME_TWICE: &str = "const out = [];\n\
+        for (const p of [\"one\", \"same\", \"same\"]) out.push((await ctx.agent.lens(p)).text);\n\
+        return out;";
+
+    /// Answers `<label> <n>` for the n-th request, so every answer names its source.
+    fn numbered(label: &'static str) -> Arc<FakeTransport> {
+        let count = AtomicUsize::new(0);
+        FakeTransport::new(move |_| {
+            let n = count.fetch_add(1, Ordering::SeqCst) + 1;
+            Ok(text_reply(&format!("{label} {n}")))
+        })
+    }
+
+    fn same_twice() -> Script {
+        script(&spec_json(&budget(8, 30)), SAME_TWICE)
+    }
+
+    /// The recorded lines of `SAME_TWICE`, after checking that only the later two share a hash.
+    async fn same_twice_recording(dir: &Path) -> Vec<Value> {
+        let full = dir.join("full.ndjson");
+        let recorded = record(&same_twice(), numbered("recorded"), &full).await;
+        assert!(recorded.outcome.ok, "{:?}", recorded.outcome);
+        assert_eq!(
+            recorded.outcome.output,
+            Some(json!(["recorded 1", "recorded 2", "recorded 3"]))
+        );
+        let all = entries(&full);
+        let hash = |id: &str| {
+            all.iter()
+                .find(|line| line["node_id"] == id)
+                .unwrap_or_else(|| panic!("{id} recorded"))["request_hash"]
+                .clone()
+        };
+        assert_eq!(hash("lens#2"), hash("lens#3"));
+        assert_ne!(hash("lens#1"), hash("lens#2"));
+        all
+    }
+
+    /// Resume `SAME_TWICE` from `all` minus `dropped`; returns the run, the live transport and the new ids.
+    async fn resume_without(
+        all: &[Value],
+        dropped: &str,
+        dir: &Path,
+    ) -> (Finished, Arc<FakeTransport>, Vec<String>) {
+        let kept: Vec<_> = all
+            .iter()
+            .filter(|line| line["node_id"] != dropped)
+            .cloned()
+            .collect();
+        let source = dir.join(format!("without-{dropped}.ndjson"));
+        write_tape_entries(&kept, &source);
+        let out = dir.join(format!("resumed-{dropped}.ndjson"));
+        let live = numbered("live");
+        let setup = TapeSetup {
+            record_to: Some(out.clone()),
+            replay: Some(ReplayTape::load(&source, OnMiss::GoLive).expect("resume loads it")),
+            ..TapeSetup::default()
+        };
+        let resumed = run_script_with(&same_twice(), live.clone(), 1, setup).await;
+        let ids = entries(&out)
+            .iter()
+            .filter_map(|line| line["node_id"].as_str().map(str::to_owned))
+            .collect();
+        (resumed, live, ids)
+    }
+
+    #[tokio::test]
+    async fn resume_runs_live_from_a_missing_call_despite_a_later_equal_request() {
+        let dir = tmp();
+        let all = same_twice_recording(dir.path()).await;
+
+        let (resumed, live, ids) = resume_without(&all, "lens#2", dir.path()).await;
+
+        assert!(resumed.outcome.ok, "{:?}", resumed.outcome);
+        // lens#1 is reused; lens#2 and lens#3 both run live, in that order.
+        assert_eq!(
+            resumed.outcome.output,
+            Some(json!(["recorded 1", "live 1", "live 2"]))
+        );
+        assert_eq!(live.prompts(), ["same", "same"]);
+        assert_eq!(ids, ["lens#1", "lens#2", "lens#3"]);
+    }
+
+    #[tokio::test]
+    async fn equal_requests_replay_and_resume_in_their_own_slots() {
+        let dir = tmp();
+        let all = same_twice_recording(dir.path()).await;
+        let full = dir.path().join("full.ndjson");
+
+        let silent = FakeTransport::new(|_| panic!("strict replay reached the model"));
+        let strict = replay(&same_twice(), silent.clone(), &full, OnMiss::Fail).await;
+        assert!(strict.outcome.ok, "{:?}", strict.outcome);
+        assert_eq!(
+            strict.outcome.output,
+            Some(json!(["recorded 1", "recorded 2", "recorded 3"]))
+        );
+        assert!(silent.prompts().is_empty());
+
+        let (resumed, live, ids) = resume_without(&all, "lens#3", dir.path()).await;
+        assert!(resumed.outcome.ok, "{:?}", resumed.outcome);
+        assert_eq!(
+            resumed.outcome.output,
+            Some(json!(["recorded 1", "recorded 2", "live 1"]))
+        );
+        assert_eq!(live.prompts(), ["same"]);
+        assert_eq!(ids, ["lens#1", "lens#2", "lens#3"]);
+    }
+
+    /// Two concurrent requests, then one more; each answer names its request.
+    const PAIR_THEN_LAST: &str = "const [x, y] = await Promise.all([ctx.agent.lens(\"x\"), ctx.agent.lens(\"y\")]);\n\
+        const z = await ctx.agent.lens(\"z\");\n\
+        return [x.text, y.text, z.text];";
+    /// `PAIR_THEN_LAST` edited to start the pair in the other order; resume does not pin the script.
+    const SWAPPED_PAIR_THEN_LAST: &str = "const [y, x] = await Promise.all([ctx.agent.lens(\"y\"), ctx.agent.lens(\"x\")]);\n\
+        const z = await ctx.agent.lens(\"z\");\n\
+        return [x.text, y.text, z.text];";
+    /// The pair, then `x` twice more, so a later id shares the first call's request.
+    const PAIR_THEN_TWO_X: &str = "const [x, y] = await Promise.all([ctx.agent.lens(\"x\"), ctx.agent.lens(\"y\")]);\n\
+        const third = await ctx.agent.lens(\"x\");\n\
+        const fourth = await ctx.agent.lens(\"x\");\n\
+        return [x.text, y.text, third.text, fourth.text];";
+    const SWAPPED_PAIR_THEN_TWO_X: &str = "const [y, x] = await Promise.all([ctx.agent.lens(\"y\"), ctx.agent.lens(\"x\")]);\n\
+        const third = await ctx.agent.lens(\"x\");\n\
+        const fourth = await ctx.agent.lens(\"x\");\n\
+        return [x.text, y.text, third.text, fourth.text];";
+
+    fn agent_script(body: &str) -> Script {
+        script(&spec_json(&budget(8, 30)), body)
+    }
+
+    fn recorded_hash(lines: &[Value], id: &str) -> Value {
+        lines
+            .iter()
+            .find(|line| line["node_id"] == id)
+            .unwrap_or_else(|| panic!("{id} recorded"))["request_hash"]
+            .clone()
+    }
+
+    /// Record `body` live; returns its lines after checking that `lens#1` and `lens#2` differ.
+    async fn record_pair(body: &str, dir: &Path, expected: Value) -> Vec<Value> {
+        let full = dir.join("full.ndjson");
+        let recorded = record(&agent_script(body), numbered("recorded"), &full).await;
+        assert!(recorded.outcome.ok, "{:?}", recorded.outcome);
+        assert_eq!(recorded.outcome.output, Some(expected));
+        let all = entries(&full);
+        assert_ne!(recorded_hash(&all, "lens#1"), recorded_hash(&all, "lens#2"));
+        all
+    }
+
+    /// Resume `body` from `kept`; returns the run, the live transport and the new recording.
+    async fn resume_edited(
+        kept: &[Value],
+        body: &str,
+        dir: &Path,
+    ) -> (Finished, Arc<FakeTransport>, Vec<Value>) {
+        let source = dir.join("source.ndjson");
+        write_tape_entries(kept, &source);
+        let out = dir.join("resumed.ndjson");
+        let live = numbered("live");
+        let setup = TapeSetup {
+            record_to: Some(out.clone()),
+            replay: Some(ReplayTape::load(&source, OnMiss::GoLive).expect("resume loads it")),
+            ..TapeSetup::default()
+        };
+        let resumed = run_script_with(&agent_script(body), live.clone(), 1, setup).await;
+        (resumed, live, entries(&out))
+    }
+
+    fn call_ids(lines: &[Value]) -> Vec<String> {
+        lines
+            .iter()
+            .filter_map(|line| line["node_id"].as_str().map(str::to_owned))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn resume_reuses_a_swapped_pair_and_the_call_after_it() {
+        let dir = tmp();
+        let all = record_pair(
+            PAIR_THEN_LAST,
+            dir.path(),
+            json!(["recorded 1", "recorded 2", "recorded 3"]),
+        )
+        .await;
+
+        let (resumed, live, out) = resume_edited(&all, SWAPPED_PAIR_THEN_LAST, dir.path()).await;
+
+        assert!(resumed.outcome.ok, "{:?}", resumed.outcome);
+        // y now starts as lens#1 and borrows lens#2; x then finds its own id already used.
+        assert_eq!(
+            resumed.outcome.output,
+            Some(json!(["recorded 1", "recorded 2", "recorded 3"]))
+        );
+        assert!(live.prompts().is_empty(), "{:?}", live.prompts());
+        assert_eq!(call_ids(&out), ["lens#1", "lens#2", "lens#3"]);
+        assert_eq!(recorded_hash(&out, "lens#1"), recorded_hash(&all, "lens#2"));
+        assert_eq!(recorded_hash(&out, "lens#2"), recorded_hash(&all, "lens#1"));
+        assert_eq!(recorded_hash(&out, "lens#3"), recorded_hash(&all, "lens#3"));
+    }
+
+    #[tokio::test]
+    async fn resume_after_a_swapped_pair_runs_a_dropped_id_live_despite_an_equal_request() {
+        let dir = tmp();
+        let all = record_pair(
+            PAIR_THEN_TWO_X,
+            dir.path(),
+            json!(["recorded 1", "recorded 2", "recorded 3", "recorded 4"]),
+        )
+        .await;
+        assert_eq!(recorded_hash(&all, "lens#1"), recorded_hash(&all, "lens#3"));
+        assert_eq!(recorded_hash(&all, "lens#1"), recorded_hash(&all, "lens#4"));
+        let kept: Vec<_> = all
+            .iter()
+            .filter(|line| line["node_id"] != "lens#3")
+            .cloned()
+            .collect();
+
+        let (resumed, live, out) = resume_edited(&kept, SWAPPED_PAIR_THEN_TWO_X, dir.path()).await;
+
+        assert!(resumed.outcome.ok, "{:?}", resumed.outcome);
+        // The pair is reused; lens#3 was never recorded, so it and lens#4 run live
+        // even though the unused lens#4 entry has the same request.
+        assert_eq!(
+            resumed.outcome.output,
+            Some(json!(["recorded 1", "recorded 2", "live 1", "live 2"]))
+        );
+        assert_eq!(live.prompts(), ["x", "x"]);
+        assert_eq!(call_ids(&out), ["lens#1", "lens#2", "lens#3", "lens#4"]);
+    }
+
+    #[tokio::test]
+    async fn host_deadline_after_every_recorded_finish_withholds_the_trailing_event() {
+        let mut vm = Vm::new(
+            "await ctx.cmd.echo([\"a\"]); await ctx.cmd.echo([\"b\"]); await new Promise(() => {});",
+        );
+        let lines = two_calls_then_an_event(&vm);
+        // One second of the plan's 30 s remains; the script then blocks until the host timer fires.
+        vm.inputs.started_at = Instant::now()
+            .checked_sub(Duration::from_secs(29))
+            .expect("monotonic clock is past 29 s");
+        let vm = vm.tape(&lines, None);
+        // The driver timer is the only deadline source: the VM watchdog's timeout is held.
+        let probe = Arc::new(DeadlineProbe {
+            run: DeadlineRun::AwaitProbe,
+            source: DeadlineWinner::Driver,
+            cancel_at_deadline: None,
+            trace: std::sync::Mutex::new(DeadlineTrace::default()),
+        });
+
+        let done = REPLAY_DEADLINE_PROBE
+            .scope(Arc::clone(&probe), vm.replay())
+            .await;
+
+        let trace = probe.trace.lock().unwrap();
+        assert_eq!(trace.sent_replies, ["echo#1", "echo#2"]);
+        assert_eq!(trace.candidates, [DeadlineWinner::Driver]);
+        assert_eq!(trace.selected, [DeadlineWinner::Driver]);
+        assert!(!done.cancelled, "{:?}", done.outcome);
+        assert!(
+            matches!(
+                done.outcome.error,
+                Some(RunFailure::BudgetExceeded {
+                    budget_kind: BudgetKind::WallClock
+                })
+            ),
+            "{:?}",
+            done.outcome
+        );
+        assert!(done.has("echo#1 finished"), "{:?}", done.labels);
+        assert!(done.has("echo#2 finished"), "{:?}", done.labels);
+        assert!(!done.has("probe starting"), "{:?}", done.labels);
+        assert_eq!(done.labels.last().map(String::as_str), Some("run finished"));
+    }
+
+    const CUSTOM: &str = "custom/fixture#1";
+
+    /// Holds one call's start publication until `hold_until`, when set.
+    #[derive(Default)]
+    struct LateStartSink {
+        events: InMemorySink,
+        hold_until: std::sync::OnceLock<Instant>,
+    }
+
+    #[async_trait::async_trait]
+    impl EventSink for LateStartSink {
+        async fn record(&self, event: Event) {
+            let hold = matches!(&event, Event::NodeStarted { node_id, .. } if node_id == CUSTOM);
+            self.events.record(event).await;
+            if hold && let Some(until) = self.hold_until.get() {
+                tokio::time::sleep_until(*until).await;
+            }
+        }
+    }
+
+    /// A synthetic during-script recording: the custom call at [0, 1], then a drain at 2.
+    fn custom_recording(dir: &Path, hash: &str) -> ReplayTape {
+        let lines = [
+            synthetic_call_line(SyntheticCallSpec {
+                node_id: CUSTOM,
+                request_hash: hash,
+                result: json!({"resolved": "ok"}),
+                failure: None,
+                usage: CallUsage::default(),
+                events: vec![],
+                order: Some(vec![0, 1]),
+            }),
+            drain(Some(2)),
+            json!({ "type": "interrupted", "stage": "during_script", "run_started": true }),
+        ];
+        let path = write(dir, &lines, None);
+        ReplayTape::load(&path, OnMiss::Fail).expect("strict recording loads")
+    }
+
+    /// Leaves one second; ordered replay skips `start_call`, and the held start
+    /// publication carries the clock past the deadline before settlement.
+    fn expire_while_starting(inputs: &mut ScriptRunInputs, sink: &LateStartSink) {
+        let timeout = inputs.plan_value["budget"]["timeout_secs"]
+            .as_u64()
+            .map(Duration::from_secs)
+            .expect("plan timeout");
+        let remaining = timeout
+            .checked_sub(Duration::from_secs(1))
+            .expect("plan timeout exceeds one second");
+        inputs.started_at = Instant::now()
+            .checked_sub(remaining)
+            .expect("monotonic clock is past the plan timeout");
+        let deadline = inputs.started_at + timeout;
+        sink.hold_until
+            .set(deadline + Duration::from_millis(5))
+            .expect("hold set once");
+    }
+
+    /// Strict replay, by an external host, of a during-script recording whose only
+    /// call is a custom call, followed by one shutdown event. With `expire`, the host
+    /// clock passes the run deadline while the call's start publishes.
+    async fn custom_clock_replay(expire: bool) -> Replayed {
+        use crate::node::CustomNodeRequest;
+
+        let dir = tmp();
+        let executor = Arc::new(AdmissionExecutor::default());
+        let sink = Arc::new(LateStartSink::default());
+        let (mut runner, mut inputs) = admission_runner(
+            sink.clone(),
+            ScriptTape::default(),
+            &executor,
+            Arc::default(),
+        );
+        Arc::get_mut(&mut runner.registry)
+            .unwrap()
+            .register_custom("fixture", executor.clone())
+            .unwrap();
+        let (reply_to, _replies) = tokio::sync::mpsc::unbounded_channel();
+        let call = HostCall::external_custom(
+            fixture_id(1),
+            CustomNodeRequest {
+                name: "fixture".into(),
+                payload: json!("input"),
+            },
+            1,
+            None,
+            reply_to,
+        )
+        .unwrap();
+        let (hash, _) = hashes_for_call(&runner, &inputs, &call);
+        inputs.tape.replay = Some(custom_recording(dir.path(), &hash));
+        if expire {
+            expire_while_starting(&mut inputs, &sink);
+        }
+        let (events, incoming) = tokio::sync::mpsc::unbounded_channel();
+        events
+            .send(ScriptEvent::Call(call))
+            .expect("queue the custom call");
+        let outcome = tokio::time::timeout(
+            SETTLE,
+            runner.run_with(inputs, |_| Ok(ScriptRun::external(incoming))),
+        )
+        .await
+        .expect("external replay settles");
+        drop(events);
+        assert_eq!(executor.shell_calls.load(Ordering::SeqCst), 0);
+        Replayed {
+            outcome,
+            cancelled: false,
+            labels: labels(&sink.events),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn custom_clock_expiry_after_the_last_recorded_call_withholds_the_trailing_event() {
+        let done = custom_clock_replay(true).await;
+
+        // The start published, so the recorded entry was consumed before the clock check.
+        assert!(done.has(&format!("{CUSTOM} started")), "{:?}", done.labels);
+        assert!(
+            matches!(
+                done.outcome.error,
+                Some(RunFailure::BudgetExceeded {
+                    budget_kind: BudgetKind::WallClock
+                })
+            ),
+            "{:?}",
+            done.outcome
+        );
+        assert!(!done.has("probe starting"), "{:?}", done.labels);
+        assert_eq!(done.labels.last().map(String::as_str), Some("run finished"));
+    }
+
+    #[tokio::test]
+    async fn custom_call_replayed_within_the_clock_publishes_the_trailing_event() {
+        let done = custom_clock_replay(false).await;
+
+        assert!(done.interrupted(), "{:?}", done.outcome);
+        let at = |label: &str| {
+            done.labels
+                .iter()
+                .position(|seen| seen == label)
+                .unwrap_or_else(|| panic!("{label} missing: {:?}", done.labels))
+        };
+        assert!(
+            at(&format!("{CUSTOM} finished")) < at("probe starting"),
+            "{:?}",
+            done.labels
+        );
+        assert!(
+            at("probe starting") < at("run finished"),
+            "{:?}",
+            done.labels
+        );
+    }
+}

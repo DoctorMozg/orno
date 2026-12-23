@@ -1042,6 +1042,115 @@ export async function run(ctx) {
         );
     }
 
+    const RUN_EVENT_PIPELINE: &str = r#"
+import { marker, probe, server } from "./host.js";
+
+export const env = ["ORNO_TEST_ARG"];
+
+export function plan() {
+  return {
+    budget: { max_agent_calls: 1, max_cmd_calls: 2, timeout_secs: 30 },
+    agents: { probe },
+    mcp_servers: { tape_probe: server },
+    commands: { mark: { argv: marker } },
+  };
+}
+
+export async function run(ctx) {
+  const out = [];
+  for (const a of ["one", ctx.env.ORNO_TEST_ARG]) out.push((await ctx.cmd.mark([a])).stdout.trim());
+  return out;
+}
+"#;
+
+    fn rename_recorded_servers(source: &str) {
+        let rewritten: Vec<String> = tape_lines(&fs::read(source).expect("read source tape"))
+            .into_iter()
+            .map(|mut line| {
+                if line["type"] == "run_event" && line["event"].get("server").is_some() {
+                    line["event"]["server"] = json!("recorded-only");
+                }
+                line.to_string()
+            })
+            .collect();
+        fs::write(source, format!("{}\n", rewritten.join("\n"))).expect("rewrite source tape");
+    }
+
+    #[test]
+    fn cli_resume_publishes_only_live_run_events() {
+        let fixture = mcp_fixture(RUN_EVENT_PIPELINE);
+        let source = fixture.file("source.ndjson");
+        let destination = fixture.file("out.ndjson");
+        orno()
+            .env("ORNO_TEST_ARG", "x")
+            .args(["run", &fixture.script(), "--record", &source])
+            .assert()
+            .success();
+        rename_recorded_servers(&source);
+
+        let resumed = orno()
+            .env("ORNO_TEST_ARG", "y")
+            .args([
+                "run",
+                &fixture.script(),
+                "--resume",
+                &source,
+                "--record",
+                &destination,
+            ])
+            .assert()
+            .success();
+        let events = stream(&resumed.get_output().stdout);
+        let lifecycle = server_lifecycle(&events);
+        assert!(
+            lifecycle
+                .iter()
+                .all(|event| event["server"] == "tape_probe"),
+            "{lifecycle:?}"
+        );
+        let starts = lifecycle
+            .iter()
+            .filter(|event| event["type"] == "mcp_server_starting")
+            .count();
+        assert_eq!(starts, 1, "{lifecycle:?}");
+
+        let written = fs::read(&destination).expect("read resumed tape");
+        assert!(
+            !String::from_utf8_lossy(&written).contains("recorded-only"),
+            "a recorded run event reached the new tape"
+        );
+        let entries = tape_lines(&written);
+        let recorded: Vec<&Value> = entries
+            .iter()
+            .filter(|line| line["type"] == "run_event")
+            .map(|line| &line["event"])
+            .collect();
+        assert_eq!(recorded, lifecycle);
+        for line in entries.iter().filter(|line| line["phase"] == "drain") {
+            assert!(line["position"].is_u64(), "unpositioned drain line: {line}");
+        }
+
+        assert_combined_tape_replays(&fixture, &destination, &recorded);
+    }
+
+    fn server_lifecycle(events: &[Value]) -> Vec<&Value> {
+        events
+            .iter()
+            .map(|envelope| &envelope["event"])
+            .filter(|event| event.get("server").is_some())
+            .collect()
+    }
+
+    /// The combined tape replays strictly, publishing its live lifecycle with no effects.
+    fn assert_combined_tape_replays(fixture: &Fixture, tape: &str, recorded: &[&Value]) {
+        clear_counters(fixture);
+        let replayed = orno().args(["replay", tape]).assert().success();
+        let events = stream(&replayed.get_output().stdout);
+        assert_eq!(run_finished(&events)["output"], json!(["one", "y"]));
+        assert_eq!(server_lifecycle(&events), recorded);
+        assert_counters(fixture, "", "");
+    }
+
     fn assert_identity_refused(output: &Output) {
         assert_eq!(output.status.code(), Some(1), "{output:?}");
         assert!(
@@ -1115,7 +1224,7 @@ export async function run(ctx) {
         let header: Value = serde_json::from_str(header).expect("header");
         let legacy_header = json!({
             "type": header["type"], "format_version": header["format_version"],
-            "script": header["script"], "run_id": header["run_id"],
+            "host": header["host"], "script": header["script"], "run_id": header["run_id"],
             "clock_ms": header["clock_ms"], "env": header["env"],
         });
         let legacy = fixture.file("legacy.ndjson");
@@ -1298,7 +1407,6 @@ export const inherited = {pii: {fields: [], recognizers: [{action: "redact", kin
             .assert()
             .code(1);
         let charged = stream(&amended.get_output().stdout);
-        assert_mcp_lifecycle(&charged);
         let end = run_finished(&charged);
         assert_eq!(end["error"]["kind"], "budget_exceeded");
         assert_eq!(end["error"]["budget_kind"], "cost");
@@ -1315,6 +1423,10 @@ export const inherited = {pii: {fields: [], recognizers: [{action: "redact", kin
             .position(|event| event["type"] == "node_finished" && event["node_id"] == "parent#1")
             .expect("first agent finished");
         assert_eq!(charged[..=first_finished], original[..=first_finished]);
+        let [after_prefix] = &charged[first_finished + 1..] else {
+            panic!("expected only run_finished after parent#1: {charged:?}");
+        };
+        assert_eq!(after_prefix["event"]["type"], "run_finished");
         assert_counters(&fixture, "", "");
     }
 }
@@ -1414,9 +1526,10 @@ fn resumed_recording_uses_the_entry_bytes_loaded_before_the_tape_opened() {
     );
 
     let resumed = ReplayTape::load(Path::new(&tape), OnMiss::Fail).expect("finished resumed tape");
-    assert_eq!(resumed.header().script.blake3, loaded.entry_blake3());
+    let resumed_script = resumed.header().script.as_ref().expect("cli recording");
+    assert_eq!(resumed_script.blake3, loaded.entry_blake3());
     assert_ne!(
-        resumed.header().script.blake3,
+        resumed_script.blake3,
         digest_of(Path::new(&script)).expect("replacement digest")
     );
 }
@@ -1839,6 +1952,7 @@ export async function run(ctx) {
             for entry in &mut entries {
                 entry.as_object_mut().unwrap().remove("order");
             }
+            assert_no_drain(&entries);
             let fallback = fixture.file("fallback.ndjson");
             write_lines(&fallback, &entries);
             let unordered = replay(&fallback, 1).await;
@@ -1988,7 +2102,7 @@ export async function run(ctx) {
         use orno_core::events::Redactor;
         use orno_core::execution::{
             RunBindings, RunBuilder, ScriptRef, ScriptTape, TAPE_FORMAT_VERSION, TapeHeader,
-            TapeRecorder, new_run_id,
+            TapeHost, TapeRecorder, new_run_id,
         };
         use orno_core::pipeline::PipelineSpec;
         use orno_core::script::{ScriptLimits, ScriptVm};
@@ -2008,10 +2122,12 @@ export async function run(ctx) {
             Path::new(&tape),
             TapeHeader {
                 format_version: TAPE_FORMAT_VERSION,
-                script: ScriptRef {
+                host: TapeHost::Cli,
+                workflow: None,
+                script: Some(ScriptRef {
                     path: "pipeline.js".to_owned(),
                     blake3: vm.entry_blake3().to_owned(),
-                },
+                }),
                 run_id: run_id.clone(),
                 clock_ms: 0.0,
                 env: BTreeMap::new(),
@@ -2092,6 +2208,7 @@ export async function run(ctx) {
         for entry in &mut entries {
             entry.as_object_mut().unwrap().remove("order");
         }
+        assert_no_drain(&entries);
         for strict in [tape.clone(), fixture.file("call-block.ndjson")] {
             if strict != tape {
                 write_lines(&strict, &entries);
@@ -2327,6 +2444,8 @@ export async function run(ctx) {
                     .map(|mut entry| {
                         if entry["phase"] == "drain" {
                             entry["phase"] = json!("after");
+                            let position = entry.as_object_mut().unwrap().remove("position");
+                            assert!(position.is_some_and(|p| p.is_u64()), "{entry}");
                         }
                         entry
                     })
@@ -2989,7 +3108,8 @@ export async function run(ctx) {
         );
     }
 
-    fn queued_call_block_tape(fixture: &Fixture, tape: &str) -> String {
+    /// The stripped copy, refused for its shutdown positions, and its renumbered control.
+    fn queued_call_block_tape(fixture: &Fixture, tape: &str) -> (String, String) {
         let mut entries = lines(tape);
         assert_eq!(marker(&entries)["stage"], "after_script");
         assert_eq!(marker(&entries)["run_started"], true);
@@ -3023,7 +3143,8 @@ export async function run(ctx) {
                 .iter()
                 .all(|entry| entry.get("order").is_none())
         );
-        fallback
+        let control = orderless_control(fixture, tape, "queued-call-block-control.ndjson");
+        (fallback, control)
     }
 
     fn assert_chronology_miss(events: &[Value]) {
@@ -3063,7 +3184,14 @@ export async function run(ctx) {
         live: &[Value],
         end: &Value,
     ) {
-        let fallback = queued_call_block_tape(fixture, tape);
+        let (stripped, fallback) = queued_call_block_tape(fixture, tape);
+        assert_gap_refused(
+            fixture,
+            worker().args(["replay", &stripped]),
+            &stripped,
+            &[QUEUED_PAYLOAD_CANARY],
+        )
+        .await;
         let offline = replay(tape, 1).await;
         let replayed = assert_interrupted(&offline);
         assert_held_call_cancelled(&offline);
@@ -3250,7 +3378,7 @@ print(peer)
             .collect()
     }
 
-    fn reversed_queue_call_blocks(fixture: &Fixture, tape: &str) -> String {
+    fn reversed_queue_call_blocks(fixture: &Fixture, tape: &str) -> (String, String) {
         let entries = lines(tape);
         assert_eq!(marker(&entries)["queued"].as_array().unwrap().len(), 1);
         let calls: Vec<_> = entries
@@ -3292,7 +3420,14 @@ print(peer)
             let witness = fs::read_to_string(fixture.file("entries")).unwrap();
             assert_eq!(witness.lines().filter(|peer| *peer == "fast").count(), 1);
             assert!(!witness.lines().any(|peer| peer == "slow"));
-            let blocks = reversed_queue_call_blocks(&fixture, &tape);
+            let (stripped, blocks) = reversed_queue_call_blocks(&fixture, &tape);
+            assert_gap_refused(
+                &fixture,
+                worker().args(["replay", &stripped]),
+                &stripped,
+                &[],
+            )
+            .await;
             let offline = replay(&tape, 1).await;
             assert!(event_types(&offline).contains(&"run_started"));
             assert_eq!(gate_terminals(&offline), ["fast#1", "slow#1"]);
@@ -3390,7 +3525,15 @@ print(peer)
             entry.as_object_mut().unwrap().remove("order");
         }
         write_lines(&fallback, &entries);
-        for recording in [&tape, &fallback] {
+        assert_gap_refused(
+            &fixture,
+            worker().args(["replay", &fallback]),
+            &fallback,
+            &[],
+        )
+        .await;
+        let renumbered = orderless_control(&fixture, &tape, "fallback-budget-control.ndjson");
+        for recording in [&tape, &renumbered] {
             let offline = replay(recording, 1).await;
             let replayed = assert_interrupted(&offline);
             assert_eq!(replayed["usage"], end["usage"]);
@@ -3453,7 +3596,7 @@ export async function run(ctx) {
         assert_eq!(node_order("node_started"), ["first#1", "second#1"]);
         assert_eq!(node_order("node_finished"), ["second#1", "first#1"]);
 
-        let mut entries = lines(&tape);
+        let entries = lines(&tape);
         assert_eq!(marker(&entries)["stage"], "during_script");
         let recorded = |id: &str| entries.iter().find(|line| line["node_id"] == id).unwrap();
         assert_eq!(
@@ -3478,12 +3621,16 @@ export async function run(ctx) {
         );
         assert_eq!(terminal(&budget_failure)["usage"], end["usage"]);
 
-        let fallback = fixture.file("fallback-parallel-budget.ndjson");
-        for entry in &mut entries {
-            entry.as_object_mut().unwrap().remove("order");
-        }
-        write_lines(&fallback, &entries);
-        for recording in [&tape, &fallback] {
+        let fallback = strip_order_lines(&fixture, &tape, "fallback-parallel-budget.ndjson");
+        assert_gap_refused(
+            &fixture,
+            worker().args(["replay", &fallback]),
+            &fallback,
+            &[],
+        )
+        .await;
+        let control = orderless_control(&fixture, &tape, "fallback-parallel-budget-control.ndjson");
+        for recording in [&tape, &control] {
             let offline = replay(recording, 1).await;
             assert_eq!(assert_interrupted(&offline)["usage"], end["usage"]);
             assert_eq!(terminal(&offline)["failed_nodes"], end["failed_nodes"]);
@@ -3508,7 +3655,7 @@ export async function run(ctx) {
             "export const prompt = 'altered prompt';",
         )
         .unwrap();
-        for recording in [&tape, &fallback] {
+        for recording in [&tape, &control] {
             let miss = run_command(
                 worker().args(["replay", recording, "--script", &fixture.script()]),
                 1,
@@ -3604,6 +3751,101 @@ exec git "$@"
         let path = fixture.file(name);
         write_lines(&path, &entries);
         path
+    }
+
+    fn is_drain(entry: &Value) -> bool {
+        entry["type"] == "run_event" && entry["phase"] == "drain"
+    }
+
+    /// A stripped tape keeps call-block semantics only while it holds no shutdown event.
+    fn assert_no_drain(entries: &[Value]) {
+        assert!(
+            !entries.iter().any(is_drain),
+            "stripped fixture holds a shutdown event"
+        );
+    }
+
+    /// The stripped tape with its shutdown events renumbered `0..n` in file order,
+    /// so it differs from the refused copy only in what the gap rule needs.
+    fn orderless_control(fixture: &Fixture, tape: &str, name: &str) -> String {
+        let source = lines(tape);
+        let smallest = source
+            .iter()
+            .filter(|entry| is_drain(entry))
+            .map(|entry| entry["position"].as_u64().expect("recorded drain position"))
+            .min()
+            .expect("the control needs a shutdown event");
+        assert!(smallest > 0, "a shutdown event at 0 needs no control");
+        let path = strip_order_lines(fixture, tape, name);
+        let mut entries = lines(&path);
+        for (next, entry) in entries
+            .iter_mut()
+            .filter(|entry| is_drain(entry))
+            .enumerate()
+        {
+            entry["position"] = json!(next);
+        }
+        write_lines(&path, &entries);
+        path
+    }
+
+    /// Every file under the fixture with its size: what a refused replay must leave alone.
+    fn effects(fixture: &Fixture) -> Vec<(PathBuf, u64)> {
+        let mut found = Vec::new();
+        let mut pending = vec![fixture.dir.path().to_path_buf()];
+        while let Some(dir) = pending.pop() {
+            for entry in fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                let meta = fs::symlink_metadata(&path).unwrap();
+                if meta.is_dir() {
+                    pending.push(path);
+                } else {
+                    found.push((path, meta.len()));
+                }
+            }
+        }
+        found.sort();
+        found
+    }
+
+    /// Strict replay refuses the stripped tape's gap before any output or effect.
+    async fn assert_gap_refused(
+        fixture: &Fixture,
+        command: &mut Command,
+        stripped: &str,
+        canaries: &[&str],
+    ) {
+        let names: Vec<String> = lines(stripped)
+            .iter()
+            .filter_map(|entry| {
+                entry["node_id"]
+                    .as_str()
+                    .or_else(|| entry["event"]["server"].as_str())
+                    .map(str::to_owned)
+            })
+            .collect();
+        let before = effects(fixture);
+        let output = timeout(STEP, command.output())
+            .await
+            .expect("bounded command")
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let refusal: Vec<_> = stderr
+            .lines()
+            .filter(|line| line.contains("position 0 is missing"))
+            .collect();
+        assert!(!refusal.is_empty(), "{stderr}");
+        for line in &refusal {
+            for name in &names {
+                assert!(!line.contains(name.as_str()), "{line}");
+            }
+        }
+        for canary in canaries {
+            assert!(!stderr.contains(canary), "stderr exposed canary");
+        }
+        assert_eq!(effects(fixture), before);
     }
 
     #[tokio::test]
@@ -3777,14 +4019,29 @@ export async function run(ctx) {
             assert!(!nodes_for(&offline, "node_started").contains(&"work#2".to_owned()));
             assert_queued_lifecycle(&offline);
 
-            // Stripped copy must miss immediately on chronology well before the 30s deadline.
+            // The stripped copy is refused at load, well before the 30s deadline.
             let stripped =
                 strip_order_lines(&fixture, &tape, &format!("{case_name}-stripped.ndjson"));
             let start = Instant::now();
-            let stripped_events = replay(&stripped, 1).await;
+            assert_gap_refused(
+                &fixture,
+                worker().args(["replay", &stripped]),
+                &stripped,
+                &[],
+            )
+            .await;
             assert!(
                 start.elapsed() < Duration::from_secs(10),
-                "stripped multi-reply tape must fail at classification, not deadline"
+                "stripped multi-reply tape must fail at load, not deadline"
+            );
+            // Its renumbered control must still miss on chronology.
+            let control =
+                orderless_control(&fixture, &tape, &format!("{case_name}-control.ndjson"));
+            let start = Instant::now();
+            let stripped_events = replay(&control, 1).await;
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "renumbered multi-reply control must fail at classification, not deadline"
             );
             assert_chronology_miss(&stripped_events);
             assert!(
@@ -3895,7 +4152,19 @@ export async function run(ctx) {
             assert_eq!(marker(&tape_entries)["queued"].as_array().unwrap().len(), 2);
 
             // Only one reply-bearing call (primary#1) precedes held#1 (unsettled): orderless is unambiguous.
-            let orderless = strip_order_lines(
+            let stripped = strip_order_lines(
+                &fixture,
+                &tape,
+                &format!("fifo-{case_name}-stripped.ndjson"),
+            );
+            assert_gap_refused(
+                &fixture,
+                worker().args(["replay", &stripped]),
+                &stripped,
+                &[],
+            )
+            .await;
+            let orderless = orderless_control(
                 &fixture,
                 &tape,
                 &format!("fifo-{case_name}-orderless.ndjson"),
@@ -4183,19 +4452,31 @@ export async function run(ctx) {
                 "stderr exposed canary: {stderr}"
             );
 
-            // Stripped copy (unchanged AND changed import) must fail closed with <run> and zero canary.
+            // The stripped copy is refused at load and its control fails closed with <run>,
+            // both for the unchanged and the changed import, with zero canary.
             let stripped = strip_order_lines(&fixture, &tape, "canary-two-gate-stripped.ndjson");
+            let control = orderless_control(&fixture, &tape, "canary-two-gate-control.ndjson");
             for arg_val in ["orig", "changed"] {
                 fs::write(
                     fixture.file("payload.js"),
                     format!("export const arg = {};", json!(arg_val)),
                 )
                 .unwrap();
-                let (events, stdout, stderr) = run_command_streams(
+                assert_gap_refused(
+                    &fixture,
                     worker()
                         .env_remove("CANARY_SECRET")
                         .env("RUST_LOG", "debug")
                         .args(["replay", &stripped, "--script", &fixture.script()]),
+                    &stripped,
+                    &[SECRET_CANARY],
+                )
+                .await;
+                let (events, stdout, stderr) = run_command_streams(
+                    worker()
+                        .env_remove("CANARY_SECRET")
+                        .env("RUST_LOG", "debug")
+                        .args(["replay", &control, "--script", &fixture.script()]),
                     1,
                 )
                 .await;
@@ -4300,7 +4581,25 @@ export async function run(ctx) {
                 );
             }
 
-            let orderless = strip_order_lines(&fixture, &tape, "single-reply-orderless.ndjson");
+            let stripped = strip_order_lines(&fixture, &tape, "single-reply-stripped.ndjson");
+            for arg_val in ["changed", "orig"] {
+                fs::write(
+                    fixture.file("payload.js"),
+                    format!("export const arg = {};", json!(arg_val)),
+                )
+                .unwrap();
+                assert_gap_refused(
+                    &fixture,
+                    worker()
+                        .env_remove("CANARY_SECRET")
+                        .env("RUST_LOG", "debug")
+                        .args(["replay", &stripped, "--script", &fixture.script()]),
+                    &stripped,
+                    &[SECRET_CANARY],
+                )
+                .await;
+            }
+            let orderless = orderless_control(&fixture, &tape, "single-reply-orderless.ndjson");
             for recording in [&tape, &orderless] {
                 let (offline, stdout, stderr) = run_command_streams(
                     worker()
@@ -4434,5 +4733,601 @@ export async function run(ctx) {
             assert!(!Path::new(&fixture.file("extra-dispatched")).exists());
             assert_eq!(fs::read_to_string(recording).unwrap(), tape_before);
         }
+    }
+}
+
+// One spy command, so every live effect lands in `spy.log` and replay can prove it ran none.
+#[cfg(unix)]
+mod portable {
+    use std::fs;
+    use std::path::Path;
+
+    use assert_cmd::Command;
+    use orno_core::execution::digest_of;
+    use serde_json::{Value, json};
+
+    use super::{orno, stream};
+
+    const PLAN: &str = r#"export const env = ["ORNO_TEST_ARG"];
+export function plan() {
+  return {
+    workflow: "portable-demo",
+    budget: { max_agent_calls: 1, max_cmd_calls: 4, timeout_secs: 30 },
+    commands: { spy: { argv: ["sh", "-c", "printf '%s\\n' \"$1\" >> spy.log; printf '%s' \"$1\"", "spy"] } },
+  };
+}
+"#;
+    const THREE: &str = r#"["one", ctx.env.ORNO_TEST_ARG, "three"]"#;
+    const UNUSED_CALLS: &str = "run() finished before consuming the recorded calls";
+
+    struct SpyDir {
+        dir: tempfile::TempDir,
+    }
+
+    type Effects = (Option<Vec<u8>>, bool);
+
+    impl SpyDir {
+        fn new() -> Self {
+            let x = Self {
+                dir: tempfile::tempdir().expect("tempdir"),
+            };
+            x.script("three_call.js", PLAN, THREE);
+            x.script("two_call.js", PLAN, r#"["one", "two"]"#);
+            x.script("one_call.js", PLAN, r#"["one"]"#);
+            x.script("empty_call.js", PLAN, r#"[""]"#);
+            x
+        }
+
+        fn script(&self, name: &str, plan: &str, args: &str) {
+            let source = format!(
+                "{plan}export async function run(ctx) {{\n  const out = [];\n  \
+                 for (const a of {args}) out.push((await ctx.cmd.spy([a])).stdout);\n  \
+                 return out;\n}}\n"
+            );
+            fs::write(self.path(name), source).expect("write spy script");
+        }
+
+        fn path(&self, name: &str) -> String {
+            self.dir.path().join(name).display().to_string()
+        }
+
+        fn cmd(&self) -> Command {
+            let mut cmd = orno();
+            cmd.env_remove("ORNO_TEST_ARG").current_dir(self.dir.path());
+            cmd
+        }
+
+        fn live(&self, arg: &str) -> Command {
+            let mut cmd = self.cmd();
+            cmd.env("ORNO_TEST_ARG", arg);
+            cmd
+        }
+
+        fn record(&self, script: &str, arg: &str, tape: &str) -> Vec<Value> {
+            let out = self
+                .live(arg)
+                .args(["run", &self.path(script), "--record", &self.path(tape)])
+                .assert()
+                .success();
+            stream(&out.get_output().stdout)
+        }
+
+        fn spy_log(&self) -> Option<Vec<u8>> {
+            fs::read(self.path("spy.log")).ok()
+        }
+
+        /// The `--record` half is evidence only where the command was given that path.
+        fn effects(&self, record: &str) -> Effects {
+            (self.spy_log(), Path::new(&self.path(record)).exists())
+        }
+
+        fn bytes(&self, name: &str) -> Vec<u8> {
+            fs::read(self.path(name)).expect("read fixture file")
+        }
+
+        fn lines(&self, name: &str) -> Vec<Value> {
+            String::from_utf8(self.bytes(name))
+                .expect("UTF-8 tape")
+                .lines()
+                .map(|line| serde_json::from_str(line).expect("one tape entry per line"))
+                .collect()
+        }
+
+        /// The SDK form of a CLI tape: a `python` host and no script, every other line unchanged.
+        fn python_copy(&self, from: &str, to: &str) {
+            let text = String::from_utf8(self.bytes(from)).expect("UTF-8 tape");
+            let (head, rest) = text.split_once('\n').expect("header line");
+            let mut header: Value = serde_json::from_str(head).expect("header JSON");
+            header["host"] = json!("python");
+            header
+                .as_object_mut()
+                .expect("header object")
+                .remove("script")
+                .expect("a CLI header names its script");
+            fs::write(self.path(to), format!("{header}\n{rest}")).expect("write SDK tape");
+        }
+    }
+
+    fn output(events: &[Value]) -> &Value {
+        &run_finished(events)["output"]
+    }
+
+    fn run_finished(events: &[Value]) -> &Value {
+        &events
+            .iter()
+            .rev()
+            .find(|envelope| envelope["event"]["type"] == "run_finished")
+            .expect("run finished event")["event"]
+    }
+
+    fn nodes(events: &[Value], kind: &str) -> Vec<String> {
+        events
+            .iter()
+            .map(|envelope| &envelope["event"])
+            .filter(|event| event["type"] == kind)
+            .map(|event| event["node_id"].as_str().expect("node id").to_owned())
+            .collect()
+    }
+
+    /// A pre-run refusal: exit 1, no event bytes, and stderr naming the reason.
+    fn refused(cmd: &mut Command, reason: &str) -> String {
+        let out = cmd.assert().code(1);
+        let out = out.get_output();
+        assert!(out.stdout.is_empty(), "refusal emitted events: {out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(stderr.contains(reason), "missing {reason:?}: {stderr}");
+        stderr
+    }
+
+    #[test]
+    fn cli_recording_header_is_format_2() {
+        let x = SpyDir::new();
+        let events = x.record("three_call.js", "a", "rec.ndjson");
+        assert_eq!(output(&events), &json!(["one", "a", "three"]));
+        assert_eq!(x.spy_log().as_deref(), Some(&b"one\na\nthree\n"[..]));
+
+        let header = &x.lines("rec.ndjson")[0];
+        assert_eq!(header["format_version"], 2);
+        assert_eq!(header["host"], "cli");
+        assert_eq!(header["workflow"], "portable-demo");
+        let digest = digest_of(Path::new(&x.path("three_call.js"))).expect("script digest");
+        assert_eq!(header["script"]["blake3"], digest.as_str());
+    }
+
+    #[test]
+    fn cli_empty_stdout_round_trips_as_ran() {
+        let x = SpyDir::new();
+        let events = x.record("empty_call.js", "a", "rec.ndjson");
+        assert_eq!(output(&events), &json!([""]));
+        assert_eq!(x.spy_log().as_deref(), Some(&b"\n"[..]));
+
+        let before = x.effects("none.ndjson");
+        let replayed = x
+            .cmd()
+            .args(["replay", &x.path("rec.ndjson")])
+            .assert()
+            .success();
+        assert_eq!(output(&stream(&replayed.get_output().stdout)), &json!([""]));
+        assert_eq!(x.effects("none.ndjson"), before);
+    }
+
+    #[test]
+    fn cli_v1_tape_is_refused_by_replay_and_resume() {
+        let x = SpyDir::new();
+        fs::write(
+            x.path("v1.js"),
+            "export function plan() {\n  return {\n    \
+             budget: { max_agent_calls: 1, max_cmd_calls: 1, timeout_secs: 30 },\n    \
+             commands: { echo: { argv: [\"echo\"] } },\n  };\n}\n\
+             export async function run(ctx) { return (await ctx.cmd.echo([\"hi\"])).stdout; }\n",
+        )
+        .expect("write v1 script");
+        let header = json!({
+            "type": "header", "format_version": 1,
+            "script": { "path": "v1.js", "blake3": "0".repeat(64) },
+            "run_id": "run_01M9DDSG88FMKWYQMYDZCK8VGH", "clock_ms": 1.0, "env": {},
+        });
+        let call = json!({
+            "type": "call", "node_id": "echo#1", "request_hash": "h", "failure": null,
+            "result": { "stdout": "hi\n", "stderr": "", "exit_code": 0 },
+            "usage": { "tokens": 0, "input_tokens": 0, "output_tokens": 0 },
+            "events": [],
+        });
+        fs::write(x.path("v1.ndjson"), format!("{header}\n{call}\n")).expect("write v1 tape");
+        let before = x.effects("out.ndjson");
+
+        refused(
+            x.cmd().args(["replay", &x.path("v1.ndjson")]),
+            "record the run again",
+        );
+        refused(
+            x.cmd().args([
+                "run",
+                &x.path("v1.js"),
+                "--resume",
+                &x.path("v1.ndjson"),
+                "--record",
+                &x.path("out.ndjson"),
+            ]),
+            "record the run again",
+        );
+        assert_eq!(x.effects("out.ndjson"), before);
+    }
+
+    #[test]
+    fn cli_resume_refuses_identity_mismatch_before_effects() {
+        let x = SpyDir::new();
+        x.record("three_call.js", "a", "rec.ndjson");
+        x.script(
+            "renamed.js",
+            &PLAN.replace("\"portable-demo\"", "\"beta-flow\""),
+            THREE,
+        );
+        let source = x.bytes("rec.ndjson");
+        let before = x.effects("out.ndjson");
+
+        let stderr = refused(
+            x.live("a").args([
+                "run",
+                &x.path("renamed.js"),
+                "--resume",
+                &x.path("rec.ndjson"),
+                "--record",
+                &x.path("out.ndjson"),
+            ]),
+            "the recording's workflow differs from the plan's",
+        );
+        assert!(!stderr.contains("beta-flow"), "{stderr}");
+        assert!(!stderr.contains("portable-demo"), "{stderr}");
+        assert_eq!(x.effects("out.ndjson"), before);
+        assert_eq!(x.bytes("rec.ndjson"), source);
+    }
+
+    #[test]
+    fn cli_replay_of_sdk_tape_requires_script_and_identity() {
+        let x = SpyDir::new();
+        x.record("three_call.js", "a", "rec.ndjson");
+        x.python_copy("rec.ndjson", "py.ndjson");
+        x.script(
+            "bare.js",
+            &PLAN.replace("    workflow: \"portable-demo\",\n", ""),
+            THREE,
+        );
+        let before = x.effects("none.ndjson");
+        let tape = x.path("py.ndjson");
+
+        let stderr = refused(
+            x.cmd().args(["replay", &tape]),
+            "was recorded by python; pass --script <pipeline.js>",
+        );
+        assert!(stderr.contains(&tape), "{stderr}");
+        refused(
+            x.cmd()
+                .args(["replay", &tape, "--script", &x.path("bare.js")]),
+            "workflow identity must match: only the recording names a workflow",
+        );
+        let replayed = x
+            .cmd()
+            .args(["replay", &tape, "--script", &x.path("three_call.js")])
+            .assert()
+            .success();
+        let events = stream(&replayed.get_output().stdout);
+        let spies = ["spy#1", "spy#2", "spy#3"];
+        assert_eq!(nodes(&events, "node_started"), spies);
+        assert_eq!(nodes(&events, "node_finished"), spies);
+        assert_eq!(output(&events), &json!(["one", "a", "three"]));
+        assert_eq!(x.effects("none.ndjson"), before);
+    }
+
+    #[test]
+    fn cli_record_refuses_unsafe_workflows_and_plain_runs_succeed() {
+        const ADMISSION: &str = "the plan's workflow name is not safe to store in a recording";
+        let x = SpyDir::new();
+        let secret_plan = format!(
+            "import {{ secret }} from \"orno\";\nexport const secrets = [\"TOKEN\"];\n{}",
+            PLAN.replace("\"portable-demo\"", "\"placeholder-token\"").replace(
+                "commands: { spy:",
+                "commands: { peek: { argv: [\"true\"], env: { TOKEN: secret(\"TOKEN\") } }, spy:",
+            )
+        );
+        x.script("secret_workflow.js", &secret_plan, THREE);
+        x.script(
+            "pii_workflow.js",
+            &PLAN.replace(
+                "    budget:",
+                "    middleware: { pii: { fields: [{ id: \"flow\", pointer: \"/workflow\", action: \"redact\" }] } },\n    budget:",
+            ),
+            THREE,
+        );
+
+        for script in ["secret_workflow.js", "pii_workflow.js"] {
+            let plain = x
+                .live("a")
+                .args(["run", &x.path(script)])
+                .assert()
+                .success();
+            assert_eq!(
+                output(&stream(&plain.get_output().stdout)),
+                &json!(["one", "a", "three"]),
+                "{script}"
+            );
+
+            let before = x.effects("rec.ndjson");
+            let stderr = refused(
+                x.live("a")
+                    .args(["run", &x.path(script), "--record", &x.path("rec.ndjson")]),
+                ADMISSION,
+            );
+            assert!(!stderr.contains("placeholder-token"), "{script}: {stderr}");
+            assert!(!stderr.contains("portable-demo"), "{script}: {stderr}");
+            assert_eq!(x.effects("rec.ndjson"), before, "{script}");
+        }
+    }
+
+    #[test]
+    fn cli_record_admits_a_safe_workflow_under_secrets_and_pii() {
+        let x = SpyDir::new();
+        // The refusal test's secret and PII settings, with a workflow neither of them touches.
+        let secret_plan = format!(
+            "import {{ secret }} from \"orno\";\nexport const secrets = [\"TOKEN\"];\n{}",
+            PLAN.replace(
+                "commands: { spy:",
+                "commands: { peek: { argv: [\"true\"], env: { TOKEN: secret(\"TOKEN\") } }, spy:",
+            )
+        );
+        x.script("secret_safe.js", &secret_plan, THREE);
+        x.script(
+            "pii_safe.js",
+            &PLAN.replace(
+                "    budget:",
+                "    middleware: { pii: { fields: [{ id: \"note\", pointer: \"/note\", action: \"redact\" }] } },\n    budget:",
+            ),
+            THREE,
+        );
+
+        for (script, tape) in [
+            ("secret_safe.js", "secret.ndjson"),
+            ("pii_safe.js", "pii.ndjson"),
+        ] {
+            let (log, recorded) = x.effects(tape);
+            assert!(!recorded, "{script}");
+            let events = x.record(script, "a", tape);
+            assert_eq!(output(&events), &json!(["one", "a", "three"]), "{script}");
+            let mut expected_log = log.unwrap_or_default();
+            expected_log.extend_from_slice(b"one\na\nthree\n");
+            assert_eq!(x.effects(tape), (Some(expected_log), true), "{script}");
+
+            let lines = x.lines(tape);
+            assert_eq!(lines[0]["format_version"], 2, "{script}");
+            assert_eq!(lines[0]["host"], "cli", "{script}");
+            assert_eq!(lines[0]["workflow"], "portable-demo", "{script}");
+            let calls: Vec<&str> = lines
+                .iter()
+                .filter(|line| line["type"] == "call")
+                .map(|line| line["node_id"].as_str().expect("call node id"))
+                .collect();
+            assert_eq!(calls, ["spy#1", "spy#2", "spy#3"], "{script}");
+        }
+    }
+
+    fn spy_one_events(events: &[Value]) -> Vec<Value> {
+        events
+            .iter()
+            .filter(|envelope| envelope["event"]["node_id"] == "spy#1")
+            .cloned()
+            .collect()
+    }
+
+    fn spy_one_call(lines: &[Value]) -> Value {
+        lines
+            .iter()
+            .find(|line| line["type"] == "call" && line["node_id"] == "spy#1")
+            .expect("spy#1 call")
+            .clone()
+    }
+
+    #[test]
+    fn cli_resume_goes_live_from_first_miss_and_combined_tape_replays() {
+        let x = SpyDir::new();
+        let recorded = x.record("three_call.js", "a", "rec.ndjson");
+        let source = x.bytes("rec.ndjson");
+
+        let resumed = x
+            .live("b")
+            .args([
+                "run",
+                &x.path("three_call.js"),
+                "--resume",
+                &x.path("rec.ndjson"),
+                "--record",
+                &x.path("out.ndjson"),
+            ])
+            .assert()
+            .success();
+        let resumed = stream(&resumed.get_output().stdout);
+        assert_eq!(output(&resumed), &json!(["one", "b", "three"]));
+        assert_eq!(
+            x.spy_log().as_deref(),
+            Some(&b"one\na\nthree\nb\nthree\n"[..])
+        );
+        assert_eq!(x.bytes("rec.ndjson"), source);
+
+        assert_eq!(spy_one_events(&resumed), spy_one_events(&recorded));
+
+        let source_lines = x.lines("rec.ndjson");
+        let out_lines = x.lines("out.ndjson");
+        let calls: Vec<&Value> = out_lines
+            .iter()
+            .filter(|line| line["type"] == "call")
+            .collect();
+        assert_eq!(calls.len(), 3);
+        let (old, new) = (spy_one_call(&source_lines), spy_one_call(&out_lines));
+        for field in ["result", "usage", "order"] {
+            assert_eq!(new[field], old[field], "{field}");
+        }
+        let header = &out_lines[0];
+        assert_eq!(header["format_version"], 2);
+        assert_eq!(header["host"], "cli");
+        assert_eq!(header["workflow"], "portable-demo");
+
+        let before = x.effects("none.ndjson");
+        let replayed = x
+            .cmd()
+            .args(["replay", &x.path("out.ndjson")])
+            .assert()
+            .success();
+        assert_eq!(
+            output(&stream(&replayed.get_output().stdout)),
+            &json!(["one", "b", "three"])
+        );
+        assert_eq!(x.effects("none.ndjson"), before);
+    }
+
+    #[test]
+    fn cli_replay_of_two_call_python_tape_with_one_call_script_misses() {
+        let x = SpyDir::new();
+        x.record("two_call.js", "a", "rec.ndjson");
+        x.python_copy("rec.ndjson", "py.ndjson");
+        let before = x.effects("none.ndjson");
+
+        let missed = x
+            .cmd()
+            .args([
+                "replay",
+                &x.path("py.ndjson"),
+                "--script",
+                &x.path("one_call.js"),
+            ])
+            .assert()
+            .code(1);
+        let events = stream(&missed.get_output().stdout);
+        assert_eq!(nodes(&events, "node_started"), ["spy#1"]);
+        assert_eq!(nodes(&events, "node_finished"), ["spy#1"]);
+        let finished = events
+            .iter()
+            .map(|envelope| &envelope["event"])
+            .find(|event| event["type"] == "node_finished")
+            .expect("spy#1 finished");
+        assert!(finished["failure"].is_null(), "{finished:?}");
+        let error = &run_finished(&events)["error"];
+        assert_eq!(error["kind"], "replay_miss");
+        assert_eq!(error["node_id"], "<run>");
+        assert_eq!(error["reason"], UNUSED_CALLS);
+        assert_eq!(x.effects("none.ndjson"), before);
+    }
+
+    fn call_node(line: &str) -> Option<String> {
+        let entry: Value = serde_json::from_str(line).expect("tape entry");
+        (entry["type"] == "call")
+            .then(|| entry["node_id"].as_str().map(str::to_owned))
+            .flatten()
+    }
+
+    /// Writes `gapped.ndjson` without spy#2 and `torn.ndjson` with spy#2 torn after spy#3;
+    /// returns spy#2's first position.
+    fn write_gapped_tapes(x: &SpyDir, text: &str) -> u64 {
+        let second: Value = text
+            .lines()
+            .find(|line| call_node(line).as_deref() == Some("spy#2"))
+            .map(|line| serde_json::from_str(line).expect("spy#2 entry"))
+            .expect("spy#2 is recorded");
+        let k = second["order"][0].as_u64().expect("spy#2 has a position");
+        let kept: Vec<&str> = text
+            .lines()
+            .filter(|line| call_node(line).as_deref() != Some("spy#2"))
+            .collect();
+        fs::write(x.path("gapped.ndjson"), format!("{}\n", kept.join("\n"))).expect("gapped");
+        // Tearing spy#2 after the complete spy#3 still leaves its positions missing.
+        fs::write(
+            x.path("torn.ndjson"),
+            format!(
+                "{}\n{{\"type\":\"call\",\"node_id\":\"spy#2\",\"or",
+                kept.join("\n")
+            ),
+        )
+        .expect("torn gapped");
+        k
+    }
+
+    /// Cutting spy#3 instead leaves a contiguous prefix: it loads and misses at spy#2.
+    fn assert_contiguous_prefix_misses(x: &SpyDir, text: &str, before: &Effects) {
+        let prefix: Vec<&str> = text
+            .lines()
+            .filter(|line| !matches!(call_node(line).as_deref(), Some("spy#2" | "spy#3")))
+            .collect();
+        fs::write(
+            x.path("prefix.ndjson"),
+            format!(
+                "{}\n{{\"type\":\"call\",\"node_id\":\"spy#3\",\"or",
+                prefix.join("\n")
+            ),
+        )
+        .expect("torn contiguous prefix");
+        let missed = x
+            .cmd()
+            .args(["replay", &x.path("prefix.ndjson")])
+            .assert()
+            .code(1);
+        let events = stream(&missed.get_output().stdout);
+        assert_eq!(
+            nodes(&events, "node_finished").first().map(String::as_str),
+            Some("spy#1")
+        );
+        let error = &run_finished(&events)["error"];
+        assert_eq!(error["kind"], "replay_miss");
+        assert_eq!(error["node_id"], "spy#2");
+        assert_eq!(&x.effects("none.ndjson"), before);
+    }
+
+    #[test]
+    fn cli_gapped_recording_is_refused_by_replay_and_resumes_live() {
+        let x = SpyDir::new();
+        x.record("three_call.js", "a", "rec.ndjson");
+        let text = String::from_utf8(x.bytes("rec.ndjson")).expect("UTF-8 tape");
+        let k = write_gapped_tapes(&x, &text);
+
+        let reason = format!("position {k} is missing");
+        let before = x.effects("none.ndjson");
+        for tape in ["gapped.ndjson", "torn.ndjson"] {
+            let stderr = refused(x.cmd().args(["replay", &x.path(tape)]), &reason);
+            assert!(!stderr.contains("spy"), "{tape}: {stderr}");
+        }
+        assert_eq!(x.effects("none.ndjson"), before);
+        assert_contiguous_prefix_misses(&x, &text, &before);
+
+        let gapped = x.bytes("gapped.ndjson");
+        let resumed = x
+            .live("a")
+            .args([
+                "run",
+                &x.path("three_call.js"),
+                "--resume",
+                &x.path("gapped.ndjson"),
+                "--record",
+                &x.path("out.ndjson"),
+            ])
+            .assert()
+            .success();
+        assert_eq!(
+            output(&stream(&resumed.get_output().stdout)),
+            &json!(["one", "a", "three"])
+        );
+        assert_eq!(
+            x.spy_log().as_deref(),
+            Some(&b"one\na\nthree\na\nthree\n"[..])
+        );
+        assert_eq!(x.bytes("gapped.ndjson"), gapped);
+
+        let before = x.effects("none.ndjson");
+        let replayed = x
+            .cmd()
+            .args(["replay", &x.path("out.ndjson")])
+            .assert()
+            .success();
+        assert_eq!(
+            output(&stream(&replayed.get_output().stdout)),
+            &json!(["one", "a", "three"])
+        );
+        assert_eq!(x.effects("none.ndjson"), before);
     }
 }

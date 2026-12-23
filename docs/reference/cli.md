@@ -39,8 +39,8 @@ orno run <PIPELINE> [OPTIONS]
 | `--max-node-output-bytes <BYTES>` | integer   | Cap on a command's captured `stdout` and `stderr`, per stream. Default 8 MiB. Past the cap the prefix is kept, the child keeps running, and one `node_output_truncated` event is emitted per stream. |
 | `--max-parallel <N>`              | integer   | Most `ctx.agent`, `ctx.cmd`, `ctx.worktree.create` and `ctx.merge` calls in flight at once, and the rest wait in call order. Default 4. Accepts 1 to 4294967295; `0` is refused.                                                      |
 | `--progress`                     | flag      | Show call starts, finishes, and counts by phase on stderr. |
-| `--record <PATH>`                 | path      | Write every agent and command call to this file for `orno replay` and `--resume`. Fails if the file exists. The file is created with mode 0600.                          |
-| `--resume <PATH>`                 | path      | Answer calls using the [recording's matching rules](pipeline-js.md#recording-replay-and-resume), then run live from the first miss. Keeps the recorded run id and clock. Add `--record` to save the combined run. |
+| `--record <PATH>`                 | path      | Write every agent and command call to this file for `orno replay` and `--resume`. Fails if the file exists. The file is created with mode 0600. Refused before any effect when privacy rules or secret redaction would change the plan's [`workflow`](pipeline-js.md#recording-replay-and-resume): `the plan's workflow name is not safe to store in a recording`. |
+| `--resume <PATH>`                 | path      | Answer calls using the [recording's matching rules](pipeline-js.md#recording-replay-and-resume), then run live from the first miss. Keeps the recorded run id and clock. Refuses a recording from an earlier format, or one whose host or workflow does not match the plan, as `orno replay` does. Does not check the script hash or the recorded positions, so a recording with a missing position plays live from its first miss. Add `--record` to save the combined run. |
 
 Each dotenv file is limited to 1 MiB. On Unix, use mode `0600` for `--secrets-file` and any `--env-file` that contains a declared secret. A file with mode `0644` can supply declared environment values. The dialect supports `KEY=VAL` lines, `#` comments, an optional `export ` prefix, and multiline single or double quotes. Single-quoted values are literal. In double quotes, `\n` represents a newline. Orno does not expand variables.
 
@@ -78,10 +78,22 @@ orno replay <RECORDING> [--script <PATH>] [--progress]
 | Argument / flag   | Required | Description                                                                                                       |
 | ----------------- | -------- | ----------------------------------------------------------------------------------------------------------------- |
 | `<RECORDING>`     | yes      | A file written by `orno run --record`.                                                                            |
-| `--script <PATH>` | no       | The pipeline file, when it is not at the path the recording names (resolved from the recording's directory). Its BLAKE3 hash must equal the recorded one. |
+| `--script <PATH>` | no       | The pipeline file, when it is not at the path the recording names (resolved from the recording's directory). When the recording names a script, the file's BLAKE3 hash must equal the recorded one. Required for a recording made by an SDK host, which names no script. Without it replay fails with `` `<RECORDING>` was recorded by python; pass --script <pipeline.js> `` (or `node`). |
 | `--progress`     | no       | Show replayed calls and counts by phase on stderr. |
 
 The recorded `env` values are used, secrets are masked, and the recorded run id and clock are reused. A call the recording cannot answer ends the run with `run_finished.error.kind: "replay_miss"` and exit `1`. A recording closed by graceful cancellation replays to its recorded interruption boundary and also exits `1`. See [Recording, replay and resume](pipeline-js.md#recording-replay-and-resume).
+
+Replay refuses before it emits any event, with stdout empty and exit `1`, when:
+
+- the recording is from an earlier format: `it is version 1; record the run again with this build`.
+- the script changed since it was recorded: `` `<PATH>` changed since it was recorded ``.
+- its host or workflow does not match the plan: `cannot be played here: ...`, with the reasons listed under [Recording, replay and resume](pipeline-js.md#recording-replay-and-resume).
+- a shutdown event has no position: `a shutdown event has no position`.
+- an event recorded before or after the script carries a position: `a positioned event is outside the shutdown phase`.
+- any position is missing: `position N is missing`. Torn recordings from a killed run and recordings whose calls carry no positions are checked the same way.
+- a recording that holds shutdown events uses one position twice, across two calls, a call and an event, or two events: `position N is used twice`. A missing position is reported first. A recording without shutdown events is not refused for calls that share a position; its calls replay as call blocks.
+
+Use `orno run --resume` for a recording with a missing or repeated position, or record the run again.
 
 ```bash
 orno replay run.ndjson

@@ -11,7 +11,9 @@ pub mod tape;
 #[cfg(test)]
 pub(crate) mod trace_capture;
 
-pub use tape::{TapeFile, read_tape};
+pub use tape::TapeFile;
+#[cfg(test)]
+pub(crate) use tape::read_tape;
 
 #[expect(
     clippy::trivially_copy_pass_by_ref,

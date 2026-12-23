@@ -985,5 +985,10 @@ interface PlanSpec {
   middleware?: MiddlewareConfig;
   /** Retry policy for every agent's LLM calls; an agent's `retry` overrides it. */
   retry?: RetryPolicy | null;
+  /**
+   * Name that lets a recording replay on another host: 1-128 characters of
+   * `A-Z a-z 0-9 . _ : / -`.
+   */
+  workflow?: string | null;
 }
 // END GENERATED pipeline types

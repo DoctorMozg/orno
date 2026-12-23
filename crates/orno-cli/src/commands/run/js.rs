@@ -13,14 +13,14 @@ use orno_core::agent::loop_agent::LoopHooks;
 use orno_core::events::{EventSink, Redactor, StreamingSink};
 use orno_core::execution::{
     RunBindings, RunBuilder, RunCompletion, RunPreparationError, ScriptRunOutcome, ScriptTape,
-    TapeHeader, new_run_id,
+    TapeHeader, TapeHost, new_run_id,
 };
 use orno_core::pipeline::{PipelineSpec, ValidationOptions};
 use orno_core::script::ScriptVm;
 use orno_core::tool::CallbackHub;
 use tokio::task::JoinSet;
 
-use super::js_tape::{HeaderInputs, open_resume, start_recording};
+use super::js_tape::{HeaderInputs, admit_workflow, open_resume, start_recording};
 use super::mcp::{
     FileOutput, check_startup_output, report_startup_failure, report_startup_interrupt,
 };
@@ -222,6 +222,10 @@ async fn run_managed(
         hooks,
     } = prepared;
     let resume = open_resume(&flags).await?;
+    let is_file = matches!(runtime, Runtime::File { .. });
+    if is_file && let Some(tape) = &resume {
+        tape.check_playback(TapeHost::Cli, plan.workflow.as_deref())?;
+    }
     let policy_digest = if flags.record.is_some() || resume.is_some() {
         TapeHeader::policy_digest(&plan)
     } else {
@@ -233,6 +237,16 @@ async fn run_managed(
             "recording middleware policy does not match the pipeline"
         );
     }
+    // Refused before preflight, so no effect has happened and no record file exists.
+    let workflow = if is_file && flags.record.is_some() {
+        admit_workflow(
+            plan.workflow.as_deref(),
+            &plan.default_middleware(),
+            &redactor,
+        )?
+    } else {
+        None
+    };
     let (run_id, clock_ms) = match (&runtime, &resume) {
         (Runtime::Sdk(session), _) => (session.run_id.clone(), clock_now_ms()),
         (_, Some(tape)) => (tape.header().run_id.clone(), tape.header().clock_ms),
@@ -282,6 +296,7 @@ async fn run_managed(
                     clock_ms,
                     env: &env,
                     policy_digest,
+                    workflow: workflow.as_deref(),
                 },
                 sink.clone(),
             )
@@ -1084,10 +1099,12 @@ mod tests {
             path,
             TapeHeader {
                 format_version: TAPE_FORMAT_VERSION,
-                script: ScriptRef {
+                host: TapeHost::Cli,
+                workflow: None,
+                script: Some(ScriptRef {
                     path: "pipeline.js".to_string(),
                     blake3: "0".repeat(64),
-                },
+                }),
                 run_id: "run_fixture".to_string(),
                 clock_ms: 0.0,
                 env: BTreeMap::new(),

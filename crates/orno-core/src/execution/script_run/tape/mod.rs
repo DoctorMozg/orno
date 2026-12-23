@@ -17,6 +17,7 @@
 mod order;
 mod recorder;
 mod replay;
+mod timeline;
 
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
@@ -40,7 +41,7 @@ pub(crate) use replay::Decision;
 pub use replay::{OnMiss, ReplayTape};
 
 /// Version of the recording layout, checked on load.
-pub const TAPE_FORMAT_VERSION: u32 = 1;
+pub const TAPE_FORMAT_VERSION: u32 = 2;
 
 /// How a run records and replays its calls. The default does neither.
 #[derive(Debug, Clone, Default)]
@@ -134,13 +135,42 @@ fn relative_to(path: &Path, base: &Path) -> Option<PathBuf> {
     Some(out)
 }
 
+/// The kind of host that wrote a recording.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum TapeHost {
+    /// `orno run` with a pipeline file.
+    Cli,
+    /// The Python SDK.
+    Python,
+    /// The TypeScript SDK.
+    Node,
+}
+
+impl std::fmt::Display for TapeHost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Cli => "cli",
+            Self::Python => "python",
+            Self::Node => "node",
+        })
+    }
+}
+
 /// First line of a recording: everything a replay must pin to get the same
 /// run. `run_id` and `clock_ms` seed `Math.random`, `Date` and the fence
 /// nonce.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TapeHeader {
     pub format_version: u32,
-    pub script: ScriptRef,
+    pub host: TapeHost,
+    /// The plan's `workflow`, which lets another host play the recording.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow: Option<String>,
+    /// The pipeline file; present exactly when `host` is `cli`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script: Option<ScriptRef>,
     pub run_id: String,
     pub clock_ms: f64,
     /// The original declared `env` values, checked before recording.
@@ -236,8 +266,7 @@ impl CallResult {
 /// What a call charged to the run budget, so a replay spends the same.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct CallUsage {
-    /// Tokens charged to the token budget; tapes before 3.0 call it `tokens`.
-    #[serde(alias = "tokens")]
+    /// Tokens charged to the token budget.
     pub total_tokens: u64,
     pub input_tokens: u64,
     pub output_tokens: u64,
@@ -296,6 +325,9 @@ impl CallEntry {
 pub(crate) struct RunEventLine {
     pub(crate) phase: TapePhase,
     pub(crate) event: Event,
+    /// Publication position of a shutdown-phase event, shared with call `order`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) position: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

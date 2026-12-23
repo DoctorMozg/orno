@@ -1,23 +1,26 @@
 //! The reading side of a recording: loads it and decides, call by call,
 //! whether a call is answered from it.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::OnceLock;
 
+use serde_json::Value;
 use tracing::instrument;
 
 use crate::error::TapeError;
 use crate::events::Event;
+use crate::pipeline::is_valid_workflow;
 use crate::script::HostCall;
-use crate::util::read_tape;
 #[cfg(all(test, unix))]
 use crate::util::tape::REPLAY_LOAD_PROBE;
+use crate::util::tape::TapeReader;
 
 use super::order::Publication;
+use super::timeline::{self, OrderScan, Split};
 use super::{
     CallEntry, CallLine, CallResult, InterruptStage, QueuedCall, TAPE_FORMAT_VERSION, TapeHeader,
-    TapeLine, TapePhase,
+    TapeHost, TapeLine, TapePhase,
 };
 
 /// What to do with a call the recording cannot answer.
@@ -69,12 +72,19 @@ enum AfterScriptQueueMode {
 
 #[derive(Debug, Clone)]
 pub struct ReplayTape {
+    /// The file as given to [`Self::load`], for error messages.
+    path: String,
     header: TapeHeader,
     /// Keyed by node id, with each entry's line order for tie-breaking.
     calls: HashMap<String, (usize, CallLine)>,
     /// Built on the first full-hash fallback from the remaining replayable calls.
     fallback: OnceLock<HashMap<String, VecDeque<String>>>,
+    /// Resume only: recorded ids consumed by a call under another id, so still recorded.
+    displaced: HashSet<String>,
+    /// Unpositioned events before and after the run, in file order.
     run_events: Vec<(TapePhase, Event)>,
+    /// Shutdown events recorded after every call publication, in position order.
+    trailing: Vec<Event>,
     interruption: Option<(InterruptStage, bool)>,
     queued: VecDeque<QueuedCall>,
     after_script_queue_mode: AfterScriptQueueMode,
@@ -96,29 +106,47 @@ impl ReplayTape {
 
     /// Load a recording. A torn last line, left by a killed run, is dropped.
     ///
+    /// The file is opened once and its header checked before any other line
+    /// is decoded.
+    ///
+    /// Strict replay (`OnMiss::Fail`) checks that calls and shutdown events
+    /// cover one publication order; resume drops recorded run events.
+    ///
     /// Errors: `TapeError::Io` for an unreadable or malformed file,
     /// `Header` when the first line is not a current header,
-    /// `DuplicateCall` when two entries share a node id.
+    /// `DuplicateCall` when two entries share a node id,
+    /// `Timeline` when strict replay cannot order the recorded positions.
     pub fn load(path: &Path, on_miss: OnMiss) -> Result<Self, TapeError> {
         let shown = path.display().to_string();
-        let lines: Vec<TapeLine> = read_tape(path).map_err(|source| TapeError::Io {
+        let io = |source| TapeError::Io {
             path: shown.clone(),
             source,
-        })?;
-        let mut lines = lines.into_iter();
-        let header = read_header(lines.next(), &shown)?;
-        let (calls, run_events, interruption, queued, publications, after_script_queue_mode) =
-            load_entries(lines, &shown, on_miss)?;
+        };
+        let mut reader = TapeReader::open(path).map_err(io)?;
+        let header = read_header(reader.next_raw().map_err(io)?, &shown)?;
+        let (lines, torn_tail) = reader.decode_rest::<TapeLine>().map_err(io)?;
+        let LoadedEntries {
+            calls,
+            run_events,
+            trailing,
+            interruption,
+            queued,
+            publications,
+            after_script_queue_mode,
+        } = load_entries(lines.into_iter(), &shown, on_miss, torn_tail)?;
         tracing::debug!(
             calls = calls.len(),
             ordered_publications = publications.len(),
             "recording loaded"
         );
         Ok(Self {
+            path: shown,
             header,
             calls,
             fallback: OnceLock::new(),
+            displaced: HashSet::new(),
             run_events,
+            trailing,
             interruption,
             queued,
             after_script_queue_mode,
@@ -161,12 +189,42 @@ impl ReplayTape {
         &self.header
     }
 
-    /// The recorded run-level events of `phase`, in order.
+    /// Whether a `target` host running a plan with `workflow` may play this recording.
+    ///
+    /// Errors: `TapeError::Identity` when the workflows differ, only one side
+    /// names one, or neither does and the hosts differ.
+    pub fn check_playback(
+        &self,
+        target: TapeHost,
+        workflow: Option<&str>,
+    ) -> Result<(), TapeError> {
+        let reason = match (self.header.workflow.as_deref(), workflow) {
+            (Some(recorded), Some(plan)) if recorded != plan => {
+                "the recording's workflow differs from the plan's"
+            },
+            (Some(_), None) => "workflow identity must match: only the recording names a workflow",
+            (None, Some(_)) => "workflow identity must match: only the plan names a workflow",
+            (None, None) if self.header.host != target => {
+                "cross-host playback needs the same plan workflow on both sides"
+            },
+            _ => return Ok(()),
+        };
+        Err(TapeError::Identity {
+            path: self.path.clone(),
+            reason,
+        })
+    }
+
+    /// The recorded run-level events of `phase`, in order. For
+    /// [`TapePhase::Drain`] only the events after every call publication;
+    /// earlier ones publish with the call publication they preceded.
     pub fn run_events(&self, phase: TapePhase) -> impl Iterator<Item = &Event> {
+        let trailing = (phase == TapePhase::Drain).then_some(self.trailing.iter());
         self.run_events
             .iter()
             .filter(move |(p, _)| *p == phase)
             .map(|(_, event)| event)
+            .chain(trailing.into_iter().flatten())
     }
 
     /// The recorded boundary of a graceful interruption, if present.
@@ -399,7 +457,12 @@ impl ReplayTape {
         };
         let key = if own_matches && !lacks_reply {
             Some(recorded_id.to_string())
-        } else if ordered_node.is_some() || lacks_reply || self.has_after_script_queue() {
+        } else if ordered_node.is_some()
+            || lacks_reply
+            || self.has_after_script_queue()
+            // Resume runs a never-recorded call live rather than borrow a later equal request.
+            || (own.is_none() && !self.is_offline() && !self.displaced.contains(recorded_id))
+        {
             None
         } else {
             match hash {
@@ -439,6 +502,9 @@ impl ReplayTape {
                         recorded.id = %entry.node_id,
                         "replaying a call recorded under another id"
                     );
+                    if !self.is_offline() {
+                        self.displaced.insert(entry.node_id.clone());
+                    }
                     entry.renumber(node_id);
                 }
                 // Resume publishes the freshly protected result under current conditions.
@@ -460,29 +526,36 @@ impl ReplayTape {
     }
 }
 
-type LoadedEntries = (
-    HashMap<String, (usize, CallLine)>,
-    Vec<(TapePhase, Event)>,
-    Option<(InterruptStage, bool)>,
-    VecDeque<QueuedCall>,
-    VecDeque<Publication>,
-    AfterScriptQueueMode,
-);
+struct LoadedEntries {
+    calls: HashMap<String, (usize, CallLine)>,
+    run_events: Vec<(TapePhase, Event)>,
+    trailing: Vec<Event>,
+    interruption: Option<(InterruptStage, bool)>,
+    queued: VecDeque<QueuedCall>,
+    publications: VecDeque<Publication>,
+    after_script_queue_mode: AfterScriptQueueMode,
+}
 
 fn load_entries(
     lines: impl Iterator<Item = TapeLine>,
     shown: &str,
     on_miss: OnMiss,
+    torn_tail: bool,
 ) -> Result<LoadedEntries, TapeError> {
+    let strict = on_miss == OnMiss::Fail;
     let (mut calls, mut run_events, mut interruption) = (HashMap::new(), Vec::new(), None);
     let mut queued = VecDeque::new();
-    let mut positions = (on_miss == OnMiss::Fail).then(Vec::new);
+    let mut positions = strict.then(Vec::new);
+    let mut scan = OrderScan::default();
     let mut timeline = TimelineScan::default();
     for (order, line) in lines.enumerate() {
         match line {
             TapeLine::Call(mut line) => {
                 let node_id = line.entry.node_id.clone();
                 timeline.observe_call(&line);
+                if strict {
+                    scan.observe(line.order.as_deref());
+                }
                 collect_call_order(&mut positions, &mut line);
                 if calls.insert(node_id.clone(), (order, line)).is_some() {
                     return Err(TapeError::DuplicateCall {
@@ -491,7 +564,9 @@ fn load_entries(
                     });
                 }
             },
-            TapeLine::RunEvent(line) => run_events.push((line.phase, line.event)),
+            // Resume publishes only its own live run events.
+            TapeLine::RunEvent(line) if strict => run_events.push(line),
+            TapeLine::RunEvent(_) => {},
             TapeLine::Interrupted {
                 stage,
                 run_started,
@@ -508,12 +583,24 @@ fn load_entries(
             TapeLine::Header(_) => return Err(header_error(shown, "a second header follows")),
         }
     }
-    let mut publications = Publication::schedule(positions.unwrap_or_default());
+    let (mut split, run_events) = if strict {
+        timeline::split(positions, &scan, run_events, torn_tail, shown)?
+    } else {
+        (Split::default(), Vec::new())
+    };
     let queued_run_started = interruption.and_then(|(stage, started)| {
         (stage == InterruptStage::AfterScript && !queued.is_empty()).then_some(started)
     });
-    let mode = timeline.classify(queued_run_started, &calls, &mut publications);
-    Ok((calls, run_events, interruption, queued, publications, mode))
+    let mode = timeline.classify_schedule(queued_run_started, &calls, &mut split);
+    Ok(LoadedEntries {
+        calls,
+        run_events,
+        trailing: split.trailing,
+        interruption,
+        queued,
+        publications: split.publications,
+        after_script_queue_mode: mode,
+    })
 }
 
 #[derive(Default)]
@@ -569,6 +656,30 @@ impl TimelineScan {
                 self.saw_missing_order = true;
             },
         }
+    }
+
+    fn classify_schedule(
+        &self,
+        queued_run_started: Option<bool>,
+        calls: &HashMap<String, (usize, CallLine)>,
+        split: &mut Split,
+    ) -> AfterScriptQueueMode {
+        let held: usize = split
+            .publications
+            .iter()
+            .map(Publication::run_event_count)
+            .sum();
+        let mode = self.classify(queued_run_started, calls, &mut split.publications);
+        if mode == AfterScriptQueueMode::InsufficientTimeline {
+            split.withheld += held + std::mem::take(&mut split.trailing).len();
+        }
+        if split.withheld > 0 {
+            tracing::warn!(
+                withheld = split.withheld,
+                "recording cannot place its shutdown events; withholding them"
+            );
+        }
+        mode
     }
 
     fn classify(
@@ -639,15 +750,51 @@ fn collect_call_order(capture: &mut Option<Vec<(u64, Publication)>>, line: &mut 
     }
 }
 
-fn read_header(line: Option<TapeLine>, path: &str) -> Result<TapeHeader, TapeError> {
-    let Some(TapeLine::Header(header)) = line else {
-        return Err(header_error(path, "the first line is not a header"));
+/// Check the first raw line before anything else is decoded, so a recording
+/// of another format is refused for its version, not for a later line.
+fn read_header(first: Option<(Vec<u8>, bool)>, path: &str) -> Result<TapeHeader, TapeError> {
+    let not_a_header = || header_error(path, "the first line is not a header");
+    let Some((line, _)) = first else {
+        return Err(not_a_header());
     };
-    if header.format_version != TAPE_FORMAT_VERSION {
+    let Ok(Value::Object(fields)) = serde_json::from_slice::<Value>(&line) else {
+        return Err(not_a_header());
+    };
+    if fields.get("type").and_then(Value::as_str) != Some("header") {
+        return Err(not_a_header());
+    }
+    let version = fields.get("format_version");
+    if version.and_then(Value::as_u64) != Some(u64::from(TAPE_FORMAT_VERSION)) {
+        let shown = match version {
+            Some(Value::Number(number)) => number.to_string(),
+            _ => "unknown".to_owned(),
+        };
         return Err(header_error(
             path,
-            format!("it is version {}", header.format_version),
+            format!("it is version {shown}; record the run again with this build"),
         ));
+    }
+    // Serde's message could echo header values, so it is not shown.
+    let header: TapeHeader = serde_json::from_value(Value::Object(fields))
+        .map_err(|_| header_error(path, "its header is malformed"))?;
+    match (header.host, header.script.is_some()) {
+        (TapeHost::Cli, false) => {
+            return Err(header_error(path, "a cli recording must name its script"));
+        },
+        (host, true) if host != TapeHost::Cli => {
+            return Err(header_error(
+                path,
+                format!("a {host} recording must not name a script"),
+            ));
+        },
+        _ => {},
+    }
+    if header
+        .workflow
+        .as_deref()
+        .is_some_and(|name| !is_valid_workflow(name))
+    {
+        return Err(header_error(path, "its workflow name is not valid"));
     }
     Ok(header)
 }
@@ -672,10 +819,12 @@ mod tape_tests {
         let path = dir.path().join("run.ndjson");
         let header = TapeLine::Header(TapeHeader {
             format_version: TAPE_FORMAT_VERSION,
-            script: ScriptRef {
+            host: TapeHost::Cli,
+            workflow: None,
+            script: Some(ScriptRef {
                 path: "pipeline.js".to_string(),
                 blake3: "test".to_string(),
-            },
+            }),
             run_id: "test".to_string(),
             clock_ms: 0.0,
             env: Default::default(),
@@ -713,7 +862,7 @@ mod tape_tests {
 
     #[test]
     fn exact_match_takes_priority_then_fallback_uses_remaining_tape_order() {
-        let mut tape = load_tape(OnMiss::GoLive, false);
+        let mut tape = load_tape(OnMiss::Fail, false);
         for (id, expected) in [("cmd#3", 3), ("cmd#5", 1), ("cmd#6", 4)] {
             let Decision::Replay(entry) = tape.decide(id, "H", None) else {
                 panic!("expected a recorded reply for {id}");
@@ -724,6 +873,19 @@ mod tape_tests {
             );
         }
         assert_eq!(tape.unused(), 1);
+    }
+
+    #[test]
+    fn missing_id_closes_resume_even_when_another_call_has_the_same_hash() {
+        let mut tape = load_tape(OnMiss::GoLive, false);
+        let Decision::Replay(line) = tape.decide("cmd#3", "H", None) else {
+            panic!("expected the exact reply before the miss");
+        };
+        assert!(matches!(line.entry.result, CallResult::Resolved(value) if value == json!(3)));
+
+        // cmd#1 and cmd#4 still match H, and cmd#2 has its own exact reply.
+        assert!(matches!(tape.decide("cmd#5", "H", None), Decision::Live));
+        assert!(matches!(tape.decide("cmd#2", "K", None), Decision::Live));
     }
 
     #[test]

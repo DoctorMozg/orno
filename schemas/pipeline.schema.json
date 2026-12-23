@@ -74,6 +74,13 @@
           "type": "null"
         }
       ]
+    },
+    "workflow": {
+      "description": "Name that lets a recording replay on another host: 1-128 characters of\n`A-Z a-z 0-9 . _ : / -`.",
+      "type": [
+        "string",
+        "null"
+      ]
     }
   },
   "additionalProperties": false,

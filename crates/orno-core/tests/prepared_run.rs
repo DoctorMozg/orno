@@ -256,7 +256,7 @@ mod managed {
     use orno_core::execution::RunPreparation;
     use orno_core::execution::{
         InterruptStage, OnMiss, PreparedRun, ReplayTape, ScriptRef, TAPE_FORMAT_VERSION,
-        TapeHeader, TapeIoHooks, TapePhase, TapeRecorder,
+        TapeHeader, TapeHost, TapeIoHooks, TapePhase, TapeRecorder,
     };
     use tokio::sync::{Notify, oneshot};
     use tokio::time::timeout;
@@ -279,10 +279,12 @@ mod managed {
             &tape,
             TapeHeader {
                 format_version: TAPE_FORMAT_VERSION,
-                script: ScriptRef {
+                host: TapeHost::Cli,
+                workflow: None,
+                script: Some(ScriptRef {
                     path: "pipeline.js".into(),
                     blake3: "fixture".into(),
-                },
+                }),
                 run_id: run_id.clone(),
                 clock_ms: 0.0,
                 env: BTreeMap::new(),
@@ -1026,10 +1028,12 @@ for line in sys.stdin:
             &tape,
             TapeHeader {
                 format_version: TAPE_FORMAT_VERSION,
-                script: ScriptRef {
+                host: TapeHost::Cli,
+                workflow: None,
+                script: Some(ScriptRef {
                     path: "pipeline.js".to_owned(),
                     blake3: vm.entry_blake3().to_owned(),
-                },
+                }),
                 run_id: run_id.clone(),
                 clock_ms: 0.0,
                 env: BTreeMap::new(),

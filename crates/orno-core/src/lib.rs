@@ -60,7 +60,8 @@ pub(crate) mod util;
 
 pub use error::{
     AgentError, LlmError, McpAuthFailure, McpError, McpStartupTimeout, MergeError, NodeError,
-    PipelineError, RecoverableKind, SandboxError, ScriptError, TapeError, ToolError, WorktreeError,
+    PipelineError, RecoverableKind, SandboxError, ScriptError, TapeError, TimelineFault, ToolError,
+    WorktreeError,
 };
 
 /// Render the JSON Schema of the `PipelineSpec` a pipeline's `plan()` returns

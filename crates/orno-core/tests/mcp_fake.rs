@@ -1406,7 +1406,7 @@ mod managed_http_close {
     use orno_core::events::{Event, EventSink, InMemorySink, Redactor};
     use orno_core::execution::{
         OnMiss, PreparedRun, ReplayTape, RunBindings, RunBuilder, RunCompletion, ScriptRef,
-        ScriptTape, TAPE_FORMAT_VERSION, TapeHeader, TapePhase, TapeRecorder, new_run_id,
+        ScriptTape, TAPE_FORMAT_VERSION, TapeHeader, TapeHost, TapePhase, TapeRecorder, new_run_id,
     };
     use orno_core::llm::ScriptedTransport;
     use orno_core::pipeline::PipelineSpec;
@@ -1655,10 +1655,12 @@ server.serve_forever()
             &tape,
             TapeHeader {
                 format_version: TAPE_FORMAT_VERSION,
-                script: ScriptRef {
+                host: TapeHost::Cli,
+                workflow: None,
+                script: Some(ScriptRef {
                     path: "pipeline.js".to_owned(),
                     blake3: vm.entry_blake3().to_owned(),
-                },
+                }),
                 run_id: run_id.clone(),
                 clock_ms: 0.0,
                 env: BTreeMap::new(),

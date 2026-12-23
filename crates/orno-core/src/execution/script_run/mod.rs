@@ -51,7 +51,7 @@ use call::{
 pub(super) use tape::QueuedCall;
 pub use tape::{
     CallEntry, CallResult, CallUsage, InterruptStage, OnMiss, ReplayTape, ScriptRef, ScriptTape,
-    TAPE_FORMAT_VERSION, TapeHeader, TapePhase, TapeRecorder, digest_of, masked_secrets,
+    TAPE_FORMAT_VERSION, TapeHeader, TapeHost, TapePhase, TapeRecorder, digest_of, masked_secrets,
 };
 use tape::{CallLine, Decision, OrderedCall, Publication};
 
@@ -110,6 +110,9 @@ pub(super) struct DeferredRun {
     pub started: bool,
     pub(super) queued: Vec<QueuedCall>,
     refused_worktrees: HashSet<String>,
+    /// Strict replay published every recorded call publication itself, so the
+    /// recording's trailing shutdown events may follow.
+    pub(super) reached_recorded_end: bool,
 }
 
 impl DeferredRun {
@@ -130,6 +133,7 @@ impl DeferredRun {
             started,
             queued: Vec::new(),
             refused_worktrees: HashSet::new(),
+            reached_recorded_end: false,
         }
     }
 
@@ -160,6 +164,8 @@ enum ReplaySource {
 struct ScriptEntry<F> {
     start: F,
     source: ReplaySource,
+    /// The caller publishes the recording's run events around the run.
+    phased: bool,
 }
 
 /// Runs the `run()` of a loaded script against a set of executors.
@@ -259,11 +265,19 @@ impl ScriptRunner {
             if started {
                 self.record_run_started(&inputs.run_id).await;
             }
-            DeferredRun::before_script(started)
+            let mut run = DeferredRun::before_script(started);
+            // Recorded calls the script never ran leave its shutdown events unproven.
+            run.reached_recorded_end =
+                started && tape.unused() == 0 && !cancel.is_some_and(CancelSignal::is_cancelled);
+            run
         } else {
             self.run_deferred_with_source(
                 &inputs,
-                ScriptEntry { start, source },
+                ScriptEntry {
+                    start,
+                    source,
+                    phased: true,
+                },
                 cancel,
                 None::<fn()>,
             )
@@ -272,7 +286,10 @@ impl ScriptRunner {
         if !run.started {
             return (run.outcome, cancel.is_some_and(CancelSignal::is_cancelled));
         }
-        if let Some(tape) = tape {
+        if let Some(tape) = tape
+            && run.reached_recorded_end
+            && !cancel.is_some_and(CancelSignal::is_cancelled)
+        {
             self.publish_phase(tape, TapePhase::Drain).await;
         }
         let cancelled = cancel.is_some_and(CancelSignal::is_cancelled);
@@ -340,6 +357,7 @@ impl ScriptRunner {
             ScriptEntry {
                 start,
                 source: ReplaySource::Callback,
+                phased: false,
             },
             cancel,
             stop,
@@ -359,6 +377,7 @@ impl ScriptRunner {
         let mut driver = Driver::new(self, inputs);
         driver.managed_vm_replay = entry.source == ReplaySource::ManagedVm
             && driver.replay.as_ref().is_some_and(ReplayTape::is_offline);
+        driver.publishes_run_events = entry.phased;
         let end = if !driver.replay.as_ref().is_some_and(ReplayTape::is_offline)
             && !cancel.is_some_and(CancelSignal::is_cancelled)
             && Instant::now() >= driver.deadline_at
@@ -373,6 +392,7 @@ impl ScriptRunner {
             stop();
         }
         driver.cancel_in_flight(&end).await;
+        let reached_recorded_end = driver.reached_recorded_end(&end);
         let queued = if capture_queue && matches!(&end, End::Script(..)) {
             driver.queued_evidence()
         } else {
@@ -407,6 +427,7 @@ impl ScriptRunner {
             started: true,
             queued,
             refused_worktrees: driver.refused_worktrees,
+            reached_recorded_end,
         }
     }
 
@@ -1005,6 +1026,15 @@ impl CallAdmissions {
     }
 }
 
+/// Why a replay can no longer show that it reached the recording's end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Divergence {
+    /// A publication did not come from the recording, or one was dropped.
+    Synthesized,
+    /// The run stopped on the host's cancel signal or clock.
+    StoppedLocally,
+}
+
 /// The mutable state of one run: queue, running tasks, counters.
 struct Driver<'a> {
     runner: &'a ScriptRunner,
@@ -1039,12 +1069,35 @@ struct Driver<'a> {
     managed_vm_replay: bool,
     publications: VecDeque<Publication>,
     ordered_calls: HashMap<String, OrderedCall>,
+    /// Recorded run events publish with the ordered schedule.
+    publishes_run_events: bool,
+    /// Set only through `diverge`; trailing shutdown events need it unset.
+    diverged: Option<Divergence>,
     legacy_cutoffs: Vec<(usize, Running, Box<CallLine>)>,
     ordinary_call_names: HashMap<String, HostKind>,
     refused_call_names: HashSet<String>,
 }
 
 impl<'a> Driver<'a> {
+    fn call_env(
+        runner: &ScriptRunner,
+        inputs: &ScriptRunInputs,
+        budget: &Arc<BudgetScope>,
+    ) -> Arc<CallEnv> {
+        Arc::new(CallEnv {
+            run_id: inputs.run_id.clone(),
+            spec: Arc::clone(&inputs.spec),
+            registry: Arc::clone(&runner.registry),
+            sink: Arc::clone(&runner.sink),
+            redactor: Arc::clone(&runner.redactor),
+            budget: Arc::clone(budget),
+            max_output_bytes: runner.config.max_output_bytes,
+            max_node_output_bytes: runner.config.max_node_output_bytes,
+            plan_value: inputs.plan_value.clone(),
+            recorder: inputs.tape.recorder.clone(),
+        })
+    }
+
     fn new(runner: &'a ScriptRunner, inputs: &ScriptRunInputs) -> Self {
         let limits = &inputs.spec.budget;
         let budget = BudgetScope::new(
@@ -1053,18 +1106,7 @@ impl<'a> Driver<'a> {
             0,
             None,
         );
-        let env = Arc::new(CallEnv {
-            run_id: inputs.run_id.clone(),
-            spec: Arc::clone(&inputs.spec),
-            registry: Arc::clone(&runner.registry),
-            sink: Arc::clone(&runner.sink),
-            redactor: Arc::clone(&runner.redactor),
-            budget: Arc::clone(&budget),
-            max_output_bytes: runner.config.max_output_bytes,
-            max_node_output_bytes: runner.config.max_node_output_bytes,
-            plan_value: inputs.plan_value.clone(),
-            recorder: inputs.tape.recorder.clone(),
-        });
+        let env = Self::call_env(runner, inputs, &budget);
         let mut replay = inputs.tape.replay.clone();
         let publications = replay
             .as_mut()
@@ -1102,6 +1144,8 @@ impl<'a> Driver<'a> {
             managed_vm_replay: false,
             publications,
             ordered_calls: HashMap::new(),
+            publishes_run_events: false,
+            diverged: None,
             legacy_cutoffs: Vec::new(),
             ordinary_call_names: HashMap::new(),
             refused_call_names: HashSet::new(),
@@ -1119,6 +1163,7 @@ impl<'a> Driver<'a> {
         cancel: Option<&CancelSignal>,
     ) -> End {
         if cancel.is_some_and(CancelSignal::is_cancelled) {
+            self.diverge(Divergence::StoppedLocally);
             return End::Interrupted(InterruptStage::BeforeScript);
         }
         if self
@@ -1141,6 +1186,7 @@ impl<'a> Driver<'a> {
         let mut cancellation = pin!(cancellation);
         self.cancel = cancel.cloned();
         if cancel.is_some_and(CancelSignal::is_cancelled) {
+            self.diverge(Divergence::StoppedLocally);
             return End::Interrupted(InterruptStage::BeforeScript);
         }
         let mut script = match start(run_params(inputs, self.deadline_at)) {
@@ -1155,6 +1201,7 @@ impl<'a> Driver<'a> {
 
         loop {
             if cancel.is_some_and(CancelSignal::is_cancelled) {
+                self.diverge(Divergence::StoppedLocally);
                 script.abort();
                 return End::Interrupted(InterruptStage::DuringScript);
             }
@@ -1171,6 +1218,7 @@ impl<'a> Driver<'a> {
             tokio::select! {
                 biased;
                 () = &mut cancellation => {
+                    self.diverge(Divergence::StoppedLocally);
                     script.abort();
                     return End::Interrupted(InterruptStage::DuringScript);
                 },
@@ -1249,10 +1297,14 @@ impl<'a> Driver<'a> {
                                 return end;
                             }
                             if let Some(tape) = self.replay.as_ref()
-                                && tape.is_offline() && tape.interrupt_stage().is_some()
-                                && (tape.unused() > 0
-                                    || tape.next_queued_call().is_some()
-                                    || (!self.publications.is_empty() && !self.ordered_cutoff_pending()))
+                                && tape.is_offline()
+                                && if tape.interrupt_stage().is_some() {
+                                    tape.unused() > 0
+                                        || tape.next_queued_call().is_some()
+                                        || (!self.publications.is_empty() && !self.ordered_cutoff_pending())
+                                } else {
+                                    result.is_ok() && tape.unused() > 0
+                                }
                             {
                                 return End::ReplayMiss(ReplayMiss {
                                     node_id: "<run>".to_owned(),
@@ -1267,7 +1319,16 @@ impl<'a> Driver<'a> {
         }
     }
 
+    /// Record that the published run left the recording; the first reason is kept.
+    fn diverge(&mut self, why: Divergence) {
+        if self.diverged.is_none() {
+            tracing::debug!(divergence = ?why, "replay left the recorded timeline");
+            self.diverged = Some(why);
+        }
+    }
+
     fn deadline_end(&mut self, cancel: Option<&CancelSignal>) -> End {
+        self.diverge(Divergence::StoppedLocally);
         if self.managed_vm_replay && cancel.is_some_and(CancelSignal::is_cancelled) {
             return End::Interrupted(InterruptStage::DuringScript);
         }
@@ -2112,6 +2173,7 @@ impl<'a> Driver<'a> {
 
     fn live_dispatch_cutoff(&mut self) -> Option<End> {
         if self.cancel.as_ref().is_some_and(CancelSignal::is_cancelled) {
+            self.diverge(Divergence::StoppedLocally);
             return Some(End::Interrupted(InterruptStage::DuringScript));
         }
         if !self.replay.as_ref().is_some_and(ReplayTape::is_offline)
@@ -2844,7 +2906,14 @@ impl<'a> Driver<'a> {
             )
             .await;
         }
-        self.cancel_ordered(&reason, replay_unsettled).await;
+        // The interruption marker alone does not prove the recorded cutoff.
+        let cutoff_proven = replay_unsettled
+            && self
+                .replay
+                .as_ref()
+                .is_some_and(ReplayTape::has_after_script_queue);
+        self.cancel_ordered(&reason, replay_unsettled, cutoff_proven)
+            .await;
         self.cancel_legacy_cutoffs(&reason, replay_unsettled).await;
         self.agent_cutoff.send_replace(Some(reason.clone()));
         for task in self
@@ -2855,6 +2924,9 @@ impl<'a> Driver<'a> {
             task.abort();
         }
         self.queued_cancels.shutdown().await;
+        if !self.tasks.is_empty() || !self.pending_publications.is_empty() {
+            self.diverge(Divergence::Synthesized);
+        }
         while let Some(joined) = self.tasks.join_next_with_id().await {
             self.finish_task_at_cutoff(joined, &reason).await;
         }
@@ -2892,9 +2964,27 @@ impl<'a> Driver<'a> {
                 )
                 .await;
             } else {
+                self.diverge(Divergence::Synthesized);
                 self.finish_node(&running, Some(&failure), false).await;
             }
         }
+    }
+
+    /// The replay stopped where the recording ended, so nothing remains
+    /// that the recorded trailing shutdown events could have preceded.
+    fn reached_recorded_end(&self, end: &End) -> bool {
+        self.replay.as_ref().is_some_and(|tape| {
+            tape.is_offline() && tape.unused() == 0 && tape.next_queued_call().is_none()
+        }) && self.diverged.is_none()
+            && self.publications.is_empty()
+            && self.ordered_calls.is_empty()
+            && !matches!(
+                end,
+                End::ReplayMiss(_)
+                    | End::Internal(_)
+                    | End::DispatchFailed(_)
+                    | End::StartupDeadline
+            )
     }
 
     async fn finish_queued_at_cutoff(&mut self, reason: &str) {
@@ -2938,6 +3028,7 @@ impl<'a> Driver<'a> {
         if observed_at < self.deadline_at {
             return None;
         }
+        self.diverge(Divergence::StoppedLocally);
         self.wall_clock_at.get_or_insert(observed_at);
         Some(End::Breach(BudgetKind::WallClock))
     }
@@ -3144,6 +3235,8 @@ fn attach_node_id(detail: &mut Value, node_id: &str) {
     }
 }
 
+#[cfg(test)]
+mod hash_tests;
 #[cfg(test)]
 mod merge_tests;
 #[cfg(test)]

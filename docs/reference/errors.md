@@ -40,8 +40,10 @@ Failures reading or writing a [recording](pipeline-js.md#recording-replay-and-re
 | Variant         | Fields                       | Cause                                                                                              |
 | --------------- | ---------------------------- | -------------------------------------------------------------------------------------------------- |
 | `Io`            | `path`, `#[source]`          | The file cannot be created (`--record` target exists), read, or written. A torn last line from a killed run is dropped, not an error. |
-| `Header`        | `path`, `expected`, `reason` | The first line is not a header of the format version this build reads (currently 1).               |
+| `Header`        | `path`, `expected`, `reason` | The first line is not a header of the format version this build reads, `2`. `reason` says which rule failed: the first line is missing, torn or not a header, the header names a different version (`it is version 1; record the run again with this build`), the header is malformed, a `cli` recording names no script or an SDK recording names one, or the `workflow` name is not valid. |
 | `DuplicateCall` | `path`, `node_id`            | Two entries claim one call id.                                                                     |
+| `Identity`      | `path`, `reason`             | The recording's host or workflow does not allow playback under this plan: the workflows differ, only one side names a workflow, or neither does and the hosts differ. `reason` is fixed text and never holds a workflow name, path or value. Raised by replay and resume. |
+| `Timeline`      | `path`, `fault`              | Strict replay cannot place the recorded publications in one order. `fault` is a `TimelineFault`: `Unpositioned` (`a shutdown event has no position`), `OutsideDrain` (`a positioned event is outside the shutdown phase`), `Duplicate { position }` (`position N is used twice`) or `Gap { position }` (`position N is missing`). Resume does not check positions. |
 
 ## `NodeError`
 

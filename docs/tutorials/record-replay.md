@@ -91,7 +91,7 @@ jq -c '[.type, .node_id]' rec.ndjson
 ["call","summarizer#1"]
 ```
 
-The tape writer appends one NDJSON line per terminal call. A killed run can leave a usable prefix. A successful `orno run --record` waits for the tape to be synced to disk. The header holds the format version, the script's path (relative to the recording, so the two can move together), the BLAKE3 hash of the entry bytes the VM loaded, the run id, the clock the script saw, and the declared `env`. Each `call` line records the request hash, its outcome and usage, and the positions of its events in the published stream. The usage `total_tokens` is what the call charged to the token budget, with cache reads at the agent's cache price, and replay charges the same amount. A `raw_total_tokens` field appears only when the provider's raw total is larger than both that charge and the input plus output split.
+The tape writer appends one NDJSON line per terminal call. Killed runs can leave a usable prefix. A successful `orno run --record` waits for the tape to be synced to disk. Its header holds the format version, the host that made the recording (`cli`), the plan's `workflow` if it declares one, the script's path (relative to the recording, so the two can move together), the BLAKE3 hash of the entry bytes the VM loaded, the run id, the clock the script saw, and the declared `env`. Each `call` line records the request hash, its outcome and usage, and the positions of its events in the published stream. In the usage, `total_tokens` is what the call charged to the token budget, with cache reads at the agent's cache price, and replay charges the same amount. Alongside it, a `raw_total_tokens` field appears only when the provider's raw total is larger than both that charge and the input plus output split.
 
 `orno run` creates the file with mode `0600` and refuses to overwrite one:
 
@@ -159,6 +159,8 @@ error: run failed: replay cannot answer call `summarizer#1`: the recording has n
 
 The `run_finished` event on stdout says the same, with `"error":{"kind":"replay_miss","node_id":"summarizer#1",...}`, and the exit code is `1`. Replay never falls back to a live call. A silent fallback would turn an audit replay into a fresh run and erase the guarantee.
 
+Cutting off the end leaves a contiguous prefix of the recorded stream positions, so replay can answer what is left. In a longer recording, removing a call from the middle leaves a gap in the positions instead. Strict replay refuses that file before it runs anything, with `cannot be replayed in its recorded order: position N is missing`. Killing a run while an earlier call is still in flight leaves the same kind of gap. Resume such a recording, or record the run again.
+
 ## Step 6: Resume a run
 
 `rec-trunc.ndjson` looks exactly like the recording of a run that was killed after its first call. Resume it:
@@ -174,7 +176,9 @@ orno run record-demo.js --resume rec-trunc.ndjson --record rec-full.ndjson \
 
 `stamp#1` was answered from the file: the stamp is the old one. `summarizer#1` was not in the file, so it ran live. `rec-full.ndjson` holds the replayed call followed by the live one, so the combined run can be replayed or resumed again.
 
-Resume answers calls from the recording while each call's id and request hash match, then goes live from the first miss, and **every call after the first miss runs live as well**, even one that still matches. A later call may read what the live call changed, such as a test command that runs after a rewritten fix. The request hash changes when the prompt or a declaration the call depends on changes, including declarations used through subagents. Editing the script can therefore force a call to run live:
+Resume also accepts a recording with a gap in its positions: it reuses the matching prefix and goes live from the first miss, the gap's call included. A resumed run publishes the lifecycle events of its own live MCP servers. The ones in the recording are not published.
+
+A missing call ID is a miss on resume, even if another call has the same request. Resume goes live from the first miss, and **every call after the first miss runs live as well**, even one that still matches. A later call may read what the live call changed, such as a test command that runs after a rewritten fix. The request hash changes when the prompt or a declaration the call depends on changes, including declarations used through subagents. Editing the script can therefore force a call to run live:
 
 ```bash
 orno run record-demo2.js --resume rec.ndjson --record rec-edit.ndjson \
@@ -188,6 +192,8 @@ orno run record-demo2.js --resume rec.ndjson --record rec-edit.ndjson \
 The old stamp, replayed, and a summary of the edited prompt, live. Under `Promise.all`, if a killed run finished calls 1 and 3 but not 2, resuming runs 2 and 3 again.
 
 Replayed calls spend their recorded tokens and cost against the run's budget, so a resumed run is bounded the same way as a fresh one.
+
+Strict replay handles run-level events more carefully. When it cannot prove where a recorded shutdown event belongs, for example after a torn last line, it still answers every complete call but withholds those events and logs a warning.
 
 ## Step 7: Use a recording in CI
 
@@ -206,8 +212,9 @@ Commit the recording next to the pipeline. A change to the script fails the hash
 ## What a recording is tied to
 
 - **The script.** A BLAKE3 hash of the file is in the header. Replay fails if it differs. Resume doesn't check it, and instead compares each call.
-- **The request.** The hash covers the call's payload and its `agents` or `commands` entry from `plan()`, with secrets as handles. Change a prompt, a model, a system prompt, a tool list or a command's `argv`, and that call no longer matches. A call first takes the entry with its own node id. If that entry's hash differs, it takes the earliest unused entry with the same hash, because ids count calls in start order and a call started after an `await` inside `Promise.all` is numbered by which sibling finished first.
-- **The orno version.** The header carries a `format_version`, currently `1`.
+- **The workflow and host.** A recording made by `orno run` replays under any plan with the same `workflow`, or none on both sides. A recording made by an SDK host replays only under a plan with the same `workflow`.
+- **The request.** The hash covers the call's payload and its `agents` or `commands` entry from `plan()`, with secrets as handles. An agent's `input` counts by value. The fence tag normally drops out of the hash. If privacy rules change the fenced prompt, the final redacted prompt also has to match. Change a prompt, a model, a system prompt, a tool list or a command's `argv`, and that call no longer matches. A call first takes the entry with its own node id. If that entry's hash differs, it takes the earliest unused entry with the same hash, because ids count calls in start order and a call started after an `await` inside `Promise.all` is numbered by which sibling finished first.
+- **The orno version.** The header carries a `format_version`, currently `2`. Recordings from earlier builds are refused and must be recorded again.
 
 Re-record after changing the script, the agent configuration or crossing a format boundary.
 

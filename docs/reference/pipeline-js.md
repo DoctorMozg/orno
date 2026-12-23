@@ -125,6 +125,7 @@ The generated TypeScript declarations name this type `PlanContext`.
 | `middleware`  | no       | object                          | [Middleware defaults](middleware.md) |
 | `retry`       | no       | object                          | [retry](#retry)            |
 | `mcp_defaults` | no      | object                          | [mcp_defaults](#mcp_defaults) |
+| `workflow`    | no       | string                          | [Recording, replay and resume](#recording-replay-and-resume) |
 
 Spec objects reject unknown fields. `orno plan x.js` prints a [masked inspection](cli.md#orno-plan) with defaults filled in and secret handles kept as references. `orno schema` prints the spec's JSON Schema and `orno types` its TypeScript declarations (see [Editor support](#editor-support)).
 
@@ -763,7 +764,7 @@ The recording hashes the entry script. Replay loads its helpers and prompt files
 
 `fence(text)` returns the text between `<untrusted-NONCE>` and `</untrusted-NONCE>` lines. The nonce is 16 hex digits drawn from the same seeded generator as `Math.random()`. Pair the delimiters with prompt instructions that identify the enclosed text as data. `ctx.agent.<name>(prompt, { input })` serializes and fences `input` automatically.
 
-The resulting delimiters are part of the request hash. When concurrent tasks create prompts after an `await`, their completion order can change which nonce each prompt gets. For a recorded multi-stage fan-out, allocate fences in stable input order before starting the tasks. The [staged review example](../../examples/staged-review/README.md) shows this pattern for data that only a later stage can fill in.
+Delimiters from `fence()` are part of the request hash, but the fence that `input` adds is not. When concurrent tasks create prompts after an `await`, their completion order can change which nonce each prompt gets. For a recorded multi-stage fan-out, allocate fences in stable input order before starting the tasks. See the [staged review example](../../examples/staged-review/README.md) for this pattern with data that only a later stage can fill in.
 
 ## Determinism and VM limits
 
@@ -782,19 +783,40 @@ Script behavior depends on its declared inputs, local modules and data files, an
 
 ## Recording, replay and resume
 
-`orno run x.js --record run.ndjson` writes one NDJSON line per finished call, as it ends, so a killed run leaves a usable file. It creates the file with mode 0600 and fails if it exists. The header holds the format version, the script path and its BLAKE3 hash, the run id, the clock `Date` read, and the declared `env`. Per call, a line holds the node id, a request hash, how the promise settled, the tokens and cost charged, the failure, and every event the call emitted. MCP lifecycle events go in as run-level lines.
+`orno run x.js --record run.ndjson` writes one NDJSON line per finished call, as it ends, so a killed run leaves a usable file. It creates the file with mode 0600 and fails if it exists. Header fields are the format version (`2`), the host that made the recording (`cli` for `orno run`), the plan's `workflow` when it declares one, the script path and its BLAKE3 hash, the run id, the clock `Date` read, the declared `env`, and the policy digest. Per call, a line holds the node id, a request hash, how the promise settled, the tokens and cost charged, the failure, and every event the call emitted. MCP lifecycle events go in as run-level lines.
 
-The request hash covers the call's payload (an agent call's `history` included) and the agent or command entry from `plan()` (secrets as handles), including model, effort, system prompt and argv where applicable. Parent agent calls also hash the declarations of all reachable subagents. When input admission prepares a protected prompt, the hash uses that prompt. Privacy refusals of input or call identity cannot reuse the corresponding live result.
+This build reads only format 2. A recording from an earlier build is refused with `it is version 1; record the run again with this build`, so record it again.
 
-After a recording passes the policy digest check, a parent call can still miss if the recording predates hashing full subagent declarations. On that miss, strict replay ends with `replay_miss`. Resume runs that call and all later calls live.
+`workflow` names the pipeline independently of the host that runs it: 1 to 128 characters of `A-Z a-z 0-9 . _ : / -`. Validation rejects any other value without echoing it. `--record` refuses before any effect when privacy rules or secret redaction would change the name: `the plan's workflow name is not safe to store in a recording`. Both replay and resume compare the recording's workflow and host with the plan, and refuse with `TapeError::Identity` when:
 
-Strict offline replay uses recorded start positions when a configured tape has complete ordering data. At each start it requires the request hash of that recorded call. Resume and tapes without usable ordering data use call blocks. They prefer a reply with the same node ID and request hash, then the earliest unused reply with the same hash. If the current ID and hash match an entry without a reply, that is a miss. A reply found under another ID has its events re-stamped with the current call ID.
+- both name a workflow and the names differ: `the recording's workflow differs from the plan's`.
+- only one side names one: `workflow identity must match: only the recording names a workflow` (or `only the plan names a workflow`).
+- neither names one and the hosts differ: `cross-host playback needs the same plan workflow on both sides`.
+
+The refusal never shows the names. A recording made by an SDK host names no script, so `orno replay` needs `--script` for it.
+
+The request hash covers the call's payload (an agent call's `history` included) and the agent or command entry from `plan()` (secrets as handles), including model, effort, system prompt and argv where applicable. Parent agent calls also hash the declarations of all reachable subagents.
+
+An agent call's `input` enters the hash by value: the prompt without the fence, plus the input as parsed JSON, with whole-number floats such as `2.0` counted as integers. Normally the hash leaves out the random fence tag, so the call still matches when concurrent calls draw their fence nonces in another order. With privacy middleware on, the hash uses the admitted prompt and input. If the final privacy check changes the fenced prompt, the hash also includes the exact redacted prompt sent to the model. When `JSON.stringify` of the input differs from its plain data (a `toJSON` method, a replaced `JSON.stringify`), the hash uses the rendered prompt, fence included. A prompt fenced by hand with `fence()` hashes with its delimiters, so it does not match a recording of the same data passed as `input`, and the reverse. Privacy refusals of input or call identity cannot reuse the corresponding live result.
+
+Strict offline replay uses recorded start positions when a configured tape has complete ordering data. At each start it requires the request hash of that recorded call. Resume and tapes without usable ordering data use call blocks. They first look for a reply with the same node ID and request hash. If the ID exists but the hash differs, they look for the earliest unused reply with the same hash. If the ID is missing, strict call-block replay can still use that fallback. Resume runs the missing call and all later calls live. If the current ID and hash match an entry without a reply, that is a miss. A reply found under another ID has its events re-stamped with the current call ID.
+
+Strict replay checks the recording's positions before it emits anything. Each call line lists the stream positions of its publications, and each shutdown-phase run event (one published while managed MCP servers stop, before `run_finished`) holds one. Together they must cover every position from `0` to the highest, once each. Otherwise replay fails with `TapeError::Timeline`:
+
+- `position N is missing`: no line holds a position below the highest one.
+- `position N is used twice`: two lines claim one position in a recording that holds shutdown events.
+- `a shutdown event has no position`.
+- `a positioned event is outside the shutdown phase`.
+
+No recording is exempt. A torn last line from a killed run adds no positions, and calls without positions still count against the positions of shutdown events. A killed run's recording therefore replays strictly only up to a contiguous prefix. If a call that started earlier was still running when a later one finished and the run was killed, the recording has a gap: resume it or record it again.
+
+When the positions are complete but some calls lack theirs, one is malformed, or the last line is torn, strict replay still answers every complete call and withholds the shutdown events it cannot place, with a warning on stderr. It publishes recorded shutdown events only when it reaches the recorded end without stopping early. A before-script interruption with unconsumed calls still reports the interruption but withholds shutdown events.
 
 Strict offline replay of an `after_script` interruption that recorded undispatched queued calls requires a provable timeline before binding promises or consuming the queued FIFO:
 
 - **Ordered recordings** must supply strictly increasing, unique, contiguous publication positions starting at `0` for every recorded call, with all call lines preceding the interruption marker, physical call-line order matching terminal publication order, no starts after an unsettled cutoff finishes, and at least one unsettled cutoff witness.
-- **Orderless legacy recordings** are accepted only when no call carries order positions, all call lines precede the interruption marker, at most one reply-bearing call physically precedes one or more `unsettled` cutoff lines, and no incompatible result types appear.
-- **Ambiguous or incomplete recordings** (such as multi-reply recordings without complete order positions, mixed or gapped positions, duplicate or conflicting order data, misplaced markers, or uncorroborated queues) fail closed after `run_started` with a generic `replay_miss` (`node_id: "<run>"`) instead of guessing promise ownership or reordering queued calls. Existing orderless multi-reply recordings with queued calls are therefore refused under strict replay and require a recording with complete publication order.
+- **Orderless recordings** are accepted only when no call carries order positions, all call lines precede the interruption marker, at most one reply-bearing call physically precedes one or more `unsettled` cutoff lines, and no incompatible result types appear.
+- **Ambiguous or incomplete recordings** (such as multi-reply recordings without complete order positions, mixed positions, duplicate or conflicting order data, misplaced markers, or uncorroborated queues) fail closed after `run_started` with a generic `replay_miss` (`node_id: "<run>"`) instead of guessing promise ownership or reordering queued calls. Existing orderless multi-reply recordings with queued calls are therefore refused under strict replay and require a recording with complete publication order.
 
 In this lane, each started call and queued FIFO entry binds at most once by exact protected identity and full request (including preserved identity refusals without live secret tokens). Queued entries are consumed at the FIFO head only after all recorded starts are accounted for, and never dispatch, reply, or charge usage. Unproved or protected identities on a miss are masked with `<run>` or the matched synthetic refusal ID.
 
@@ -802,13 +824,13 @@ For record and resume, Orno checks declared environment values as supplied. If e
 
 `ctx.worktree.create` and `ctx.merge` are recorded like any call, and a bound call hashes the worktree's name, not its path, so a recording made in one checkout answers a run in another. A worktree call's hash covers `git.repo`, so raising `max_worktrees` to resume a run that ran out of worktrees is fine. A merge call's covers `repo`, `merge_into` and the verify command's entry.
 
-`orno replay run.ndjson` evaluates `plan()` again using the recorded environment and calls `run()` with the recorded run ID and clock. All host calls are answered from the recording offline and secret values are masked. The entry script must match the recorded hash. Use `--script` if it moved. If the recording cannot answer a call, the run ends with `error.kind: "replay_miss"` and exits 1.
+`orno replay run.ndjson` evaluates `plan()` again using the recorded environment and calls `run()` with the recorded run ID and clock. All host calls are answered from the recording offline and secret values are masked. The entry script must match the recorded hash. Use `--script` if it moved, or if an SDK host made the recording and it names no script. If the recording cannot answer a call, the run ends with `error.kind: "replay_miss"` and exits 1.
 
-Configured recordings carry a `policy_digest` for effective middleware and algorithm versions, including reachable child overrides. Replay and resume require a matching digest before emitting tape events or starting live resources. A legacy header without a digest is compatible with all controls off. A policy mismatch also stops a resume that would otherwise go live on a changed call.
+Configured recordings carry a `policy_digest` for effective middleware and algorithm versions, including reachable child overrides. Before emitting tape events or starting live resources, replay and resume require a matching digest. A header without a digest matches only a plan with every control off. A policy mismatch also stops a resume that would otherwise go live on a changed call.
 
 Replay preserves the clock and random sequence. Call-block replay can change the interleaving of concurrent calls and how they consume the random sequence. Ordered replay follows the recorded call starts, events, and finishes. Event timestamps can differ, and replay omits `run_finished.kept_worktrees`. The pipeline computes its output again from recorded call results and the files it loads.
 
-`orno run x.js --resume run.ndjson` answers calls from the file while each call finds an entry, then goes live. It reuses the recorded run id and clock. The first miss is decided in call order:
+`orno run x.js --resume run.ndjson` answers calls from the file while each call finds an entry, then goes live. It reuses the recorded run id and clock and checks the host and workflow like replay, but not the script hash or the positions. The first miss is decided in call order:
 
 - The first call no entry answers runs live.
 - Every call made after it runs live too, even one that still matches, because it may read what the live call changed (a test command after a rewritten fix).
@@ -816,7 +838,9 @@ Replay preserves the clock and random sequence. Call-block replay can change the
 
 Under `Promise.all`, if a killed run left calls 1 and 3 finished but not 2, resuming runs 2 and 3 again.
 
-Add `--record` to a resumed run to save the replayed prefix and live tail. Resume publishes each replayed call as one block in call order. Replay and resume charge recorded tokens and cost against the run budget.
+A recording with a missing position resumes too: the matching prefix is reused, and the run goes live from the first miss, the gap's call included. Resume drops recorded run-level events and publishes only the lifecycle events of its own live MCP servers.
+
+Add `--record` to a resumed run to save the replayed prefix and live tail. The combined recording holds complete positions, so it replays strictly. Resume publishes each replayed call as one block in call order. In both replay and resume, recorded tokens and cost are charged against the run budget.
 
 ## Editor support
 

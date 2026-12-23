@@ -211,9 +211,14 @@ impl TapeRecorder {
                 if let Some(node_id) = other.node_id() {
                     state.capture_call(node_id, Some(other));
                 } else {
+                    let position = (state.phase == TapePhase::Drain).then(|| {
+                        state.next_position += 1;
+                        state.next_position - 1
+                    });
                     self.append(TapeLine::RunEvent(RunEventLine {
                         phase: state.phase,
                         event: other.clone(),
+                        position,
                     }));
                 }
             },
