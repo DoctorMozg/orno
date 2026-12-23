@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
+use globset::GlobSet;
 use serde_json::Value;
 use tokio::time::Instant;
 use tracing::instrument;
@@ -22,18 +23,29 @@ use crate::node::{
     WorkspaceProvider, WorktreeExecutor,
 };
 use crate::pipeline::checks::check_endpoint;
-use crate::pipeline::{CallbackToolSpec, CommandSpec, PipelineSpec, ValidationOptions};
+use crate::pipeline::{CallbackToolSpec, CommandSpec, GitSpec, PipelineSpec, ValidationOptions};
 use crate::sandbox::SandboxBackend;
 use crate::script::{RunParams, ScriptRun, ScriptVm};
 use crate::tool::{
     CallbackHub, SubagentHandler, ToolHandler, builtin_handlers, callback_tool_handlers,
-    command_tool_handlers,
+    command_tool_handlers, validate_command_tools,
 };
 
-use super::script_run::{DeferredRun, InterruptStage, QueuedCall};
+use super::script_run::{DeferredRun, InterruptStage, TerminalRecord};
 use super::{
     RunnerConfig, ScriptRunInputs, ScriptRunOutcome, ScriptRunner, ScriptTape, TapeRecorder,
 };
+
+/// Best-effort sync grace when finalizing a recording during signal interruption.
+const TAPE_SIGNAL_SYNC_GRACE: Duration = Duration::from_secs(2);
+
+/// Lifecycle hooks for [`PreparedRun::run_with_drain`].
+pub struct ManagedHooks<B, S, St, Bt> {
+    pub before_run_started: B,
+    pub start: S,
+    pub stop: St,
+    pub before_terminal: Bt,
+}
 
 /// Preflight or startup refused a managed run.
 #[derive(Debug, thiserror::Error)]
@@ -183,7 +195,7 @@ impl RunBuilder {
     /// # Errors
     /// Returns a redacted preparation error if configuration cannot be used.
     pub fn preflight(
-        self,
+        mut self,
         secrets: &BTreeMap<String, String>,
     ) -> Result<RunPreparation, RunPreparationError> {
         let redactor = &self.redactor;
@@ -223,15 +235,8 @@ impl RunBuilder {
                 "the run needs a git repository it cannot find: {error}"
             ))
         })?;
-        let transport = if let Some(transport) = self.transport {
-            transport
-        } else {
-            let providers = spec.agents.values().map(|agent| agent.provider.as_str());
-            Arc::new(
-                GenAiTransport::from_providers(providers, secrets)
-                    .map_err(|error| setup(format!("constructing LLM transport: {error}")))?,
-            )
-        };
+        let merge_matcher = self.validate_executors(&spec)?;
+        let transport = self.resolve_transport(&spec, secrets)?;
         Ok(RunPreparation {
             spec,
             plan_value,
@@ -245,7 +250,27 @@ impl RunBuilder {
             registry: self.registry,
             sandbox,
             repo,
+            merge_matcher,
         })
+    }
+
+    fn resolve_transport(
+        &mut self,
+        spec: &PipelineSpec,
+        secrets: &BTreeMap<String, String>,
+    ) -> Result<Arc<dyn LlmTransport>, RunPreparationError> {
+        if let Some(transport) = self.transport.take() {
+            return Ok(transport);
+        }
+        let providers = spec.agents.values().map(|agent| agent.provider.as_str());
+        GenAiTransport::from_providers(providers, secrets)
+            .map(|transport| Arc::new(transport) as Arc<dyn LlmTransport>)
+            .map_err(|error| RunPreparationError::Setup {
+                message: self
+                    .redactor
+                    .redact(&format!("constructing LLM transport: {error}"))
+                    .into_owned(),
+            })
     }
 
     fn validation_options(&self, host_workspace: bool, repo: Option<&Path>) -> ValidationOptions {
@@ -288,6 +313,24 @@ impl RunBuilder {
         }
         check_mcp_features(&spec).map_err(|message| setup(message.to_owned()))?;
         Ok(spec)
+    }
+
+    fn validate_executors(
+        &self,
+        spec: &PipelineSpec,
+    ) -> Result<Option<GlobSet>, RunPreparationError> {
+        let setup = |message: String| RunPreparationError::Setup {
+            message: self.redactor.redact(&message).into_owned(),
+        };
+        let merge_matcher = spec
+            .git
+            .as_ref()
+            .map(GitSpec::merge_matcher)
+            .transpose()
+            .map_err(|error| setup(error.to_string()))?;
+        validate_command_tools(&spec.commands)
+            .map_err(|error| setup(format!("building the `cmd.<name>` tools: {error}")))?;
+        Ok(merge_matcher)
     }
 }
 
@@ -363,6 +406,7 @@ pub struct RunPreparation {
     registry: NodeRegistry,
     sandbox: Option<Arc<dyn SandboxBackend>>,
     repo: Option<PathBuf>,
+    merge_matcher: Option<GlobSet>,
 }
 
 impl RunPreparation {
@@ -419,8 +463,18 @@ impl RunPreparation {
         tokio::select! {
             biased;
             () = cancelled => {
-                let recording_error = finish_recording(tape.recorder.as_deref(), &self.redactor,
-                    Some(InterruptStage::BeforeScript), Vec::new()).await.err();
+                let recording_error = finish_recording(
+                    tape.recorder.as_deref(),
+                    &self.redactor,
+                    TerminalRecord {
+                        interruption: Some(InterruptStage::BeforeScript),
+                        queued: Vec::new(),
+                        budget_breach: None,
+                    },
+                    SyncBound::Bounded,
+                )
+                .await
+                .err();
                 return Err(RunPreparationError::Cancelled { recording_error });
             },
             () = std::future::ready(()) => {},
@@ -464,8 +518,8 @@ impl RunPreparation {
 
     fn capture_sink(&self, tape: &ScriptTape) -> Arc<dyn EventSink> {
         let sink: Arc<dyn EventSink> = match &tape.recorder {
-            Some(recorder) => recorder.clone(),
-            None => Arc::clone(&self.sink),
+            Some(recorder) if recorder.has_inner() => recorder.clone(),
+            _ => Arc::clone(&self.sink),
         };
         let defaults = self.spec.default_middleware();
         if self.repo.is_some() && (defaults.pii.is_some() || !self.redactor.is_noop()) {
@@ -495,15 +549,18 @@ impl RunPreparation {
 
         if let Some((repo, git)) = self.repo.take().zip(self.spec.git.clone()) {
             let worktrees = Arc::new(WorktreeExecutor::new(repo, Arc::clone(sink)));
-            let merge = MergeExecutor::new(MergeDeps {
+            let deps = MergeDeps {
                 worktrees: Arc::clone(&worktrees),
                 shell: shell.clone(),
                 sink: sink.clone(),
                 redactor: Arc::clone(&self.redactor),
                 git,
                 max_output_bytes: self.config.max_output_bytes,
-            })
-            .map_err(|error| setup(error.to_string()))?;
+            };
+            let merge = match self.merge_matcher.take() {
+                Some(allowed) => MergeExecutor::with_matcher(deps, allowed),
+                None => MergeExecutor::new(deps).map_err(|error| setup(error.to_string()))?,
+            };
             self.registry.register_workspace_provider(worktrees.clone());
             self.registry.register("worktree", worktrees);
             self.registry.register("merge", Arc::new(merge));
@@ -533,14 +590,19 @@ async fn start_mcp(
     cancelled: impl Future<Output = ()>,
 ) -> Result<McpSessionPool, RunPreparationError> {
     let redactor = Arc::clone(&config.redactor);
-    match McpSessionPool::start(spec, config, cancelled).await {
+    let mut cancelled = std::pin::pin!(cancelled);
+    match McpSessionPool::start(spec, config, &mut cancelled).await {
         Ok(pool) => Ok(pool),
         Err(McpSessionStartError::Cancelled) => {
             let recording_error = finish_recording(
                 recorder,
                 &redactor,
-                Some(InterruptStage::BeforeScript),
-                Vec::new(),
+                TerminalRecord {
+                    interruption: Some(InterruptStage::BeforeScript),
+                    queued: Vec::new(),
+                    budget_breach: None,
+                },
+                SyncBound::Bounded,
             )
             .await
             .err();
@@ -553,8 +615,18 @@ async fn start_mcp(
             let McpSessionStartError::Server { server, reason, .. } = error else {
                 unreachable!()
             };
-            if let Err(error) = finish_recording(recorder, &redactor, None, Vec::new()).await {
-                tracing::error!(%error, "recording finalization failed");
+            let server = redactor.redact(&server).into_owned();
+            let reason = redactor.redact(&reason).into_owned();
+            if let Some(recorder) = recorder {
+                recorder.record_startup_failure(RunFailure::McpServerFailed {
+                    server: server.clone(),
+                    reason: reason.clone(),
+                });
+                if let Err(error) =
+                    sync_recorder_with_cancel(recorder, &redactor, &mut cancelled).await
+                {
+                    tracing::error!(%error, "recording finalization failed");
+                }
             }
             Err(RunPreparationError::Mcp {
                 server,
@@ -592,19 +664,101 @@ impl PreparedRun {
     /// The stop callback retires external dispatch if the run is cancelled.
     #[instrument(skip_all, fields(pipeline.run_id = %self.inputs.run_id))]
     pub async fn run_with(
-        mut self,
+        self,
         start: impl FnOnce(RunParams) -> Result<ScriptRun, ScriptError>,
         cancel: &CancelSignal,
         stop: impl FnOnce(),
     ) -> RunCompletion {
-        let mut run = if cancel.is_cancelled() {
+        self.run_with_drain(
+            cancel,
+            ManagedHooks {
+                before_run_started: || Ok(()),
+                start,
+                stop,
+                before_terminal: || std::future::ready(()),
+            },
+        )
+        .await
+    }
+
+    /// Run an external callback with hooks around `RunStarted` and terminal drain.
+    #[instrument(skip_all, fields(pipeline.run_id = %self.inputs.run_id))]
+    pub async fn run_with_drain<B, S, St, Bt, F>(
+        self,
+        cancel: &CancelSignal,
+        hooks: ManagedHooks<B, S, St, Bt>,
+    ) -> RunCompletion
+    where
+        B: FnOnce() -> Result<(), ScriptError>,
+        S: FnOnce(RunParams) -> Result<ScriptRun, ScriptError>,
+        St: FnOnce(),
+        Bt: FnOnce() -> F,
+        F: Future<Output = ()>,
+    {
+        let ManagedHooks {
+            before_run_started,
+            start,
+            stop,
+            before_terminal,
+        } = hooks;
+        let run = if cancel.is_cancelled() {
             stop();
             DeferredRun::before_script(false)
+        } else if let Err(error) = before_run_started() {
+            stop();
+            return self.abort_before_start(cancel, error).await;
         } else {
-            self.runner
-                .run_deferred(&self.inputs, start, Some(cancel), Some(stop))
-                .await
+            let run =
+                Box::pin(
+                    self.runner
+                        .run_deferred(&self.inputs, start, Some(cancel), Some(stop)),
+                )
+                .await;
+            before_terminal().await;
+            run
         };
+        Box::pin(self.finish_managed_run(cancel, run)).await
+    }
+
+    async fn abort_before_start(
+        mut self,
+        cancel: &CancelSignal,
+        error: ScriptError,
+    ) -> RunCompletion {
+        self.drain().await;
+        let recording_error = finish_recording(
+            self.inputs.tape.recorder.as_deref(),
+            &self.redactor,
+            TerminalRecord {
+                interruption: Some(InterruptStage::BeforeScript),
+                queued: Vec::new(),
+                budget_breach: None,
+            },
+            SyncBound::Cancel(cancel),
+        )
+        .await
+        .err();
+        RunCompletion {
+            started: false,
+            outcome: ScriptRunOutcome {
+                ok: false,
+                failed_nodes: Vec::new(),
+                output: None,
+                error: Some(RunFailure::Internal {
+                    message: self.redactor.redact(&error.to_string()).into_owned(),
+                }),
+                kept_worktrees: Vec::new(),
+            },
+            interrupt_stage: None,
+            recording_error,
+        }
+    }
+
+    async fn finish_managed_run(
+        mut self,
+        cancel: &CancelSignal,
+        mut run: DeferredRun,
+    ) -> RunCompletion {
         self.drain().await;
         if cancel.is_cancelled() {
             run.interrupt();
@@ -614,8 +768,12 @@ impl PreparedRun {
         let recording_error = finish_recording(
             self.inputs.tape.recorder.as_deref(),
             &self.redactor,
-            run.stage,
-            std::mem::take(&mut run.queued),
+            TerminalRecord {
+                interruption: run.stage,
+                queued: std::mem::take(&mut run.queued),
+                budget_breach: run.budget_breach,
+            },
+            SyncBound::Cancel(cancel),
         )
         .await
         .err();
@@ -650,8 +808,34 @@ impl PreparedRun {
         finish_recording(
             self.inputs.tape.recorder.as_deref(),
             &self.redactor,
-            None,
-            Vec::new(),
+            TerminalRecord {
+                interruption: None,
+                queued: Vec::new(),
+                budget_breach: None,
+            },
+            SyncBound::Unbounded,
+        )
+        .await
+    }
+
+    /// Drain a prepared run interrupted before script start, recording `stage`.
+    ///
+    /// # Errors
+    /// Returns the redacted error if its recording cannot be synchronized.
+    pub async fn shutdown_interrupted(
+        mut self,
+        stage: InterruptStage,
+    ) -> Result<(), RunRecordingError> {
+        self.drain().await;
+        finish_recording(
+            self.inputs.tape.recorder.as_deref(),
+            &self.redactor,
+            TerminalRecord {
+                interruption: Some(stage),
+                queued: Vec::new(),
+                budget_breach: None,
+            },
+            SyncBound::Bounded,
         )
         .await
     }
@@ -666,21 +850,83 @@ impl PreparedRun {
     }
 }
 
+enum SyncBound<'a> {
+    Unbounded,
+    Bounded,
+    Cancel(&'a CancelSignal),
+}
+
 async fn finish_recording(
     recorder: Option<&TapeRecorder>,
     redactor: &Redactor,
-    stage: Option<InterruptStage>,
-    queued: Vec<QueuedCall>,
+    terminal: TerminalRecord,
+    bound: SyncBound<'_>,
 ) -> Result<(), RunRecordingError> {
-    if let Some(recorder) = recorder {
-        recorder.record_terminal(stage, queued);
-        recorder.finish().await.map_err(|error| RunRecordingError {
-            message: redactor
-                .redact(&super::render_error_chain(&error))
-                .into_owned(),
-        })?;
+    let Some(recorder) = recorder else {
+        return Ok(());
+    };
+    recorder.record_terminal(terminal);
+    match bound {
+        SyncBound::Unbounded => redact_sync_result(recorder.finish().await, redactor),
+        SyncBound::Bounded => sync_recorder_bounded(recorder, redactor).await,
+        SyncBound::Cancel(cancel) if cancel.is_cancelled() => {
+            sync_recorder_bounded(recorder, redactor).await
+        },
+        SyncBound::Cancel(cancel) => {
+            sync_recorder_with_cancel(recorder, redactor, cancel.cancelled()).await
+        },
     }
-    Ok(())
+}
+
+async fn sync_recorder_bounded(
+    recorder: &TapeRecorder,
+    redactor: &Redactor,
+) -> Result<(), RunRecordingError> {
+    let Ok(result) = tokio::time::timeout(TAPE_SIGNAL_SYNC_GRACE, recorder.finish()).await else {
+        return Err(sync_timeout_error());
+    };
+    redact_sync_result(result, redactor)
+}
+
+async fn sync_recorder_with_cancel(
+    recorder: &TapeRecorder,
+    redactor: &Redactor,
+    cancelled: impl Future<Output = ()>,
+) -> Result<(), RunRecordingError> {
+    let mut finish = std::pin::pin!(recorder.finish());
+    let result = tokio::select! {
+        biased;
+        result = &mut finish => result,
+        () = cancelled => {
+            let Ok(result) = tokio::time::timeout(TAPE_SIGNAL_SYNC_GRACE, &mut finish).await else {
+                return Err(sync_timeout_error());
+            };
+            result
+        },
+    };
+    redact_sync_result(result, redactor)
+}
+
+fn sync_timeout_error() -> RunRecordingError {
+    let secs = TAPE_SIGNAL_SYNC_GRACE.as_secs();
+    tracing::error!(
+        timeout_secs = secs,
+        "recording sync timed out during interruption teardown"
+    );
+    RunRecordingError {
+        message: format!("recording sync timed out after {secs}s during interruption teardown"),
+    }
+}
+
+fn redact_sync_result(
+    result: Result<(), crate::error::TapeError>,
+    redactor: &Redactor,
+) -> Result<(), RunRecordingError> {
+    result.map_err(|error| RunRecordingError {
+        message: redactor
+            .redact(&super::render_error_chain(&error))
+            .into_owned(),
+    })
 }
 
 /// Inputs for [`assemble_builtin_tools`], grouped under the four-parameter threshold.

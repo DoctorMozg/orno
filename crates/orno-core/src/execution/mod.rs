@@ -16,8 +16,8 @@ pub mod sdk_protocol;
 
 #[cfg(feature = "script")]
 pub use run_builder::{
-    PreparedRun, RunBindings, RunBuilder, RunCompletion, RunPreparation, RunPreparationError,
-    RunRecordingError,
+    ManagedHooks, PreparedRun, RunBindings, RunBuilder, RunCompletion, RunPreparation,
+    RunPreparationError, RunRecordingError,
 };
 
 pub use config::{DEFAULT_MAX_PARALLEL_CALLS, RunnerConfig};
@@ -26,10 +26,12 @@ pub(crate) use failure::render_error_chain;
 pub(crate) use failure::typed_agent_failure;
 #[cfg(feature = "script")]
 pub use script_run::{
-    CallEntry, CallResult, CallUsage, InterruptStage, OnMiss, ReplayTape, ScriptRef,
-    ScriptRunInputs, ScriptRunOutcome, ScriptRunner, ScriptTape, TAPE_FORMAT_VERSION, TapeHeader,
-    TapeHost, TapePhase, TapeRecorder, digest_of, masked_secrets,
+    CallEntry, CallResult, CallUsage, InterruptStage, OnMiss, RecordedCall, ReplayHooks,
+    ReplayTape, ScriptRef, ScriptRunInputs, ScriptRunOutcome, ScriptRunner, ScriptTape,
+    TAPE_FORMAT_VERSION, TapeHeader, TapeHost, TapePhase, TapeRecorder, digest_of, masked_secrets,
 };
+#[cfg(feature = "script")]
+pub use sdk_protocol::{PreStartRefusal, RefusalKind};
 
 #[cfg(feature = "script")]
 #[doc(hidden)]

@@ -32,7 +32,7 @@ from orno import (
     secret,
 )
 from orno._context import create_run_context
-from orno._protocol import CallRequest, DeltaCallback, encode_frame
+from orno._protocol import CallRequest, DeltaCallback, decode_frame, encode_frame
 from orno.testing import FakeLlm, FakeToolCall, FakeUsage
 
 if TYPE_CHECKING:
@@ -170,8 +170,8 @@ def test_worker_environment_is_explicit_and_separate_from_pipeline_env(
                     worker_env=worker_env,
                 )
             )
-        assert failure.value.kind is None
-        assert failure.value.details is None
+        assert failure.value.kind == "plan_invalid"
+        assert failure.value.details == {"kind": "plan_invalid"}
         assert inherited not in str(failure.value)
 
 
@@ -1800,3 +1800,301 @@ sys.exit(9)
     with pytest.raises(OrnoError, match="worker input failure diagnostic") as failed:
         asyncio.run(run(lambda _: command_plan(), callback, timeout_secs=3))
     assert failed.value.__cause__ is (user_error if user_failure else None)
+
+
+def _encode_line(payload: Mapping[str, object]) -> bytes:
+    return (json.dumps(payload) + "\n").encode("utf-8")
+
+
+class TestRefusalAndPreStartProtocol:
+    def test_decode_valid_and_future_refused_frames(self) -> None:
+        known = decode_frame(
+            _encode_line(
+                {
+                    "type": "refused",
+                    "kind": "tape_identity",
+                    "message": "workflow mismatch",
+                }
+            )
+        )
+        assert known == {
+            "type": "refused",
+            "kind": "tape_identity",
+            "message": "workflow mismatch",
+        }
+
+        future = decode_frame(
+            _encode_line(
+                {
+                    "type": "refused",
+                    "kind": "future_gate",
+                    "message": "blocked by future gate",
+                }
+            )
+        )
+        assert future == {
+            "type": "refused",
+            "kind": "future_gate",
+            "message": "blocked by future gate",
+        }
+
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            pytest.param(
+                {"type": "refused", "kind": "", "message": "oops"}, id="empty-kind"
+            ),
+            pytest.param(
+                {"type": "refused", "kind": "tape_io", "message": ""},
+                id="empty-message",
+            ),
+            pytest.param(
+                {"type": "refused", "kind": 42, "message": "oops"},
+                id="non-string-kind",
+            ),
+            pytest.param(
+                {"type": "refused", "kind": "tape_io", "message": 42},
+                id="non-string-message",
+            ),
+            pytest.param({"type": "refused", "kind": "tape_io"}, id="missing-message"),
+            pytest.param({"type": "refused", "message": "oops"}, id="missing-kind"),
+        ],
+    )
+    def test_decode_malformed_refused_frame_raises_protocol_error(
+        self, payload: dict[str, object]
+    ) -> None:
+        with pytest.raises(OrnoError) as failure:
+            decode_frame(_encode_line(payload))
+        assert failure.value.kind == "protocol"
+        assert failure.value.details == {"kind": "protocol"}
+
+    def test_decode_ready_env_valid_and_malformed(self) -> None:
+        valid = decode_frame(
+            _encode_line(
+                {
+                    "type": "ready",
+                    "protocol": 1,
+                    "run_id": "run_env",
+                    "version": "3.0.0",
+                    "capabilities": ["tape"],
+                    "env": {"A": "1"},
+                }
+            )
+        )
+        assert valid["type"] == "ready"
+        assert cast(Mapping[str, object], valid).get("env") == {"A": "1"}
+
+        for bad_env in (["A"], "A=1", 123, {"A": 1}, {"A": None}, None):
+            with pytest.raises(OrnoError) as failure:
+                decode_frame(
+                    _encode_line(
+                        {
+                            "type": "ready",
+                            "protocol": 1,
+                            "run_id": "run_env",
+                            "version": "3.0.0",
+                            "env": bad_env,
+                        }
+                    )
+                )
+            assert failure.value.kind == "protocol"
+            assert failure.value.details == {"kind": "protocol"}
+
+    @pytest.mark.skipif(os.name == "nt", reason="shebang stub worker")
+    @pytest.mark.parametrize(
+        ("kind", "message"),
+        [
+            pytest.param("invalid_options", "conflicting flags", id="known-kind"),
+            pytest.param("future_gate", "blocked by future gate", id="unknown-kind"),
+        ],
+    )
+    def test_pre_ready_refused_raises_before_plan_or_callback(
+        self, stub_worker: Callable[[str], Path], kind: str, message: str
+    ) -> None:
+        stub_worker(
+            f"""
+import json, sys
+print(json.dumps({{"type": "refused", "kind": {kind!r}, "message": {message!r}}}), flush=True)
+sys.exit(1)
+"""
+        )
+        plan_calls = 0
+        callback_calls = 0
+
+        def plan(_ctx: PlanContext) -> PlanSpec:
+            nonlocal plan_calls
+            plan_calls += 1
+            return {"budget": {"max_agent_calls": 1, "timeout_secs": 5}}
+
+        def callback(_ctx: RunContext) -> str:
+            nonlocal callback_calls
+            callback_calls += 1
+            return "never"
+
+        with pytest.raises(OrnoError) as failure:
+            asyncio.run(run(plan, callback))
+        assert str(failure.value) == message
+        assert failure.value.kind == kind
+        assert failure.value.details == {"kind": kind}
+        assert plan_calls == 0
+        assert callback_calls == 0
+
+    @pytest.mark.skipif(os.name == "nt", reason="shebang stub worker")
+    def test_post_ready_pre_started_refused_runs_plan_but_not_callback(
+        self, stub_worker: Callable[[str], Path]
+    ) -> None:
+        stub_worker(
+            """
+import json, sys
+print(json.dumps({"type": "ready", "protocol": 1, "run_id": "run_ref", "version": "3.0.0", "env": {"A": "1"}}), flush=True)
+sys.stdin.readline()
+print(json.dumps({"type": "refused", "kind": "preflight_failed", "message": "missing git repo"}), flush=True)
+sys.exit(1)
+"""
+        )
+        plan_calls = 0
+        callback_calls = 0
+
+        def plan(_ctx: PlanContext) -> PlanSpec:
+            nonlocal plan_calls
+            plan_calls += 1
+            return {"budget": {"max_agent_calls": 1, "timeout_secs": 5}}
+
+        def callback(_ctx: RunContext) -> str:
+            nonlocal callback_calls
+            callback_calls += 1
+            return "never"
+
+        with pytest.raises(OrnoError) as failure:
+            asyncio.run(run(plan, callback))
+        assert str(failure.value) == "missing git repo"
+        assert failure.value.kind == "preflight_failed"
+        assert failure.value.details == {"kind": "preflight_failed"}
+        assert plan_calls == 1
+        assert callback_calls == 0
+
+    @pytest.mark.skipif(os.name == "nt", reason="shebang stub worker")
+    def test_refused_after_started_raises_protocol_error(
+        self, stub_worker: Callable[[str], Path]
+    ) -> None:
+        stub_worker(
+            """
+import json, sys
+print(json.dumps({"type": "ready", "protocol": 1, "run_id": "run_late", "version": "3.0.0"}), flush=True)
+sys.stdin.readline()
+print(json.dumps({"type": "started"}), flush=True)
+print(json.dumps({"type": "refused", "kind": "tape_io", "message": "too late"}), flush=True)
+sys.exit(1)
+"""
+        )
+
+        async def callback(_ctx: RunContext) -> None:
+            await asyncio.Event().wait()
+
+        with pytest.raises(OrnoError) as failure:
+            asyncio.run(run(budget_plan, callback))
+        assert failure.value.kind == "protocol"
+
+    @pytest.mark.skipif(os.name == "nt", reason="shebang stub worker")
+    @pytest.mark.parametrize(
+        "with_event", [True, False], ids=["with-event", "no-event"]
+    )
+    def test_finished_false_before_started_fails_cleanly_without_callback(
+        self, stub_worker: Callable[[str], Path], with_event: bool
+    ) -> None:
+        event_line = (
+            'print(json.dumps({"type": "event", "event": {"schema_version": 10, "seq": 1, '
+            '"timestamp": "2026-12-22T00:00:00Z", "event": {"type": "run_finished", '
+            '"run_id": "run_fin", "ok": False, "failed_nodes": [], '
+            '"error": {"kind": "mcp_server_failed", "server": "fixture", "reason": "handshake failed"}, '
+            '"usage": {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}}}}), flush=True)'
+            if with_event
+            else ""
+        )
+        error_msg = (
+            "could not start mcp server" if with_event else "run was interrupted"
+        )
+        stub_worker(
+            f"""
+import json, sys
+print(json.dumps({{"type": "ready", "protocol": 1, "run_id": "run_fin", "version": "3.0.0"}}), flush=True)
+sys.stdin.readline()
+{event_line}
+print(json.dumps({{"type": "finished", "ok": False, "error": {error_msg!r}}}), flush=True)
+sys.exit(1)
+"""
+        )
+        callback_calls = 0
+
+        def callback(_ctx: RunContext) -> str:
+            nonlocal callback_calls
+            callback_calls += 1
+            return "never"
+
+        with pytest.raises(OrnoError) as failure:
+            asyncio.run(run(budget_plan, callback))
+        assert callback_calls == 0
+        assert error_msg in str(failure.value)
+        if with_event:
+            assert failure.value.kind == "mcp_server_failed"
+            assert failure.value.details == {
+                "kind": "mcp_server_failed",
+                "server": "fixture",
+                "reason": "handshake failed",
+                "spend": {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
+            }
+        else:
+            assert failure.value.kind != "protocol"
+
+    @pytest.mark.skipif(os.name == "nt", reason="shebang stub worker")
+    def test_finished_true_before_started_raises_protocol_error(
+        self, stub_worker: Callable[[str], Path]
+    ) -> None:
+        stub_worker(
+            """
+import json, sys
+print(json.dumps({"type": "ready", "protocol": 1, "run_id": "run_fin", "version": "3.0.0"}), flush=True)
+sys.stdin.readline()
+print(json.dumps({"type": "finished", "ok": True}), flush=True)
+sys.exit(0)
+"""
+        )
+        callback_calls = 0
+
+        def callback(_ctx: RunContext) -> str:
+            nonlocal callback_calls
+            callback_calls += 1
+            return "never"
+
+        with pytest.raises(OrnoError) as failure:
+            asyncio.run(run(budget_plan, callback))
+        assert callback_calls == 0
+        assert failure.value.kind == "protocol"
+
+    @pytest.mark.skipif(os.name == "nt", reason="shebang stub worker")
+    def test_ready_env_valid_runs_and_malformed_raises_protocol_error(
+        self, stub_worker: Callable[[str], Path]
+    ) -> None:
+        stub_worker(
+            """
+import json, sys
+print(json.dumps({"type": "ready", "protocol": 1, "run_id": "run_env", "version": "3.0.0", "env": {"A": "1"}}), flush=True)
+sys.stdin.readline()
+print(json.dumps({"type": "started"}), flush=True)
+sys.stdin.readline()
+print(json.dumps({"type": "event", "event": {"schema_version": 10, "seq": 1, "timestamp": "2026-12-22T00:00:00Z", "event": {"type": "run_finished", "run_id": "run_env", "ok": True, "failed_nodes": [], "output": "ok", "usage": {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}}}}), flush=True)
+print(json.dumps({"type": "finished", "ok": True}), flush=True)
+"""
+        )
+        assert asyncio.run(run(budget_plan, lambda _: "ok")).output == "ok"
+
+        stub_worker(
+            """
+import json, sys
+print(json.dumps({"type": "ready", "protocol": 1, "run_id": "run_env", "version": "3.0.0", "env": {"A": 1}}), flush=True)
+sys.exit(0)
+"""
+        )
+        with pytest.raises(OrnoError) as failure:
+            asyncio.run(run(budget_plan, never_called))
+        assert failure.value.kind == "protocol"

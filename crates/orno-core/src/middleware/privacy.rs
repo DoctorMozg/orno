@@ -446,6 +446,20 @@ pub(crate) fn evaluate_text(
     evaluate(policy, secrets, |_, eval| apply_text(text, boundary, eval))
 }
 
+/// [`evaluate_text`] using an already-held redaction snapshot without re-entering [`Redactor`].
+pub(crate) fn evaluate_text_with_snapshot(
+    text: &str,
+    boundary: Boundary<'_>,
+    policy: &ResolvedMiddleware,
+    snapshot: &RedactionSnapshot<'_>,
+) -> (Decision, Option<String>) {
+    evaluate_with_matcher(
+        policy,
+        Some(SecretMatcher::Snapshot(snapshot)),
+        |_, eval| apply_text(text, boundary, eval),
+    )
+}
+
 /// A configured replacement mapped to bytes in the original Read text.
 pub(crate) struct ReadSpan {
     pub(crate) range: Range<usize>,
@@ -516,6 +530,14 @@ pub(crate) fn evaluate_json(
 fn evaluate<T>(
     policy: &ResolvedMiddleware,
     secrets: Option<&Redactor>,
+    check: impl for<'e> FnOnce(&'e PiiSettings, &mut Evaluation<'e>) -> Result<Option<T>, BlockReason>,
+) -> (Decision, Option<T>) {
+    evaluate_with_matcher(policy, secrets.map(SecretMatcher::Redactor), check)
+}
+
+fn evaluate_with_matcher<T>(
+    policy: &ResolvedMiddleware,
+    secrets: Option<SecretMatcher<'_>>,
     check: impl for<'e> FnOnce(&'e PiiSettings, &mut Evaluation<'e>) -> Result<Option<T>, BlockReason>,
 ) -> (Decision, Option<T>) {
     let Some(settings) = &policy.pii else {
@@ -694,9 +716,24 @@ struct ReadObservations<'a> {
     seen: BTreeSet<(&'a str, usize, usize)>,
 }
 
+#[derive(Clone, Copy)]
+enum SecretMatcher<'a> {
+    Redactor(&'a Redactor),
+    Snapshot(&'a RedactionSnapshot<'a>),
+}
+
+impl SecretMatcher<'_> {
+    fn redact(self, text: &str) -> Cow<'_, str> {
+        match self {
+            Self::Redactor(redactor) => redactor.redact(text),
+            Self::Snapshot(snapshot) => snapshot.redact(text),
+        }
+    }
+}
+
 struct Evaluation<'a> {
     rules: &'a [TextRule],
-    secrets: Option<&'a Redactor>,
+    secrets: Option<SecretMatcher<'a>>,
     counts: BTreeMap<(&'a str, EntityType), usize>,
     blocked: Option<BlockReason>,
     matches_left: usize,
@@ -704,7 +741,7 @@ struct Evaluation<'a> {
 }
 
 impl<'a> Evaluation<'a> {
-    fn new(rules: &'a [TextRule], secrets: Option<&'a Redactor>) -> Self {
+    fn new(rules: &'a [TextRule], secrets: Option<SecretMatcher<'a>>) -> Self {
         Self {
             rules,
             secrets,

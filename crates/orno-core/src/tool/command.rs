@@ -411,6 +411,32 @@ impl ToolHandler for CommandToolHandler {
     }
 }
 
+/// Validate every command that declares a `tool` block without constructing
+/// a [`ShellExecutor`] or [`CommandToolHandler`].
+#[cfg_attr(
+    not(feature = "script"),
+    expect(dead_code, reason = "preflight validation only serves run_builder")
+)]
+pub(crate) fn validate_command_tools(
+    commands: &BTreeMap<String, CommandSpec>,
+) -> Result<(), String> {
+    for (name, spec) in commands {
+        if spec.tool.is_none() {
+            continue;
+        }
+        if spec.argv.is_empty() {
+            return Err(PipelineError::Validation(format!(
+                "commands.{name}.argv must not be empty"
+            ))
+            .to_string());
+        }
+        for value in spec.env.values() {
+            value.expose().map_err(|error| error.to_string())?;
+        }
+    }
+    Ok(())
+}
+
 /// One handler per command in `commands` that declares `tool`, in map order, each reporting
 /// at most `stderr_tail_bytes` of a failed command's streams.
 ///

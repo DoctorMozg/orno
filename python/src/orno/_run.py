@@ -695,6 +695,13 @@ class _Session:
         if frame is None:
             status = await self._worker.close()
             raise OrnoError(self._worker.failure_message(status))
+        if frame["type"] == "refused":
+            await self._worker.close()
+            raise OrnoError(
+                frame["message"],
+                kind=frame["kind"],
+                details={"kind": frame["kind"]},
+            )
         if frame["type"] == "hook":
             raise _hook_before_started()
         if frame["type"] != "ready":
@@ -776,6 +783,18 @@ class _Session:
                                 invocation = asyncio.create_task(
                                     self._invoke(callback, ctx)
                                 )
+                            case "refused":
+                                if invocation is not None:
+                                    raise OrnoError(
+                                        "Orno refused an already-started SDK run",
+                                        kind="protocol",
+                                        details={"kind": "protocol"},
+                                    )
+                                raise OrnoError(
+                                    frame["message"],
+                                    kind=frame["kind"],
+                                    details={"kind": frame["kind"]},
+                                )
                             case "reply" if invocation is not None:
                                 self._reply(frame)
                             case "delta":
@@ -786,7 +805,13 @@ class _Session:
                                 if invocation is None:
                                     raise _hook_before_started()
                                 self._hooks.start(frame)
-                            case "finished" if invocation is not None:
+                            case "finished":
+                                if invocation is None and frame["ok"]:
+                                    raise OrnoError(
+                                        "Orno finished before the run started",
+                                        kind="protocol",
+                                        details={"kind": "protocol"},
+                                    )
                                 terminal = frame
                                 break
                             case _:

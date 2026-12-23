@@ -234,6 +234,7 @@ pub(super) async fn test_recorder(
         clock_ms: 1_700_000_000_000.0,
         env: BTreeMap::new(),
         policy_digest: None,
+        refused: None,
     };
     TapeRecorder::create(path, header, inner)
         .await

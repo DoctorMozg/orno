@@ -27,7 +27,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::error::TapeError;
-use crate::events::{BudgetKind, CallMetadata, Event, NodeFailure};
+use crate::events::{BudgetKind, CallMetadata, Event, NodeFailure, RunFailure};
+use crate::execution::sdk_protocol::PreStartRefusal;
 use crate::middleware::ResolvedMiddleware;
 use crate::middleware::privacy;
 use crate::pipeline::PipelineSpec;
@@ -178,6 +179,9 @@ pub struct TapeHeader {
     /// Effective middleware identity. An absent identity is the all-off format.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy_digest: Option<String>,
+    /// Pre-start refusal outcome when the worker refused before `started`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused: Option<PreStartRefusal>,
 }
 
 impl TapeHeader {
@@ -255,6 +259,26 @@ pub enum CallResult {
     Unsettled,
     /// The run budget withheld the reply at this finish publication.
     BudgetExceeded { budget_kind: BudgetKind },
+    /// Publisher admitted `NodeFinished` without a reply, ending the run with an internal error.
+    ProtocolFailure { message: String },
+}
+
+/// A settled call handed from an external SDK publisher to an external [`TapeRecorder`].
+#[derive(Debug, Clone)]
+pub struct RecordedCall {
+    pub node_id: String,
+    pub metadata: CallMetadata,
+    pub request_hash: String,
+    pub failure: Option<NodeFailure>,
+    pub result: CallResult,
+    pub usage: CallUsage,
+}
+
+/// Terminal run-level state committed when a recording finishes.
+pub(in crate::execution) struct TerminalRecord {
+    pub interruption: Option<InterruptStage>,
+    pub queued: Vec<QueuedCall>,
+    pub budget_breach: Option<BudgetKind>,
 }
 
 impl CallResult {
@@ -386,6 +410,14 @@ pub(crate) enum TapeLine {
         run_started: bool,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         queued: Vec<QueuedCall>,
+    },
+    /// Managed startup (e.g. MCP initialization) failed before script start.
+    StartupFailed {
+        failure: RunFailure,
+    },
+    /// Run-level budget breach (specifically `BudgetKind::WallClock`, including zero-call timeouts).
+    BudgetBreached {
+        kind: BudgetKind,
     },
 }
 

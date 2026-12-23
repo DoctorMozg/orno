@@ -454,6 +454,6 @@ mod tests {
             Poll::Ready(Err(HookAbort::new("stop before flush")))
         );
         resume.send(()).expect("release the write receipt");
-        assert_eq!(out.shutdown(Duration::from_secs(5)), Drain::Clean);
+        assert_eq!(out.shutdown(), Drain::Clean);
     }
 }

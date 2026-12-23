@@ -1665,6 +1665,7 @@ server.serve_forever()
                 clock_ms: 0.0,
                 env: BTreeMap::new(),
                 policy_digest: None,
+                refused: None,
             },
             sink.clone(),
         )

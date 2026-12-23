@@ -20,6 +20,7 @@ use crate::agent::BudgetScope;
 use crate::error::ScriptError;
 use crate::events::redactor::RedactionSnapshot;
 use crate::events::{CallMetadata, Event, NodeFailure};
+use crate::execution::CallUsage;
 use crate::middleware::privacy::Boundary;
 use crate::node::{CallControls, CustomNodeRequest};
 
@@ -83,6 +84,10 @@ pub(crate) struct AgentInput {
 }
 
 impl AgentInput {
+    pub(crate) fn tag(&self) -> &str {
+        &self.tag
+    }
+
     pub(crate) fn fence(&self, prompt: &str, json: &str) -> String {
         let tag = &self.tag;
         format!("{prompt}\n\n<{tag}>\n{json}\n</{tag}>")
@@ -172,8 +177,16 @@ pub struct ExternalSettlement {
 }
 
 #[derive(Debug)]
+pub(crate) struct SettlementMeta {
+    pub(crate) request_hash: String,
+    pub(crate) usage: CallUsage,
+}
+
+#[derive(Debug)]
 struct SettlementTerminal {
     event: Box<Event>,
+    request_hash: String,
+    usage: CallUsage,
     gate: Arc<SettlementGate>,
     key: Option<u64>,
 }
@@ -182,6 +195,7 @@ impl ExternalSettlement {
     pub(crate) fn new(
         reply: ExternalReply,
         event: Event,
+        meta: SettlementMeta,
         gate: Arc<SettlementGate>,
         key: u64,
     ) -> Self {
@@ -189,6 +203,8 @@ impl ExternalSettlement {
             reply,
             terminal: Some(SettlementTerminal {
                 event: Box::new(event),
+                request_hash: meta.request_hash,
+                usage: meta.usage,
                 gate,
                 key: Some(key),
             }),
@@ -212,6 +228,22 @@ impl ExternalSettlement {
     #[must_use]
     pub const fn has_terminal_event(&self) -> bool {
         self.terminal.is_some()
+    }
+
+    /// The request hash recorded for this call, if it became a node.
+    #[must_use]
+    pub fn request_hash(&self) -> Option<&str> {
+        self.terminal
+            .as_ref()
+            .map(|terminal| terminal.request_hash.as_str())
+    }
+
+    /// The budget usage recorded for this call.
+    #[must_use]
+    pub fn usage(&self) -> CallUsage {
+        self.terminal
+            .as_ref()
+            .map_or_else(CallUsage::default, |terminal| terminal.usage)
     }
 
     /// Consume the candidate for its reply. A pending terminal event goes to the runner.
@@ -775,6 +807,10 @@ impl ScriptRun {
             source: RunSource::External(events),
             finished: false,
         }
+    }
+
+    pub(crate) const fn is_vm(&self) -> bool {
+        matches!(self.source, RunSource::Vm { .. })
     }
 
     /// The next call or the final result; `None` once the VM has hung up.

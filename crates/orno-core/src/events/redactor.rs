@@ -497,6 +497,12 @@ impl ReadMatcher {
 }
 
 impl RedactionSnapshot<'_> {
+    /// Redact secrets from plain text using this snapshot without reentering `Redactor`.
+    #[must_use]
+    pub fn redact<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        self.0.redact(text)
+    }
+
     /// Longest raw or derived matcher pattern, in bytes.
     pub(crate) fn max_secret_len(&self) -> usize {
         self.0.max_secret_len
@@ -596,6 +602,40 @@ impl RedactionSnapshot<'_> {
         ac.find_overlapping_iter(&frame[start..end])
             .any(|m| m.start() < payload.end - start && m.end() > payload.start - start)
     }
+}
+
+/// Fixed replacement when privacy policy blocks or omits a script diagnostic.
+const OMITTED_DIAGNOSTIC: &str = "script diagnostic details omitted by privacy policy";
+
+/// Protect a script or protocol diagnostic using an already-held redaction snapshot.
+///
+/// Applies `metadata_only` omission, `Boundary::Content` PII rules alongside
+/// snapshot secret redaction (including marker-collision stability checks), and
+/// a single final `truncate_excerpt(..., max_output_bytes)` pass without
+/// re-entering [`Redactor`]'s lock.
+#[must_use]
+pub fn protect_diagnostic_with_snapshot(
+    raw: &str,
+    snapshot: &RedactionSnapshot<'_>,
+    defaults: &ResolvedMiddleware,
+    metadata_only: bool,
+    max_output_bytes: usize,
+) -> String {
+    if metadata_only {
+        return OMITTED_DIAGNOSTIC.to_owned();
+    }
+    if defaults.pii.is_some() {
+        let (decision, replacement) =
+            privacy::evaluate_text_with_snapshot(raw, Boundary::Content, defaults, snapshot);
+        if let Disposition::Blocked(reason) = decision.disposition {
+            tracing::debug!(?reason, "privacy protected a diagnostic");
+            return OMITTED_DIAGNOSTIC.to_owned();
+        }
+        let allowed = replacement.as_deref().unwrap_or(raw);
+        return truncate_excerpt(allowed, max_output_bytes);
+    }
+    let redacted = snapshot.redact(raw);
+    truncate_excerpt(&redacted, max_output_bytes)
 }
 
 /// Check a redacted agent result against its declared output schema.
@@ -2505,5 +2545,29 @@ mod tests {
         let mut values: Vec<i64> = map.values().filter_map(Value::as_i64).collect();
         values.sort_unstable();
         assert_eq!(values, [1, 2], "{v}");
+    }
+
+    #[test]
+    fn redaction_snapshot_redact_and_truncate_excerpt_work_without_script_feature() {
+        let r = redactor_with(&[("k", "supersecretvalue")]);
+        r.with_snapshot(|snapshot| {
+            let clean = snapshot.redact("plain diagnostic");
+            assert!(matches!(clean, Cow::Borrowed("plain diagnostic")));
+            let scrubbed = snapshot.redact("leak=supersecretvalue!");
+            assert_eq!(scrubbed, "leak=***!");
+        });
+
+        assert_eq!(truncate_excerpt("hello", 10), "hello");
+        let ascii = truncate_excerpt("abcdefghij", 6);
+        assert_eq!(ascii, "abc…");
+        assert!(ascii.len() <= 6);
+
+        let utf8 = truncate_excerpt("éééé", 6);
+        assert_eq!(utf8, "é…");
+        assert!(utf8.len() <= 6);
+
+        let tiny = truncate_excerpt("éé", 2);
+        assert_eq!(tiny, "é");
+        assert!(tiny.len() <= 2);
     }
 }

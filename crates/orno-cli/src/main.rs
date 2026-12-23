@@ -65,7 +65,7 @@ async fn main() -> ExitCode {
 
 async fn dispatch(args: Cli) -> Result<()> {
     match args.command {
-        Command::SdkRun => commands::run::run_sdk().await,
+        Command::SdkRun(sdk) => commands::run::run_sdk(sdk.into()).await,
         Command::Run {
             pipeline,
             env,
@@ -79,13 +79,14 @@ async fn dispatch(args: Cli) -> Result<()> {
             progress,
         } => {
             let defaults = RunnerConfig::default();
+            let tail = if verbose {
+                VERBOSE_DEFAULT_TAIL_BYTES
+            } else {
+                defaults.max_output_bytes
+            };
             let flags = commands::run::RunFlags {
                 secrets_files: secrets_file,
-                max_output_bytes: stderr_tail_bytes.unwrap_or(if verbose {
-                    VERBOSE_DEFAULT_TAIL_BYTES
-                } else {
-                    defaults.max_output_bytes
-                }),
+                max_output_bytes: stderr_tail_bytes.unwrap_or(tail),
                 max_node_output_bytes: max_node_output_bytes
                     .unwrap_or(defaults.max_node_output_bytes),
                 max_parallel_calls: max_parallel.unwrap_or(DEFAULT_MAX_PARALLEL_CALLS),

@@ -238,6 +238,7 @@ pub struct ValidationOptions {
     tools: Vec<ToolDescriptor>,
     git_only_workspaces: bool,
     masked_schema_errors: bool,
+    allow_undeclared_secrets: bool,
     pub(super) workspace_paths: Option<WorkspacePaths>,
 }
 
@@ -276,6 +277,14 @@ impl ValidationOptions {
     #[must_use]
     pub fn with_masked_schema_errors(mut self) -> Self {
         self.masked_schema_errors = true;
+        self
+    }
+
+    /// Skip the `undeclared_secrets` check for offline replay plans whose
+    /// secret handles are resolved with masks instead of live values.
+    #[must_use]
+    pub fn with_allow_undeclared_secrets(mut self) -> Self {
+        self.allow_undeclared_secrets = true;
         self
     }
 
@@ -418,7 +427,9 @@ impl PipelineSpec {
             };
             PipelineError::Validation(detail)
         })?;
-        checks::collect_errors(undeclared_secrets(&spec, declared_secrets))?;
+        if !options.allow_undeclared_secrets {
+            checks::collect_errors(undeclared_secrets(&spec, declared_secrets))?;
+        }
         spec.validate_with(options)?;
         Ok(spec)
     }
@@ -606,6 +617,18 @@ impl PipelineSpec {
         mut visit: impl FnMut(String, SecretSite<'_>, &mut SecretString),
     ) {
         visit_secret_sites!(self, visit, iter_mut, &mut);
+    }
+
+    /// Distinct secret handle names referenced across every secret-bearing site in this plan.
+    #[must_use]
+    pub fn referenced_secret_names(&self) -> BTreeSet<String> {
+        let mut names = BTreeSet::new();
+        self.visit_secret_strings(|_, _, text| {
+            if let Some(name) = text.secret_name() {
+                names.insert(name.to_owned());
+            }
+        });
+        names
     }
 
     /// Literal credential text keyed by path, for the run's `Redactor`: headers, MCP auth (Basic

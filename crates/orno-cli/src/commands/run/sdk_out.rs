@@ -1,18 +1,19 @@
 //! SDK stdout: one ordered, byte-capped queue of frames drained by the `orno-sdk-stdout` thread.
 
+use std::collections::VecDeque;
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::thread;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError, oneshot, watch};
-use tokio::time::{Instant, timeout_at};
+use tokio::time::{Instant, sleep_until};
 
 use super::js::STREAM_WRITE_FAILED;
 use super::sdk::{StdoutFrame, open_stdout};
-use crate::commands::Interrupted;
+use crate::commands::{Interrupted, ShutdownRequest};
 
 /// Queued-but-unwritten byte cap for SDK stdout (64 MiB).
 pub(super) const SDK_OUT_MAX_QUEUED_BYTES: usize = 64 * 1024 * 1024;
@@ -37,14 +38,38 @@ pub(super) enum Drain {
 #[derive(Clone)]
 pub(super) struct SdkOut(Arc<Queue>);
 
+struct OutQueue {
+    buf: VecDeque<QueuedFrames>,
+    closed_clean: bool,
+    broken: bool,
+    writer_alive: bool,
+    shutdown_deadline: Option<std::time::Instant>,
+}
+
+#[cfg(test)]
+impl OutQueue {
+    fn is_some(&self) -> bool {
+        !self.closed_clean
+    }
+}
+
 struct Queue {
     state: Arc<WriterState>,
     max_queued_bytes: usize,
-    /// Taken by `shutdown`, which closes the queue for every clone at once.
-    lines: Mutex<Option<mpsc::Sender<QueuedFrames>>>,
-    shutdown: Mutex<Shutdown>,
+    lines: Arc<Mutex<OutQueue>>,
+    condvar: Arc<Condvar>,
+    shutdown: Mutex<Option<Drain>>,
     #[cfg(test)]
     settlement_checkpoint: Mutex<Option<tests::AdmissionCheckpoint>>,
+}
+
+impl Drop for Queue {
+    fn drop(&mut self) {
+        let mut queue = self.lines.lock().unwrap_or_else(PoisonError::into_inner);
+        queue.closed_clean = true;
+        self.state.event_capacity.close();
+        self.condvar.notify_all();
+    }
 }
 
 /// What the writer thread shares with the producers.
@@ -52,6 +77,7 @@ struct WriterState {
     queued_bytes: AtomicUsize,
     broken: watch::Sender<bool>,
     deadline: OnceLock<Instant>,
+    shutdown_deadline: watch::Sender<Option<Instant>>,
     event_capacity: Arc<Semaphore>,
 }
 
@@ -67,6 +93,11 @@ pub(super) struct SettlementFrames {
     pub(super) event: StdoutFrame,
     pub(super) tail: Option<StdoutFrame>,
     pub(super) reply: Option<StdoutFrame>,
+}
+
+pub(super) struct SettlementAdmission {
+    pub(super) permit: OwnedSemaphorePermit,
+    pub(super) frames: SettlementFrames,
 }
 
 enum QueuedFrames {
@@ -94,18 +125,18 @@ impl QueuedFrames {
     }
 }
 
-struct Shutdown {
-    /// Receives a marker only when the write loop returns normally.
-    writer_done: mpsc::Receiver<()>,
-    result: Option<Drain>,
+struct WriterExitGuard<'a> {
+    lines: Option<&'a Mutex<OutQueue>>,
+    condvar: &'a Condvar,
+    state: &'a WriterState,
 }
-
-struct WriterExitGuard<'a>(Option<&'a WriterState>);
 
 impl Drop for WriterExitGuard<'_> {
     fn drop(&mut self) {
-        if let Some(state) = self.0 {
-            state.latch();
+        if let Some(lines) = self.lines.take() {
+            let mut queue = lines.lock().unwrap_or_else(PoisonError::into_inner);
+            queue.writer_alive = false;
+            mark_broken_locked(&mut queue, self.state, self.condvar);
         }
     }
 }
@@ -129,38 +160,69 @@ impl WriterState {
     }
 }
 
+/// Centralizes every `broken = true` transition under `SdkOut.lines`.
+/// Returns `true` only on the first transition to broken.
+fn mark_broken_locked(queue: &mut OutQueue, state: &WriterState, condvar: &Condvar) -> bool {
+    let was_broken = queue.broken;
+    queue.broken = true;
+    let mut released = 0usize;
+    while let Some(batch) = queue.buf.pop_front() {
+        for queued in batch.into_frames().into_iter().flatten() {
+            released += queued.frame.len();
+            if let Some(receipt) = queued.written {
+                drop(receipt.send(Err(io::ErrorKind::BrokenPipe.into())));
+            }
+        }
+    }
+    if released > 0 {
+        state.release(released);
+    }
+    let first = state.latch();
+    condvar.notify_all();
+    !was_broken && first
+}
+
 impl SdkOut {
     /// Spawns the writer thread over `writer`; `max_queued_bytes` caps queued-but-unwritten bytes.
     pub(super) fn new<W: Write + Send + 'static>(
         writer: W,
         max_queued_bytes: usize,
     ) -> io::Result<Self> {
-        let (lines, receiver) = mpsc::channel();
-        let (done, writer_done) = mpsc::channel::<()>();
         let state = Arc::new(WriterState {
             queued_bytes: AtomicUsize::new(0),
             broken: watch::Sender::new(false),
             deadline: OnceLock::new(),
+            shutdown_deadline: watch::Sender::new(None),
             event_capacity: Arc::new(Semaphore::new(EVENT_CAPACITY)),
         });
+        let lines = Arc::new(Mutex::new(OutQueue {
+            buf: VecDeque::new(),
+            closed_clean: false,
+            broken: false,
+            writer_alive: true,
+            shutdown_deadline: None,
+        }));
+        let condvar = Arc::new(Condvar::new());
+        let writer_lines = Arc::clone(&lines);
+        let writer_condvar = Arc::clone(&condvar);
         let writer_state = Arc::clone(&state);
         thread::Builder::new()
             .name("orno-sdk-stdout".to_string())
             .spawn(move || {
-                let mut exit = WriterExitGuard(Some(&writer_state));
-                write_lines(writer, &receiver, &writer_state);
-                exit.0 = None;
-                // A disconnected receiver means shutdown already gave up or the queue is gone.
-                let _ = done.send(());
+                let mut exit = WriterExitGuard {
+                    lines: Some(&writer_lines),
+                    condvar: &writer_condvar,
+                    state: &writer_state,
+                };
+                write_lines(writer, &writer_lines, &writer_condvar, &writer_state);
+                exit.lines = None;
             })?;
         Ok(Self(Arc::new(Queue {
             state,
             max_queued_bytes,
-            lines: Mutex::new(Some(lines)),
-            shutdown: Mutex::new(Shutdown {
-                writer_done,
-                result: None,
-            }),
+            lines,
+            condvar,
+            shutdown: Mutex::new(None),
             #[cfg(test)]
             settlement_checkpoint: Mutex::new(None),
         })))
@@ -203,16 +265,31 @@ impl SdkOut {
         self.enqueue_reserved_event(self.reserve_event().await?, frame)
     }
 
+    #[cfg(test)]
     pub(super) fn enqueue_reserved_event(
         &self,
         permit: OwnedSemaphorePermit,
         frame: StdoutFrame,
     ) -> io::Result<()> {
-        self.admit(QueuedFrames::Single(QueuedFrame {
-            frame,
-            _event: Some(permit),
-            written: None,
-        }))
+        self.enqueue_reserved_event_with_hook(permit, frame, || {})
+    }
+
+    pub(super) fn enqueue_reserved_event_with_hook(
+        &self,
+        permit: OwnedSemaphorePermit,
+        frame: StdoutFrame,
+        on_admitted: impl FnOnce(),
+    ) -> io::Result<()> {
+        self.admit_with_hook(
+            QueuedFrames::Single(QueuedFrame {
+                frame,
+                _event: Some(permit),
+                written: None,
+            }),
+            |push| push().map(|()| true),
+            on_admitted,
+        )
+        .map(drop)
     }
 
     pub(super) async fn reserve_event(&self) -> io::Result<OwnedSemaphorePermit> {
@@ -223,23 +300,41 @@ impl SdkOut {
             Err(TryAcquireError::NoPermits) => {
                 // A runner awaiting an event may not be polling its own deadline.
                 tracing::debug!("SDK event publication is waiting for stdout");
-                let deadline = self.deadline().expect("SDK run deadline");
-                match timeout_at(deadline, Arc::clone(&state.event_capacity).acquire_owned()).await
-                {
-                    Ok(Ok(permit)) => Ok(permit),
-                    Ok(Err(_)) => Err(io::ErrorKind::BrokenPipe.into()),
-                    Err(_) => {
-                        let error = super::sdk::stdout_timeout();
-                        let admission = self.0.lines.lock().unwrap_or_else(PoisonError::into_inner);
-                        let failed = admission.is_some() && state.latch();
-                        drop(admission);
-                        if failed {
-                            tracing::warn!(%error, "SDK stdout drain timed out");
-                        }
-                        Err(error)
-                    },
-                }
+                self.wait_for_event_permit().await
             },
+        }
+    }
+
+    async fn wait_for_event_permit(&self) -> io::Result<OwnedSemaphorePermit> {
+        let state = &self.0.state;
+        let fallback = Instant::now() + STDOUT_DRAIN_GRACE;
+        let mut shutdown_rx = state.shutdown_deadline.subscribe();
+        let mut acquire = std::pin::pin!(Arc::clone(&state.event_capacity).acquire_owned());
+        loop {
+            let effective = self.effective_deadline(*shutdown_rx.borrow_and_update(), fallback);
+            tokio::select! {
+                biased;
+                permit = &mut acquire => {
+                    return permit.map_err(|_| io::ErrorKind::BrokenPipe.into());
+                },
+                () = sleep_until(effective) => {
+                    let error = super::sdk::stdout_timeout();
+                    let marked = {
+                        let mut queue = self.0.lines.lock().unwrap_or_else(PoisonError::into_inner);
+                        !queue.closed_clean
+                            && mark_broken_locked(&mut queue, &self.0.state, &self.0.condvar)
+                    };
+                    if marked {
+                        tracing::warn!(%error, "SDK stdout drain timed out");
+                    }
+                    return Err(error);
+                },
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() {
+                        return Err(super::sdk::stdout_timeout());
+                    }
+                },
+            }
         }
     }
 
@@ -251,18 +346,24 @@ impl SdkOut {
         tail: Option<StdoutFrame>,
         reply: Option<StdoutFrame>,
     ) -> io::Result<Option<WriteReceipt>> {
-        let frames = SettlementFrames { event, tail, reply };
-        self.enqueue_settlement_with(permit, frames, |push| push().map(|()| true))
+        let admission = SettlementAdmission {
+            permit,
+            frames: SettlementFrames { event, tail, reply },
+        };
+        self.enqueue_settlement_with_hook(admission, |push| push().map(|()| true), || {})
             .map(|(_, receipt)| receipt)
     }
 
-    pub(super) fn enqueue_settlement_with(
+    pub(super) fn enqueue_settlement_with_hook(
         &self,
-        permit: OwnedSemaphorePermit,
-        frames: SettlementFrames,
+        admission: SettlementAdmission,
         arbitrate: impl FnOnce(&mut dyn FnMut() -> io::Result<()>) -> io::Result<bool>,
+        on_admitted: impl FnOnce(),
     ) -> io::Result<(bool, Option<WriteReceipt>)> {
-        let SettlementFrames { event, tail, reply } = frames;
+        let SettlementAdmission {
+            permit,
+            frames: SettlementFrames { event, tail, reply },
+        } = admission;
         let event = QueuedFrame {
             frame: event,
             _event: Some(permit),
@@ -284,9 +385,10 @@ impl SdkOut {
                 Some(written),
             )
         });
-        let admitted = self.admit_with(
+        let admitted = self.admit_with_hook(
             QueuedFrames::Settlement(Box::new([Some(event), tail, reply])),
             arbitrate,
+            on_admitted,
         )?;
         Ok((admitted, written.filter(|_| admitted)))
     }
@@ -302,15 +404,128 @@ impl SdkOut {
         self.0.state.deadline.get().copied()
     }
 
+    /// Latch `shutdown_deadline = min(run_deadline, now + STDOUT_DRAIN_GRACE)` in `OutQueue`
+    /// (waking `Condvar`) and in the async `watch` channel.
+    pub(super) fn trigger_shutdown(&self) {
+        let now = Instant::now();
+        let tokio_target = match self.deadline() {
+            Some(run_dl) => run_dl.min(now + STDOUT_DRAIN_GRACE),
+            None => now + STDOUT_DRAIN_GRACE,
+        };
+        let std_target = tokio_target.into_std();
+        {
+            let mut queue = self.0.lines.lock().unwrap_or_else(PoisonError::into_inner);
+            let updated = match queue.shutdown_deadline {
+                Some(existing) => existing.min(std_target),
+                None => std_target,
+            };
+            queue.shutdown_deadline = Some(updated);
+            self.0.condvar.notify_all();
+        }
+        self.0.state.shutdown_deadline.send_if_modified(|current| {
+            let updated = match *current {
+                Some(existing) => existing.min(tokio_target),
+                None => tokio_target,
+            };
+            if *current == Some(updated) {
+                false
+            } else {
+                *current = Some(updated);
+                true
+            }
+        });
+    }
+
+    /// Remaining grace before `shutdown_deadline` (or `STDOUT_DRAIN_GRACE` if no signal arrived).
+    #[cfg(test)]
+    pub(super) fn remaining_drain_grace(&self) -> Duration {
+        let now = Instant::now();
+        let shutdown_dl = *self.0.state.shutdown_deadline.borrow();
+        match shutdown_dl {
+            Some(dl) => dl.saturating_duration_since(now).min(STDOUT_DRAIN_GRACE),
+            None => STDOUT_DRAIN_GRACE,
+        }
+    }
+
+    /// True once an OS signal has latched `shutdown_deadline`.
+    fn is_shutdown_triggered(&self) -> bool {
+        self.0.state.shutdown_deadline.borrow().is_some()
+    }
+
+    /// Close admission without waiting on the stdout writer thread.
+    fn close_clean_nonblocking(&self) {
+        let mut queue = self.0.lines.lock().unwrap_or_else(PoisonError::into_inner);
+        queue.closed_clean = true;
+        self.0.state.event_capacity.close();
+        self.0.condvar.notify_all();
+    }
+
+    /// Subscribe to monotonic `shutdown_deadline` updates triggered by OS signals.
+    pub(super) fn subscribe_shutdown_deadline(&self) -> watch::Receiver<Option<Instant>> {
+        self.0.state.shutdown_deadline.subscribe()
+    }
+
+    /// Await a `WriteReceipt` bounded by `min(now + STDOUT_DRAIN_GRACE, run_deadline, shutdown_deadline)`.
+    pub(super) async fn wait_for_flush(&self, receipt: WriteReceipt) -> Result<bool> {
+        self.wait_for_flush_inner(receipt, true).await
+    }
+
+    /// Await a terminal `WriteReceipt` (`Refused` / `Finished`) bounded by `min(now + STDOUT_DRAIN_GRACE, shutdown_deadline)`.
+    pub(super) async fn wait_for_terminal_flush(&self, receipt: WriteReceipt) -> Result<bool> {
+        self.wait_for_flush_inner(receipt, false).await
+    }
+
+    async fn wait_for_flush_inner(
+        &self,
+        mut receipt: WriteReceipt,
+        include_run_deadline: bool,
+    ) -> Result<bool> {
+        let fallback = Instant::now() + STDOUT_DRAIN_GRACE;
+        let mut shutdown_rx = self.0.state.shutdown_deadline.subscribe();
+        loop {
+            let mut effective =
+                (*shutdown_rx.borrow_and_update()).map_or(fallback, |dl| fallback.min(dl));
+            if include_run_deadline && let Some(run_dl) = self.deadline() {
+                effective = effective.min(run_dl);
+            }
+            tokio::select! {
+                biased;
+                res = &mut receipt => {
+                    return res
+                        .context("SDK stdout writer stopped")?
+                        .context("writing an SDK run response");
+                },
+                () = sleep_until(effective) => {
+                    bail!("SDK stdout flush timed out");
+                },
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() {
+                        bail!("SDK stdout flush timed out");
+                    }
+                },
+            }
+        }
+    }
+
+    fn effective_deadline(&self, shutdown_dl: Option<Instant>, fallback: Instant) -> Instant {
+        match (self.deadline(), shutdown_dl) {
+            (Some(r), Some(s)) => r.min(s),
+            (Some(r), None) => r,
+            (None, Some(s)) => s,
+            (None, None) => fallback,
+        }
+    }
+
     fn admit(&self, frames: QueuedFrames) -> io::Result<()> {
-        self.admit_with(frames, |push| push().map(|()| true))
+        self.admit_with_hook(frames, |push| push().map(|()| true), || {})
             .map(drop)
     }
 
-    fn admit_with(
+    fn admit_with_hook(
         &self,
         frames: QueuedFrames,
         arbitrate: impl FnOnce(&mut dyn FnMut() -> io::Result<()>) -> io::Result<bool>,
+        on_admitted: impl FnOnce(),
     ) -> io::Result<bool> {
         #[cfg(test)]
         if matches!(&frames, QueuedFrames::Settlement(_)) {
@@ -318,11 +533,8 @@ impl SdkOut {
         }
         let queue = &*self.0;
         let state = &queue.state;
-        let admission = queue.lines.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some(sender) = admission.as_ref() else {
-            return Err(io::ErrorKind::BrokenPipe.into());
-        };
-        if state.is_broken() {
+        let mut out_queue = queue.lines.lock().unwrap_or_else(PoisonError::into_inner);
+        if out_queue.closed_clean || out_queue.broken || !out_queue.writer_alive {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
         let bytes = frames.total_bytes();
@@ -333,6 +545,7 @@ impl SdkOut {
                 .filter(|total| *total <= queue.max_queued_bytes)
         };
         let mut overflow = None;
+        let mut pushed = false;
         let result = arbitrate(&mut || {
             let frames = frames.take().expect("FIFO admission runs once");
             if let Err(queued) =
@@ -341,19 +554,20 @@ impl SdkOut {
                     .fetch_update(Ordering::AcqRel, Ordering::Acquire, fits)
             {
                 // A gap in the stream is fatal, so every later frame is refused too.
-                if state.latch() {
+                if mark_broken_locked(&mut out_queue, state, &queue.condvar) {
                     overflow = Some(queued);
                 }
                 return Err(io::ErrorKind::BrokenPipe.into());
             }
-            if sender.send(frames).is_err() {
-                state.release(bytes.expect("checked admission has a byte count"));
-                state.latch();
-                return Err(io::ErrorKind::BrokenPipe.into());
-            }
+            out_queue.buf.push_back(frames);
+            pushed = true;
             Ok(())
         });
-        drop(admission);
+        if matches!(result, Ok(true)) && pushed {
+            on_admitted();
+            queue.condvar.notify_one();
+        }
+        drop(out_queue);
         if let Some(queued) = overflow {
             tracing::warn!(
                 sdk.queued_bytes = queued,
@@ -378,73 +592,135 @@ impl SdkOut {
         }
     }
 
-    /// Closes the queue and waits at most `grace` for the writer to drain. Idempotent: a second
-    /// call returns the first call's result without waiting again.
-    pub(super) fn shutdown(&self, grace: Duration) -> Drain {
-        let mut shutdown = self
+    /// Closes the queue and waits using a Condvar predicate loop that immediately observes
+    /// monotonic deadline updates from `trigger_shutdown()`. Idempotent.
+    pub(super) fn shutdown(&self) -> Drain {
+        self.shutdown_inner(STDOUT_DRAIN_GRACE)
+    }
+
+    #[cfg(test)]
+    pub(super) fn shutdown_with_grace(&self, grace: Duration) -> Drain {
+        self.shutdown_inner(grace)
+    }
+
+    fn shutdown_inner(&self, grace: Duration) -> Drain {
+        let mut cached = self
             .0
             .shutdown
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if let Some(drain) = shutdown.result {
+        if let Some(drain) = *cached {
             return drain;
         }
-        {
-            let mut admission = self.0.lines.lock().unwrap_or_else(PoisonError::into_inner);
-            drop(admission.take());
-            self.0.state.event_capacity.close();
+        let fallback_deadline = std::time::Instant::now() + grace;
+        let mut queue = self.0.lines.lock().unwrap_or_else(PoisonError::into_inner);
+        queue.closed_clean = true;
+        self.0.state.event_capacity.close();
+        self.0.condvar.notify_all();
+
+        let mut timed_out = false;
+        while queue.writer_alive {
+            let now = std::time::Instant::now();
+            let mut effective = fallback_deadline;
+            if let Some(dl) = queue.shutdown_deadline {
+                effective = effective.min(dl);
+            }
+            if effective <= now {
+                timed_out = true;
+                break;
+            }
+            let remaining = effective.saturating_duration_since(now);
+            let (guard, _) = self
+                .0
+                .condvar
+                .wait_timeout(queue, remaining)
+                .unwrap_or_else(PoisonError::into_inner);
+            queue = guard;
         }
-        let completion = match shutdown.writer_done.recv_timeout(grace) {
-            Ok(()) => Drain::Clean,
-            Err(mpsc::RecvTimeoutError::Disconnected) => Drain::Broken,
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                tracing::warn!(
-                    sdk.grace_secs = grace.as_secs(),
-                    "SDK stdout drain timed out"
-                );
-                Drain::TimedOut
-            },
-        };
-        let drain = if self.is_broken() {
+        let broken = queue.broken || self.is_broken();
+        drop(queue);
+        let drain = if broken {
             Drain::Broken
+        } else if timed_out {
+            tracing::warn!(
+                sdk.grace_secs = grace.as_secs(),
+                "SDK stdout drain timed out"
+            );
+            Drain::TimedOut
         } else {
-            completion
+            Drain::Clean
         };
         tracing::debug!(sdk.drain = ?drain, "SDK stdout shut down");
-        shutdown.result = Some(drain);
+        *cached = Some(drain);
         drain
     }
 }
 
-fn write_lines<W: Write>(mut writer: W, lines: &mpsc::Receiver<QueuedFrames>, state: &WriterState) {
+fn write_lines<W: Write>(
+    mut writer: W,
+    lines: &Mutex<OutQueue>,
+    condvar: &Condvar,
+    state: &WriterState,
+) {
+    loop {
+        let batch = {
+            let mut queue = lines.lock().unwrap_or_else(PoisonError::into_inner);
+            while queue.buf.is_empty() && !queue.closed_clean && !queue.broken {
+                queue = condvar.wait(queue).unwrap_or_else(PoisonError::into_inner);
+            }
+            if queue.broken || (queue.closed_clean && queue.buf.is_empty()) {
+                queue.writer_alive = false;
+                condvar.notify_all();
+                return;
+            }
+            queue.buf.pop_front()
+        };
+        let Some(batch) = batch else {
+            continue;
+        };
+        write_batch(&mut writer, batch, lines, condvar, state);
+    }
+}
+
+fn write_batch<W: Write>(
+    writer: &mut W,
+    batch: QueuedFrames,
+    lines: &Mutex<OutQueue>,
+    condvar: &Condvar,
+    state: &WriterState,
+) {
     for QueuedFrame {
         frame,
         _event,
         written,
-    } in lines.iter().flat_map(QueuedFrames::into_frames).flatten()
+    } in batch.into_frames().into_iter().flatten()
     {
         let result = if state.is_broken() {
             Err(io::ErrorKind::BrokenPipe.into())
         } else {
             frame
-                .write_to(&mut writer, &state.deadline, thread::sleep)
-                .and_then(|written| {
-                    if written {
+                .write_to(writer, &state.deadline, thread::sleep)
+                .and_then(|wrote| {
+                    if wrote {
                         // The platform stdout handles are unbuffered.
                         writer.flush()?;
                     }
-                    Ok(written)
+                    Ok(wrote)
                 })
         };
-        if let Err(error) = &result
-            && state.latch()
-        {
-            let diagnostic = if error.kind() == io::ErrorKind::TimedOut {
-                "SDK stdout drain timed out"
-            } else {
-                "writing SDK stdout failed; dropping the rest of the stream"
+        if let Err(error) = &result {
+            let first = {
+                let mut queue = lines.lock().unwrap_or_else(PoisonError::into_inner);
+                mark_broken_locked(&mut queue, state, condvar)
             };
-            tracing::warn!(%error, message = diagnostic);
+            if first {
+                let diagnostic = if error.kind() == io::ErrorKind::TimedOut {
+                    "SDK stdout drain timed out"
+                } else {
+                    "writing SDK stdout failed; dropping the rest of the stream"
+                };
+                tracing::warn!(%error, message = diagnostic);
+            }
         }
         state.release(frame.len());
         if let Some(receipt) = written {
@@ -454,24 +730,46 @@ fn write_lines<W: Write>(mut writer: W, lines: &mpsc::Receiver<QueuedFrames>, st
 }
 
 /// Owns the SDK stdout shutdown of `orno sdk-run`; `Drop` is the backstop when `finish` never ran.
-pub(super) struct DrainGuard(SdkOut);
+pub(super) struct DrainGuard(Option<SdkOut>);
 
 impl DrainGuard {
     pub(super) fn new(out: SdkOut) -> Self {
-        Self(out)
+        Self(Some(out))
     }
 
-    /// Drains stdout for at most [`STDOUT_DRAIN_GRACE`]; only a clean drain keeps `result`,
-    /// except that an interrupt always keeps its exit code.
+    #[cfg(test)]
     pub(super) async fn finish(self, result: Result<()>) -> Result<()> {
-        let out = self.0.clone();
-        let drain = tokio::task::spawn_blocking(move || out.shutdown(STDOUT_DRAIN_GRACE))
-            .await
-            .context("draining SDK stdout")?;
+        let shutdown = ShutdownRequest::new();
+        self.finish_with_shutdown(result, &shutdown).await
+    }
+
+    /// Consumes `self.0.take()` and drains on a detached OS thread so second-signal cancellation
+    /// never blocks in `Drop` or Tokio runtime shutdown; preserves `Interrupted`.
+    pub(super) async fn finish_with_shutdown(
+        mut self,
+        result: Result<()>,
+        shutdown: &ShutdownRequest,
+    ) -> Result<()> {
+        let Some(out) = self.0.take() else {
+            return result;
+        };
+        let (tx, rx) = oneshot::channel();
+        thread::Builder::new()
+            .name("orno-sdk-drain".into())
+            .spawn(move || {
+                let _ = tx.send(out.shutdown());
+            })
+            .context("spawning SDK stdout drain thread")?;
+        let drain = rx.await.context("draining SDK stdout")?;
         match result {
             Err(err) if err.downcast_ref::<Interrupted>().is_some() => {
                 tracing::info!(sdk.drain = ?drain, "SDK run interrupted");
                 Err(err)
+            },
+            _ if shutdown.signal().is_some() => {
+                let sig = shutdown.signal().expect("checked shutdown signal");
+                tracing::info!(sdk.drain = ?drain, "SDK run interrupted");
+                Err(sig.into())
             },
             result if drain == Drain::Clean => result,
             result => {
@@ -490,7 +788,13 @@ impl DrainGuard {
 
 impl Drop for DrainGuard {
     fn drop(&mut self) {
-        self.0.shutdown(STDOUT_DRAIN_GRACE);
+        if let Some(out) = self.0.take() {
+            if out.is_shutdown_triggered() {
+                out.close_clean_nonblocking();
+            } else {
+                out.shutdown();
+            }
+        }
     }
 }
 
@@ -766,7 +1070,7 @@ pub(in crate::commands::run) mod tests {
         let draining = out.clone();
         let (done, result) = mpsc::channel();
         thread::spawn(move || {
-            let _ = done.send(draining.shutdown(Duration::from_secs(5)));
+            let _ = done.send(draining.shutdown());
         });
         let deadline = Instant::now() + Duration::from_secs(3);
         while out.0.lines.lock().unwrap().is_some() {
@@ -830,11 +1134,11 @@ pub(in crate::commands::run) mod tests {
         }
     }
 
-    /// `out.shutdown(grace)`, failing the test if it overruns the grace by more than two seconds.
+    /// `out.shutdown_with_grace(grace)`, failing the test if it overruns the grace by more than two seconds.
     fn shutdown_within(out: &SdkOut, grace: Duration) -> Drain {
         let out = out.clone();
         within(grace + Duration::from_secs(2), "shutdown", move || {
-            out.shutdown(grace)
+            out.shutdown_with_grace(grace)
         })
     }
 
@@ -1095,7 +1399,7 @@ pub(in crate::commands::run) mod tests {
         let started = Instant::now();
         let again = out.clone();
         let second = within(Duration::from_secs(2), "the second shutdown", move || {
-            again.shutdown(Duration::from_secs(10))
+            again.shutdown()
         });
 
         assert_eq!(second, first);
@@ -1135,5 +1439,440 @@ pub(in crate::commands::run) mod tests {
     fn production_cap_and_grace_match_the_documented_values() {
         assert_eq!(SDK_OUT_MAX_QUEUED_BYTES, 64 * 1024 * 1024);
         assert_eq!(STDOUT_DRAIN_GRACE, Duration::from_secs(5));
+    }
+
+    struct GatedFailingWriter {
+        gate: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
+    }
+
+    impl Write for GatedFailingWriter {
+        fn write(&mut self, _bytes: &[u8]) -> io::Result<usize> {
+            if let Some((entered, release)) = self.gate.take() {
+                entered.send(()).expect("signal write entry");
+                release
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("release gated write");
+            }
+            Err(io::Error::from(io::ErrorKind::BrokenPipe))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn plain_frame(line: &[u8]) -> StdoutFrame {
+        StdoutFrame::new(line.to_vec(), super::super::sdk::FrameGate::None)
+    }
+
+    async fn commit_admitted_before_write_error(
+        out: &SdkOut,
+        permit: OwnedSemaphorePermit,
+        release_write_error: mpsc::Sender<()>,
+    ) {
+        use std::sync::atomic::AtomicBool;
+
+        let hook_ran = AtomicBool::new(false);
+        let (entered_hook_tx, entered_hook_rx) = mpsc::channel();
+        let (release_hook_tx, release_hook_rx) = mpsc::channel();
+        let out_for_hook = out.clone();
+        let handle = std::thread::spawn(move || {
+            out_for_hook.enqueue_reserved_event_with_hook(
+                permit,
+                plain_frame(b"before-error\n"),
+                || {
+                    hook_ran.store(true, Ordering::SeqCst);
+                    entered_hook_tx.send(()).expect("signal hook entry");
+                    release_hook_rx
+                        .recv_timeout(Duration::from_secs(2))
+                        .expect("release hook");
+                },
+            )?;
+            Ok::<bool, io::Error>(hook_ran.load(Ordering::SeqCst))
+        });
+        entered_hook_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("admission entered on_admitted");
+        release_write_error
+            .send(())
+            .expect("release gated BrokenPipe write");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(40), out.broken())
+                .await
+                .is_err(),
+            "write-error latch must wait for SdkOut.lines while on_admitted runs"
+        );
+        assert!(!out.is_broken());
+        release_hook_tx.send(()).expect("release on_admitted");
+        assert!(
+            handle
+                .join()
+                .expect("admission thread")
+                .expect("pre-error admission must commit before BrokenPipe")
+        );
+    }
+
+    async fn assert_write_error_serializes_against_admission() {
+        let (entered, at_write) = mpsc::channel();
+        let (release, proceed) = mpsc::channel();
+        let out = SdkOut::new(
+            GatedFailingWriter {
+                gate: Some((entered, proceed)),
+            },
+            BIG_CAP,
+        )
+        .expect("start writer");
+        let first_receipt = out.enqueue_frame(plain_frame(b"first\n")).expect("first");
+        at_write
+            .recv_timeout(Duration::from_secs(2))
+            .expect("writer entered first write");
+        let pending_receipt = out.enqueue_frame(plain_frame(b"second\n")).expect("second");
+        let pre_permit = out.reserve_event().await.expect("reserve pre-error permit");
+        let event_permit = out.reserve_event().await.expect("reserve event permit");
+        let settle_permit = out.reserve_event().await.expect("reserve settle permit");
+
+        commit_admitted_before_write_error(&out, pre_permit, release).await;
+        tokio::time::timeout(Duration::from_secs(2), out.broken())
+            .await
+            .expect("write error latches broken");
+        assert!(out.is_broken(), "broken latch must be set after failure");
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), first_receipt)
+                .await
+                .expect("first receipt bounded")
+                .expect("first receipt")
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), pending_receipt)
+                .await
+                .expect("pending receipt bounded")
+                .expect("pending receipt failed on broken")
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        assert_broken_admission_skips_hooks(&out, event_permit, settle_permit);
+        assert_eq!(out.shutdown(), Drain::Broken);
+    }
+
+    fn assert_broken_admission_skips_hooks(
+        out: &SdkOut,
+        event_permit: OwnedSemaphorePermit,
+        settle_permit: OwnedSemaphorePermit,
+    ) {
+        use std::sync::atomic::AtomicBool;
+
+        let event_hook = AtomicBool::new(false);
+        let event_err = out
+            .enqueue_reserved_event_with_hook(event_permit, plain_frame(b"late\n"), || {
+                event_hook.store(true, Ordering::SeqCst);
+            })
+            .unwrap_err();
+        assert_eq!(event_err.kind(), io::ErrorKind::BrokenPipe);
+        assert!(!event_hook.load(Ordering::SeqCst));
+
+        let settle_hook = AtomicBool::new(false);
+        let admission = SettlementAdmission {
+            permit: settle_permit,
+            frames: SettlementFrames {
+                event: plain_frame(b"event\n"),
+                tail: None,
+                reply: Some(plain_frame(b"reply\n")),
+            },
+        };
+        let settle_err = out
+            .enqueue_settlement_with_hook(
+                admission,
+                |push| push().map(|()| true),
+                || settle_hook.store(true, Ordering::SeqCst),
+            )
+            .unwrap_err();
+        assert_eq!(settle_err.kind(), io::ErrorKind::BrokenPipe);
+        assert!(!settle_hook.load(Ordering::SeqCst));
+    }
+
+    async fn assert_byte_cap_overflow_skips_on_admitted() {
+        use std::sync::atomic::AtomicBool;
+
+        let (out, _buf, resume) =
+            pause_writer_at_event_flush(SDK_OUT_MAX_QUEUED_BYTES, plain_frame(b"first\n")).await;
+        let permit = out.reserve_event().await.expect("reserve permit");
+        let hook_ran = AtomicBool::new(false);
+        let huge = plain_frame(&vec![b'x'; SDK_OUT_MAX_QUEUED_BYTES]);
+        let err = out
+            .enqueue_reserved_event_with_hook(permit, huge, || {
+                hook_ran.store(true, Ordering::SeqCst);
+            })
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+        assert!(!hook_ran.load(Ordering::SeqCst));
+        assert!(out.is_broken());
+        resume.send(()).expect("release paused writer");
+        assert_eq!(out.shutdown(), Drain::Broken);
+
+        let (out, _buf, resume) = pause_writer_at_event_flush(16, plain_frame(b"first\n")).await;
+        let permit = out.reserve_event().await.expect("reserve permit");
+        let settle_hook = AtomicBool::new(false);
+        let admission = SettlementAdmission {
+            permit,
+            frames: SettlementFrames {
+                event: plain_frame(b"0123456789abcdef\n"),
+                tail: None,
+                reply: Some(plain_frame(b"reply\n")),
+            },
+        };
+        let err = out
+            .enqueue_settlement_with_hook(
+                admission,
+                |push| push().map(|()| true),
+                || settle_hook.store(true, Ordering::SeqCst),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+        assert!(!settle_hook.load(Ordering::SeqCst));
+        resume.send(()).expect("release paused writer");
+        assert_eq!(out.shutdown(), Drain::Broken);
+    }
+
+    async fn assert_empty_drain_guard_closes_cleanly() {
+        let buf = SharedBuf::default();
+        let out = SdkOut::new(buf.clone(), BIG_CAP).expect("start writer");
+        let drain = DrainGuard::new(out.clone());
+        drain
+            .finish(Ok(()))
+            .await
+            .expect("empty queue closes cleanly");
+        assert!(!out.is_broken());
+        assert_eq!(out.shutdown(), Drain::Clean);
+        assert_eq!(
+            out.enqueue_line(plain_frame(b"after-close\n"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        assert!(!out.is_broken());
+        assert!(buf.lines().is_empty());
+    }
+
+    #[tokio::test]
+    async fn sdk_out_serializes_write_error_against_admission_and_closes_cleanly_when_empty() {
+        assert_write_error_serializes_against_admission().await;
+        assert_byte_cap_overflow_skips_on_admitted().await;
+        assert_empty_drain_guard_closes_cleanly().await;
+    }
+
+    async fn assert_signal_bounds_permit_exhaustion_and_drain_guard() {
+        use std::future::poll_fn;
+        use std::task::Poll;
+
+        use crate::commands::{ShutdownRequest, ShutdownSignal};
+
+        let (writer, release) = stuck();
+        let out = SdkOut::new(writer, BIG_CAP).expect("start writer");
+        out.set_deadline(tokio::time::Instant::now() + Duration::from_secs(60));
+        out.enqueue(b"stall-writer".to_vec());
+        let _held = hold_available_event_permits(&out);
+
+        let mut reserve = Box::pin(out.reserve_event());
+        assert!(
+            poll_fn(|cx| Poll::Ready(reserve.as_mut().poll(cx)))
+                .await
+                .is_pending(),
+            "reserve_event must park when all 256 permits are held"
+        );
+        let shutdown = ShutdownRequest::new();
+        shutdown.first.set(Some(ShutdownSignal::Terminate));
+        shutdown.handle.cancel();
+        let signal_at = Instant::now();
+        out.trigger_shutdown();
+
+        let err = tokio::time::timeout(STDOUT_DRAIN_GRACE + Duration::from_secs(2), reserve)
+            .await
+            .expect("reserve_event bounded by signal window")
+            .expect_err("saturated permits time out");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+
+        let drain = DrainGuard::new(out.clone());
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            drain.finish_with_shutdown(
+                Err(Interrupted(ShutdownSignal::Terminate).into()),
+                &shutdown,
+            ),
+        )
+        .await
+        .expect("DrainGuard shares the same signal window")
+        .expect_err("interrupt preserved");
+        assert_eq!(
+            result.downcast_ref::<Interrupted>().expect("Interrupted").0,
+            ShutdownSignal::Terminate
+        );
+        assert!(
+            signal_at.elapsed() < STDOUT_DRAIN_GRACE + Duration::from_secs(2),
+            "combined permit + drain wait exceeded one grace window: {:?}",
+            signal_at.elapsed()
+        );
+        drop(release);
+    }
+
+    async fn assert_signal_bounds_blocked_flush_with_permits_free(with_run_deadline: bool) {
+        use std::future::poll_fn;
+        use std::task::Poll;
+
+        let (writer, release) = stuck();
+        let out = SdkOut::new(writer, BIG_CAP).expect("start writer");
+        if with_run_deadline {
+            out.set_deadline(tokio::time::Instant::now() + Duration::from_secs(60));
+        }
+        assert_eq!(
+            out.0.state.event_capacity.available_permits(),
+            EVENT_CAPACITY
+        );
+        let receipt = out
+            .enqueue_frame(plain_frame(b"blocked-flush\n"))
+            .expect("queue frame");
+        let mut wait = Box::pin(out.wait_for_flush(receipt));
+        assert!(
+            poll_fn(|cx| Poll::Ready(wait.as_mut().poll(cx)))
+                .await
+                .is_pending(),
+            "wait_for_flush parks while writer is blocked"
+        );
+        let signal_at = Instant::now();
+        out.trigger_shutdown();
+        let result = tokio::time::timeout(STDOUT_DRAIN_GRACE + Duration::from_secs(2), wait)
+            .await
+            .expect("signal bounds blocked wait_for_flush");
+        assert!(result.is_err(), "blocked flush must not report success");
+        assert!(
+            signal_at.elapsed() < STDOUT_DRAIN_GRACE + Duration::from_secs(2),
+            "blocked wait_for_flush overran signal grace: {:?}",
+            signal_at.elapsed()
+        );
+        assert_eq!(out.remaining_drain_grace(), Duration::ZERO);
+
+        let finished_outcome = orno_core::execution::ScriptRunOutcome {
+            ok: false,
+            failed_nodes: Vec::new(),
+            output: None,
+            error: None,
+            kept_worktrees: Vec::new(),
+        };
+        let finished_at = Instant::now();
+        let finished = tokio::time::timeout(
+            Duration::from_secs(1),
+            super::super::sdk::send_finished(&out, &finished_outcome),
+        )
+        .await
+        .expect("send_finished returns immediately once shutdown deadline expired");
+        assert!(finished.is_err());
+        assert!(finished_at.elapsed() < Duration::from_secs(1));
+        drop(release);
+    }
+
+    fn assert_signal_wakes_condvar_shutdown_immediately() {
+        let (writer, release) = stuck();
+        let out = SdkOut::new(writer, BIG_CAP).expect("start writer");
+        out.enqueue(b"blocked-line".to_vec());
+        let draining = out.clone();
+        let (done_tx, done_rx) = mpsc::channel();
+        let started = Instant::now();
+        thread::spawn(move || {
+            let _ = done_tx.send(draining.shutdown());
+        });
+
+        let wait_limit = Instant::now() + Duration::from_secs(3);
+        while out.enqueue_line(plain_frame(b"probe\n")).is_ok() {
+            assert!(Instant::now() < wait_limit, "shutdown never closed queue");
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            !out.is_broken(),
+            "probe loop must exit on queue close, not byte-cap overflow"
+        );
+        // Queue is closed and shutdown is parked in Condvar::wait_timeout for STDOUT_DRAIN_GRACE.
+        out.set_deadline(tokio::time::Instant::now());
+        out.trigger_shutdown();
+
+        let drain = done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("Condvar shutdown must wake immediately on shortened deadline");
+        assert_eq!(drain, Drain::TimedOut);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "shutdown waited for original grace: {:?}",
+            started.elapsed()
+        );
+        drop(release);
+    }
+
+    async fn assert_cancelled_finish_with_shutdown_drop_is_nonblocking() {
+        use std::future::poll_fn;
+        use std::task::Poll;
+
+        use crate::commands::ShutdownRequest;
+
+        let (writer, release) = stuck();
+        let out = SdkOut::new(writer, BIG_CAP).expect("start writer");
+        out.enqueue(b"blocked-line".to_vec());
+        let shutdown = ShutdownRequest::new();
+        let drain = DrainGuard::new(out);
+        let mut fut = Box::pin(drain.finish_with_shutdown(Ok(()), &shutdown));
+        assert!(
+            poll_fn(|cx| Poll::Ready(fut.as_mut().poll(cx)))
+                .await
+                .is_pending(),
+            "finish_with_shutdown awaits stuck writer"
+        );
+        let drop_started = Instant::now();
+        drop(fut);
+        assert!(
+            drop_started.elapsed() < Duration::from_millis(500),
+            "dropping cancelled finish_with_shutdown blocked in Drop: {:?}",
+            drop_started.elapsed()
+        );
+        drop(release);
+    }
+
+    async fn assert_no_signal_control_resumes_when_permits_free() {
+        use std::future::poll_fn;
+        use std::task::Poll;
+
+        let buf = SharedBuf::default();
+        let out = SdkOut::new(buf.clone(), BIG_CAP).expect("start writer");
+        out.set_deadline(tokio::time::Instant::now() + Duration::from_secs(30));
+        let held = hold_available_event_permits(&out);
+        let mut reserve = Box::pin(out.reserve_event());
+        assert!(
+            poll_fn(|cx| Poll::Ready(reserve.as_mut().poll(cx)))
+                .await
+                .is_pending(),
+            "reserve_event parks while permits are held"
+        );
+        drop(held);
+        let permit = tokio::time::timeout(Duration::from_secs(2), reserve)
+            .await
+            .expect("permit acquired once freed")
+            .expect("healthy queue");
+        out.enqueue_reserved_event(permit, plain_frame(b"resumed\n"))
+            .expect("enqueue after permit release");
+        DrainGuard::new(out).finish(Ok(())).await.expect("clean");
+        assert_eq!(buf.lines(), ["resumed"]);
+    }
+
+    #[tokio::test]
+    async fn sdk_out_signal_latched_bounds_permits_blocked_flush_condvar_shutdown_and_nonblocking_drop()
+     {
+        assert_signal_wakes_condvar_shutdown_immediately();
+        assert_cancelled_finish_with_shutdown_drop_is_nonblocking().await;
+        assert_no_signal_control_resumes_when_permits_free().await;
+        tokio::join!(
+            assert_signal_bounds_permit_exhaustion_and_drain_guard(),
+            assert_signal_bounds_blocked_flush_with_permits_free(true),
+            assert_signal_bounds_blocked_flush_with_permits_free(false),
+        );
     }
 }

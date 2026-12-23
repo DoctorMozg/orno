@@ -46,6 +46,8 @@ pub use callback::{
 };
 #[cfg(feature = "script")]
 pub(crate) use callback::{CutOffCause, CutoffPublication};
+#[cfg(feature = "script")]
+pub(crate) use command::validate_command_tools;
 pub use command::{CommandToolHandler, command_tool_handlers};
 pub use edit::EditHandler;
 pub use glob::GlobHandler;

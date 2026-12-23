@@ -210,10 +210,23 @@ fn collect_raw_credentials<'a>(value: &'a Value, values: &mut BTreeSet<&'a str>)
     }
 }
 
-/// Scrub the full displayed chain while preserving the signal-based exit code.
+/// Scrub the full displayed chain while preserving the signal-based exit code
+/// and typed SDK pre-start refusals.
 pub(crate) fn redacted_error(redactor: &Redactor, error: anyhow::Error) -> anyhow::Error {
     if error.is::<crate::commands::Interrupted>() {
         return error;
+    }
+    if let Some(refusal) = error.downcast_ref::<super::js::SdkRefusal>() {
+        let rendered = redactor.redact(&format!("{error:#}")).into_owned();
+        let message = if rendered.trim().is_empty() {
+            "***".to_owned()
+        } else {
+            rendered
+        };
+        return anyhow::Error::new(super::js::SdkRefusal {
+            kind: refusal.kind,
+            message,
+        });
     }
     anyhow::Error::msg(redactor.redact(&format!("{error:#}")).into_owned())
 }

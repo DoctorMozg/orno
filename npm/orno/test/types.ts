@@ -2,7 +2,7 @@ import {
   EVENT_TYPES, HookAbort, isEvent, isReportedUsage, OrnoError, run, version, workerInfo, type AgentConfig, type AgentResult,
   type AssistantTurn, type BudgetKind, type ChatMessage, type ChatToolCall, type CmdCallOptions, type CallbackToolFn, type Effort, type EffortResolution,
   type EventEnvelope, type EventType, type HookContext, type KnownEvent, type LlmCallKind, type LoopHooks,
-  type McpDefaults, type MiddlewareConfig, type NodeFailureDetails, type RawBlock, type ReasoningPart, type ReportedUsage,
+  type McpDefaults, type MiddlewareConfig, type NodeFailureDetails, type OrnoErrorDetails, type RawBlock, type ReasoningPart, type RefusalErrorDetails, type RefusalKind, type ReportedUsage,
   type RunOptions, type RunResult, type RunUsage, type TokenUsage, type ToolDenialCode, type Plan, type PlanContext,
   type PlanSpec, type RunContext, type WorkerTimeoutDetails, type AgentCallOptions, type RunSignal,
   type SdkAgentCallOptions, type StreamDelta,
@@ -526,3 +526,19 @@ const contextualTool: CallbackToolFn = (args, context) => {
 };
 const oneArgumentTool: CallbackToolFn = (args) => args.name ?? null;
 void contextualTool, oneArgumentTool;
+
+const refusalKinds: Equal<
+  RefusalKind,
+  | "invalid_options"
+  | "tape_io"
+  | "tape_format"
+  | "tape_identity"
+  | "tape_privacy"
+  | "plan_invalid"
+  | "preflight_failed"
+> = true;
+// @ts-expect-error RefusalKind is limited to the seven snake_case refusal codes.
+const invalidRefusalKind: RefusalKind = "unknown_refusal";
+const refusalDetails: RefusalErrorDetails = { kind: "preflight_failed" };
+const refusalAsErrorDetails: OrnoErrorDetails = refusalDetails;
+void refusalKinds, invalidRefusalKind, refusalAsErrorDetails;

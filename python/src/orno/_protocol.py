@@ -57,6 +57,13 @@ class Ready(TypedDict):
     run_id: str
     version: str
     capabilities: list[str]
+    env: NotRequired[dict[str, str]]
+
+
+class Refused(TypedDict):
+    type: Literal["refused"]
+    kind: str
+    message: str
 
 
 class Started(TypedDict):
@@ -118,7 +125,7 @@ class _AfterResult(_HookFrame):
 
 Hook: TypeAlias = _BeforeLlmCall | _BeforeDispatch | _AfterResult
 EngineFrame: TypeAlias = (
-    Ready | Started | Event | Reply | Finished | ToolCall | Delta | Hook
+    Ready | Refused | Started | Event | Reply | Finished | ToolCall | Delta | Hook
 )
 
 
@@ -156,6 +163,28 @@ def _capabilities(value: Mapping[str, JsonValue]) -> list[str]:
             raise OrnoError("Orno sent an invalid 'capabilities' field")
         names.append(name)
     return names
+
+
+def _ready_env(value: Mapping[str, JsonValue]) -> dict[str, str] | None:
+    if "env" not in value:
+        return None
+    raw = value["env"]
+    if not isinstance(raw, dict):
+        raise OrnoError(
+            "Orno sent an invalid 'env' field",
+            kind="protocol",
+            details={"kind": "protocol"},
+        )
+    env: dict[str, str] = {}
+    for key, item in cast(Mapping[object, object], raw).items():
+        if not isinstance(key, str) or not isinstance(item, str):
+            raise OrnoError(
+                "Orno sent an invalid 'env' field",
+                kind="protocol",
+                details={"kind": "protocol"},
+            )
+        env[key] = item
+    return env
 
 
 def _unsigned_field(value: Mapping[str, JsonValue], key: str, bits: int) -> int:
@@ -286,12 +315,35 @@ def decode_frame(line: bytes) -> EngineFrame:
                     kind="protocol",
                     details={"kind": "protocol", "field": "protocol"},
                 )
-            return {
+            ready: Ready = {
                 "type": "ready",
                 "protocol": 1,
                 "run_id": field(value, "run_id", str),
                 "version": field(value, "version", str),
                 "capabilities": _capabilities(value),
+            }
+            env = _ready_env(value)
+            if env is not None:
+                ready["env"] = env
+            return ready
+        case "refused":
+            kind = value.get("kind")
+            message = value.get("message")
+            if (
+                not isinstance(kind, str)
+                or not kind
+                or not isinstance(message, str)
+                or not message
+            ):
+                raise OrnoError(
+                    "Orno sent an invalid 'refused' frame",
+                    kind="protocol",
+                    details={"kind": "protocol"},
+                )
+            return {
+                "type": "refused",
+                "kind": kind,
+                "message": message,
             }
         case "started":
             return {"type": "started"}

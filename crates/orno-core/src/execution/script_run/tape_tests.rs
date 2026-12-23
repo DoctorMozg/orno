@@ -354,6 +354,7 @@ async fn overlapping_tape_recorder(
         clock_ms: OVERLAP_CLOCK_MS,
         env: BTreeMap::new(),
         policy_digest: TapeHeader::policy_digest(&script.spec),
+        refused: None,
     };
     let recorder = TapeRecorder::create(path, header, published.clone())
         .await
@@ -695,6 +696,7 @@ async fn tape_race_recording(
             clock_ms: OVERLAP_CLOCK_MS,
             env: BTreeMap::new(),
             policy_digest: TapeHeader::policy_digest(&script.spec),
+            refused: None,
         };
         Some(
             TapeRecorder::create(path, header, published.clone())
@@ -3111,6 +3113,7 @@ async fn duplicate_admission_leaves_unused_identity_and_budget_for_strict_replay
             clock_ms: 0.0,
             env: BTreeMap::new(),
             policy_digest: Some("0".repeat(64)),
+            refused: None,
         },
         memory.clone(),
     )
@@ -3242,6 +3245,7 @@ async fn new_admission_recorder(path: &Path, sink: Arc<InMemorySink>) -> Arc<Tap
             clock_ms: 0.0,
             env: BTreeMap::new(),
             policy_digest: Some("0".repeat(64)),
+            refused: None,
         },
         sink,
     )
@@ -4762,6 +4766,7 @@ async fn recording_header_uses_the_loaded_entry_after_disk_replacement() {
         clock_ms: OVERLAP_CLOCK_MS,
         env: BTreeMap::new(),
         policy_digest: None,
+        refused: None,
     };
     let recorder = TapeRecorder::create(&path, header, Arc::new(InMemorySink::new()))
         .await
@@ -5019,6 +5024,7 @@ async fn recorder_with_hooks(
             clock_ms: OVERLAP_CLOCK_MS,
             env: BTreeMap::new(),
             policy_digest: None,
+            refused: None,
         },
         Arc::new(InMemorySink::new()),
         hooks,
@@ -9558,5 +9564,1765 @@ mod positions {
             "{:?}",
             done.labels
         );
+    }
+}
+
+mod external_tapes {
+    use super::tape::TerminalRecord;
+    use super::*;
+    use crate::agent::{CancelSignal, cancel_pair};
+    use crate::error::{ScriptError, TapeError, TimelineFault};
+    use crate::events::Event;
+    use crate::execution::sdk_protocol::{PreStartRefusal, RefusalKind};
+    use crate::execution::{ManagedHooks, RecordedCall, RunBindings, RunBuilder};
+    use crate::node::CallControls;
+
+    const SETTLE: Duration = Duration::from_secs(10);
+
+    fn drain_line(position: u64) -> Value {
+        json!({
+            "type": "run_event",
+            "phase": "drain",
+            "position": position,
+            "event": {
+                "type": "mcp_server_starting",
+                "run_id": ADMISSION_RUN,
+                "server": "probe",
+                "transport": "stdio",
+            },
+        })
+    }
+
+    fn write_json_tape(dir: &Path, name: &str, lines: &[Value]) -> PathBuf {
+        let path = dir.join(name);
+        let mut all = vec![synthetic_header()];
+        all.extend_from_slice(lines);
+        write_tape_entries(&all, &path);
+        path
+    }
+
+    fn ext_header(refused: Option<PreStartRefusal>) -> TapeHeader {
+        TapeHeader {
+            format_version: TAPE_FORMAT_VERSION,
+            host: TapeHost::Python,
+            workflow: Some("demo".to_owned()),
+            script: None,
+            run_id: ADMISSION_RUN.to_owned(),
+            clock_ms: 0.0,
+            env: BTreeMap::new(),
+            policy_digest: None,
+            refused,
+        }
+    }
+
+    fn recorded_cmd(node_id: &str, value: Value) -> RecordedCall {
+        RecordedCall {
+            node_id: node_id.to_owned(),
+            metadata: CallMetadata::default(),
+            request_hash: format!("hash-{node_id}"),
+            failure: None,
+            result: CallResult::Resolved(value),
+            usage: CallUsage::default(),
+        }
+    }
+
+    fn run_started_event() -> Event {
+        Event::RunStarted {
+            run_id: ADMISSION_RUN.to_owned(),
+            orno_version: ORNO_VERSION.to_owned(),
+        }
+    }
+
+    fn cmd_event(node_id: &str, finished: bool) -> Event {
+        if finished {
+            Event::NodeFinished {
+                run_id: ADMISSION_RUN.to_owned(),
+                node_id: node_id.to_owned(),
+                node_kind: "cmd".to_owned(),
+                metadata: CallMetadata::default(),
+                ok: true,
+                failure: None,
+            }
+        } else {
+            Event::NodeStarted {
+                run_id: ADMISSION_RUN.to_owned(),
+                node_id: node_id.to_owned(),
+                node_kind: "cmd".to_owned(),
+                metadata: CallMetadata::default(),
+            }
+        }
+    }
+
+    fn probe_starting_event() -> Event {
+        Event::McpServerStarting {
+            run_id: ADMISSION_RUN.to_owned(),
+            server: "probe".to_owned(),
+            transport: "stdio".to_owned(),
+        }
+    }
+
+    fn run_finished_usage(sink: &InMemorySink) -> RunUsage {
+        sink.snapshot()
+            .into_iter()
+            .find_map(|env| match env.event {
+                Event::RunFinished { usage, .. } => Some(usage),
+                _ => None,
+            })
+            .expect("run_finished event present")
+    }
+
+    fn count_probe_drain_events(sink: &InMemorySink) -> usize {
+        sink.snapshot()
+            .into_iter()
+            .filter(|env| {
+                matches!(
+                    &env.event,
+                    Event::McpServerStarting { server, .. } if server == "probe"
+                )
+            })
+            .count()
+    }
+
+    #[tokio::test]
+    async fn strict_replay_ignores_pre_cancelled_controls_and_preserves_recorded_drain() {
+        let dir = tmp();
+        let executor = Arc::new(AdmissionExecutor::default());
+        let sink = Arc::new(InMemorySink::new());
+        let (runner, mut inputs) = admission_runner(
+            sink.clone(),
+            ScriptTape::default(),
+            &executor,
+            Arc::default(),
+        );
+        let (handle, signal) = cancel_pair();
+        handle.cancel();
+
+        let (reply_to, mut replies) = tokio::sync::mpsc::unbounded_channel();
+        let call = external_agent_call(1, PRIVATE_FIRST, 1, "check", reply_to).with_controls(
+            CallControls {
+                cancel: Some(signal),
+                ..CallControls::default()
+            },
+        );
+        let (hash, _) = hashes_for_call(&runner, &inputs, &call);
+        let recorded_lines = [
+            synthetic_simple_call(
+                &format!("{PRIVATE_FIRST}#1"),
+                &hash,
+                json!({ "resolved": { "text": "recorded-ok" } }),
+                None,
+                Some(vec![0, 1]),
+            ),
+            drain_line(2),
+            json!({ "type": "interrupted", "stage": "during_script", "run_started": true }),
+        ];
+        let tape_path = write_json_tape(dir.path(), "pre-cancelled-replay.ndjson", &recorded_lines);
+        inputs.tape.replay = Some(ReplayTape::load(&tape_path, OnMiss::Fail).unwrap());
+
+        let (events, incoming) = tokio::sync::mpsc::unbounded_channel();
+        events.send(ScriptEvent::Call(call)).unwrap();
+        let outcome = tokio::time::timeout(
+            SETTLE,
+            runner.run_with(inputs, |_| Ok(ScriptRun::external(incoming))),
+        )
+        .await
+        .expect("strict replay settles");
+        drop(events);
+
+        let reply = replies.try_recv().expect("recorded resolved reply");
+        assert!(reply.ok);
+        assert_eq!(reply.value, json!({ "text": "recorded-ok" }));
+        assert_eq!(count_probe_drain_events(&sink), 1);
+        assert!(outcome.failed_nodes.iter().any(|n| n == "<interrupted>"));
+    }
+
+    #[tokio::test]
+    async fn live_pre_dispatch_cancel_settles_cancelled_without_running_executor() {
+        let executor = Arc::new(AdmissionExecutor::default());
+        let sink = Arc::new(InMemorySink::new());
+        let (runner, inputs) = admission_runner(
+            sink.clone(),
+            ScriptTape::default(),
+            &executor,
+            Arc::default(),
+        );
+        let (handle, signal) = cancel_pair();
+        handle.cancel();
+
+        let (reply_to, mut replies) = tokio::sync::mpsc::unbounded_channel();
+        let call = external_agent_call(2, PRIVATE_FIRST, 1, "never-run", reply_to).with_controls(
+            CallControls {
+                cancel: Some(signal),
+                ..CallControls::default()
+            },
+        );
+        let (events, incoming) = tokio::sync::mpsc::unbounded_channel();
+        events.send(ScriptEvent::Call(call)).unwrap();
+        let reply_task = tokio::spawn(async move {
+            let reply = replies.recv().await.expect("cancelled reply");
+            drop(events.send(ScriptEvent::Finished(Ok(None))));
+            reply
+        });
+
+        let outcome = tokio::time::timeout(
+            SETTLE,
+            runner.run_with(inputs, |_| Ok(ScriptRun::external(incoming))),
+        )
+        .await
+        .expect("live run settles");
+        let reply = reply_task.await.unwrap();
+
+        assert!(!reply.ok);
+        assert_eq!(reply.value["kind"], "cancelled");
+        assert!(outcome.ok, "{outcome:?}");
+        let finished = sink.snapshot().into_iter().find_map(|env| match env.event {
+            Event::NodeFinished {
+                node_id,
+                ok,
+                failure,
+                ..
+            } if node_id == format!("{PRIVATE_FIRST}#1") => Some((ok, failure)),
+            _ => None,
+        });
+        assert!(matches!(
+            finished,
+            Some((false, Some(NodeFailure::Cancelled { .. })))
+        ));
+    }
+
+    async fn assert_empty_refusal_rejected_before_open(dir: &Path) {
+        let open_count = Arc::new(AtomicUsize::new(0));
+        let path = dir.join("empty-refusal.ndjson");
+        let empty = PreStartRefusal {
+            kind: RefusalKind::PreflightFailed,
+            message: String::new(),
+        };
+        let err = TapeRecorder::write_refused_header_with_hooks(
+            &path,
+            ext_header(Some(empty)),
+            TapeIoHooks {
+                before_open: Some(Arc::new({
+                    let open_count = open_count.clone();
+                    move || {
+                        open_count.fetch_add(1, Ordering::SeqCst);
+                        Ok(())
+                    }
+                })),
+                ..TapeIoHooks::default()
+            },
+        )
+        .await
+        .expect_err("empty refusal rejected before open");
+        assert!(matches!(err, TapeError::Header { .. }), "{err:?}");
+        assert_eq!(open_count.load(Ordering::SeqCst), 0);
+        assert!(!path.exists());
+    }
+
+    async fn assert_refused_header_io_cleanup(dir: &Path) {
+        let refusal = PreStartRefusal {
+            kind: RefusalKind::PreflightFailed,
+            message: "missing key".to_owned(),
+        };
+        let p_append = dir.join("refused-append.ndjson");
+        let err = TapeRecorder::write_refused_header_with_hooks(
+            &p_append,
+            ext_header(Some(refusal.clone())),
+            TapeIoHooks {
+                before_append: Some(Arc::new(|| Err(std::io::Error::other("append fault")))),
+                ..TapeIoHooks::default()
+            },
+        )
+        .await
+        .expect_err("refused header append fault");
+        assert!(matches!(err, TapeError::Io { .. }), "{err:?}");
+        assert!(!p_append.exists());
+
+        let p_sync = dir.join("refused-sync.ndjson");
+        let err = TapeRecorder::write_refused_header_with_hooks(
+            &p_sync,
+            ext_header(Some(refusal.clone())),
+            TapeIoHooks {
+                before_sync: Some(Arc::new(|| Err(std::io::Error::other("sync fault")))),
+                ..TapeIoHooks::default()
+            },
+        )
+        .await
+        .expect_err("refused header sync fault");
+        assert!(matches!(err, TapeError::Io { .. }), "{err:?}");
+        assert!(!p_sync.exists());
+
+        let p_ok = dir.join("refused-ok.ndjson");
+        TapeRecorder::write_refused_header(&p_ok, ext_header(Some(refusal.clone())))
+            .await
+            .expect("valid refused header writes");
+        let loaded = ReplayTape::load(&p_ok, OnMiss::Fail).expect("refused tape loads");
+        assert_eq!(loaded.header().refused, Some(refusal));
+    }
+
+    #[tokio::test]
+    async fn write_refused_header_and_create_external_clean_up_on_append_or_sync_failure() {
+        let dir = tmp();
+        let p_ext = dir.path().join("ext-append.ndjson");
+        let err = TapeRecorder::create_external_with_hooks(
+            &p_ext,
+            ext_header(None),
+            TapeIoHooks {
+                before_append: Some(Arc::new(|| Err(std::io::Error::other("append fault")))),
+                ..TapeIoHooks::default()
+            },
+        )
+        .await
+        .expect_err("append fault fails creation");
+        assert!(matches!(err, TapeError::Io { .. }), "{err:?}");
+        assert!(!p_ext.exists(), "partial external tape must be removed");
+
+        assert_empty_refusal_rejected_before_open(dir.path()).await;
+        assert_refused_header_io_cleanup(dir.path()).await;
+    }
+
+    async fn assert_external_out_of_order_flushes_in_order() {
+        let dir = tmp();
+        let path = dir.path().join("ooo.ndjson");
+        let rec = TapeRecorder::create_external(&path, ext_header(None))
+            .await
+            .unwrap();
+        rec.capture_event(&run_started_event());
+        rec.capture_event(&cmd_event("cmd#1", false));
+        rec.capture_event(&cmd_event("cmd#2", false));
+        rec.capture_event(&cmd_event("cmd#1", true));
+        rec.capture_event(&cmd_event("cmd#2", true));
+        rec.record_settled_call(recorded_cmd("cmd#2", json!(2)));
+        rec.record_settled_call(recorded_cmd("cmd#1", json!(1)));
+        rec.record_terminal(TerminalRecord {
+            interruption: None,
+            queued: Vec::new(),
+            budget_breach: None,
+        });
+        rec.finish().await.unwrap();
+
+        let rows = entries(&path);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[1]["node_id"], "cmd#1");
+        assert_eq!(rows[1]["order"], json!([0, 2]));
+        assert_eq!(rows[2]["node_id"], "cmd#2");
+        assert_eq!(rows[2]["order"], json!([1, 3]));
+        ReplayTape::load(&path, OnMiss::Fail).expect("ordered external tape loads");
+    }
+
+    async fn assert_external_omitted_head_halts_calls_drain_and_terminal() {
+        let dir = tmp();
+        let path = dir.path().join("omitted-head.ndjson");
+        let rec = TapeRecorder::create_external(&path, ext_header(None))
+            .await
+            .unwrap();
+        rec.capture_event(&run_started_event());
+        rec.capture_event(&cmd_event("cmd#1", false));
+        rec.capture_event(&cmd_event("cmd#2", false));
+        rec.capture_event(&cmd_event("cmd#1", true));
+        rec.capture_event(&cmd_event("cmd#2", true));
+        rec.capture_event(&probe_starting_event());
+        rec.record_settled_call(recorded_cmd("cmd#2", json!(2)));
+        rec.record_terminal(TerminalRecord {
+            interruption: Some(InterruptStage::DuringScript),
+            queued: Vec::new(),
+            budget_breach: None,
+        });
+        rec.finish().await.unwrap();
+
+        let rows = entries(&path);
+        assert_eq!(
+            rows.len(),
+            1,
+            "head omission halts calls, drain, terminal: {rows:?}"
+        );
+    }
+
+    async fn assert_external_flushed_child_with_unclosed_head_fails_with_gap_zero() {
+        let dir = tmp();
+        let path = dir.path().join("gap-zero.ndjson");
+        let rec = TapeRecorder::create_external(&path, ext_header(None))
+            .await
+            .unwrap();
+        rec.capture_event(&run_started_event());
+        rec.capture_event(&cmd_event("cmd#1", false));
+        rec.capture_event(&cmd_event("cmd#2", false));
+        rec.capture_event(&cmd_event("cmd#2", true));
+        rec.record_settled_call(recorded_cmd("cmd#2", json!(2)));
+        rec.record_terminal(TerminalRecord {
+            interruption: None,
+            queued: Vec::new(),
+            budget_breach: None,
+        });
+        rec.finish().await.unwrap();
+
+        let err = ReplayTape::load(&path, OnMiss::Fail).expect_err("gap at pos 0 fails closed");
+        assert!(
+            matches!(
+                err,
+                TapeError::Timeline {
+                    fault: TimelineFault::Gap { position: 0 },
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+    }
+
+    async fn assert_external_buffered_drain_flushes_once_when_head_completes() {
+        let dir = tmp();
+        let path = dir.path().join("buffered-drain.ndjson");
+        let rec = TapeRecorder::create_external(&path, ext_header(None))
+            .await
+            .unwrap();
+        rec.capture_event(&run_started_event());
+        rec.capture_event(&cmd_event("cmd#1", false));
+        rec.capture_event(&cmd_event("cmd#2", false));
+        rec.capture_event(&cmd_event("cmd#1", true));
+        rec.capture_event(&cmd_event("cmd#2", true));
+        rec.record_settled_call(recorded_cmd("cmd#2", json!(2)));
+        rec.capture_event(&probe_starting_event());
+        rec.record_settled_call(recorded_cmd("cmd#1", json!(1)));
+        // Duplicate settlement for an already-recorded node must be ignored.
+        rec.record_settled_call(recorded_cmd("cmd#1", json!(99)));
+        rec.record_terminal(TerminalRecord {
+            interruption: None,
+            queued: Vec::new(),
+            budget_breach: None,
+        });
+        rec.finish().await.unwrap();
+
+        let rows = entries(&path);
+        assert_eq!(rows.len(), 4, "{rows:?}");
+        assert_eq!(rows[1]["node_id"], "cmd#1");
+        assert_eq!(rows[2]["node_id"], "cmd#2");
+        assert_eq!(rows[3]["type"], "run_event");
+        assert_eq!(rows[3]["position"], 4);
+        ReplayTape::load(&path, OnMiss::Fail).expect("flushed drain tape loads");
+    }
+
+    #[tokio::test]
+    async fn external_recorder_orders_calls_buffers_drain_events_and_halts_at_missing_head() {
+        assert_external_out_of_order_flushes_in_order().await;
+        assert_external_omitted_head_halts_calls_drain_and_terminal().await;
+        assert_external_flushed_child_with_unclosed_head_fails_with_gap_zero().await;
+        assert_external_buffered_drain_flushes_once_when_head_completes().await;
+    }
+
+    struct BudgetAgentExecutor {
+        redactor: Arc<Redactor>,
+        secret: Option<&'static str>,
+    }
+
+    #[async_trait::async_trait]
+    impl NodeExecutor for BudgetAgentExecutor {
+        async fn execute(
+            &self,
+            _: &str,
+            node_id: &str,
+            req: NodeRequest,
+        ) -> Result<NodeResponse, NodeError> {
+            let NodeRequest::Agent(request) = req else {
+                panic!("expected agent request");
+            };
+            let (input, output) = if node_id == "b#1" {
+                (3, 4)
+            } else {
+                if let Some(secret) = self.secret {
+                    self.redactor.register(secret);
+                }
+                (15, 5)
+            };
+            let budget = request.parent_budget.expect("parent budget");
+            budget.record_split(input, output);
+            let _ = budget.charge_tokens(input + output);
+            Ok(NodeResponse {
+                node_id: node_id.to_owned(),
+                output: json!({
+                    "output": format!("ok-{node_id}"),
+                    "finish_reason": "stop",
+                }),
+            })
+        }
+    }
+
+    struct CapturingSink {
+        inner: Arc<InMemorySink>,
+        recorder: Arc<TapeRecorder>,
+    }
+
+    #[async_trait::async_trait]
+    impl EventSink for CapturingSink {
+        async fn record(&self, event: Event) {
+            self.recorder.capture_event(&event);
+            self.inner.record(event).await;
+        }
+    }
+
+    struct BlockingFinishSink {
+        inner: Arc<InMemorySink>,
+        recorder: Arc<TapeRecorder>,
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl EventSink for BlockingFinishSink {
+        async fn record(&self, event: Event) {
+            if matches!(&event, Event::NodeFinished { .. }) {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            self.recorder.capture_event(&event);
+            self.inner.record(event).await;
+        }
+    }
+
+    fn two_agent_budget_plan(max_total_tokens: u64, timeout_secs: u64) -> Value {
+        let mut plan = spec_json(&json!({
+            "max_agent_calls": 4,
+            "max_cmd_calls": 4,
+            "max_total_tokens": max_total_tokens,
+            "timeout_secs": timeout_secs,
+        }));
+        let agent = plan["agents"]["lens"].clone();
+        plan["agents"] = json!({ "a": agent, "b": agent });
+        plan
+    }
+
+    fn two_agent_runner(
+        plan: Value,
+        sink: Arc<dyn EventSink>,
+        executor: Arc<dyn NodeExecutor>,
+        redactor: Arc<Redactor>,
+    ) -> (ScriptRunner, ScriptRunInputs) {
+        let mut registry = NodeRegistry::new();
+        registry.register("agent", executor.clone());
+        registry.register("shell", executor);
+        let config = RunnerConfig {
+            max_parallel_calls: 2,
+            ..RunnerConfig::default()
+        };
+        let inputs = ScriptRunInputs {
+            run_id: ADMISSION_RUN.to_owned(),
+            spec: Arc::new(PipelineSpec::from_plan_value(plan.clone(), &[]).unwrap()),
+            env: BTreeMap::new(),
+            clock_ms: 0.0,
+            plan_value: plan,
+            tape: ScriptTape::default(),
+            started_at: Instant::now(),
+        };
+        (
+            ScriptRunner::new(sink, Arc::new(registry), redactor, config),
+            inputs,
+        )
+    }
+
+    async fn run_external_replay(
+        runner: &ScriptRunner,
+        inputs: ScriptRunInputs,
+        incoming: tokio::sync::mpsc::UnboundedReceiver<ScriptEvent>,
+        limit: Duration,
+    ) -> ScriptRunOutcome {
+        let (_h, cancel) = cancel_pair();
+        let (outcome, _) = tokio::time::timeout(
+            limit,
+            runner.run_replay_with(
+                inputs,
+                &cancel,
+                ReplayHooks {
+                    before_run_started: || Ok(()),
+                    start: |_| Ok(ScriptRun::external(incoming)),
+                    before_terminal: || async {},
+                },
+            ),
+        )
+        .await
+        .expect("external replay finishes");
+        outcome
+    }
+
+    async fn run_deferred_and_finish_recorder(
+        runner: ScriptRunner,
+        inputs: ScriptRunInputs,
+        incoming: tokio::sync::mpsc::UnboundedReceiver<ScriptEvent>,
+        cancel: Option<CancelSignal>,
+    ) -> ScriptRunOutcome {
+        let recorder = inputs.tape.recorder.clone().expect("recorder set");
+        let run = runner
+            .run_deferred(
+                &inputs,
+                |_| Ok(ScriptRun::external(incoming)),
+                cancel.as_ref(),
+                None::<fn()>,
+            )
+            .await;
+        recorder.record_terminal(TerminalRecord {
+            interruption: run.stage,
+            queued: run.queued,
+            budget_breach: None,
+        });
+        recorder.finish().await.unwrap();
+        run.outcome
+    }
+
+    fn labeled_settlement_agent(
+        id: u32,
+        name: &str,
+        label: Option<&str>,
+        candidates: tokio::sync::mpsc::UnboundedSender<ExternalSettlement>,
+    ) -> HostCall {
+        let request = crate::script::CallRequest {
+            kind: HostKind::Agent,
+            name: name.to_owned(),
+            seq: 1,
+            payload: json!({ "prompt": format!("prompt-{name}") }),
+            metadata: CallMetadata {
+                phase: None,
+                label: label.map(str::to_owned),
+            },
+        };
+        HostCall::external_with_settlement(fixture_id(id), request, candidates).unwrap()
+    }
+
+    async fn record_two_pending_token_breach(tape_path: &Path) -> Vec<Value> {
+        let redactor = Arc::new(Redactor::default());
+        let recorder = TapeRecorder::create_external(tape_path, ext_header(None))
+            .await
+            .unwrap();
+        let sink = Arc::new(CapturingSink {
+            inner: Arc::new(InMemorySink::new()),
+            recorder: recorder.clone(),
+        });
+        let executor = Arc::new(BudgetAgentExecutor {
+            redactor: redactor.clone(),
+            secret: Some("LATE_SECRET_TOKEN"),
+        });
+        let (runner, mut inputs) =
+            two_agent_runner(two_agent_budget_plan(10, 30), sink, executor, redactor);
+        inputs.tape.recorder = Some(recorder);
+
+        let (cand_tx, mut cand_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (events, incoming) = tokio::sync::mpsc::unbounded_channel();
+        let call_b = labeled_settlement_agent(2, "b", Some("LATE_SECRET_TOKEN"), cand_tx.clone());
+        let call_a = labeled_settlement_agent(1, "a", Some("LATE_SECRET_TOKEN"), cand_tx);
+        events.send(ScriptEvent::Call(call_b)).unwrap();
+        let driver_task = tokio::spawn(run_deferred_and_finish_recorder(
+            runner, inputs, incoming, None,
+        ));
+
+        let held_b = tokio::time::timeout(SETTLE, cand_rx.recv())
+            .await
+            .expect("b#1 candidate arrives")
+            .expect("b#1 candidate");
+        events.send(ScriptEvent::Call(call_a)).unwrap();
+        let outcome = tokio::time::timeout(SETTLE, driver_task)
+            .await
+            .expect("live token breach finishes")
+            .unwrap();
+        drop(held_b);
+        drop(events);
+        assert!(matches!(
+            outcome.error,
+            Some(RunFailure::BudgetExceeded {
+                budget_kind: BudgetKind::Tokens
+            })
+        ));
+        entries(tape_path)
+    }
+
+    async fn replay_token_breach_fixture(tape_path: &Path) {
+        let sink = Arc::new(InMemorySink::new());
+        let executor = Arc::new(AdmissionExecutor::default());
+        let (runner, mut inputs) = two_agent_runner(
+            two_agent_budget_plan(10, 30),
+            sink.clone(),
+            executor,
+            Arc::default(),
+        );
+        inputs.tape.replay = Some(ReplayTape::load(tape_path, OnMiss::Fail).unwrap());
+        let (reply_b_tx, mut reply_b_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (reply_a_tx, mut reply_a_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (events, incoming) = tokio::sync::mpsc::unbounded_channel();
+        events
+            .send(ScriptEvent::Call(external_agent_call(
+                2, "b", 1, "prompt-b", reply_b_tx,
+            )))
+            .unwrap();
+        events
+            .send(ScriptEvent::Call(external_agent_call(
+                1, "a", 1, "prompt-a", reply_a_tx,
+            )))
+            .unwrap();
+        let outcome = run_external_replay(&runner, inputs, incoming, SETTLE).await;
+        drop(events);
+        assert!(matches!(
+            outcome.error,
+            Some(RunFailure::BudgetExceeded {
+                budget_kind: BudgetKind::Tokens
+            })
+        ));
+        assert!(reply_b_rx.try_recv().is_err());
+        assert!(reply_a_rx.try_recv().is_err());
+        assert_eq!(run_finished_usage(&sink).total_tokens, 27);
+        assert_eq!(count_probe_drain_events(&sink), 1);
+    }
+
+    async fn assert_two_pending_token_breach_live_and_strict_replay() {
+        let dir = tmp();
+        let live_path = dir.path().join("live-token-breach.ndjson");
+        let rows = record_two_pending_token_breach(&live_path).await;
+        let calls: Vec<&Value> = rows.iter().filter(|r| r["type"] == "call").collect();
+        assert_eq!(calls.len(), 2, "{rows:?}");
+        for call in &calls {
+            assert!(!call.to_string().contains("LATE_SECRET_TOKEN"), "{call}");
+        }
+        let by_id = |id: &str| calls.iter().find(|c| c["node_id"] == id).unwrap();
+        let a_call = by_id("a#1");
+        let b_call = by_id("b#1");
+        assert_eq!(
+            a_call["result"],
+            json!({ "budget_exceeded": { "budget_kind": "tokens" } }),
+            "{calls:?}"
+        );
+        assert_eq!(a_call["usage"]["total_tokens"], 20, "{a_call}");
+        assert_eq!(b_call["result"], json!("unsettled"), "{calls:?}");
+        assert_eq!(b_call["usage"]["total_tokens"], 7, "{b_call}");
+
+        let mut ordered_rows = rows.clone();
+        ordered_rows.push(drain_line(4));
+        let ordered_path = dir.path().join("ordered-token-breach.ndjson");
+        write_tape_entries(&ordered_rows, &ordered_path);
+        replay_token_breach_fixture(&ordered_path).await;
+
+        let mut block_rows = vec![rows[0].clone()];
+        let mut b_entry = (*b_call).clone();
+        b_entry.as_object_mut().unwrap().remove("order");
+        let mut a_entry = (*a_call).clone();
+        a_entry.as_object_mut().unwrap().remove("order");
+        block_rows.push(b_entry);
+        block_rows.push(a_entry);
+        block_rows.push(drain_line(0));
+        let block_path = dir.path().join("block-token-breach.ndjson");
+        write_tape_entries(&block_rows, &block_path);
+        replay_token_breach_fixture(&block_path).await;
+    }
+
+    async fn assert_parked_abandoned_publication_cancel_records_unsettled() {
+        let dir = tmp();
+        let path = dir.path().join("parked-cancel.ndjson");
+        let redactor = Arc::new(Redactor::default());
+        let recorder = TapeRecorder::create_external(&path, ext_header(None))
+            .await
+            .unwrap();
+        let (entered, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let sink = Arc::new(BlockingFinishSink {
+            inner: Arc::new(InMemorySink::new()),
+            recorder: recorder.clone(),
+            entered: entered.clone(),
+            release: release.clone(),
+        });
+        let exec = Arc::new(BudgetAgentExecutor {
+            redactor: redactor.clone(),
+            secret: None,
+        });
+        let (runner, mut inputs) =
+            two_agent_runner(two_agent_budget_plan(10, 30), sink, exec, redactor);
+        inputs.tape.recorder = Some(recorder);
+
+        let (cancel_handle, cancel_signal) = cancel_pair();
+        let (cand_tx, _cand_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (events, incoming) = tokio::sync::mpsc::unbounded_channel();
+        events
+            .send(ScriptEvent::Call(labeled_settlement_agent(
+                1, "a", None, cand_tx,
+            )))
+            .unwrap();
+        let task = tokio::spawn(run_deferred_and_finish_recorder(
+            runner,
+            inputs,
+            incoming,
+            Some(cancel_signal),
+        ));
+
+        tokio::time::timeout(SETTLE, entered.notified())
+            .await
+            .expect("abandoned publication parked");
+        cancel_handle.cancel();
+        release.notify_one();
+        tokio::time::timeout(SETTLE, task).await.unwrap().unwrap();
+        drop(events);
+
+        let rows = entries(&path);
+        let call = rows.iter().find(|r| r["type"] == "call").unwrap();
+        assert_eq!(call["node_id"], "a#1");
+        assert_eq!(call["result"], json!("unsettled"));
+    }
+
+    async fn assert_wall_clock_zero_call_replays_immediately(limit: Duration) {
+        let dir = tmp();
+        let path = write_json_tape(
+            dir.path(),
+            "wall-clock-zero.ndjson",
+            &[
+                drain_line(0),
+                json!({ "type": "budget_breached", "kind": "wall_clock" }),
+            ],
+        );
+        let sink = Arc::new(InMemorySink::new());
+        let executor = Arc::new(AdmissionExecutor::default());
+        let (runner, mut inputs) = two_agent_runner(
+            two_agent_budget_plan(100, 60),
+            sink.clone(),
+            executor,
+            Arc::default(),
+        );
+        inputs.tape.replay = Some(ReplayTape::load(&path, OnMiss::Fail).unwrap());
+        let (_events, incoming) = tokio::sync::mpsc::unbounded_channel();
+        let outcome = run_external_replay(&runner, inputs, incoming, limit).await;
+        assert!(matches!(
+            outcome.error,
+            Some(RunFailure::BudgetExceeded {
+                budget_kind: BudgetKind::WallClock
+            })
+        ));
+        assert_eq!(count_probe_drain_events(&sink), 1);
+    }
+
+    fn wall_clock_two_call_tape(dir: &Path, hashes: (&str, &str), ordered: bool) -> PathBuf {
+        let resolved = json!({
+            "resolved": {
+                "stdout": "fast\n", "stderr": "", "exit_code": 0,
+                "signal": null, "timed_out": false, "ok": true,
+            }
+        });
+        let mut lines = vec![
+            synthetic_call_line(SyntheticCallSpec {
+                node_id: "echo#1",
+                request_hash: hashes.0,
+                result: resolved,
+                failure: None,
+                usage: CallUsage {
+                    total_tokens: 5,
+                    input_tokens: 3,
+                    output_tokens: 2,
+                    ..CallUsage::default()
+                },
+                events: Vec::new(),
+                order: ordered.then(|| vec![0, 1]),
+            }),
+            synthetic_call_line(SyntheticCallSpec {
+                node_id: "echo#2",
+                request_hash: hashes.1,
+                result: json!("unsettled"),
+                failure: Some(json!({ "kind": "cancelled", "reason": "wall clock" })),
+                usage: CallUsage {
+                    total_tokens: 9,
+                    input_tokens: 4,
+                    output_tokens: 5,
+                    ..CallUsage::default()
+                },
+                events: Vec::new(),
+                order: ordered.then(|| vec![2, 3]),
+            }),
+        ];
+        lines.push(drain_line(if ordered { 4 } else { 0 }));
+        lines.push(json!({ "type": "budget_breached", "kind": "wall_clock" }));
+        write_json_tape(dir, "wall-clock-two.ndjson", &lines)
+    }
+
+    async fn assert_wall_clock_two_call_mode(ordered: bool, limit: Duration) {
+        let dir = tmp();
+        let sink = Arc::new(InMemorySink::new());
+        let executor = Arc::new(AdmissionExecutor::default());
+        let (runner, mut inputs) = two_agent_runner(
+            two_agent_budget_plan(100, 60),
+            sink.clone(),
+            executor,
+            Arc::default(),
+        );
+        let (r1_tx, mut r1_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (r2_tx, mut r2_rx) = tokio::sync::mpsc::unbounded_channel();
+        let c1 = external_cmd_call(1, 1, "fast", r1_tx);
+        let c2 = external_cmd_call(2, 2, "slow", r2_tx);
+        let (h1, _) = hashes_for_call(&runner, &inputs, &c1);
+        let (h2, _) = hashes_for_call(&runner, &inputs, &c2);
+        let path = wall_clock_two_call_tape(dir.path(), (&h1, &h2), ordered);
+        inputs.tape.replay = Some(ReplayTape::load(&path, OnMiss::Fail).unwrap());
+
+        let (events, incoming) = tokio::sync::mpsc::unbounded_channel();
+        events.send(ScriptEvent::Call(c1)).unwrap();
+        let feeder = tokio::spawn(async move {
+            let first = r1_rx.recv().await.expect("echo#1 reply");
+            events.send(ScriptEvent::Call(c2)).unwrap();
+            (first, events)
+        });
+        let outcome = run_external_replay(&runner, inputs, incoming, limit).await;
+        let (first_reply, _events) = feeder.await.unwrap();
+        assert!(first_reply.ok);
+        assert!(r2_rx.try_recv().is_err());
+        assert!(matches!(
+            outcome.error,
+            Some(RunFailure::BudgetExceeded {
+                budget_kind: BudgetKind::WallClock
+            })
+        ));
+        assert_eq!(run_finished_usage(&sink).total_tokens, 14);
+        assert_eq!(count_probe_drain_events(&sink), 1);
+    }
+
+    async fn assert_wall_clock_early_finish_returns_replay_miss(ordered: bool) {
+        let dir = tmp();
+        let sink = Arc::new(InMemorySink::new());
+        let executor = Arc::new(AdmissionExecutor::default());
+        let (runner, mut inputs) = two_agent_runner(
+            two_agent_budget_plan(100, 60),
+            sink,
+            executor,
+            Arc::default(),
+        );
+        let (r1_tx, mut r1_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (r2_tx, _r2_rx) = tokio::sync::mpsc::unbounded_channel();
+        let c1 = external_cmd_call(1, 1, "fast", r1_tx);
+        let c2 = external_cmd_call(2, 2, "slow", r2_tx);
+        let (h1, _) = hashes_for_call(&runner, &inputs, &c1);
+        let (h2, _) = hashes_for_call(&runner, &inputs, &c2);
+        let path = wall_clock_two_call_tape(dir.path(), (&h1, &h2), ordered);
+        inputs.tape.replay = Some(ReplayTape::load(&path, OnMiss::Fail).unwrap());
+
+        let (events, incoming) = tokio::sync::mpsc::unbounded_channel();
+        events.send(ScriptEvent::Call(c1)).unwrap();
+        let feeder = tokio::spawn(async move {
+            let first = r1_rx.recv().await.expect("echo#1 reply");
+            events.send(ScriptEvent::Finished(Ok(None))).unwrap();
+            (first, events)
+        });
+        let outcome = run_external_replay(&runner, inputs, incoming, SETTLE).await;
+        let (first_reply, _events) = feeder.await.unwrap();
+        assert!(first_reply.ok);
+        assert!(
+            matches!(outcome.error, Some(RunFailure::ReplayMiss { .. })),
+            "early finish with unused call must fail with ReplayMiss, got {outcome:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn single_cause_budget_preserves_distinct_sibling_usage_and_wall_clock_replays_both_modes()
+     {
+        let quick = Duration::from_secs(2);
+        assert_two_pending_token_breach_live_and_strict_replay().await;
+        assert_parked_abandoned_publication_cancel_records_unsettled().await;
+        assert_wall_clock_zero_call_replays_immediately(quick).await;
+        assert_wall_clock_two_call_mode(true, quick).await;
+        assert_wall_clock_two_call_mode(false, quick).await;
+        assert_wall_clock_early_finish_returns_replay_miss(true).await;
+        assert_wall_clock_early_finish_returns_replay_miss(false).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wall_clock_budget_breach_replays_without_waiting_on_live_timeout() {
+        let limit = Duration::from_secs(120);
+        let start = Instant::now();
+        assert_wall_clock_zero_call_replays_immediately(limit).await;
+        assert_wall_clock_two_call_mode(true, limit).await;
+        assert_wall_clock_two_call_mode(false, limit).await;
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "wall-clock replay waited on live timeout: elapsed {:?}",
+            start.elapsed()
+        );
+    }
+
+    fn protocol_failure_call(node_id: &str, hash: &str, order: Option<Vec<u64>>) -> Value {
+        synthetic_call_line(SyntheticCallSpec {
+            node_id,
+            request_hash: hash,
+            result: json!({ "protocol_failure": { "message": "wire privacy blocked" } }),
+            failure: Some(json!({ "kind": "privacy_blocked" })),
+            usage: CallUsage {
+                total_tokens: 11,
+                input_tokens: 6,
+                output_tokens: 5,
+                ..CallUsage::default()
+            },
+            events: Vec::new(),
+            order,
+        })
+    }
+
+    fn sibling_unsettled_call(hash: &str, order: Vec<u64>) -> Value {
+        synthetic_call_line(SyntheticCallSpec {
+            node_id: "echo#1",
+            request_hash: hash,
+            result: json!("unsettled"),
+            failure: Some(json!({ "kind": "cancelled", "reason": "cutoff" })),
+            usage: CallUsage {
+                total_tokens: 4,
+                input_tokens: 2,
+                output_tokens: 2,
+                ..CallUsage::default()
+            },
+            events: Vec::new(),
+            order: Some(order),
+        })
+    }
+
+    fn node_finished_summary(sink: &InMemorySink) -> Vec<(String, bool, &'static str)> {
+        sink.snapshot()
+            .into_iter()
+            .filter_map(|env| match env.event {
+                Event::NodeFinished {
+                    node_id,
+                    ok,
+                    failure,
+                    ..
+                } => {
+                    let kind = match failure {
+                        Some(NodeFailure::PrivacyBlocked) => "privacy_blocked",
+                        Some(NodeFailure::Cancelled { .. }) => "cancelled",
+                        Some(_) => "other",
+                        None => "none",
+                    };
+                    Some((node_id, ok, kind))
+                },
+                _ => None,
+            })
+            .collect()
+    }
+
+    async fn assert_ordered_protocol_failure_with_started_sibling_and_drain() {
+        let dir = tmp();
+        let sink = Arc::new(InMemorySink::new());
+        let (runner, mut inputs) = two_agent_runner(
+            two_agent_budget_plan(100, 30),
+            sink.clone(),
+            Arc::new(AdmissionExecutor::default()),
+            Arc::default(),
+        );
+        let (r_sib_tx, mut r_sib_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (r_help_tx, mut r_help_rx) = tokio::sync::mpsc::unbounded_channel();
+        let sibling = external_cmd_call(1, 1, "wait", r_sib_tx);
+        let helper = external_agent_call(2, "a", 1, "check", r_help_tx);
+        let (h_sib, _) = hashes_for_call(&runner, &inputs, &sibling);
+        let (h_help, _) = hashes_for_call(&runner, &inputs, &helper);
+        let path = write_json_tape(
+            dir.path(),
+            "proto-ordered.ndjson",
+            &[
+                sibling_unsettled_call(&h_sib, vec![0, 3]),
+                protocol_failure_call("a#1", &h_help, Some(vec![1, 2])),
+                drain_line(4),
+            ],
+        );
+        inputs.tape.replay = Some(ReplayTape::load(&path, OnMiss::Fail).unwrap());
+        let (events, incoming) = tokio::sync::mpsc::unbounded_channel();
+        events.send(ScriptEvent::Call(sibling)).unwrap();
+        events.send(ScriptEvent::Call(helper)).unwrap();
+        let outcome = run_external_replay(&runner, inputs, incoming, SETTLE).await;
+        drop(events);
+        assert!(r_sib_rx.try_recv().is_err() && r_help_rx.try_recv().is_err());
+        assert!(
+            matches!(
+                outcome.error,
+                Some(RunFailure::Internal { ref message }) if message == "wire privacy blocked"
+            ),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            node_finished_summary(&sink),
+            vec![
+                ("a#1".to_owned(), false, "privacy_blocked"),
+                ("echo#1".to_owned(), false, "cancelled"),
+            ]
+        );
+        assert_eq!(run_finished_usage(&sink).total_tokens, 15);
+        assert_eq!(count_probe_drain_events(&sink), 1);
+    }
+
+    async fn assert_unstarted_sibling_withholds_drain_on_protocol_failure() {
+        let dir = tmp();
+        let sink = Arc::new(InMemorySink::new());
+        let executor = Arc::new(AdmissionExecutor::default());
+        let (runner, mut inputs) = two_agent_runner(
+            two_agent_budget_plan(100, 30),
+            sink.clone(),
+            executor,
+            Arc::default(),
+        );
+        let (r_sib_tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (r_help_tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let sibling = external_cmd_call(1, 1, "wait", r_sib_tx);
+        let helper = external_agent_call(2, "a", 1, "check", r_help_tx);
+        let (h_sib, _) = hashes_for_call(&runner, &inputs, &sibling);
+        let (h_help, _) = hashes_for_call(&runner, &inputs, &helper);
+        let path = write_json_tape(
+            dir.path(),
+            "proto-unstarted.ndjson",
+            &[
+                protocol_failure_call("a#1", &h_help, Some(vec![0, 1])),
+                sibling_unsettled_call(&h_sib, vec![2, 3]),
+                drain_line(4),
+            ],
+        );
+        inputs.tape.replay = Some(ReplayTape::load(&path, OnMiss::Fail).unwrap());
+        let (events, incoming) = tokio::sync::mpsc::unbounded_channel();
+        events.send(ScriptEvent::Call(helper)).unwrap();
+        let outcome = run_external_replay(&runner, inputs, incoming, SETTLE).await;
+        drop(events);
+        assert!(
+            matches!(
+                outcome.error,
+                Some(RunFailure::Internal { ref message }) if message == "wire privacy blocked"
+            ),
+            "{outcome:?}"
+        );
+        assert_eq!(count_probe_drain_events(&sink), 0);
+    }
+
+    struct LiveAgentExecutor(AtomicUsize);
+
+    #[async_trait::async_trait]
+    impl NodeExecutor for LiveAgentExecutor {
+        async fn execute(
+            &self,
+            _: &str,
+            node_id: &str,
+            _: NodeRequest,
+        ) -> Result<NodeResponse, NodeError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(NodeResponse {
+                node_id: node_id.to_owned(),
+                output: json!({ "output": "live-ok", "finish_reason": "stop" }),
+            })
+        }
+    }
+
+    async fn assert_call_block_protocol_failure(dir: &Path) -> PathBuf {
+        let sink = Arc::new(InMemorySink::new());
+        let executor = Arc::new(AdmissionExecutor::default());
+        let (runner, mut inputs) = two_agent_runner(
+            two_agent_budget_plan(100, 30),
+            sink.clone(),
+            executor,
+            Arc::default(),
+        );
+        let (r_tx, mut r_rx) = tokio::sync::mpsc::unbounded_channel();
+        let helper = external_agent_call(2, "a", 1, "check", r_tx);
+        let (h_help, _) = hashes_for_call(&runner, &inputs, &helper);
+        let path = write_json_tape(
+            dir,
+            "proto-block.ndjson",
+            &[protocol_failure_call("a#1", &h_help, None)],
+        );
+        inputs.tape.replay = Some(ReplayTape::load(&path, OnMiss::Fail).unwrap());
+        let (events, incoming) = tokio::sync::mpsc::unbounded_channel();
+        events.send(ScriptEvent::Call(helper)).unwrap();
+        let outcome = run_external_replay(&runner, inputs, incoming, SETTLE).await;
+        drop(events);
+        assert!(r_rx.try_recv().is_err());
+        assert!(
+            matches!(
+                outcome.error,
+                Some(RunFailure::Internal { ref message }) if message == "wire privacy blocked"
+            ),
+            "{outcome:?}"
+        );
+        assert_eq!(run_finished_usage(&sink).total_tokens, 11);
+        path
+    }
+
+    async fn assert_resume_misses_protocol_failure(path: &Path) {
+        let live_exec = Arc::new(LiveAgentExecutor(AtomicUsize::new(0)));
+        let (runner, mut inputs) = two_agent_runner(
+            two_agent_budget_plan(100, 30),
+            Arc::new(InMemorySink::new()),
+            live_exec.clone(),
+            Arc::default(),
+        );
+        inputs.tape.replay = Some(ReplayTape::load(path, OnMiss::GoLive).unwrap());
+        let (r_tx, mut r_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (events, incoming) = tokio::sync::mpsc::unbounded_channel();
+        events
+            .send(ScriptEvent::Call(external_agent_call(
+                2, "a", 1, "check", r_tx,
+            )))
+            .unwrap();
+        let finisher = tokio::spawn(async move {
+            let reply = r_rx.recv().await.expect("live reply on resume miss");
+            drop(events.send(ScriptEvent::Finished(Ok(Some(reply.value.clone())))));
+            reply
+        });
+        let resumed = runner
+            .run_with(inputs, |_| Ok(ScriptRun::external(incoming)))
+            .await;
+        let reply = finisher.await.unwrap();
+        assert!(resumed.ok, "{resumed:?}");
+        assert!(reply.ok);
+        assert_eq!(live_exec.0.load(Ordering::SeqCst), 1);
+    }
+
+    async fn assert_live_protocol_failure_maps_without_engine_prefix() {
+        let (runner, inputs) = two_agent_runner(
+            two_agent_budget_plan(100, 30),
+            Arc::new(InMemorySink::new()),
+            Arc::new(AdmissionExecutor::default()),
+            Arc::default(),
+        );
+        let (events, incoming) = tokio::sync::mpsc::unbounded_channel();
+        events
+            .send(ScriptEvent::Finished(Err(ScriptError::ProtocolFailure {
+                message: "live wire block".to_owned(),
+            })))
+            .unwrap();
+        let live_fail = runner
+            .run_with(inputs, |_| Ok(ScriptRun::external(incoming)))
+            .await;
+        assert!(
+            matches!(
+                live_fail.error,
+                Some(RunFailure::Internal { ref message }) if message == "live wire block"
+            ),
+            "{live_fail:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn protocol_failure_replays_concurrent_unsettled_sibling_drain_and_call_block() {
+        let dir = tmp();
+        assert_ordered_protocol_failure_with_started_sibling_and_drain().await;
+        assert_unstarted_sibling_withholds_drain_on_protocol_failure().await;
+        let block_path = assert_call_block_protocol_failure(dir.path()).await;
+        assert_resume_misses_protocol_failure(&block_path).await;
+        assert_live_protocol_failure_maps_without_engine_prefix().await;
+    }
+
+    #[derive(Default)]
+    struct TraceSink {
+        trace: Arc<std::sync::Mutex<Vec<String>>>,
+        recorder: std::sync::OnceLock<Arc<TapeRecorder>>,
+    }
+
+    #[async_trait::async_trait]
+    impl EventSink for TraceSink {
+        async fn record(&self, event: Event) {
+            if let Some(rec) = self.recorder.get() {
+                rec.capture_event(&event);
+            }
+            let label = match &event {
+                Event::RunStarted { .. } => Some("run_started".to_owned()),
+                Event::RunFinished { .. } => Some("run_finished".to_owned()),
+                Event::NodeFinished { node_id, .. } => Some(format!("node_finished:{node_id}")),
+                Event::McpServerStarting { server, .. } if server == "probe" => {
+                    Some("probe_starting".to_owned())
+                },
+                Event::McpServerShuttingDown { server, .. } if server == "fixture" => {
+                    Some("mcp_shutting_down".to_owned())
+                },
+                Event::McpServerExited { server, .. } if server == "fixture" => {
+                    Some("mcp_exited".to_owned())
+                },
+                _ => None,
+            };
+            if let Some(label) = label {
+                self.trace.lock().unwrap().push(label);
+            }
+        }
+    }
+
+    #[cfg(feature = "mcp")]
+    async fn start_mock_mcp_server() -> wiremock::MockServer {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/mcp"))
+            .respond_with(|req: &Request| {
+                let msg: Value = serde_json::from_slice(&req.body).unwrap_or_default();
+                match msg["method"].as_str() {
+                    Some("initialize") => ResponseTemplate::new(200)
+                        .insert_header("Mcp-Session-Id", "fixture-sess")
+                        .set_body_json(json!({
+                            "jsonrpc": "2.0",
+                            "id": msg["id"],
+                            "result": {
+                                "protocolVersion": "2025-11-25",
+                                "capabilities": { "tools": {} },
+                                "serverInfo": { "name": "fixture", "version": "1" },
+                            },
+                        })),
+                    Some("notifications/initialized") => {
+                        ResponseTemplate::new(202).insert_header("Mcp-Session-Id", "fixture-sess")
+                    },
+                    _ => ResponseTemplate::new(200)
+                        .insert_header("Mcp-Session-Id", "fixture-sess")
+                        .set_body_json(json!({
+                            "jsonrpc": "2.0",
+                            "id": msg["id"],
+                            "result": { "tools": [] },
+                        })),
+                }
+            })
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/mcp"))
+            .respond_with(ResponseTemplate::new(405))
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/mcp"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    fn plan_with_optional_mcp(mcp_uri: Option<String>) -> PipelineSpec {
+        let mut plan = spec_json(&budget(1, 30));
+        plan["budget"]["max_cmd_calls"] = json!(2);
+        if let Some(uri) = mcp_uri {
+            plan["agents"]["lens"]["policy"]["max_tool_calls"] = json!(1);
+            plan["agents"]["lens"]["allowed_tools"] = json!(["mcp.fixture.*"]);
+            plan["mcp_servers"] = json!({
+                "fixture": {
+                    "transport": "http",
+                    "effect": "read_only",
+                    "url": format!("{uri}/mcp"),
+                }
+            });
+        }
+        PipelineSpec::from_plan_value(plan, &[]).unwrap()
+    }
+
+    async fn prepare_managed_run(
+        spec: PipelineSpec,
+        sink: Arc<dyn EventSink>,
+        tape: ScriptTape,
+    ) -> crate::execution::PreparedRun {
+        let prep = RunBuilder::new(spec, sink, Arc::new(Redactor::default()))
+            .with_transport(FakeTransport::echo())
+            .preflight(&BTreeMap::new())
+            .unwrap();
+        prep.start(
+            RunBindings {
+                run_id: ADMISSION_RUN.to_owned(),
+                env: BTreeMap::new(),
+                clock_ms: 0.0,
+                started_at: Instant::now(),
+                tape,
+            },
+            std::future::pending(),
+        )
+        .await
+        .unwrap()
+    }
+
+    fn assert_trace_order(seen: &[String], expected: &[&str]) {
+        let mut prev = None;
+        for &label in expected {
+            let pos = seen
+                .iter()
+                .position(|x| x == label)
+                .unwrap_or_else(|| panic!("{label} missing in {seen:?}"));
+            if let Some(p) = prev {
+                assert!(p < pos, "expected order {expected:?}, got {seen:?}");
+            }
+            prev = Some(pos);
+        }
+    }
+
+    fn feed_single_echo(
+        call: HostCall,
+        mut replies: tokio::sync::mpsc::UnboundedReceiver<ExternalReply>,
+    ) -> (
+        tokio::sync::mpsc::UnboundedReceiver<ScriptEvent>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let (events, incoming) = tokio::sync::mpsc::unbounded_channel();
+        events.send(ScriptEvent::Call(call)).unwrap();
+        let feeder = tokio::spawn(async move {
+            drop(replies.recv().await);
+            drop(events.send(ScriptEvent::Finished(Ok(Some(json!("ok"))))));
+        });
+        (incoming, feeder)
+    }
+
+    async fn assert_prepared_run_before_terminal_precedes_mcp_drain_and_run_finished() {
+        #[cfg(feature = "mcp")]
+        let server = start_mock_mcp_server().await;
+        #[cfg(feature = "mcp")]
+        let spec = plan_with_optional_mcp(Some(server.uri()));
+        #[cfg(not(feature = "mcp"))]
+        let spec = plan_with_optional_mcp(None);
+
+        let sink = Arc::new(TraceSink::default());
+        let prepared = prepare_managed_run(spec, sink.clone(), ScriptTape::default()).await;
+        let (r_tx, r_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (incoming, feeder) = feed_single_echo(external_cmd_call(1, 1, "hi", r_tx), r_rx);
+        let (_h, cancel) = cancel_pair();
+        let trace = sink.trace.clone();
+        let completion = prepared
+            .run_with_drain(
+                &cancel,
+                ManagedHooks {
+                    before_run_started: || Ok(()),
+                    start: |_| Ok(ScriptRun::external(incoming)),
+                    stop: || {},
+                    before_terminal: move || async move {
+                        trace.lock().unwrap().push("before_terminal".to_owned());
+                    },
+                },
+            )
+            .await;
+        feeder.await.unwrap();
+        assert!(
+            completion.started && completion.outcome.ok,
+            "{completion:?}"
+        );
+
+        let seen = sink.trace.lock().unwrap().clone();
+        #[cfg(feature = "mcp")]
+        let expected = [
+            "node_finished:echo#1",
+            "before_terminal",
+            "mcp_shutting_down",
+            "run_finished",
+        ];
+        #[cfg(not(feature = "mcp"))]
+        let expected = ["node_finished:echo#1", "before_terminal", "run_finished"];
+        assert_trace_order(&seen, &expected);
+    }
+
+    async fn assert_before_run_started_error_drains_mcp_without_interrupt_stage() {
+        let dir = tmp();
+        let tape_path = dir.path().join("startup-err.ndjson");
+        let recorder = TapeRecorder::create_external(&tape_path, ext_header(None))
+            .await
+            .unwrap();
+        #[cfg(feature = "mcp")]
+        let server = start_mock_mcp_server().await;
+        #[cfg(feature = "mcp")]
+        let spec = plan_with_optional_mcp(Some(server.uri()));
+        #[cfg(not(feature = "mcp"))]
+        let spec = plan_with_optional_mcp(None);
+
+        let sink = Arc::new(TraceSink::default());
+        drop(sink.recorder.set(recorder.clone()));
+        let tape = ScriptTape {
+            recorder: Some(recorder),
+            replay: None,
+        };
+        let prepared = prepare_managed_run(spec, sink.clone(), tape).await;
+        let (_h, cancel) = cancel_pair();
+        let completion = prepared
+            .run_with_drain(
+                &cancel,
+                ManagedHooks {
+                    before_run_started: || Err(ScriptError::Engine("stdout closed".to_owned())),
+                    start: |_| panic!("start must not run after before_run_started error"),
+                    stop: || {},
+                    before_terminal: || async {},
+                },
+            )
+            .await;
+
+        assert!(!completion.started && completion.interrupt_stage.is_none());
+        assert!(matches!(
+            completion.outcome.error,
+            Some(RunFailure::Internal { ref message }) if message.contains("stdout closed")
+        ));
+        let seen = sink.trace.lock().unwrap().clone();
+        assert!(!seen.iter().any(|x| x == "run_started"), "{seen:?}");
+        #[cfg(feature = "mcp")]
+        assert!(seen.iter().any(|x| x == "mcp_shutting_down"), "{seen:?}");
+        let rows = entries(&tape_path);
+        assert!(rows.iter().any(|r| {
+            r["type"] == "interrupted" && r["stage"] == "before_script" && r["run_started"] == false
+        }));
+    }
+
+    fn write_single_echo_drain_tape(dir: &Path, hash: &str) -> PathBuf {
+        let resolved = json!({
+            "resolved": {
+                "stdout": "hi\n", "stderr": "", "exit_code": 0,
+                "signal": null, "timed_out": false, "ok": true,
+            }
+        });
+        write_json_tape(
+            dir,
+            "replay-order.ndjson",
+            &[
+                synthetic_simple_call("echo#1", hash, resolved, None, Some(vec![0, 1])),
+                drain_line(2),
+            ],
+        )
+    }
+
+    async fn assert_run_replay_with_preserves_before_terminal_before_drain() {
+        let dir = tmp();
+        let sink = Arc::new(TraceSink::default());
+        let (runner, mut inputs) = two_agent_runner(
+            two_agent_budget_plan(100, 30),
+            sink.clone(),
+            Arc::new(AdmissionExecutor::default()),
+            Arc::default(),
+        );
+        let (r_tx, r_rx) = tokio::sync::mpsc::unbounded_channel();
+        let call = external_cmd_call(1, 1, "hi", r_tx);
+        let (hash, _) = hashes_for_call(&runner, &inputs, &call);
+        let path = write_single_echo_drain_tape(dir.path(), &hash);
+        inputs.tape.replay = Some(ReplayTape::load(&path, OnMiss::Fail).unwrap());
+        let (incoming, feeder) = feed_single_echo(call, r_rx);
+        let (_h, cancel) = cancel_pair();
+        let (t_start, t_term) = (sink.trace.clone(), sink.trace.clone());
+        let (outcome, _) = runner
+            .run_replay_with(
+                inputs,
+                &cancel,
+                ReplayHooks {
+                    before_run_started: move || {
+                        t_start
+                            .lock()
+                            .unwrap()
+                            .push("before_run_started".to_owned());
+                        Ok(())
+                    },
+                    start: |_| Ok(ScriptRun::external(incoming)),
+                    before_terminal: move || async move {
+                        t_term.lock().unwrap().push("before_terminal".to_owned());
+                    },
+                },
+            )
+            .await;
+        feeder.await.unwrap();
+        assert!(outcome.ok, "{outcome:?}");
+
+        let seen = sink.trace.lock().unwrap().clone();
+        let expected = [
+            "before_run_started",
+            "run_started",
+            "node_finished:echo#1",
+            "before_terminal",
+            "probe_starting",
+            "run_finished",
+        ];
+        assert_trace_order(&seen, &expected);
+    }
+
+    fn assert_before_script_drained_and_recorded(sink: &TraceSink, tape_path: &Path) {
+        let seen = sink.trace.lock().unwrap().clone();
+        assert!(!seen.iter().any(|x| x == "run_started"), "{seen:?}");
+        #[cfg(feature = "mcp")]
+        assert!(seen.iter().any(|x| x == "mcp_shutting_down"), "{seen:?}");
+        let rows = entries(tape_path);
+        assert!(
+            rows.iter().any(|r| {
+                r["type"] == "interrupted"
+                    && r["stage"] == "before_script"
+                    && r["run_started"] == false
+            }),
+            "{rows:?}"
+        );
+    }
+
+    async fn assert_precancelled_run_with_drain_skips_hooks_and_records_before_script() {
+        let dir = tmp();
+        let tape_path = dir.path().join("precancelled.ndjson");
+        let recorder = TapeRecorder::create_external(&tape_path, ext_header(None))
+            .await
+            .unwrap();
+        #[cfg(feature = "mcp")]
+        let server = start_mock_mcp_server().await;
+        #[cfg(feature = "mcp")]
+        let spec = plan_with_optional_mcp(Some(server.uri()));
+        #[cfg(not(feature = "mcp"))]
+        let spec = plan_with_optional_mcp(None);
+
+        let sink = Arc::new(TraceSink::default());
+        drop(sink.recorder.set(recorder.clone()));
+        let tape = ScriptTape {
+            recorder: Some(recorder),
+            replay: None,
+        };
+        let prepared = prepare_managed_run(spec, sink.clone(), tape).await;
+        let (handle, cancel) = cancel_pair();
+        handle.cancel();
+        let completion = prepared
+            .run_with_drain(
+                &cancel,
+                ManagedHooks {
+                    before_run_started: || {
+                        panic!("before_run_started must not run when pre-cancelled")
+                    },
+                    start: |_| panic!("start must not run when pre-cancelled"),
+                    stop: || {},
+                    before_terminal: || async {},
+                },
+            )
+            .await;
+
+        assert!(!completion.started, "{completion:?}");
+        assert_eq!(
+            completion.interrupt_stage,
+            Some(InterruptStage::BeforeScript)
+        );
+        assert_before_script_drained_and_recorded(&sink, &tape_path);
+    }
+
+    async fn assert_shutdown_interrupted_drains_mcp_and_finalizes_before_script() {
+        let dir = tmp();
+        let tape_path = dir.path().join("shutdown-interrupted.ndjson");
+        let recorder = TapeRecorder::create_external(&tape_path, ext_header(None))
+            .await
+            .unwrap();
+        #[cfg(feature = "mcp")]
+        let server = start_mock_mcp_server().await;
+        #[cfg(feature = "mcp")]
+        let spec = plan_with_optional_mcp(Some(server.uri()));
+        #[cfg(not(feature = "mcp"))]
+        let spec = plan_with_optional_mcp(None);
+
+        let sink = Arc::new(TraceSink::default());
+        drop(sink.recorder.set(recorder.clone()));
+        let tape = ScriptTape {
+            recorder: Some(recorder),
+            replay: None,
+        };
+        let prepared = prepare_managed_run(spec, sink.clone(), tape).await;
+        prepared
+            .shutdown_interrupted(InterruptStage::BeforeScript)
+            .await
+            .unwrap();
+
+        assert_before_script_drained_and_recorded(&sink, &tape_path);
+    }
+
+    #[tokio::test]
+    async fn prepared_run_with_drain_runs_before_terminal_strictly_before_mcp_drain_and_distinguishes_startup_error()
+     {
+        assert_prepared_run_before_terminal_precedes_mcp_drain_and_run_finished().await;
+        assert_before_run_started_error_drains_mcp_without_interrupt_stage().await;
+        assert_precancelled_run_with_drain_skips_hooks_and_records_before_script().await;
+        assert_shutdown_interrupted_drains_mcp_and_finalizes_before_script().await;
+        assert_run_replay_with_preserves_before_terminal_before_drain().await;
+    }
+
+    struct NotifyOnStartSink {
+        started: Arc<Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl EventSink for NotifyOnStartSink {
+        async fn record(&self, event: Event) {
+            if matches!(event, Event::RunStarted { .. }) {
+                self.started.notify_one();
+            }
+        }
+    }
+
+    async fn assert_external_cancelled_records_during_script() {
+        let dir = tmp();
+        let path = dir.path().join("ext-cancelled.ndjson");
+        let recorder = TapeRecorder::create_external(&path, ext_header(None))
+            .await
+            .unwrap();
+        let sink = Arc::new(CapturingSink {
+            inner: Arc::new(InMemorySink::new()),
+            recorder: recorder.clone(),
+        });
+        let tape = ScriptTape {
+            recorder: Some(recorder),
+            replay: None,
+        };
+        let prepared = prepare_managed_run(plan_with_optional_mcp(None), sink, tape).await;
+        let (events, incoming) = tokio::sync::mpsc::unbounded_channel();
+        events
+            .send(ScriptEvent::Finished(Err(ScriptError::Cancelled)))
+            .unwrap();
+        let (_h, cancel) = cancel_pair();
+        let completion = prepared
+            .run_with_drain(
+                &cancel,
+                ManagedHooks {
+                    before_run_started: || Ok(()),
+                    start: |_| Ok(ScriptRun::external(incoming)),
+                    stop: || {},
+                    before_terminal: || async {},
+                },
+            )
+            .await;
+
+        assert_eq!(
+            completion.interrupt_stage,
+            Some(InterruptStage::DuringScript)
+        );
+        assert!(!completion.outcome.ok && completion.outcome.error.is_none());
+        assert!(
+            completion
+                .outcome
+                .failed_nodes
+                .iter()
+                .any(|n| n == "<interrupted>")
+        );
+        let rows = entries(&path);
+        assert!(rows.iter().any(|r| {
+            r["type"] == "interrupted" && r["stage"] == "during_script" && r["run_started"] == true
+        }));
+    }
+
+    async fn assert_vm_cancelled_stays_internal() {
+        let dir = tmp();
+        let path = dir.path().join("vm-cancelled.ndjson");
+        let fixture = script(&spec_json(&budget(1, 30)), "await new Promise(() => {});");
+        let started = Arc::new(Notify::new());
+        let notify_sink = Arc::new(NotifyOnStartSink {
+            started: started.clone(),
+        });
+        let recorder = TapeRecorder::create(&path, ext_header(None), notify_sink)
+            .await
+            .unwrap();
+        let prepared = prepare_managed_run(
+            fixture.spec.clone(),
+            recorder.clone(),
+            ScriptTape {
+                recorder: Some(recorder),
+                replay: None,
+            },
+        )
+        .await;
+        let (_h, cancel) = cancel_pair();
+        let (completion, ()) = tokio::time::timeout(SETTLE, async {
+            tokio::join!(
+                prepared.run_with_drain(
+                    &cancel,
+                    ManagedHooks {
+                        before_run_started: || Ok(()),
+                        start: |params| fixture.vm.run(params),
+                        stop: || {},
+                        before_terminal: || async {},
+                    },
+                ),
+                async {
+                    started.notified().await;
+                    fixture.vm.cancel();
+                }
+            )
+        })
+        .await
+        .expect("vm cancel settles");
+
+        assert!(completion.interrupt_stage.is_none(), "{completion:?}");
+        assert!(matches!(
+            completion.outcome.error,
+            Some(RunFailure::Internal { ref message }) if message.contains("script was cancelled")
+        ));
+        let rows = entries(&path);
+        assert!(!rows.iter().any(|r| r["type"] == "interrupted"), "{rows:?}");
+    }
+
+    #[tokio::test]
+    async fn external_host_cancelled_records_during_script_while_vm_cancelled_stays_internal() {
+        assert_external_cancelled_records_during_script().await;
+        assert_vm_cancelled_stays_internal().await;
     }
 }

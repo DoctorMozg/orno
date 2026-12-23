@@ -9,7 +9,6 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use orno_core::error::ScriptError;
 use orno_core::events::Redactor;
 use orno_core::execution::masked_secrets;
-use orno_core::middleware::privacy::{self, Boundary, Disposition, Payload};
 use orno_core::pipeline::{PipelineSpec, ValidationOptions, credential_env_key};
 use orno_core::script::{ScriptEntry, ScriptLimits, ScriptVm};
 use tokio::sync::oneshot;
@@ -33,31 +32,7 @@ impl LoadedScript {
     /// The tape must reproduce the exact inputs that selected the plan and
     /// will select its run branch. Check the environment in its header shape.
     pub fn check_tape_env(&self, redactor: &Redactor) -> Result<()> {
-        if self.env.is_empty() {
-            return Ok(());
-        }
-        let mut context = serde_json::json!({ "env": self.env });
-        let policy = self.spec.default_middleware();
-        let decision = privacy::apply(
-            Payload::Json(&mut context),
-            Boundary::Identity,
-            &policy,
-            Some(redactor),
-        );
-        ensure!(
-            matches!(decision.disposition, Disposition::Unchanged)
-                && self
-                    .env
-                    .values()
-                    .all(|value| matches!(redactor.redact(value), Cow::Borrowed(_))),
-            "declared environment ({}) is not safe to store in a recording",
-            self.env
-                .keys()
-                .map(String::as_str)
-                .collect::<Vec<_>>()
-                .join(", "),
-        );
-        Ok(())
+        super::run::check_tape_env(&self.env, &self.spec.default_middleware(), redactor)
     }
 }
 

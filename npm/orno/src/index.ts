@@ -15,7 +15,10 @@ import {
 import type { PlanSpec, SecretRef } from "./pipeline-types.js";
 
 export { OrnoError } from "./errors.js";
-export type { OrnoErrorDetails, ProtocolErrorDetails, UnknownErrorDetails, WorkerErrorDetails, WorkerTimeoutDetails } from "./errors.js";
+export type {
+  OrnoErrorDetails, ProtocolErrorDetails, RefusalErrorDetails, RefusalKind,
+  UnknownErrorDetails, WorkerErrorDetails, WorkerTimeoutDetails,
+} from "./errors.js";
 export { version, workerInfo, type WorkerInfo, type WorkerSource } from "./binary.js";
 
 export type * from "./pipeline-types.js";
@@ -381,6 +384,7 @@ export async function run<P extends PlanSpec>(
   let stopped = false;
   let handshake: { ctx: RunContext<P>; runId: string; version: string; capabilities: readonly string[] } | undefined;
   let started = false;
+  let refusal: Extract<EngineFrame, { type: "refused" }> | undefined;
   let terminal: Extract<EngineFrame, { type: "finished" }> | undefined;
   let runFailure: OrnoErrorDetails | undefined;
   let runUsage: RunUsage | undefined;
@@ -556,10 +560,15 @@ export async function run<P extends PlanSpec>(
       frames: for await (const line of engine.lines) {
         if (signal?.aborted) throw abortError();
         const frame = readFrame(line);
-        if (handshake === undefined && frame.type !== "ready") {
+        if (handshake === undefined && frame.type !== "ready" && frame.type !== "refused") {
           throw protocolError("Orno sent an SDK frame before ready");
         }
         switch (frame.type) {
+          case "refused":
+            if (started) throw protocolError("Orno refused an already-started SDK run");
+            refusal = frame;
+            stop();
+            break frames;
           case "ready": {
             if (handshake !== undefined) throw protocolError("Orno sent a repeated ready frame");
             warnOnVersionMismatch(frame.version);
@@ -620,6 +629,7 @@ export async function run<P extends PlanSpec>(
             break;
           }
           case "finished":
+            if (!started && frame.ok) throw protocolError("Orno finished before the run started");
             terminal = frame;
             stop();
             break frames;
@@ -663,6 +673,7 @@ export async function run<P extends PlanSpec>(
     const exit = await engine.terminate(SHUTDOWN_GRACE_MS);
     if (signal?.aborted) throw abortError();
     if (taskFailure !== undefined) throw taskFailure.error;
+    if (refusal !== undefined) throw new OrnoError(refusal.message, refusal.details);
     if (terminal?.ok !== true || exit.code !== 0) {
       const error = engine.failure(exit);
       const message = terminal?.ok === false ? terminal.error : error.message;

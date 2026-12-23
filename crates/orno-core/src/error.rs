@@ -81,6 +81,10 @@ pub enum ScriptError {
     /// The VM thread exited before it answered.
     #[error("the JS VM thread is gone")]
     VmUnavailable,
+
+    /// Publisher admitted `NodeFinished` without a reply, ending the run with a protected diagnostic.
+    #[error("{message}")]
+    ProtocolFailure { message: String },
 }
 
 /// A host call rejected before it becomes a node.
@@ -171,6 +175,10 @@ pub enum TapeError {
     /// Strict replay cannot place the recorded publications in one order.
     #[error("recording `{path}` cannot be replayed in its recorded order: {fault}")]
     Timeline { path: String, fault: TimelineFault },
+
+    /// A recording body line could not be decoded.
+    #[error("recording `{path}` has a malformed entry at line {line}")]
+    CorruptBody { path: String, line: u64 },
 }
 
 /// Why a recording's positions do not form one publication order.

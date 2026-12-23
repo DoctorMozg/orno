@@ -342,6 +342,7 @@ impl Run {
             clock_ms: 0.0,
             env: BTreeMap::new(),
             policy_digest: TapeHeader::policy_digest(&inputs.spec),
+            refused: None,
         };
         let recorder = TapeRecorder::create(path, header, sink)
             .await

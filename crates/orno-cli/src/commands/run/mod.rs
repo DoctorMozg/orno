@@ -24,6 +24,27 @@ use std::path::PathBuf;
 use orno_core::execution::RunnerConfig;
 
 pub use js::{run_script, run_sdk};
+pub(crate) use js_tape::check_tape_env;
+
+/// Parsed CLI flags for `orno sdk-run`.
+#[derive(Debug, Default)]
+pub struct SdkRunArgs {
+    pub host: Option<String>,
+    pub record: Option<PathBuf>,
+    pub replay: Option<PathBuf>,
+    pub resume: Option<PathBuf>,
+}
+
+impl From<crate::cli::SdkRunCli> for SdkRunArgs {
+    fn from(cli: crate::cli::SdkRunCli) -> Self {
+        Self {
+            host: cli.host,
+            record: cli.record,
+            replay: cli.replay,
+            resume: cli.resume,
+        }
+    }
+}
 
 impl From<crate::cli::EnvArgs> for RunFlags {
     /// Flags for `validate` / `plan`, which take only the env bindings.

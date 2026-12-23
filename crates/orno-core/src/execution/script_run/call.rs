@@ -75,7 +75,9 @@ impl CallOutput {
             js: match &entry.result {
                 CallResult::Resolved(value) => Ok(value.clone()),
                 CallResult::Rejected(detail) => Err(detail.clone()),
-                CallResult::Unsettled | CallResult::BudgetExceeded { .. } => return None,
+                CallResult::Unsettled
+                | CallResult::BudgetExceeded { .. }
+                | CallResult::ProtocolFailure { .. } => return None,
             },
             usage: entry.usage,
             cutoff_publication: None,
@@ -1703,9 +1705,13 @@ fn agent_payload_identity(
             normalize_numbers(&mut input);
             payload["prompt"] = json!(prompt);
             payload["input"] = input;
-            // Only a changed render enters identity, so an untouched fence tag stays out.
+            // Only a changed render enters identity, normalizing intact fence delimiters.
             if *render_redacted {
-                payload["rendered_prompt"] = json!(effective);
+                let normalized = call.agent_input.as_deref().map_or_else(
+                    || effective.clone(),
+                    |input| normalize_fence_tag(effective, input.tag()),
+                );
+                payload["rendered_prompt"] = json!(normalized);
             }
         },
         (_, Some(Ok(input))) => payload["prompt"] = json!(input.prompt),
@@ -1728,6 +1734,16 @@ fn agent_payload_identity(
         // No structured input, or opaque input without privacy, keeps the rendered prompt.
         (_, None) => {},
     }
+}
+
+/// Replaces intact `<tag>` / `</tag>` fence delimiters with fixed markers so
+/// non-tag rendered-pass redactions stay independent of random fence nonces.
+fn normalize_fence_tag(effective: &str, tag: &str) -> String {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    effective
+        .replace(&open, "<untrusted-fence>")
+        .replace(&close, "</untrusted-fence>")
 }
 
 /// Whole floats up to 2^53 become integers, so `1.0` from one host matches `1` from another.

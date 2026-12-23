@@ -13,7 +13,42 @@ use crate::script::HostKind;
 pub const PROTOCOL: u32 = 1;
 
 /// Features supported by the worker.
-pub const CAPABILITIES: [&str; 3] = ["cancel", "deltas", "hooks"];
+pub const CAPABILITIES: [&str; 4] = ["cancel", "deltas", "hooks", "tape"];
+
+/// Machine-readable pre-start refusal reason emitted before `started`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum RefusalKind {
+    InvalidOptions,
+    TapeIo,
+    TapeFormat,
+    TapeIdentity,
+    TapePrivacy,
+    PlanInvalid,
+    PreflightFailed,
+}
+
+impl std::fmt::Display for RefusalKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::InvalidOptions => "invalid_options",
+            Self::TapeIo => "tape_io",
+            Self::TapeFormat => "tape_format",
+            Self::TapeIdentity => "tape_identity",
+            Self::TapePrivacy => "tape_privacy",
+            Self::PlanInvalid => "plan_invalid",
+            Self::PreflightFailed => "preflight_failed",
+        })
+    }
+}
+
+/// Pre-start refusal persisted in a recording header.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreStartRefusal {
+    pub kind: RefusalKind,
+    pub message: String,
+}
 
 /// Frames sent by the SDK host.
 #[derive(Deserialize)]
@@ -60,6 +95,19 @@ pub struct StartRequest {
     pub max_parallel: Option<Number>,
     pub excerpt_bytes: Option<Number>,
     pub max_node_output_bytes: Option<Number>,
+}
+
+impl std::fmt::Debug for StartRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StartRequest")
+            .field("env_keys", &self.env.len())
+            .field("secrets_count", &self.secrets.len())
+            .field("hooks", &self.hooks)
+            .field("max_parallel", &self.max_parallel)
+            .field("excerpt_bytes", &self.excerpt_bytes)
+            .field("max_node_output_bytes", &self.max_node_output_bytes)
+            .finish_non_exhaustive()
+    }
 }
 
 fn secret_values<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeMap<String, String>, D::Error> {
@@ -185,7 +233,13 @@ pub enum EngineFrame<'a> {
         run_id: &'a str,
         version: &'a str,
         protocol: u32,
-        capabilities: [&'a str; 3],
+        capabilities: [&'a str; 4],
+        #[serde(skip_serializing_if = "Option::is_none")]
+        env: Option<&'a BTreeMap<String, String>>,
+    },
+    Refused {
+        kind: RefusalKind,
+        message: &'a str,
     },
     Started,
     Event {
@@ -299,4 +353,70 @@ pub struct Turn<'a> {
     pub calls: &'a [OrnoChatToolCall],
     pub reasoning: &'a [ReasoningPart],
     pub raw: &'a [RawBlock],
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn assert_refusal_kinds_round_trip() {
+        let kinds = [
+            (RefusalKind::InvalidOptions, "invalid_options"),
+            (RefusalKind::TapeIo, "tape_io"),
+            (RefusalKind::TapeFormat, "tape_format"),
+            (RefusalKind::TapeIdentity, "tape_identity"),
+            (RefusalKind::TapePrivacy, "tape_privacy"),
+            (RefusalKind::PlanInvalid, "plan_invalid"),
+            (RefusalKind::PreflightFailed, "preflight_failed"),
+        ];
+        for (kind, wire) in kinds {
+            assert_eq!(kind.to_string(), wire);
+            assert_eq!(serde_json::to_value(kind).unwrap(), json!(wire));
+            let decoded: RefusalKind = serde_json::from_value(json!(wire)).unwrap();
+            assert_eq!(decoded, kind);
+        }
+    }
+
+    #[test]
+    fn engine_frame_refused_and_ready_env_serialize_contract() {
+        assert_eq!(CAPABILITIES, ["cancel", "deltas", "hooks", "tape"]);
+        assert_refusal_kinds_round_trip();
+
+        let refused = EngineFrame::Refused {
+            kind: RefusalKind::PreflightFailed,
+            message: "missing credentials",
+        };
+        assert_eq!(
+            serde_json::to_value(refused).unwrap(),
+            json!({
+                "type": "refused",
+                "kind": "preflight_failed",
+                "message": "missing credentials",
+            })
+        );
+
+        let ready_plain = serde_json::to_value(EngineFrame::Ready {
+            run_id: "run_1",
+            version: "3.0.0",
+            protocol: PROTOCOL,
+            capabilities: CAPABILITIES,
+            env: None,
+        })
+        .unwrap();
+        assert!(!ready_plain.as_object().unwrap().contains_key("env"));
+        assert_eq!(ready_plain["capabilities"], json!(CAPABILITIES));
+
+        let env = BTreeMap::from([("TARGET".to_owned(), "alpha".to_owned())]);
+        let ready_replay = serde_json::to_value(EngineFrame::Ready {
+            run_id: "run_1",
+            version: "3.0.0",
+            protocol: PROTOCOL,
+            capabilities: CAPABILITIES,
+            env: Some(&env),
+        })
+        .unwrap();
+        assert_eq!(ready_replay["env"], json!({ "TARGET": "alpha" }));
+    }
 }

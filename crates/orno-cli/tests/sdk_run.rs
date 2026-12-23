@@ -123,6 +123,18 @@ fn sdk_v1_parser_refuses_custom_kinds() {
         let ready: Value = serde_json::from_str(lines.next().expect("SDK ready frame"))
             .expect("SDK ready frame JSON");
         assert_eq!(ready["type"], "ready");
+        let refused: Value = serde_json::from_str(lines.next().expect("SDK refused frame"))
+            .expect("SDK refused frame JSON");
+        assert_eq!(refused["type"], "refused", "{refused}");
+        assert_eq!(refused["kind"], "invalid_options", "{refused}");
+        let message = refused["message"].as_str().expect("refusal message");
+        assert!(
+            message.contains("invalid SDK run request")
+                && message.contains("call")
+                && message.contains("kind")
+                && !message.contains(kind),
+            "{refused}"
+        );
         assert!(lines.next().is_none(), "{kind}: {stdout}");
         assert!(stderr.contains("invalid SDK run request"), "{stderr}");
         assert!(
@@ -221,19 +233,84 @@ fn budget_expires_while_the_external_callback_has_not_settled() {
     drop(stdin);
 }
 
+struct BoundedChild {
+    child: Child,
+    exited: bool,
+}
+
+impl BoundedChild {
+    fn wait_bounded(&mut self, bound: Duration) -> std::process::ExitStatus {
+        let deadline = Instant::now() + bound;
+        loop {
+            if let Some(status) = self.child.try_wait().expect("poll Orno exit") {
+                self.exited = true;
+                return status;
+            }
+            if Instant::now() >= deadline {
+                drop(self.child.kill());
+                reap_bounded(&mut self.child, Duration::from_secs(2));
+                self.exited = true;
+                panic!("Orno worker did not exit within {bound:?}");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+fn reap_bounded(child: &mut Child, bound: Duration) {
+    let deadline = Instant::now() + bound;
+    while Instant::now() < deadline {
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+impl Drop for BoundedChild {
+    fn drop(&mut self) {
+        if !self.exited {
+            drop(self.child.kill());
+            reap_bounded(&mut self.child, Duration::from_secs(2));
+        }
+    }
+}
+
 #[test]
 fn refuses_an_invalid_plan_before_starting_the_callback() {
     let mut child = sdk();
     let mut stdin = child.stdin.take().expect("SDK stdin");
-    let mut stdout = BufReader::new(child.stdout.take().expect("SDK stdout"));
-    assert_eq!(read_message(&mut stdout)["type"], "ready");
+    let frames = Frames::read(BufReader::new(child.stdout.take().expect("SDK stdout")));
+    let mut guard = BoundedChild {
+        child,
+        exited: false,
+    };
+    let deadline = Instant::now() + FRAME_WAIT;
+    assert_eq!(
+        frames.next_until(deadline).expect("SDK ready frame")["type"],
+        "ready"
+    );
     send(
         &mut stdin,
         &json!({"type": "start", "plan": {"spelling_error": true}, "env": {}, "secrets": {}}),
     );
-    let mut trailing = String::new();
-    assert_eq!(stdout.read_line(&mut trailing).expect("read SDK stdout"), 0);
-    assert!(!child.wait().expect("wait for Orno").success());
+    let refused = frames.next_until(deadline).expect("SDK refused frame");
+    assert_eq!(refused["type"], "refused", "{refused}");
+    assert_eq!(refused["kind"], "plan_invalid", "{refused}");
+    assert!(
+        !refused["message"]
+            .as_str()
+            .expect("refusal message")
+            .is_empty(),
+        "{refused}"
+    );
+    assert_eq!(
+        frames.next_until(deadline),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected),
+        "expected stdout EOF after refusal while stdin stays open"
+    );
+    assert!(!guard.wait_bounded(FRAME_WAIT).success());
+    drop(stdin);
 }
 
 #[test]
@@ -257,6 +334,15 @@ fn sdk_redacts_declared_secret_values_from_plan_setup_errors() {
     let ready: Value =
         serde_json::from_str(lines.next().expect("SDK ready frame")).expect("SDK ready frame JSON");
     assert_eq!(ready["type"], "ready");
+    let refused: Value = serde_json::from_str(lines.next().expect("SDK refused frame"))
+        .expect("SDK refused frame JSON");
+    assert_eq!(refused["type"], "refused", "{refused}");
+    assert_eq!(refused["kind"], "plan_invalid", "{refused}");
+    let message = refused["message"].as_str().expect("refusal message");
+    assert!(
+        !message.is_empty() && !message.contains(canary),
+        "SDK refusal must be non-empty and redacted: {refused}"
+    );
     assert!(
         lines.next().is_none(),
         "setup failed before the run started"
@@ -731,7 +817,7 @@ fn ready_announces_the_worker_version_and_protocol() {
     assert_eq!(ready["protocol"], 1, "{ready}");
     assert_eq!(
         ready["capabilities"],
-        json!(["cancel", "deltas", "hooks"]),
+        json!(["cancel", "deltas", "hooks", "tape"]),
         "{ready}"
     );
     drop(stdin);
@@ -2339,6 +2425,7 @@ fn valid_native_frame(frame: &Value) -> bool {
                         .is_some_and(|items| items.iter().all(Value::is_string))
                 })
         },
+        Some("refused") => frame["kind"].is_string() && frame["message"].is_string(),
         Some("started") => true,
         Some("event") => {
             let event = &frame["event"];
@@ -5811,6 +5898,12 @@ fn u20_live_sdk_input(start: &Value, call: Option<&Value>, finish: &Value) -> st
     assert_eq!(ready["type"], "ready", "{ready}");
     send(&mut stdin, start);
     match frames.next_until(deadline) {
+        Ok(frame) if frame["type"] == "refused" => {
+            assert_eq!(frame["kind"], "invalid_options", "{frame}");
+            frames
+                .rest(deadline)
+                .unwrap_or_else(|error| stop_worker(&mut child, error));
+        },
         Ok(started) => {
             assert_eq!(started["type"], "started", "{started}");
             if let Some(call) = call {
@@ -6068,7 +6161,10 @@ fn u20_sdk_v1_finish_output_appears_only_as_a_non_null_run_finished_member() {
         };
         assert_eq!(ready["type"], "ready");
         assert_eq!(ready["protocol"], 1);
-        assert_eq!(ready["capabilities"], json!(["cancel", "deltas", "hooks"]));
+        assert_eq!(
+            ready["capabilities"],
+            json!(["cancel", "deltas", "hooks", "tape"])
+        );
         assert!(ready["run_id"].is_string() && ready["version"].is_string());
         assert_eq!(started["type"], "started");
         for (frame, kind) in [(run_started, "run_started"), (run_finished, "run_finished")] {

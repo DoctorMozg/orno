@@ -11,6 +11,7 @@ import { after, describe, test } from "node:test";
 import { createRunContext } from "../dist/context.js";
 import * as orno from "../dist/index.js";
 import { EngineProcess } from "../dist/process.js";
+import { readFrame } from "../dist/protocol.js";
 import { FakeLlm } from "../dist/testing.js";
 
 const { secret } = orno;
@@ -1069,5 +1070,272 @@ describe("spend and usage against the real worker with FakeLlm", {
       [16, 7, 23, 2, 3],
     );
     assert.deepEqual(effort, { requested: "HIGH", resolved: "high" });
+  });
+});
+
+describe("refused frame, ready.env, and pre-start lifecycle", () => {
+  async function withStubWorker(t, source, body) {
+    const temp = mkdtempSync(join(tmpdir(), "orno-stub-protocol-"));
+    t.after(() => rmSync(temp, { recursive: true, force: true }));
+    const script = join(temp, "worker.mjs");
+    writeFileSync(script, `#!${process.execPath}\n${source}\n`, { mode: 0o700 });
+    return withBinary(script, body);
+  }
+
+  test("readFrame decodes known and unknown refused frames", () => {
+    const known = readFrame(JSON.stringify({
+      type: "refused", kind: "tape_identity", message: "workflow mismatch",
+    }));
+    assert.deepEqual(known, {
+      type: "refused", details: { kind: "tape_identity" }, message: "workflow mismatch",
+    });
+
+    const unknown = readFrame(JSON.stringify({
+      type: "refused", kind: "future_gate", message: "blocked by future gate",
+    }));
+    assert.deepEqual(unknown, {
+      type: "refused",
+      details: { kind: "unknown", worker_kind: "future_gate" },
+      message: "blocked by future gate",
+    });
+  });
+
+  for (const [label, payload] of [
+    ["empty kind", { type: "refused", kind: "", message: "oops" }],
+    ["empty message", { type: "refused", kind: "tape_io", message: "" }],
+    ["non-string kind", { type: "refused", kind: 42, message: "oops" }],
+    ["non-string message", { type: "refused", kind: "tape_io", message: 42 }],
+    ["missing kind", { type: "refused", message: "oops" }],
+    ["missing message", { type: "refused", kind: "tape_io" }],
+  ]) {
+    test(`readFrame rejects malformed refused frame (${label}) with protocol error`, () => {
+      assert.throws(() => readFrame(JSON.stringify(payload)), (error) => {
+        assert.ok(error instanceof orno.OrnoError, String(error));
+        assert.equal(error.kind, "protocol");
+        assert.deepEqual(error.details, { kind: "protocol" });
+        return true;
+      });
+    });
+  }
+
+  test("readFrame validates optional ready.env", () => {
+    const valid = readFrame(JSON.stringify({
+      type: "ready", protocol: 1, run_id: "run_env", version: "3.0.0",
+      capabilities: ["tape"], env: { A: "1" },
+    }));
+    assert.equal(valid.type, "ready");
+    assert.deepEqual(valid.env, { A: "1" });
+
+    for (const badEnv of [["A"], "A=1", 123, { A: 1 }, { A: null }, null]) {
+      assert.throws(() => readFrame(JSON.stringify({
+        type: "ready", protocol: 1, run_id: "run_env", version: "3.0.0", env: badEnv,
+      })), (error) => {
+        assert.ok(error instanceof orno.OrnoError, String(error));
+        assert.equal(error.kind, "protocol");
+        assert.deepEqual(error.details, { kind: "protocol" });
+        return true;
+      });
+    }
+  });
+
+  test("pre-ready refused frame rejects before plan or callback", { skip: process.platform === "win32" }, async (t) => {
+    for (const [kind, expectedDetails] of [
+      ["invalid_options", { kind: "invalid_options" }],
+      ["future_gate", { kind: "unknown", worker_kind: "future_gate" }],
+    ]) {
+      let planCalls = 0;
+      let callbackCalls = 0;
+      await withStubWorker(t, `
+        process.stdout.write(JSON.stringify({ type: "refused", kind: ${JSON.stringify(kind)}, message: "pre-ready refusal" }) + "\\n");
+        process.exit(1);
+      `, async () => {
+        await assert.rejects(
+          orno.run(
+            () => { planCalls += 1; return { budget }; },
+            () => { callbackCalls += 1; return "never"; },
+          ),
+          (error) => {
+            assert.ok(error instanceof orno.OrnoError, String(error));
+            assert.equal(error.message, "pre-ready refusal");
+            assert.equal(error.kind, kind);
+            assert.deepEqual(error.details, expectedDetails);
+            return true;
+          },
+        );
+      });
+      assert.equal(planCalls, 0);
+      assert.equal(callbackCalls, 0);
+    }
+  });
+
+  test("post-ready pre-started refused frame runs plan but not callback", { skip: process.platform === "win32" }, async (t) => {
+    let planCalls = 0;
+    let callbackCalls = 0;
+    await withStubWorker(t, `
+      import { createInterface } from "node:readline";
+      process.stdout.write(JSON.stringify({ type: "ready", protocol: 1, run_id: "run_ref", version: "3.0.0", env: { A: "1" } }) + "\\n");
+      for await (const _line of createInterface({ input: process.stdin })) {
+        process.stdout.write(JSON.stringify({ type: "refused", kind: "preflight_failed", message: "missing git repo" }) + "\\n");
+        process.exit(1);
+      }
+    `, async () => {
+      await assert.rejects(
+        orno.run(
+          () => { planCalls += 1; return { budget }; },
+          () => { callbackCalls += 1; return "never"; },
+        ),
+        (error) => {
+          assert.ok(error instanceof orno.OrnoError, String(error));
+          assert.equal(error.message, "missing git repo");
+          assert.equal(error.kind, "preflight_failed");
+          assert.deepEqual(error.details, { kind: "preflight_failed" });
+          return true;
+        },
+      );
+    });
+    assert.equal(planCalls, 1);
+    assert.equal(callbackCalls, 0);
+  });
+
+  test("refused after started rejects with a protocol error", { skip: process.platform === "win32" }, async (t) => {
+    await withStubWorker(t, `
+      import { createInterface } from "node:readline";
+      process.stdout.write(JSON.stringify({ type: "ready", protocol: 1, run_id: "run_late", version: "3.0.0" }) + "\\n");
+      for await (const _line of createInterface({ input: process.stdin })) {
+        process.stdout.write(JSON.stringify({ type: "started" }) + "\\n");
+        process.stdout.write(JSON.stringify({ type: "refused", kind: "tape_io", message: "too late" }) + "\\n");
+        process.exit(1);
+      }
+    `, async () => {
+      await assert.rejects(
+        orno.run(() => ({ budget }), () => new Promise(() => {})),
+        (error) => {
+          assert.ok(error instanceof orno.OrnoError, String(error));
+          assert.equal(error.kind, "protocol");
+          assert.deepEqual(error.details, { kind: "protocol" });
+          return true;
+        },
+      );
+    });
+  });
+
+  test("finished(ok=false) before started fails cleanly with and without run_finished", { skip: process.platform === "win32" }, async (t) => {
+    for (const withEvent of [true, false]) {
+      let callbackCalls = 0;
+      const eventEmit = withEvent
+        ? `process.stdout.write(JSON.stringify({
+            type: "event",
+            event: {
+              schema_version: 10, seq: 1, timestamp: "2026-12-22T00:00:00Z",
+              event: {
+                type: "run_finished", run_id: "run_fin", ok: false, failed_nodes: [],
+                error: { kind: "mcp_server_failed", server: "fixture", reason: "handshake failed" },
+                usage: { input_tokens: 0, output_tokens: 0, total_tokens: 0 },
+              },
+            },
+          }) + "\\n");`
+        : "";
+      const errorMsg = withEvent ? "could not start mcp server" : "run was interrupted";
+      await withStubWorker(t, `
+        import { createInterface } from "node:readline";
+        process.stdout.write(JSON.stringify({ type: "ready", protocol: 1, run_id: "run_fin", version: "3.0.0" }) + "\\n");
+        for await (const _line of createInterface({ input: process.stdin })) {
+          ${eventEmit}
+          process.stdout.write(JSON.stringify({ type: "finished", ok: false, error: ${JSON.stringify(errorMsg)} }) + "\\n");
+          process.exit(1);
+        }
+      `, async () => {
+        await assert.rejects(
+          orno.run(() => ({ budget }), () => { callbackCalls += 1; return "never"; }),
+          (error) => {
+            assert.ok(error instanceof orno.OrnoError, String(error));
+            assert.equal(error.message, errorMsg);
+            if (withEvent) {
+              assert.equal(error.kind, "mcp_server_failed");
+              assert.deepEqual(error.details, {
+                kind: "mcp_server_failed",
+                server: "fixture",
+                reason: "handshake failed",
+                spend: { input_tokens: 0, output_tokens: 0, total_tokens: 0 },
+              });
+            } else {
+              assert.equal(error.kind, "worker");
+              assert.deepEqual(error.details, { kind: "worker", exit_code: 1, signal: null });
+            }
+            return true;
+          },
+        );
+      });
+      assert.equal(callbackCalls, 0);
+    }
+  });
+
+  test("finished(ok=true) before started rejects with a protocol error", { skip: process.platform === "win32" }, async (t) => {
+    let callbackCalls = 0;
+    await withStubWorker(t, `
+      import { createInterface } from "node:readline";
+      process.stdout.write(JSON.stringify({ type: "ready", protocol: 1, run_id: "run_fin", version: "3.0.0" }) + "\\n");
+      for await (const _line of createInterface({ input: process.stdin })) {
+        process.stdout.write(JSON.stringify({ type: "finished", ok: true }) + "\\n");
+        process.exit(0);
+      }
+    `, async () => {
+      await assert.rejects(
+        orno.run(() => ({ budget }), () => { callbackCalls += 1; return "never"; }),
+        (error) => {
+          assert.ok(error instanceof orno.OrnoError, String(error));
+          assert.equal(error.kind, "protocol");
+          assert.deepEqual(error.details, { kind: "protocol" });
+          return true;
+        },
+      );
+    });
+    assert.equal(callbackCalls, 0);
+  });
+
+  test("valid ready.env succeeds and malformed ready.env rejects with protocol error", { skip: process.platform === "win32" }, async (t) => {
+    await withStubWorker(t, `
+      import { createInterface } from "node:readline";
+      process.stdout.write(JSON.stringify({ type: "ready", protocol: 1, run_id: "run_env", version: "3.0.0", env: { A: "1" } }) + "\\n");
+      const lines = createInterface({ input: process.stdin });
+      let step = 0;
+      for await (const _line of lines) {
+        if (step === 0) {
+          process.stdout.write(JSON.stringify({ type: "started" }) + "\\n");
+          step += 1;
+        } else {
+          process.stdout.write(JSON.stringify({
+            type: "event",
+            event: {
+              schema_version: 10, seq: 1, timestamp: "2026-12-22T00:00:00Z",
+              event: {
+                type: "run_finished", run_id: "run_env", ok: true, failed_nodes: [],
+                output: "ok", usage: { input_tokens: 0, output_tokens: 0, total_tokens: 0 },
+              },
+            },
+          }) + "\\n");
+          process.stdout.write(JSON.stringify({ type: "finished", ok: true }) + "\\n");
+          lines.close();
+        }
+      }
+    `, async () => {
+      const result = await orno.run(() => ({ budget }), () => "ok");
+      assert.equal(result.output, "ok");
+    });
+
+    await withStubWorker(t, `
+      process.stdout.write(JSON.stringify({ type: "ready", protocol: 1, run_id: "run_env", version: "3.0.0", env: { A: 1 } }) + "\\n");
+      process.exit(0);
+    `, async () => {
+      await assert.rejects(
+        orno.run(() => assert.fail("plan started"), () => assert.fail("callback started")),
+        (error) => {
+          assert.ok(error instanceof orno.OrnoError, String(error));
+          assert.equal(error.kind, "protocol");
+          assert.deepEqual(error.details, { kind: "protocol" });
+          return true;
+        },
+      );
+    });
   });
 });

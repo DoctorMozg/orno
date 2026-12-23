@@ -74,8 +74,18 @@ impl ShutdownSignals {
 
     /// Forward graceful cancellation while continuing to poll managed teardown.
     pub async fn drive<T>(
+        self,
+        request: &ShutdownRequest,
+        work: impl Future<Output = anyhow::Result<T>>,
+    ) -> anyhow::Result<T> {
+        self.drive_with_hook(request, || {}, work).await
+    }
+
+    /// Forward graceful cancellation, invoking `on_first_signal` immediately upon first signal.
+    pub async fn drive_with_hook<T>(
         mut self,
         request: &ShutdownRequest,
+        on_first_signal: impl FnOnce(),
         work: impl Future<Output = anyhow::Result<T>>,
     ) -> anyhow::Result<T> {
         let mut work = std::pin::pin!(work);
@@ -84,6 +94,7 @@ impl ShutdownSignals {
             sig = self.recv() => {
                 request.first.set(Some(sig));
                 request.handle.cancel();
+                on_first_signal();
             },
             result = &mut work => return result,
         }
@@ -173,6 +184,10 @@ impl ShutdownRequest {
             signal,
             first: Cell::new(None),
         }
+    }
+
+    pub fn signal(&self) -> Option<Interrupted> {
+        self.first.get().map(Interrupted)
     }
 
     pub fn interrupted(&self) -> Interrupted {

@@ -357,3 +357,71 @@ fn rendered_prompts_left_alone_by_privacy_stay_nonce_independent() {
         assert_eq!(hash(&plan, &first), hash(&plan, &second), "{admitted}");
     }
 }
+
+#[test]
+fn rendered_prompt_redaction_normalizes_fence_tag_across_random_tags() {
+    let plan = plan(Some(regex_pii(r"\b\d{16}\b")));
+    let input = r#"{"card":4111111111111111}"#;
+    let first_tag = "untrusted-01j9abcdef012345";
+    let second_tag = "untrusted-fedcba9876543210";
+    let first = agent_call("review", first_tag, input, true);
+    let second = agent_call("review", second_tag, input, true);
+
+    assert_eq!(
+        admitted_prompt(&plan, &first),
+        fenced("review", first_tag, r#"{"card":[REDACTED:REGEX]}"#)
+    );
+    assert_eq!(
+        admitted_prompt(&plan, &second),
+        fenced("review", second_tag, r#"{"card":[REDACTED:REGEX]}"#)
+    );
+
+    let normalized = serde_json::to_string(&fenced(
+        "review",
+        "untrusted-fence",
+        r#"{"card":[REDACTED:REGEX]}"#,
+    ))
+    .expect("normalized prompt JSON");
+    let oracle = literal_hash(
+        &plan,
+        &format!(
+            r#"{{"input":{{"card":4111111111111111}},"prompt":"review","rendered_prompt":{normalized},"timeout_secs":5}}"#
+        ),
+    );
+
+    assert_eq!(hash(&plan, &first), hash(&plan, &second));
+    assert_eq!(hash(&plan, &first), oracle);
+}
+
+#[test]
+fn rendered_prompt_redaction_equal_when_both_tags_are_identically_redacted() {
+    let plan = plan(Some(regex_pii("untrusted-[0-9a-f]{16}")));
+    let low = "untrusted-0000000000000001";
+    let high = "untrusted-fffffffffffffffe";
+    let first = agent_call("review", low, INPUT, true);
+    let second = agent_call("review", high, INPUT, true);
+
+    let expected = fenced("review", "[REDACTED:REGEX]", INPUT);
+    assert_eq!(admitted_prompt(&plan, &first), expected);
+    assert_eq!(admitted_prompt(&plan, &second), expected);
+    assert_eq!(hash(&plan, &first), hash(&plan, &second));
+}
+
+#[test]
+fn rendered_prompt_redaction_still_separates_two_tags_mutated_with_different_suffixes() {
+    let plan = plan(Some(regex_pii("untrusted-")));
+    let low = "untrusted-0000000000000001";
+    let high = "untrusted-fffffffffffffffe";
+    let first = agent_call("review", low, INPUT, true);
+    let second = agent_call("review", high, INPUT, true);
+
+    assert_eq!(
+        admitted_prompt(&plan, &first),
+        fenced("review", "[REDACTED:REGEX]0000000000000001", INPUT)
+    );
+    assert_eq!(
+        admitted_prompt(&plan, &second),
+        fenced("review", "[REDACTED:REGEX]fffffffffffffffe", INPUT)
+    );
+    assert_ne!(hash(&plan, &first), hash(&plan, &second));
+}

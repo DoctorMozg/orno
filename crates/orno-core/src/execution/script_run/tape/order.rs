@@ -220,11 +220,16 @@ impl Driver<'_> {
                 )
                 .await;
         }
-        let end = match call.line.entry.result {
+        let end = match &call.line.entry.result {
             CallResult::BudgetExceeded { budget_kind }
                 if !self.replays_during_script_interruption() =>
             {
-                Some(End::Breach(budget_kind))
+                Some(End::Breach(*budget_kind))
+            },
+            CallResult::ProtocolFailure { message }
+                if !self.replays_during_script_interruption() =>
+            {
+                Some(End::ProtocolFailure(message.clone()))
             },
             _ => None,
         };

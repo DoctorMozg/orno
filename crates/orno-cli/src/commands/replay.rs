@@ -6,6 +6,7 @@
 //! servers are never spawned, and their recorded lifecycle events are
 //! re-emitted around the run.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -75,7 +76,7 @@ async fn prepare(tape: ReplayTape, recording: &Path, script: Option<&Path>) -> R
         .with_context(|| format!("resolving secrets of `{}`", path.display()))?;
     let redactor = Arc::new(Redactor::for_pipeline(
         &loaded.spec,
-        &loaded.secrets,
+        &BTreeMap::new(),
         super::run::secrets::host_env,
     ));
     loaded.vm.admit_console_async(&loaded.spec, &redactor).await;
@@ -110,6 +111,13 @@ pub async fn run(recording: &Path, script: Option<&Path>, progress: bool) -> Res
         }
         result = prepare(tape, recording, script) => result?,
     };
+    if let Some(refusal) = tape.header().refused.as_ref() {
+        bail!(
+            "recording refused before start ({}): {}",
+            refusal.kind,
+            refusal.message
+        );
+    }
 
     let runner = ScriptRunner::new(
         sink.clone(),
