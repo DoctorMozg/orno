@@ -5,12 +5,16 @@ one line per change under Features, Improvements, Changes, Fixes and Breaking
 changes, with a link to its PR or commit.
 The project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## 3.0.0 - 2026-12-10
+## 3.0.0 - 2026-12-24
 
 Upgrading from 2.x: [How to upgrade from 2.3 to 3.0](docs/how-to/upgrade-to-3.md).
 
 ### Features
 
+- Universal format-2 recordings across CLI, Python and Node.js (`--record`, `--replay`, `--resume`, `workflow` identity and structured request matching): any host can record a run and any other host can replay it strictly offline or resume it live from the first miss. ([#96](https://github.com/DoctorMozg/orno/pull/96), [SGO-195](https://linear.app/sgonai/issue/SGO-195))
+- Deferred MCP server activation on `--resume`: all-hit and non-agent-miss resumes start zero MCP servers, initializing referenced servers lazily on the first live agent call after a miss under a single shared teardown deadline. ([#96](https://github.com/DoctorMozg/orno/pull/96), [SGO-195](https://linear.app/sgonai/issue/SGO-195))
+- Python and Node.js SDK `record`, `replay` and `resume` options, `Ready.env` binding into plan and run contexts, and typed pre-start refusal details (`RefusalKind`, `RefusalErrorDetails`). ([#96](https://github.com/DoctorMozg/orno/pull/96), [SGO-195](https://linear.app/sgonai/issue/SGO-195))
+- Schema-driven generated SDK types, explicit workspace providers and typed Rust custom executors with deadlines and limits. ([#89](https://github.com/DoctorMozg/orno/pull/89), [#95](https://github.com/DoctorMozg/orno/pull/95), [SGO-7](https://linear.app/sgonai/issue/SGO-7))
 - Agent `history` and `transcript`: a call continues an earlier conversation from `AgentRequest.history` and returns the messages it added in `AgentRun.transcript`. JS agent calls take a `history` option and resolve with `transcript`. See [Carry history across calls](docs/how-to/embed-orno-core.md#carry-history-across-calls). ([#67](https://github.com/DoctorMozg/orno/pull/67))
 - `LoopHooks` on `LoopAgent` (`before_llm_call`, `before_dispatch`, `after_result`), awaited for the root agent and every subagent. A subagent's `HookAbort` takes effect when root dispatch receives it. See [Gate the loop with hooks](docs/how-to/embed-orno-core.md#gate-the-loop-with-hooks). ([#67](https://github.com/DoctorMozg/orno/pull/67))
 - SDK loop hooks gate model calls, tool dispatch and tool results through Python `hooks=` and npm `hooks`. Hook aborts normally return `executor_error` and can return `privacy_blocked` under settlement privacy rules. ([#71](https://github.com/DoctorMozg/orno/pull/71))
@@ -54,6 +58,9 @@ Upgrading from 2.x: [How to upgrade from 2.3 to 3.0](docs/how-to/upgrade-to-3.md
 
 ### Improvements
 
+- Dedicated `test-cross-host` CI job covering all 9 directed `(cli, python, node)` host pairs across `replay` and `resume` (18 scenarios), 9 combined-tape strict replays and forced-cleanup watchdog checks. ([#96](https://github.com/DoctorMozg/orno/pull/96), [SGO-195](https://linear.app/sgonai/issue/SGO-195))
+- Indexed replay fallback queues and bounded `Glob` path retention (first 2,000 paths in lexical order). ([#87](https://github.com/DoctorMozg/orno/pull/87), [SGO-7](https://linear.app/sgonai/issue/SGO-7))
+- Isolated Python wheel build directories per build target and optional transcript guards in the multi-turn example. ([#88](https://github.com/DoctorMozg/orno/pull/88), [SGO-7](https://linear.app/sgonai/issue/SGO-7))
 - SDK worker timeouts report the `phase` (`handshake` or `run`) and the real deadline. ([#67](https://github.com/DoctorMozg/orno/pull/67))
 - Callback exceptions keep their type and traceback. ([#67](https://github.com/DoctorMozg/orno/pull/67))
 - A call to an unknown agent or command name lists the declared ones. ([#67](https://github.com/DoctorMozg/orno/pull/67))
@@ -63,6 +70,7 @@ Upgrading from 2.x: [How to upgrade from 2.3 to 3.0](docs/how-to/upgrade-to-3.md
 
 ### Changes
 
+- Dependencies updated (`rmcp` 3.16.0, `jsonschema` 0.66.1, `process-wrap` 11.1.0, `futures-core` 0.3.34, `actions/setup-python` 7, `softprops/action-gh-release` 3.0.6) and self-review workflow skipped on Dependabot PRs. ([#77](https://github.com/DoctorMozg/orno/pull/77), [#78](https://github.com/DoctorMozg/orno/pull/78), [#79](https://github.com/DoctorMozg/orno/pull/79), [#80](https://github.com/DoctorMozg/orno/pull/80), [#81](https://github.com/DoctorMozg/orno/pull/81), [#90](https://github.com/DoctorMozg/orno/pull/90), [#91](https://github.com/DoctorMozg/orno/pull/91), [#92](https://github.com/DoctorMozg/orno/pull/92), [#93](https://github.com/DoctorMozg/orno/pull/93), [#94](https://github.com/DoctorMozg/orno/pull/94))
 - `AgentRequest.cancel` interrupts a pending root `LoopHooks` callback. A ready hook answer takes precedence, and cancellation prevents further tool dispatch or `Respond` acceptance. ([#71](https://github.com/DoctorMozg/orno/pull/71))
 - Completions and the models probe use the named Anthropic API-version constants `ANTHROPIC_API_VERSION` and `ANTHROPIC_MODELS_API_VERSION`. ([#67](https://github.com/DoctorMozg/orno/pull/67))
 - The default LLM retry budget is 3 requests in total (`retry.max_attempts: 3` counts the first try), and 2.x made up to 4 (1 + 3 retries). ([#67](https://github.com/DoctorMozg/orno/pull/67))
@@ -75,6 +83,10 @@ Upgrading from 2.x: [How to upgrade from 2.3 to 3.0](docs/how-to/upgrade-to-3.md
 
 ### Fixes
 
+- All provider text blocks are joined in order across complete and streamed replies instead of keeping only the first block. ([#84](https://github.com/DoctorMozg/orno/pull/84), [SGO-7](https://linear.app/sgonai/issue/SGO-7))
+- Parent replay request hashes include every reachable subagent declaration in stable order. ([#85](https://github.com/DoctorMozg/orno/pull/85), [SGO-7](https://linear.app/sgonai/issue/SGO-7))
+- Python SDK start-frame writes share the run deadline, and both SDKs copy usage totals before invoking `on_event` callbacks. ([#86](https://github.com/DoctorMozg/orno/pull/86), [SGO-7](https://linear.app/sgonai/issue/SGO-7))
+- QuickJS VM execution and tape I/O run off Tokio workers, read-only workspace command confinement and Git worktree publication recovery are hardened, SDK worker settlement and teardown are atomic, and redacted MCP protocol diagnostics are preserved. ([#89](https://github.com/DoctorMozg/orno/pull/89), [#95](https://github.com/DoctorMozg/orno/pull/95), [SGO-7](https://linear.app/sgonai/issue/SGO-7))
 - HTTP 529 and other 5xx responses were not retried. ([#67](https://github.com/DoctorMozg/orno/pull/67))
 - `WebFetch` connect-time DNS refusals are reported as `tool_denied` with `blocked_address` instead of `executor_error`. ([#67](https://github.com/DoctorMozg/orno/pull/67))
 - Secrets-map values are redacted from provider error bodies in `LlmError` and `AgentError` text. ([#67](https://github.com/DoctorMozg/orno/pull/67))
@@ -83,6 +95,7 @@ Upgrading from 2.x: [How to upgrade from 2.3 to 3.0](docs/how-to/upgrade-to-3.md
 
 ### Breaking changes
 
+- Recordings use format version 2 (`host`, `workflow`, optional `script`, ordered event and call positions); format-1 recordings are refused by `replay` and `--resume`. ([#96](https://github.com/DoctorMozg/orno/pull/96), [SGO-195](https://linear.app/sgonai/issue/SGO-195))
 - Minimum supported Rust version is 1.98.1, up from 1.95. ([#69](https://github.com/DoctorMozg/orno/pull/69))
 - SDK `secrets` takes a name-to-value map instead of a list of names, in Python and npm. ([#67](https://github.com/DoctorMozg/orno/pull/67))
 - Python `AgentEffort` and the `orno.d.ts` type of the same name are renamed to `Effort`. ([#67](https://github.com/DoctorMozg/orno/pull/67))
