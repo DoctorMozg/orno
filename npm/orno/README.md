@@ -68,8 +68,9 @@ the plan and applies the configured policies and budgets to calls made through
 The optional third argument accepts `cwd` for the worker's directory,
 `env` for pipeline data available through `ctx.env`, `secrets` for secret
 values, `signal` to cancel the run, `onEvent` and `onEventError` for
-structured events, `timeoutSecs`, and the run limits `maxParallel`,
-`excerptBytes`, and `maxNodeOutputBytes`.
+structured events, `record`, `replay`, and `resume` for
+[portable recordings](#recording-replay-and-resume), `timeoutSecs`, and the run
+limits `maxParallel`, `excerptBytes`, and `maxNodeOutputBytes`.
 
 `secrets` maps each secret name to its value, for example
 `{ OPENAI_API_KEY: key }`. Its keys are the names the plan may reference with
@@ -252,12 +253,12 @@ enough text to redact a known secret split across chunks.
 
 Only top-level conversation turns stream. The worker skips streaming for
 subagents, history-compaction summaries and calls under `pii` middleware.
-SDK runs always execute live. CLI replay of JavaScript pipelines reads
-recorded results without streaming. Streamed Anthropic turns keep the provider
-blocks the provider finished streaming, the same `raw` blocks a non-streamed
-turn returns, with the same privacy filtering. A turn keeps at most 64 blocks
-and 4 MiB of block data per attempt; blocks past either bound, and a block
-still open when the stream ends, are left out.
+Strict replay and replayed prefix calls on resume read recorded results without
+streaming in both the CLI and the SDK. Streamed Anthropic turns keep the
+provider blocks the provider finished streaming, the same `raw` blocks a
+non-streamed turn returns, with the same privacy filtering. A turn keeps at
+most 64 blocks and 4 MiB of block data per attempt; blocks past either bound,
+and a block still open when the stream ends, are left out.
 
 ## Callback tools
 
@@ -370,7 +371,8 @@ sending `start`. In the `start` frame, the SDK lists just the registered hooks
 using the wire names `before_llm_call`, `before_dispatch`, and `after_result`.
 An empty registry omits the list. For each invocation, the worker sends a
 `hook` frame and waits for a matching `hook_result` with an optional abort
-reason. SDK runs execute live, and replay does not fire hooks.
+reason. Strict replay and replayed prefix calls on resume do not fire hooks;
+live runs and live calls after a miss on resume do.
 
 In `beforeDispatch`, the model's `turn.calls[].fn_arguments` and
 `turn.reasoning` reach the hook unredacted. Both skip `pii` filtering and
@@ -458,6 +460,59 @@ responses and is separate from normalized billing and budget usage.
 See the [middleware reference](https://github.com/DoctorMozg/orno/blob/master/docs/reference/middleware.md)
 for all controls and their boundaries.
 
+## Recording, replay and resume
+
+Pass `record`, `replay`, or `resume` in `RunOptions` to record a live run,
+replay a recording offline, or resume from a recording and write a combined
+tape:
+
+```ts
+// Record a live run (creates a mode 0600 file; fails if it already exists)
+await run(plan, pipeline, { env: { STAGE: "prod" }, record: "run.ndjson" });
+
+// Replay offline with zero live commands, LLM calls, or MCP servers
+await run(plan, pipeline, { replay: "run.ndjson" });
+
+// Resume from a prefix and write a combined recording that replays strictly offline
+await run(plan, pipeline, {
+  env: { STAGE: "prod" },
+  resume: "run.ndjson",
+  record: "combined.ndjson",
+});
+```
+
+- **Recorded `env` binding on replay:** On strict `replay`, the worker sends
+  the recorded `env` in its `ready` frame and the SDK binds that frozen object
+  into `PlanContext.env` (before `plan(ctx)` runs) and `RunContext.env`,
+  overriding any live `env` option. On `resume`, `PlanContext.env` and
+  `RunContext.env` keep your live `env`.
+- **Cross-host playback:** Recordings use format version 2 across the CLI,
+  Node.js, and Python. Set the same `workflow` name in `PlanSpec` on both sides
+  to replay or resume across hosts. To replay an SDK recording on the CLI, pass
+  `--script <pipeline.js>` to `orno replay <tape> --script <pipeline.js>`.
+- **Deferred MCP startup on resume:** When a resumed pipeline references MCP
+  servers, Orno defers MCP startup until the first live agent call after a miss.
+  An all-hit resume—or a resume with only non-agent misses when the run makes no
+  subsequent live agent call—starts zero MCP processes.
+- **Offline `callback_tools` on replay:** Omitting `tools` (`tools: undefined`)
+  is allowed during strict `replay` because callback tools are never invoked.
+  Passing `tools` explicitly (including `tools: {}`) still validates handlers
+  against `callback_tools`.
+- **Pre-start refusals:** Conflicting options (`replay` with `record` or
+  `resume`, the same resolved path for `record` and `resume`, or empty,
+  whitespace-only, or NUL-containing paths) reject with an `OrnoError` of kind
+  `invalid_options` before spawning the worker (non-string values throw
+  `TypeError`). Worker Stage 1 refusals (`tape_io`, `tape_format`, symlink
+  `invalid_options`) fail before `plan` or the run callback runs; Stage 2
+  refusals (`plan_invalid`, `tape_identity`, `tape_privacy`,
+  `preflight_failed`) fail before the run callback runs. Both `RefusalKind` and
+  `RefusalErrorDetails` are exported from `@doctormozg/orno` (see
+  [SDK `refused`](https://github.com/DoctorMozg/orno/blob/master/docs/reference/errors.md#sdk-refused)).
+- **Cancellation while recording:** Aborting `signal` (`AbortController.abort()`)
+  during a recording run closes worker stdin and allows the worker's bounded
+  grace exit so the recording captures the interruption cleanly for later resume
+  or replay.
+
 ## Testing offline
 
 `@doctormozg/orno/testing` exports `FakeLlm`, a local stand-in for the
@@ -514,8 +569,9 @@ times, then the agent call rejects with an `OrnoError`.
 `FakeLlm` only serves complete replies. Leave `onDelta` unset in tests
 that use it.
 
-The CLI continues to run standalone pipeline files. Recording and replay of
-those files are available through the CLI.
+The CLI continues to run standalone pipeline files, and recordings are portable
+across the CLI, Node.js, and Python SDKs when both plans declare the same
+`workflow`.
 
 The package uses ES modules and supports Node.js 18.19 and later. It includes
 binary dependencies for Linux x64 and ARM64 (static, for glibc and musl),

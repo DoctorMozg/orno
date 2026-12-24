@@ -9,7 +9,7 @@ import signal
 import time
 import traceback
 import warnings
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextvars import Context
 from dataclasses import dataclass
 from functools import partial
@@ -104,7 +104,10 @@ class _Worker:
 
     @classmethod
     async def start(
-        cls, cwd: PathInput | None, worker_env: Mapping[str, str] | None
+        cls,
+        cwd: PathInput | None,
+        worker_env: Mapping[str, str] | None,
+        worker_args: Sequence[str] = (),
     ) -> "_Worker":
         spawned = time.monotonic()
         grouped = os.name == "posix"
@@ -113,6 +116,7 @@ class _Worker:
             process = await asyncio.create_subprocess_exec(
                 binary,
                 "sdk-run",
+                *worker_args,
                 cwd=cwd,
                 env=None if worker_env is None else dict(worker_env),
                 # Keep terminal signals away so only the SDK stops the worker.
@@ -259,6 +263,8 @@ class _Options:
     timeout_secs: float | None
     tools: Mapping[str, _ContextCallbackTool]
     hooks: LoopHooks
+    replay: bool
+    tools_explicit: bool
 
 
 def _handshake_timeout(elapsed: float) -> OrnoError:
@@ -720,19 +726,24 @@ class _Session:
                     "worker_version": self._worker_version,
                 },
             )
-        base = PlanContext(options.env, RunInfo(frame["run_id"]))
+        ready_env = frame.get("env")
+        effective_env: Mapping[str, str] = (
+            MappingProxyType(dict(ready_env)) if ready_env is not None else options.env
+        )
+        base = PlanContext(effective_env, RunInfo(frame["run_id"]))
         candidate: object = plan(base)
         if inspect.iscoroutine(candidate):
             candidate.close()
         if not isinstance(candidate, dict):
             raise TypeError("plan() must return a plan object synchronously")
         spec = cast(PlanSpec, candidate)
-        _check_tools(spec, options.tools)
+        if not options.replay or options.tools_explicit:
+            _check_tools(spec, options.tools)
         self._tools = options.tools
         start_frame: dict[str, object] = {
             "type": "start",
             "plan": spec,
-            "env": dict(options.env),
+            "env": dict(effective_env),
             "secrets": dict(options.secrets),
             **options.limits,
         }
@@ -942,6 +953,85 @@ def _check_on_event(on_event: EventCallback | None, policy: object) -> None:
         raise TypeError("on_event must be a regular function, not a coroutine function")
 
 
+def _cwd_path(cwd: object) -> str | None:
+    if cwd is None:
+        return None
+    if isinstance(cwd, bool) or not isinstance(cwd, (str, os.PathLike)):
+        raise TypeError(
+            f"cwd must be a str or str-backed PathLike, got {type(cwd).__name__}"
+        )
+    raw: object = os.fspath(cwd)
+    if not isinstance(raw, str):
+        raise TypeError(
+            f"cwd must be a str or str-backed PathLike, got {type(raw).__name__}"
+        )
+    return raw
+
+
+def _tape_path(name: str, value: object) -> str:
+    if isinstance(value, bool) or not isinstance(value, (str, os.PathLike)):
+        raise TypeError(
+            f"{name} path must be a str or str-backed PathLike, "
+            f"got {type(value).__name__}"
+        )
+    raw: object = os.fspath(value)
+    if not isinstance(raw, str):
+        raise TypeError(
+            f"{name} path must be a str or str-backed PathLike, "
+            f"got {type(raw).__name__}"
+        )
+    if not raw.strip() or "\x00" in raw:
+        raise OrnoError(
+            f"{name} path must be a non-empty path without NUL bytes",
+            kind="invalid_options",
+            details={"kind": "invalid_options"},
+        )
+    return raw
+
+
+def _tape_args(
+    record: object,
+    replay: object,
+    resume: object,
+    cwd: str | None,
+) -> tuple[str, ...]:
+    record_path = None if record is None else _tape_path("record", record)
+    replay_path = None if replay is None else _tape_path("replay", replay)
+    resume_path = None if resume is None else _tape_path("resume", resume)
+    if replay_path is not None and record_path is not None:
+        raise OrnoError(
+            "replay cannot be combined with record",
+            kind="invalid_options",
+            details={"kind": "invalid_options"},
+        )
+    if replay_path is not None and resume_path is not None:
+        raise OrnoError(
+            "replay cannot be combined with resume",
+            kind="invalid_options",
+            details={"kind": "invalid_options"},
+        )
+    if record_path is not None and resume_path is not None:
+        base = os.path.abspath(cwd) if cwd is not None else os.getcwd()
+        if os.path.normpath(os.path.join(base, record_path)) == os.path.normpath(
+            os.path.join(base, resume_path)
+        ):
+            raise OrnoError(
+                "record and resume paths must be different files",
+                kind="invalid_options",
+                details={"kind": "invalid_options"},
+            )
+    args: list[str] = []
+    if record_path is not None:
+        args.append(f"--record={record_path}")
+    if replay_path is not None:
+        args.append(f"--replay={replay_path}")
+    if resume_path is not None:
+        args.append(f"--resume={resume_path}")
+    if not args:
+        return ()
+    return ("--host", "python", *args)
+
+
 async def run(
     plan: Plan,
     callback: RunCallback[OutputT],
@@ -958,6 +1048,9 @@ async def run(
     max_node_output_bytes: int | None = None,
     tools: Mapping[str, CallbackToolFn] | None = None,
     hooks: LoopHooks | None = None,
+    record: PathInput | None = None,
+    replay: PathInput | None = None,
+    resume: PathInput | None = None,
 ) -> RunResult[OutputT]:
     """Validate a plan and execute a Python callback with the native Orno engine.
 
@@ -967,9 +1060,13 @@ async def run(
     and defaults to the budget's timeout_secs + 60. tools maps each of the
     plan's callback_tools to the function that serves it. hooks gates agent
     loop steps with handlers that allow by returning or abort by raising.
+    record writes an NDJSON tape, replay executes strictly from a recorded tape,
+    and resume replays a matching prefix before continuing live.
     """
     if not callable(plan) or not callable(callback):
         raise TypeError("orno.run() requires plan and run callbacks")
+    cwd_path = _cwd_path(cwd)
+    worker_args = _tape_args(record, replay, resume, cwd_path)
     secret_values = _secret_map(MappingProxyType({}) if secrets is None else secrets)
     _check_on_event(on_event, on_event_error)
     if timeout_secs is not None and (
@@ -1001,8 +1098,10 @@ async def run(
         timeout_secs=timeout_secs,
         tools=tool_handlers,
         hooks=_hook_map(hooks),
+        replay=replay is not None,
+        tools_explicit=tools is not None,
     )
-    worker = await _Worker.start(cwd, worker_env)
+    worker = await _Worker.start(cwd_path, worker_env, worker_args)
     try:
         return await _Session(worker, options.hooks).run(plan, callback, options)
     finally:

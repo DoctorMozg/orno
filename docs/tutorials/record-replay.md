@@ -1,6 +1,6 @@
 # Record and replay a run
 
-This tutorial records a run into one file, replays it offline with no model, network or commands, and resumes a half-finished run from it. By the end you'll have a `rec.ndjson` you can replay on any machine without an API key.
+This tutorial records a run into one file, replays it offline with no model, network or commands, and resumes a half-finished run from it. By the end you'll have a `rec.ndjson` you can replay on any machine without an API key. The same recording format works across the CLI, Python, and Node.js SDKs.
 
 **Time:** 15 minutes. **Prerequisites:** [Your first pipeline](first-pipeline.md) and a source checkout of orno. Every step below runs offline with the dummy LLM transport, so you need no API key. Against a real model the commands are identical, minus the `ORNO_TEST_LLM_TRANSPORT` variable.
 
@@ -178,6 +178,8 @@ orno run record-demo.js --resume rec-trunc.ndjson --record rec-full.ndjson \
 
 Resume also accepts a recording with a gap in its positions: it reuses the matching prefix and goes live from the first miss, the gap's call included. A resumed run publishes the lifecycle events of its own live MCP servers. The ones in the recording are not published.
 
+When a resumed pipeline references MCP servers, Orno defers MCP startup until the first live agent call after a miss. An all-hit resume—or a resume whose only misses are non-agent calls when the run makes no subsequent live agent call—starts zero MCP processes and emits no MCP lifecycle events.
+
 A missing call ID is a miss on resume, even if another call has the same request. Resume goes live from the first miss, and **every call after the first miss runs live as well**, even one that still matches. A later call may read what the live call changed, such as a test command that runs after a rewritten fix. The request hash changes when the prompt or a declaration the call depends on changes, including declarations used through subagents. Editing the script can therefore force a call to run live:
 
 ```bash
@@ -209,10 +211,45 @@ Replay makes a cheap integration test for an agent pipeline:
 
 Commit the recording next to the pipeline. A change to the script fails the hash check and tells you to re-record, and a change that doesn't touch the script leaves the test green.
 
+## Record, replay, and resume from Python and Node.js
+
+The Python and Node.js SDKs use the same recording format (`format_version: 2`) and cross-host matching rules as the CLI.
+
+In Python, pass `record`, `replay`, or `resume` to `orno.run()`:
+
+```python
+# Record a live run
+await orno.run(plan, pipeline, env={"STAGE": "prod"}, record="rec.ndjson")
+
+# Replay offline (Ready.env binds the recorded env into PlanContext.env and RunContext.env)
+await orno.run(plan, pipeline, replay="rec.ndjson")
+
+# Resume from a prefix and write a combined tape that replays strictly offline
+await orno.run(plan, pipeline, env={"STAGE": "prod"}, resume="rec.ndjson", record="combined.ndjson")
+```
+
+In Node.js, pass `record`, `replay`, or `resume` in `RunOptions`:
+
+```ts
+// Record a live run
+await run(plan, pipeline, { env: { STAGE: "prod" }, record: "rec.ndjson" });
+
+// Replay offline (Ready.env binds the recorded env into PlanContext.env and RunContext.env)
+await run(plan, pipeline, { replay: "rec.ndjson" });
+
+// Resume from a prefix and write a combined tape that replays strictly offline
+await run(plan, pipeline, { env: { STAGE: "prod" }, resume: "rec.ndjson", record: "combined.ndjson" });
+```
+
+- **Cross-host playback:** Declare the same `workflow` string in `plan()` on both sides to replay or resume a recording made by any host (`cli`, `python`, or `node`) from any other host.
+- **Replaying an SDK recording on the CLI:** SDK recordings name no script, so pass `--script <pipeline.js>` to `orno replay <tape> --script <pipeline.js>`.
+- **Recorded environment binding:** On SDK strict replay, the worker sends the recorded `env` in its `ready` frame and the SDK binds it into `PlanContext.env` (before `plan(ctx)` runs) and `RunContext.env`.
+- **Deferred MCP startup on resume:** Just like `orno run --resume`, SDK resume defers MCP server startup until the first live agent call after a miss.
+
 ## What a recording is tied to
 
-- **The script.** A BLAKE3 hash of the file is in the header. Replay fails if it differs. Resume doesn't check it, and instead compares each call.
-- **The workflow and host.** A recording made by `orno run` replays under any plan with the same `workflow`, or none on both sides. A recording made by an SDK host replays only under a plan with the same `workflow`.
+- **The script.** A BLAKE3 hash of the file is in the header for CLI recordings. Replay fails if it differs. Resume doesn't check it, and instead compares each call. SDK recordings name no script.
+- **The workflow and host.** A recording replays on the same host (`cli`, `python`, or `node`) when both plans declare the same `workflow` or neither declares one. Replaying or resuming across different hosts requires the same `workflow` on both sides.
 - **The request.** The hash covers the call's payload and its `agents` or `commands` entry from `plan()`, with secrets as handles. An agent's `input` counts by value. The fence tag normally drops out of the hash. If privacy rules change the fenced prompt, the final redacted prompt also has to match. Change a prompt, a model, a system prompt, a tool list or a command's `argv`, and that call no longer matches. A call first takes the entry with its own node id. If that entry's hash differs, it takes the earliest unused entry with the same hash, because ids count calls in start order and a call started after an `await` inside `Promise.all` is numbered by which sibling finished first.
 - **The orno version.** The header carries a `format_version`, currently `2`. Recordings from earlier builds are refused and must be recorded again.
 

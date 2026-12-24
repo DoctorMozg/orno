@@ -577,6 +577,23 @@ class MergeResult:
     results: tuple[MergeBranchResult, ...]
 
 
+RefusalKind: TypeAlias = Literal[
+    "invalid_options",
+    "tape_io",
+    "tape_format",
+    "tape_identity",
+    "tape_privacy",
+    "plan_invalid",
+    "preflight_failed",
+]
+
+
+class RefusalErrorDetails(TypedDict):
+    """``OrnoError.details`` for a pre-start SDK refusal."""
+
+    kind: RefusalKind
+
+
 class WorkerTimeoutDetails(TypedDict):
     """``OrnoError.details`` of kind ``worker_timeout``; seconds count from spawn."""
 

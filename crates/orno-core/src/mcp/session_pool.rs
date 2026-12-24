@@ -2,10 +2,13 @@
 
 use std::collections::BTreeMap;
 use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::Poll;
 use std::time::Duration;
 
-use tokio::task::JoinSet;
+use tokio::sync::watch;
 use tokio::time::Instant;
 use tracing::instrument;
 
@@ -16,9 +19,30 @@ use crate::pipeline::{McpServerConfig, PipelineSpec, expand_agent_wildcards};
 use crate::tool::{McpToolHandler, McpToolHandlerConfig, ToolEffect, ToolHandler};
 
 type DiscoveredServer = (Arc<dyn McpClient>, Vec<McpTool>);
+type DrainFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
 
-const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+pub(crate) const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 const EXIT_PUBLICATION_GRACE: Duration = Duration::from_millis(500);
+
+/// Cancellation state watched during MCP startup and partial-pool teardown.
+/// A `Cancelled(None)` signal can later upgrade to `Cancelled(Some(deadline))`
+/// when run teardown assigns a shared shutdown deadline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum McpStartupCancel {
+    Active,
+    Cancelled(Option<Instant>),
+}
+
+enum StartAbort {
+    Cancelled(Option<Instant>),
+    Error(McpSessionStartError),
+}
+
+struct ServerFailure {
+    server: String,
+    reason: String,
+    source: Box<dyn std::error::Error + Send + Sync>,
+}
 
 /// Run context shared by all configured MCP servers.
 pub struct McpSessionConfig {
@@ -76,55 +100,138 @@ impl McpSessionPool {
         config: McpSessionConfig,
         cancelled: impl Future<Output = ()>,
     ) -> Result<Self, McpSessionStartError> {
+        let (tx, rx) = watch::channel(McpStartupCancel::Active);
+        let work = Self::start_with_cancel_watch(spec, config, rx);
+        let forward = async move {
+            cancelled.await;
+            let _ = tx.send(McpStartupCancel::Cancelled(None));
+            std::future::pending::<()>().await;
+        };
+        tokio::select! {
+            biased;
+            () = forward => unreachable!(),
+            result = work => result,
+        }
+    }
+
+    /// Start referenced servers while watching a cancellation channel that can
+    /// upgrade from `Cancelled(None)` to `Cancelled(Some(deadline))` during teardown.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`McpSessionStartError`] if a server fails or cancellation is signaled.
+    pub(crate) async fn start_with_cancel_watch(
+        spec: &mut PipelineSpec,
+        config: McpSessionConfig,
+        mut cancel_rx: watch::Receiver<McpStartupCancel>,
+    ) -> Result<Self, McpSessionStartError> {
         let startup_deadline = config.started_at + Duration::from_secs(spec.budget.timeout_secs);
         let mut pool = Self {
             config,
             clients: Vec::new(),
             handlers: Vec::new(),
         };
-        let mut cancelled = std::pin::pin!(cancelled);
         let result = tokio::select! {
             biased;
-            () = &mut cancelled => Err(McpSessionStartError::Cancelled),
-            result = pool.initialize(spec, startup_deadline) => result,
+            deadline = wait_startup_cancel(&mut cancel_rx) => Err(StartAbort::Cancelled(deadline)),
+            result = pool.initialize(spec, startup_deadline) => result.map_err(StartAbort::Error),
         };
         match result {
             Ok(names) => {
                 expand_agent_wildcards(&mut spec.agents, &names);
                 Ok(pool)
             },
-            Err(error @ McpSessionStartError::Cancelled) => {
-                pool.shutdown().await;
-                Err(error)
+            Err(StartAbort::Cancelled(deadline)) => {
+                pool.shutdown_observing_cancel(deadline, cancel_rx).await;
+                Err(McpSessionStartError::Cancelled)
             },
-            Err(McpSessionStartError::Server {
+            Err(StartAbort::Error(McpSessionStartError::Cancelled)) => {
+                pool.shutdown_observing_cancel(None, cancel_rx).await;
+                Err(McpSessionStartError::Cancelled)
+            },
+            Err(StartAbort::Error(McpSessionStartError::Server {
                 server,
                 reason,
                 source,
-            }) => {
-                let crash = Event::McpServerCrashed {
-                    run_id: pool.config.run_id.clone(),
-                    server: server.clone(),
-                    reason: reason.clone(),
-                };
-                let sink = Arc::clone(&pool.config.sink);
-                let deadline = Instant::now() + SHUTDOWN_GRACE;
-                let mut drain = std::pin::pin!(async {
-                    let _ = tokio::join!(
-                        biased;
-                        tokio::time::timeout_at(deadline.min(startup_deadline), sink.record(crash)),
-                        pool.shutdown_until(deadline),
-                    );
-                });
-                tokio::select! {
-                    biased;
-                    () = &mut cancelled => {
-                        drain.await;
-                        Err(McpSessionStartError::Cancelled)
+            })) => {
+                pool.finish_server_failure(
+                    ServerFailure {
+                        server,
+                        reason,
+                        source,
                     },
-                    () = &mut drain => Err(McpSessionStartError::Server { server, reason, source }),
-                }
+                    startup_deadline,
+                    cancel_rx,
+                )
+                .await
             },
+        }
+    }
+
+    async fn shutdown_observing_cancel(
+        self,
+        initial_deadline: Option<Instant>,
+        cancel_rx: watch::Receiver<McpStartupCancel>,
+    ) {
+        let default_deadline = initial_deadline.unwrap_or_else(|| Instant::now() + SHUTDOWN_GRACE);
+        let (deadline_tx, deadline_rx) = watch::channel(default_deadline);
+        let was_cancelled = AtomicBool::new(true);
+        tokio::select! {
+            biased;
+            () = observe_cancel_updates(cancel_rx, deadline_tx, &was_cancelled) => unreachable!(),
+            () = self.shutdown_until_watch(deadline_rx) => {},
+        }
+    }
+
+    async fn finish_server_failure(
+        self,
+        failure: ServerFailure,
+        startup_deadline: Instant,
+        cancel_rx: watch::Receiver<McpStartupCancel>,
+    ) -> Result<Self, McpSessionStartError> {
+        let crash = Event::McpServerCrashed {
+            run_id: self.config.run_id.clone(),
+            server: failure.server.clone(),
+            reason: failure.reason.clone(),
+        };
+        let sink = Arc::clone(&self.config.sink);
+        let default_deadline = Instant::now() + SHUTDOWN_GRACE;
+        let (deadline_tx, deadline_rx) = watch::channel(default_deadline);
+        let crash_rx = deadline_rx.clone();
+        let was_cancelled = AtomicBool::new(false);
+        let drain = async {
+            let _ = tokio::join!(
+                biased;
+                timeout_until_watch(&crash_rx, Duration::ZERO, Some(startup_deadline), sink.record(crash)),
+                self.shutdown_until_watch(deadline_rx),
+            );
+        };
+        tokio::select! {
+            biased;
+            () = observe_cancel_updates(cancel_rx, deadline_tx, &was_cancelled) => unreachable!(),
+            () = drain => {},
+        }
+        if was_cancelled.load(Ordering::SeqCst) {
+            Err(McpSessionStartError::Cancelled)
+        } else {
+            Err(McpSessionStartError::Server {
+                server: failure.server,
+                reason: failure.reason,
+                source: failure.source,
+            })
+        }
+    }
+
+    /// Construct a session pool directly from test clients for shutdown tests.
+    #[cfg(all(test, feature = "script"))]
+    pub(crate) fn from_test_clients(
+        config: McpSessionConfig,
+        clients: Vec<Arc<dyn McpClient>>,
+    ) -> Self {
+        Self {
+            config,
+            clients,
+            handlers: Vec::new(),
         }
     }
 
@@ -320,47 +427,161 @@ impl McpSessionPool {
         self.shutdown_until(Instant::now() + SHUTDOWN_GRACE).await;
     }
 
-    async fn shutdown_until(self, deadline: Instant) {
-        let mut drains = JoinSet::new();
-        let close_deadline = deadline - EXIT_PUBLICATION_GRACE;
-        for client in self.clients {
-            let sink = Arc::clone(&self.config.sink);
-            let redactor = Arc::clone(&self.config.redactor);
-            let run_id = self.config.run_id.clone();
-            let metadata_only = self.config.metadata_only;
-            drains.spawn(async move {
-                let server = client.server_name();
-                let starting = sink.record(Event::McpServerShuttingDown {
-                    run_id: run_id.clone(),
-                    server: server.to_owned(),
+    /// Close every session concurrently under `deadline`, polling all per-server
+    /// drain futures inline so aborting or dropping this future synchronously
+    /// drops every `sink.record(...)` future and every `McpClient`.
+    pub(crate) async fn shutdown_until(self, deadline: Instant) {
+        let (_tx, deadline_rx) = watch::channel(deadline);
+        self.shutdown_until_watch(deadline_rx).await;
+    }
+
+    async fn shutdown_until_watch(self, deadline_rx: watch::Receiver<Instant>) {
+        drop(self.handlers);
+        let config = Arc::new(self.config);
+        let mut drains: Vec<Option<DrainFuture>> = self
+            .clients
+            .into_iter()
+            .map(|client| {
+                let config = Arc::clone(&config);
+                let rx = deadline_rx.clone();
+                let fut: DrainFuture = Box::pin(drain_client(client, config, rx));
+                Some(fut)
+            })
+            .collect();
+        poll_all_inline(&mut drains).await;
+    }
+}
+
+async fn wait_startup_cancel(cancel_rx: &mut watch::Receiver<McpStartupCancel>) -> Option<Instant> {
+    let outcome = cancel_rx
+        .wait_for(|state| !matches!(state, McpStartupCancel::Active))
+        .await
+        .ok()
+        .map(|guard| *guard);
+    match outcome {
+        Some(McpStartupCancel::Cancelled(deadline)) => deadline,
+        Some(McpStartupCancel::Active) => None,
+        None => std::future::pending().await,
+    }
+}
+
+async fn observe_cancel_updates(
+    mut cancel_rx: watch::Receiver<McpStartupCancel>,
+    deadline_tx: watch::Sender<Instant>,
+    was_cancelled: &AtomicBool,
+) {
+    loop {
+        if let McpStartupCancel::Cancelled(limit) = *cancel_rx.borrow_and_update() {
+            was_cancelled.store(true, Ordering::SeqCst);
+            if let Some(limit) = limit {
+                deadline_tx.send_if_modified(|current| {
+                    if limit < *current {
+                        *current = limit;
+                        true
+                    } else {
+                        false
+                    }
                 });
-                let (_, result) = tokio::join!(
-                    tokio::time::timeout_at(close_deadline, starting),
-                    tokio::time::timeout_at(close_deadline, client.shutdown()),
-                );
-                match result {
-                    Ok(Ok(())) => {},
-                    Ok(Err(error)) if !metadata_only => {
-                        let detail = error.to_string();
-                        tracing::warn!(mcp.server = %server, error = %redactor.redact(&detail), "MCP server shutdown failed");
-                    },
-                    Ok(Err(_)) => tracing::warn!(mcp.server = %server, "MCP server shutdown failed"),
-                    Err(_) => {
-                        tracing::warn!(mcp.server = %server, "MCP shutdown exceeded grace window");
-                    },
-                }
-                let _ = tokio::time::timeout_at(deadline, sink.record(Event::McpServerExited {
-                    run_id,
-                    server: server.to_owned(),
-                })).await;
-            });
-        }
-        while let Some(result) = drains.join_next().await {
-            if let Err(error) = result {
-                tracing::warn!(cancelled = error.is_cancelled(), "MCP shutdown task failed");
             }
         }
+        if cancel_rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
     }
+}
+
+async fn drain_client(
+    client: Arc<dyn McpClient>,
+    config: Arc<McpSessionConfig>,
+    deadline_rx: watch::Receiver<Instant>,
+) {
+    let server = client.server_name().to_owned();
+    let starting = config.sink.record(Event::McpServerShuttingDown {
+        run_id: config.run_id.clone(),
+        server: server.clone(),
+    });
+    let (_, result) = tokio::join!(
+        timeout_until_watch(&deadline_rx, EXIT_PUBLICATION_GRACE, None, starting),
+        timeout_until_watch(
+            &deadline_rx,
+            EXIT_PUBLICATION_GRACE,
+            None,
+            client.shutdown()
+        ),
+    );
+    drop(client);
+    match result {
+        Ok(Ok(())) => {},
+        Ok(Err(error)) if !config.metadata_only => {
+            let detail = error.to_string();
+            tracing::warn!(
+                mcp.server = %server,
+                error = %config.redactor.redact(&detail),
+                "MCP server shutdown failed"
+            );
+        },
+        Ok(Err(_)) => tracing::warn!(mcp.server = %server, "MCP server shutdown failed"),
+        Err(()) => {
+            tracing::warn!(mcp.server = %server, "MCP shutdown exceeded grace window");
+        },
+    }
+    let _ = timeout_until_watch(
+        &deadline_rx,
+        Duration::ZERO,
+        None,
+        config.sink.record(Event::McpServerExited {
+            run_id: config.run_id.clone(),
+            server,
+        }),
+    )
+    .await;
+}
+
+async fn timeout_until_watch<F: Future>(
+    deadline_rx: &watch::Receiver<Instant>,
+    subtract: Duration,
+    cap: Option<Instant>,
+    future: F,
+) -> Result<F::Output, ()> {
+    let mut rx = deadline_rx.clone();
+    let mut future = std::pin::pin!(future);
+    let mut rx_open = true;
+    loop {
+        let current = *rx.borrow_and_update();
+        let base = current.checked_sub(subtract).unwrap_or(current);
+        let target = cap.map_or(base, |limit| base.min(limit));
+        let sleep = tokio::time::sleep_until(target);
+        tokio::select! {
+            biased;
+            output = &mut future => return Ok(output),
+            () = sleep => return Err(()),
+            changed = rx.changed(), if rx_open => {
+                if changed.is_err() {
+                    rx_open = false;
+                }
+            },
+        }
+    }
+}
+
+async fn poll_all_inline(futures: &mut [Option<DrainFuture>]) {
+    std::future::poll_fn(|cx| {
+        let mut all_ready = true;
+        for slot in futures.iter_mut() {
+            if let Some(fut) = slot.as_mut() {
+                match fut.as_mut().poll(cx) {
+                    Poll::Ready(()) => *slot = None,
+                    Poll::Pending => all_ready = false,
+                }
+            }
+        }
+        if all_ready {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    })
+    .await;
 }
 
 fn run_deadline_error(server: &str, limit_secs: u64) -> McpError {
@@ -723,5 +944,77 @@ if mode == "resist":
         assert!(
             matches!(result, Err(McpError::CallTimedOut { after_secs, .. }) if after_secs == limit)
         );
+    }
+
+    #[tokio::test]
+    async fn server_failure_drain_observes_deadline_upgrade_after_unbounded_cancel() {
+        if !python_available() {
+            return;
+        }
+        let mut spec = plan(
+            &json!({
+                "first": server("resist"),
+                "later": {"transport": "stdio", "command": ["false"], "effect": "read_only"}
+            }),
+            &["mcp.first.*", "mcp.later.*"],
+            60,
+        );
+        let sink = Arc::new(StalledCrashSink(InMemorySink::new()));
+        let (cancel_tx, cancel_rx) = watch::channel(McpStartupCancel::Active);
+        let trigger = {
+            let sink = Arc::clone(&sink);
+            tokio::spawn(async move {
+                while !lifecycle(&sink.0)
+                    .iter()
+                    .any(|(kind, srv)| *kind == "shutdown" && srv == "first")
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                let _ = cancel_tx.send(McpStartupCancel::Cancelled(None));
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let _ = cancel_tx.send(McpStartupCancel::Cancelled(Some(
+                    Instant::now() + Duration::from_millis(800),
+                )));
+            })
+        };
+        let started = Instant::now();
+        let result = McpSessionPool::start_with_cancel_watch(
+            &mut spec,
+            config(Arc::clone(&sink) as Arc<dyn EventSink>),
+            cancel_rx,
+        )
+        .await;
+        trigger.await.unwrap();
+        let elapsed = started.elapsed();
+
+        assert!(matches!(result, Err(McpSessionStartError::Cancelled)));
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "deadline upgrade after Cancelled(None) must shorten failure drain: {elapsed:?}"
+        );
+        assert_eq!(lifecycle(&sink.0).last(), Some(&("exit", "first".into())));
+    }
+
+    #[rstest::rstest]
+    #[case::empty_pool(false)]
+    #[case::referenced_server(true)]
+    #[tokio::test]
+    async fn start_with_ready_cancellation_returns_cancelled_without_starting_servers(
+        #[case] with_server: bool,
+    ) {
+        let mut spec = if with_server {
+            plan(&json!({"first": server("normal")}), &["mcp.first.*"], 30)
+        } else {
+            plan(&json!({}), &[], 30)
+        };
+        let sink = Arc::new(InMemorySink::new());
+        let result = McpSessionPool::start(
+            &mut spec,
+            config(Arc::clone(&sink) as Arc<dyn EventSink>),
+            std::future::ready(()),
+        )
+        .await;
+        assert!(matches!(result, Err(McpSessionStartError::Cancelled)));
+        assert!(lifecycle(&sink).is_empty());
     }
 }

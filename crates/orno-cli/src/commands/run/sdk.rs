@@ -139,7 +139,11 @@ pub(super) struct Session {
     incoming: mpsc::Receiver<Result<Incoming>>,
     callbacks: Arc<CallbackHub>,
     callback_calls: mpsc::UnboundedReceiver<CallbackCall>,
-    structured_replies: HashMap<SessionSlotKey, SessionSlot>,
+    structured_replies: HashMap<String, Arc<StructuredReply>>,
+    diag: Arc<DiagnosticPolicy>,
+    offline_replay: bool,
+    #[cfg(test)]
+    immediate_observers: HashMap<u64, oneshot::Sender<()>>,
     #[cfg(all(test, unix))]
     fixture_candidate: Option<mpsc::UnboundedSender<ExternalSettlement>>,
 }
@@ -150,23 +154,6 @@ impl std::fmt::Debug for Session {
             .field("run_id", &self.run_id)
             .finish_non_exhaustive()
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum SessionSlotKey {
-    Agent(String),
-    DiagnosticPolicy,
-    OfflineReplay,
-    #[cfg(test)]
-    ImmediateObserver(u64),
-}
-
-enum SessionSlot {
-    Agent(Arc<StructuredReply>),
-    Diagnostic(Arc<DiagnosticPolicy>),
-    OfflineReplay,
-    #[cfg(test)]
-    ImmediateObserver(oneshot::Sender<()>),
 }
 
 struct DiagnosticPolicy {
@@ -250,6 +237,10 @@ impl Session {
             callbacks: inputs.callbacks,
             callback_calls: inputs.callback_calls,
             structured_replies: HashMap::new(),
+            diag: Arc::new(DiagnosticPolicy::default()),
+            offline_replay: false,
+            #[cfg(test)]
+            immediate_observers: HashMap::new(),
             #[cfg(all(test, unix))]
             fixture_candidate: None,
         };
@@ -290,69 +281,43 @@ impl Session {
     /// Populates structured schemas, per-agent policies, and `DiagnosticPolicy`.
     pub(super) fn set_structured_replies(&mut self, spec: &PipelineSpec, max_output_bytes: usize) {
         let default_middleware = spec.default_middleware();
-        let diag = Arc::new(DiagnosticPolicy {
+        self.diag = Arc::new(DiagnosticPolicy {
             metadata_only: spec.has_any_pii() && default_middleware.pii.is_none(),
             default_middleware,
             max_output_bytes,
         });
-        self.structured_replies.retain(|key, _| {
-            !matches!(
-                key,
-                SessionSlotKey::Agent(_) | SessionSlotKey::DiagnosticPolicy
-            )
-        });
-        self.structured_replies.insert(
-            SessionSlotKey::DiagnosticPolicy,
-            SessionSlot::Diagnostic(diag),
-        );
+        self.structured_replies.clear();
         for (name, agent) in &spec.agents {
             let policy = spec.resolved_middleware(name).expect("declared agent");
             self.structured_replies.insert(
-                SessionSlotKey::Agent(name.clone()),
-                SessionSlot::Agent(Arc::new(StructuredReply {
+                name.clone(),
+                Arc::new(StructuredReply {
                     schema: agent.output_schema.clone(),
                     policy,
-                })),
+                }),
             );
         }
     }
 
     pub(super) fn set_offline_replay(&mut self) {
-        self.structured_replies
-            .insert(SessionSlotKey::OfflineReplay, SessionSlot::OfflineReplay);
+        self.offline_replay = true;
     }
 
     fn is_offline_replay(&self) -> bool {
-        self.structured_replies
-            .contains_key(&SessionSlotKey::OfflineReplay)
+        self.offline_replay
     }
 
     fn diagnostic_policy(&self) -> Arc<DiagnosticPolicy> {
-        match self
-            .structured_replies
-            .get(&SessionSlotKey::DiagnosticPolicy)
-        {
-            Some(SessionSlot::Diagnostic(diag)) => Arc::clone(diag),
-            _ => Arc::new(DiagnosticPolicy::default()),
-        }
+        Arc::clone(&self.diag)
     }
 
     fn agent_structured_reply(&self, name: &str) -> Option<Arc<StructuredReply>> {
-        match self
-            .structured_replies
-            .get(&SessionSlotKey::Agent(name.to_owned()))
-        {
-            Some(SessionSlot::Agent(reply)) => Some(Arc::clone(reply)),
-            _ => None,
-        }
+        self.structured_replies.get(name).map(Arc::clone)
     }
 
     #[cfg(test)]
     pub(super) fn observe_immediate_reply(&mut self, id: u64, tx: oneshot::Sender<()>) {
-        self.structured_replies.insert(
-            SessionSlotKey::ImmediateObserver(id),
-            SessionSlot::ImmediateObserver(tx),
-        );
+        self.immediate_observers.insert(id, tx);
     }
 
     #[cfg(test)]
@@ -362,23 +327,7 @@ impl Session {
         mpsc::UnboundedSender<ExternalReply>,
         mpsc::UnboundedReceiver<ExternalReply>,
     ) {
-        let mut observers = HashMap::new();
-        let keys: Vec<u64> = self
-            .structured_replies
-            .keys()
-            .filter_map(|key| match key {
-                SessionSlotKey::ImmediateObserver(id) => Some(*id),
-                _ => None,
-            })
-            .collect();
-        for id in keys {
-            if let Some(SessionSlot::ImmediateObserver(tx)) = self
-                .structured_replies
-                .remove(&SessionSlotKey::ImmediateObserver(id))
-            {
-                observers.insert(id, tx);
-            }
-        }
+        let mut observers = std::mem::take(&mut self.immediate_observers);
         let (immediate_tx, immediate_rx) = mpsc::unbounded_channel();
         if observers.is_empty() {
             return (immediate_tx, immediate_rx);
@@ -2809,8 +2758,8 @@ pub(in crate::commands::run) mod tests {
     use tokio::task::JoinSet;
 
     use super::{
-        AgentCall, CANCEL_SETTLE_GRACE, FrameGate, HostKind, InFlight, Incoming, PendingCall,
-        ReplyPhase, ReplyWindow, STDOUT_STOPPED, SdkOut, Session, StdoutFrame, bridge,
+        AgentCall, CANCEL_SETTLE_GRACE, DiagnosticPolicy, FrameGate, HostKind, InFlight, Incoming,
+        PendingCall, ReplyPhase, ReplyWindow, STDOUT_STOPPED, SdkOut, Session, StdoutFrame, bridge,
         callback_frame, wait_for_flush,
     };
     use crate::commands::run::sdk_hooks::SdkHooks;
@@ -2850,6 +2799,9 @@ pub(in crate::commands::run) mod tests {
                 callbacks,
                 callback_calls,
                 structured_replies: HashMap::new(),
+                diag: Arc::new(DiagnosticPolicy::default()),
+                offline_replay: false,
+                immediate_observers: HashMap::new(),
                 fixture_candidate: hold_candidate.then_some(fixture_candidate),
             },
             connection,
@@ -3277,6 +3229,9 @@ pub(in crate::commands::run) mod tests {
             callbacks: Arc::clone(hub),
             callback_calls: calls,
             structured_replies: HashMap::new(),
+            diag: Arc::new(DiagnosticPolicy::default()),
+            offline_replay: false,
+            immediate_observers: HashMap::new(),
             #[cfg(unix)]
             fixture_candidate: None,
         };
@@ -4156,6 +4111,9 @@ pub(in crate::commands::run) mod tests {
             callbacks,
             callback_calls,
             structured_replies: HashMap::new(),
+            diag: Arc::new(DiagnosticPolicy::default()),
+            offline_replay: false,
+            immediate_observers: HashMap::new(),
             #[cfg(unix)]
             fixture_candidate: None,
         };

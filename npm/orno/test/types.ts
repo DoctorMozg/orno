@@ -542,3 +542,41 @@ const invalidRefusalKind: RefusalKind = "unknown_refusal";
 const refusalDetails: RefusalErrorDetails = { kind: "preflight_failed" };
 const refusalAsErrorDetails: OrnoErrorDetails = refusalDetails;
 void refusalKinds, invalidRefusalKind, refusalAsErrorDetails;
+
+const tapeOptionShape: Equal<
+  Pick<RunOptions, "record" | "replay" | "resume">,
+  {
+    record?: string | undefined;
+    replay?: string | undefined;
+    resume?: string | undefined;
+  }
+> = true;
+const omittedTapeOptions: RunOptions = { record: undefined, replay: undefined, resume: undefined };
+void tapeOptionShape, omittedTapeOptions;
+
+void run(broadPlan, () => undefined, { record: "run.ndjson" });
+void run(broadPlan, () => undefined, { replay: "run.ndjson" });
+void run(broadPlan, () => undefined, { resume: "base.ndjson", record: "combined.ndjson" });
+// @ts-expect-error Tape record path must be a string.
+void run(broadPlan, () => undefined, { record: 123 });
+// @ts-expect-error Tape replay path must be a string.
+void run(broadPlan, () => undefined, { replay: true });
+// @ts-expect-error Tape resume path must be a string.
+void run(broadPlan, () => undefined, { resume: ["tape.ndjson"] });
+// @ts-expect-error Tape paths cannot be null.
+const nullTapeOption: RunOptions = { record: null };
+void nullTapeOption;
+
+function inspectRefusal(error: unknown): RefusalKind | undefined {
+  if (!(error instanceof OrnoError)) return undefined;
+  if (error.details.kind === "invalid_options") {
+    const kind: RefusalKind = error.details.kind;
+    return kind;
+  }
+  if (error.details.kind === "tape_identity") {
+    const kind: RefusalKind = error.details.kind;
+    return kind;
+  }
+  return undefined;
+}
+void inspectRefusal;

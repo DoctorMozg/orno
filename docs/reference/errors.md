@@ -223,6 +223,25 @@ For an already-aborted signal, the npm SDK rejects the call locally with kind `c
 
 With a worker that lacks `cancel`, the Python SDK still propagates `asyncio.CancelledError` from the agent await. It logs one warning per run on `orno._run` with the worker version and raises no capability error. The worker call keeps running until it finishes or the run ends, whichever comes first. Python drops any late reply.
 
+## SDK `refused`
+
+The Python and npm SDKs raise an `OrnoError` when the SDK or the `orno sdk-run` worker refuses a run before it starts. The error's `kind` is one of the `RefusalKind` values below, and its `details` (`RefusalErrorDetails` in both SDKs) is `{ "kind": "<refusal_kind>" }`.
+
+| `kind`             | Stage                | Cause                                                                                                                                                                           |
+| ------------------ | -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `invalid_options`  | Pre-spawn, Stage 1, or Stage 2 | Invalid or conflicting SDK or tape options: combining `replay` with `record` or `resume`, passing the same file for `record` and `resume` (including symlink collisions), an empty/whitespace/NUL tape path, an invalid or missing `--host` with tape flags, an out-of-range numeric run limit, or a malformed `start` frame. |
+| `tape_io`          | Stage 1 or Stage 2   | The recording file cannot be read (`replay` or `resume`), the `record` target already exists, or the recording file cannot be created.                                          |
+| `tape_format`      | Stage 1              | The recording file is malformed, uses an unsupported format version (this build reads format `2`), contains a duplicate call entry, or fails strict replay timeline position checks. |
+| `tape_identity`    | Stage 1 or Stage 2   | The recording's host, `workflow`, middleware `policy_digest`, or (on strict replay) `env` does not match the current plan or start request.                                     |
+| `tape_privacy`     | Stage 2              | Declared `env` values or the plan's `workflow` name would be altered or blocked by secret redaction or active privacy rules when opening a `record` or `resume` run.           |
+| `plan_invalid`     | Stage 2              | The plan returned by `plan()` failed schema, secret, or semantic validation, or could not be serialized for request hashing.                                                    |
+| `preflight_failed` | Stage 2              | Runtime preflight failed before the run started (for example, missing provider credentials, an invalid endpoint, sandbox setup failure, or a missing git work tree). When `record` is active, the worker writes a refused-header recording so replaying it reproduces the same refusal. |
+
+Pre-start refusals stop the run without emitting `run_started` or `run_finished`:
+
+- **Pre-spawn and Stage 1 (before `ready`)**: local option validation (`invalid_options`) and Stage 1 worker refusals (missing or invalid input recording, existing `record` target, symlink collision) fail before `plan()` or the run callback executes.
+- **Stage 2 (after `start`, before `started`)**: plan validation, identity/policy/privacy admission, recorded pre-start refusals, and runtime preflight failures fail after `plan()` returns and before the run callback executes.
+
 ## See also
 
 - [Events](events.md): `NodeFailure`, `RunFailure` and `LlmFailure` mirror this surface on the wire.

@@ -4,7 +4,7 @@ import { once } from "node:events";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { after, describe, test } from "node:test";
@@ -1333,6 +1333,284 @@ describe("refused frame, ready.env, and pre-start lifecycle", () => {
           assert.ok(error instanceof orno.OrnoError, String(error));
           assert.equal(error.kind, "protocol");
           assert.deepEqual(error.details, { kind: "protocol" });
+          return true;
+        },
+      );
+    });
+  });
+});
+
+describe("tape options validation, argv forwarding, Ready.env binding, and option snapshotting", () => {
+  async function withNoSpawnSentinel(t, body) {
+    const temp = mkdtempSync(join(tmpdir(), "orno-no-spawn-"));
+    t.after(() => rmSync(temp, { recursive: true, force: true }));
+    const spawnedMarker = join(temp, "spawned");
+    const sentinel = join(temp, "orno-sentinel.mjs");
+    if (process.platform !== "win32") {
+      writeFileSync(sentinel, [
+        `#!${process.execPath}`,
+        "import { writeFileSync } from 'node:fs';",
+        `writeFileSync(${JSON.stringify(spawnedMarker)}, JSON.stringify(process.argv.slice(2)));`,
+        "process.exit(99);",
+      ].join("\n"), { mode: 0o700 });
+    }
+    return withBinary(sentinel, async () => {
+      await body(spawnedMarker);
+      assert.equal(existsSync(spawnedMarker), false, "engine must not be spawned on pre-spawn validation failure");
+    });
+  }
+
+  async function withStubWorker(t, source, body) {
+    const temp = mkdtempSync(join(tmpdir(), "orno-tape-stub-"));
+    t.after(() => rmSync(temp, { recursive: true, force: true }));
+    const script = join(temp, "worker.mjs");
+    writeFileSync(script, `#!${process.execPath}\n${source}\n`, { mode: 0o700 });
+    return withBinary(script, () => body(temp));
+  }
+
+  test("rejects conflicting modes, colliding normalized paths, and blank/NUL paths before spawn", async (t) => {
+    const relCwd = "relative-tape-workdir";
+    const absInRelCwd = resolve(relCwd, "tape.ndjson");
+    const invalidCases = [
+      ["replay + record", { replay: "in.ndjson", record: "out.ndjson" }],
+      ["replay + resume", { replay: "in.ndjson", resume: "base.ndjson" }],
+      ["replay + record + resume", { replay: "a.ndjson", record: "b.ndjson", resume: "c.ndjson" }],
+      ["identical record and resume", { record: "tape.ndjson", resume: "tape.ndjson" }],
+      ["normalized record == resume with ./", { record: "tape.ndjson", resume: "./tape.ndjson" }],
+      ["normalized record == resume with ..", { record: "sub/../tape.ndjson", resume: "tape.ndjson" }],
+      ["relative cwd record vs absolute resume", { cwd: relCwd, record: "tape.ndjson", resume: absInRelCwd }],
+      ["relative cwd absolute record vs relative resume", { cwd: relCwd, record: absInRelCwd, resume: "./tape.ndjson" }],
+    ];
+    for (const key of ["record", "replay", "resume"]) {
+      for (const [desc, badPath] of [
+        ["empty", ""],
+        ["whitespace", "   "],
+        ["tabs and newline", "\t\n "],
+        ["NUL byte", "tape\0.ndjson"],
+      ]) {
+        invalidCases.push([`${key} ${desc}`, { [key]: badPath }]);
+      }
+    }
+
+    await withNoSpawnSentinel(t, async () => {
+      for (const [label, options] of invalidCases) {
+        let planCalls = 0;
+        let callbackCalls = 0;
+        await assert.rejects(
+          orno.run(
+            () => { planCalls += 1; return { budget }; },
+            () => { callbackCalls += 1; return "never"; },
+            options,
+          ),
+          (error) => {
+            assert.ok(error instanceof orno.OrnoError, `${label}: expected OrnoError, got ${error}`);
+            assert.equal(error.kind, "invalid_options", `${label}: ${error.kind}`);
+            assert.deepEqual(error.details, { kind: "invalid_options" }, label);
+            return true;
+          },
+          label,
+        );
+        assert.equal(planCalls, 0, `${label}: plan() must not run`);
+        assert.equal(callbackCalls, 0, `${label}: callback() must not run`);
+      }
+    });
+  });
+
+  test("validates cwd type before tapeArgs and rejects non-string tape options with TypeError before spawn", async (t) => {
+    const typeErrorCases = [
+      ["non-string cwd before conflicting tape modes", { cwd: 123, replay: "a.ndjson", record: "b.ndjson" }],
+      ["non-string cwd before colliding record/resume", { cwd: 123, record: "a.ndjson", resume: "a.ndjson" }],
+      ["non-string cwd before empty tape path", { cwd: null, record: "" }],
+    ];
+    for (const key of ["record", "replay", "resume"]) {
+      for (const badValue of [123, true, null, ["tape.ndjson"], {}]) {
+        typeErrorCases.push([`non-string ${key} (${JSON.stringify(badValue)})`, { [key]: badValue }]);
+      }
+    }
+
+    await withNoSpawnSentinel(t, async () => {
+      for (const [label, options] of typeErrorCases) {
+        let planCalls = 0;
+        let callbackCalls = 0;
+        await assert.rejects(
+          orno.run(
+            () => { planCalls += 1; return { budget }; },
+            () => { callbackCalls += 1; return "never"; },
+            options,
+          ),
+          TypeError,
+          label,
+        );
+        assert.equal(planCalls, 0, `${label}: plan() must not run`);
+        assert.equal(callbackCalls, 0, `${label}: callback() must not run`);
+      }
+    });
+  });
+
+  test("forwards exact =-joined tape argv, binds Ready.env into frozen PlanContext/StartFrame, and snapshots options pre-spawn", {
+    skip: process.platform === "win32",
+  }, async (t) => {
+    // Records process.argv and the received StartFrame to files, optionally emitting Ready.env.
+    const workerSource = `
+      import { writeFileSync } from "node:fs";
+      import { createInterface } from "node:readline";
+      const capturePath = process.env.ORNO_TEST_CAPTURE;
+      const readyEnvRaw = process.env.ORNO_TEST_READY_ENV;
+      const readyFrame = {
+        type: "ready",
+        protocol: 1,
+        run_id: "run_stub_tape",
+        version: "3.0.0",
+        capabilities: ["tape"],
+        ...(readyEnvRaw === undefined ? {} : { env: JSON.parse(readyEnvRaw) }),
+      };
+      const captured = { argv: process.argv.slice(2), start: null };
+      writeFileSync(capturePath, JSON.stringify(captured));
+      process.stdout.write(JSON.stringify(readyFrame) + "\\n");
+      const lines = createInterface({ input: process.stdin });
+      let step = 0;
+      for await (const line of lines) {
+        const frame = JSON.parse(line);
+        if (step === 0) {
+          captured.start = frame;
+          writeFileSync(capturePath, JSON.stringify(captured));
+          process.stdout.write(JSON.stringify({ type: "started" }) + "\\n");
+          step += 1;
+        } else {
+          process.stdout.write(JSON.stringify({
+            type: "event",
+            event: {
+              schema_version: 10, seq: 1, timestamp: "2026-12-23T00:00:00Z",
+              event: {
+                type: "run_finished", run_id: "run_stub_tape", ok: true, failed_nodes: [],
+                output: "ok", usage: { input_tokens: 0, output_tokens: 0, total_tokens: 0 },
+              },
+            },
+          }) + "\\n");
+          process.stdout.write(JSON.stringify({ type: "finished", ok: true }) + "\\n");
+          lines.close();
+        }
+      }
+    `;
+
+    await withStubWorker(t, workerSource, async (temp) => {
+      const capturePath = join(temp, "capture.json");
+      const envFor = (readyEnv) => ({
+        ...process.env,
+        ORNO_TEST_CAPTURE: capturePath,
+        ...(readyEnv === undefined ? {} : { ORNO_TEST_READY_ENV: JSON.stringify(readyEnv) }),
+      });
+
+      // 1. No tape options keeps plain ["sdk-run"] argv and caller env.
+      await orno.run(
+        (ctx) => {
+          assert.ok(Object.isFrozen(ctx.env));
+          assert.deepEqual(ctx.env, { LIVE: "yes" });
+          return { budget };
+        },
+        (ctx) => {
+          assert.ok(Object.isFrozen(ctx.env));
+          assert.deepEqual(ctx.env, { LIVE: "yes" });
+          return "live";
+        },
+        { env: { LIVE: "yes" }, workerEnv: envFor(undefined) },
+      );
+      let captured = JSON.parse(readFileSync(capturePath, "utf8"));
+      assert.deepEqual(captured.argv, ["sdk-run"]);
+      assert.deepEqual(captured.start.env, { LIVE: "yes" });
+
+      // 2. Single --record=..., --replay=..., --resume=... use exact =-joined form.
+      for (const [optKey, flag, value] of [
+        ["record", "--record", "-rec.ndjson"],
+        ["replay", "--replay", "-rep.ndjson"],
+        ["resume", "--resume", "-res.ndjson"],
+      ]) {
+        await orno.run(() => ({ budget }), () => "ok", {
+          [optKey]: value,
+          workerEnv: envFor(undefined),
+        });
+        captured = JSON.parse(readFileSync(capturePath, "utf8"));
+        assert.deepEqual(captured.argv, ["sdk-run", "--host", "node", `${flag}=${value}`]);
+      }
+
+      // 3. Combined resume + record uses exact =-joined flags under --host node.
+      await orno.run(() => ({ budget }), () => "ok", {
+        resume: "base.ndjson",
+        record: "-next.ndjson",
+        workerEnv: envFor(undefined),
+      });
+      captured = JSON.parse(readFileSync(capturePath, "utf8"));
+      assert.deepEqual(captured.argv.slice(0, 3), ["sdk-run", "--host", "node"]);
+      assert.deepEqual(captured.argv.slice(3).sort(), ["--record=-next.ndjson", "--resume=base.ndjson"]);
+
+      // 4. Ready.env binds into frozen PlanContext.env and RunContext.env and echoes in StartFrame.env
+      // even when live options.env differs or when Ready.env is empty ({}).
+      for (const readyEnv of [{ STAGE: "recorded", EMPTY: "" }, {}]) {
+        let planEnv;
+        let runEnv;
+        await orno.run(
+          (ctx) => {
+            assert.ok(Object.isFrozen(ctx.env), "PlanContext.env must be frozen");
+            planEnv = { ...ctx.env };
+            return { budget };
+          },
+          (ctx) => {
+            assert.ok(Object.isFrozen(ctx.env), "RunContext.env must be frozen");
+            runEnv = { ...ctx.env };
+            return "replayed";
+          },
+          {
+            replay: "source.ndjson",
+            env: { STAGE: "wrong-live", EXTRA: "should-not-leak" },
+            workerEnv: envFor(readyEnv),
+          },
+        );
+        captured = JSON.parse(readFileSync(capturePath, "utf8"));
+        assert.deepEqual(planEnv, readyEnv);
+        assert.deepEqual(runEnv, readyEnv);
+        assert.deepEqual(captured.start.env, readyEnv);
+      }
+
+      // 5. Pre-spawn snapshotting: mutating options.replay / options.tools inside plan()
+      // must NOT desync ready handling from the argv passed to the worker.
+      const callbackPlanSpec = {
+        budget,
+        callback_tools: {
+          lookup: { description: "Lookup", input_schema: { type: "object" }, effect: "read_only" },
+        },
+      };
+
+      // 5a. Started as strict replay with omitted tools; mutating replay=undefined and tools={} in plan()
+      // must still exempt checkTools (using the pre-spawn snapshot).
+      const replayOptions = { replay: "source.ndjson", workerEnv: envFor({ FROM: "tape" }) };
+      const replayResult = await orno.run(
+        () => {
+          replayOptions.replay = undefined;
+          replayOptions.tools = {};
+          return callbackPlanSpec;
+        },
+        () => "snapshotted-replay",
+        replayOptions,
+      );
+      assert.equal(replayResult.output, "snapshotted-replay");
+      captured = JSON.parse(readFileSync(capturePath, "utf8"));
+      assert.deepEqual(captured.argv, ["sdk-run", "--host", "node", "--replay=source.ndjson"]);
+
+      // 5b. Started as record (not replay) with omitted tools; mutating replay="fake.ndjson" in plan()
+      // must NOT bypass checkTools.
+      const recordOptions = { record: "out.ndjson", workerEnv: envFor(undefined) };
+      await assert.rejects(
+        orno.run(
+          () => {
+            recordOptions.replay = "fake.ndjson";
+            return callbackPlanSpec;
+          },
+          () => assert.fail("callback must not start when tools validation fails"),
+          recordOptions,
+        ),
+        (error) => {
+          assert.ok(error instanceof Error && !(error instanceof orno.OrnoError), String(error));
+          assert.match(error.message, /lookup/);
           return true;
         },
       );

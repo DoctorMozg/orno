@@ -2,6 +2,8 @@
 //! call runs through a registered `NodeExecutor` and is recorded as events.
 
 mod config;
+#[cfg(all(feature = "script", feature = "mcp"))]
+mod deferred_mcp;
 #[cfg_attr(
     all(not(feature = "script"), not(test)),
     expect(dead_code, reason = "typed_agent_failure only serves script_run")

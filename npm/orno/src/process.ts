@@ -24,13 +24,17 @@ export class EngineProcess {
   #writeError: OrnoError | undefined;
   #termination: Promise<Exit> | undefined;
 
-  constructor(cwd: string | undefined, workerEnv: Readonly<Record<string, string>> | undefined) {
+  constructor(
+    cwd: string | undefined,
+    workerEnv: Readonly<Record<string, string>> | undefined,
+    extraArgs: readonly string[] = [],
+  ) {
     // Node forwards its coverage setting unless the child environment defines the key.
     const env = workerEnv === undefined ? undefined : { NODE_V8_COVERAGE: undefined, ...workerEnv };
     // A separate session keeps terminal signals away; the SDK alone stops the worker.
     const path = binaryPath();
     try {
-      this.#child = spawn(path, ["sdk-run"], { cwd, env, detached: POSIX });
+      this.#child = spawn(path, ["sdk-run", ...extraArgs], { cwd, env, detached: POSIX });
     } catch (error) {
       throw transportError("Could not start the Orno worker", error);
     }

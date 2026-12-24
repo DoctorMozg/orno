@@ -31,6 +31,10 @@ use crate::tool::{
     command_tool_handlers, validate_command_tools,
 };
 
+#[cfg(feature = "mcp")]
+use super::deferred_mcp::{
+    CancelForwardGuard, DeferredMcpAgentExecutor, DeferredMcpIngredients, DeferredMcpOwner,
+};
 use super::script_run::{DeferredRun, InterruptStage, TerminalRecord};
 use super::{
     RunnerConfig, ScriptRunInputs, ScriptRunOutcome, ScriptRunner, ScriptTape, TapeRecorder,
@@ -444,55 +448,38 @@ impl RunPreparation {
         let sink = self.capture_sink(&tape);
         self.install_executors(&sink)?;
         let body_excerpt_max_bytes = self.config.max_output_bytes;
-        #[cfg(feature = "mcp")]
-        let pool = {
-            let config = McpSessionConfig {
-                run_id: run_id.clone(),
-                started_at,
-                sink: sink.clone(),
-                redactor: self.redactor.clone(),
-                body_excerpt_max_bytes,
-                metadata_only: self.spec.has_any_pii(),
-            };
-            let mut pool =
-                start_mcp(&mut self.spec, config, tape.recorder.as_deref(), cancelled).await?;
-            self.tools.extend(pool.take_tool_handlers());
-            pool
-        };
-        #[cfg(not(feature = "mcp"))]
-        tokio::select! {
-            biased;
-            () = cancelled => {
-                let recording_error = finish_recording(
-                    tape.recorder.as_deref(),
-                    &self.redactor,
-                    TerminalRecord {
-                        interruption: Some(InterruptStage::BeforeScript),
-                        queued: Vec::new(),
-                        budget_breach: None,
-                    },
-                    SyncBound::Bounded,
-                )
-                .await
-                .err();
-                return Err(RunPreparationError::Cancelled { recording_error });
-            },
-            () = std::future::ready(()) => {},
-        }
         let deadline = started_at + Duration::from_secs(self.spec.budget.timeout_secs);
-        self.registry.register(
-            "agent",
-            Arc::new(build_agent_executor(BuildLoopAgentArgs {
-                transport: self.transport,
-                builtin_tools: self.tools,
-                spec: &self.spec,
-                sink: sink.clone(),
-                redactor: Arc::clone(&self.redactor),
-                body_excerpt_max_bytes,
-                run_deadline: Some(deadline.into_std()),
-                hooks: self.hooks,
-            })),
-        );
+        #[cfg(feature = "mcp")]
+        let mcp = self
+            .prepare_mcp_and_agent(
+                McpSetup {
+                    run_id: &run_id,
+                    started_at,
+                    sink: &sink,
+                    body_excerpt_max_bytes,
+                    deadline,
+                    tape: &tape,
+                },
+                cancelled,
+            )
+            .await?;
+        #[cfg(not(feature = "mcp"))]
+        {
+            check_startup_cancelled(cancelled, tape.recorder.as_deref(), &self.redactor).await?;
+            self.registry.register(
+                "agent",
+                Arc::new(build_agent_executor(BuildLoopAgentArgs {
+                    transport: self.transport,
+                    builtin_tools: self.tools,
+                    spec: &self.spec,
+                    sink: sink.clone(),
+                    redactor: Arc::clone(&self.redactor),
+                    body_excerpt_max_bytes,
+                    run_deadline: Some(deadline.into_std()),
+                    hooks: self.hooks,
+                })),
+            );
+        }
         Ok(PreparedRun {
             runner: ScriptRunner::new(
                 sink,
@@ -512,8 +499,63 @@ impl RunPreparation {
             downstream: self.sink,
             redactor: self.redactor,
             #[cfg(feature = "mcp")]
-            pool: Some(pool),
+            mcp,
         })
+    }
+
+    #[cfg(feature = "mcp")]
+    async fn prepare_mcp_and_agent(
+        &mut self,
+        setup: McpSetup<'_>,
+        cancelled: impl Future<Output = ()>,
+    ) -> Result<McpLifecycle, RunPreparationError> {
+        let config = McpSessionConfig {
+            run_id: setup.run_id.to_owned(),
+            started_at: setup.started_at,
+            sink: Arc::clone(setup.sink),
+            redactor: Arc::clone(&self.redactor),
+            body_excerpt_max_bytes: setup.body_excerpt_max_bytes,
+            metadata_only: self.spec.has_any_pii(),
+        };
+        let defer_mcp =
+            setup.tape.replay.is_some() && !self.spec.referenced_mcp_servers().is_empty();
+        if defer_mcp {
+            check_startup_cancelled(cancelled, setup.tape.recorder.as_deref(), &self.redactor)
+                .await?;
+            let (owner, runtime) = DeferredMcpOwner::new(DeferredMcpIngredients {
+                spec: self.spec.clone(),
+                mcp_config: config,
+                transport: Arc::clone(&self.transport),
+                builtin_tools: std::mem::take(&mut self.tools),
+                run_deadline: Some(setup.deadline.into_std()),
+                hooks: self.hooks.take(),
+            });
+            self.registry
+                .register("agent", Arc::new(DeferredMcpAgentExecutor::new(runtime)));
+            return Ok(McpLifecycle::Deferred(owner));
+        }
+        let mut pool = start_mcp(
+            &mut self.spec,
+            config,
+            setup.tape.recorder.as_deref(),
+            cancelled,
+        )
+        .await?;
+        self.tools.extend(pool.take_tool_handlers());
+        self.registry.register(
+            "agent",
+            Arc::new(build_agent_executor(BuildLoopAgentArgs {
+                transport: Arc::clone(&self.transport),
+                builtin_tools: std::mem::take(&mut self.tools),
+                spec: &self.spec,
+                sink: Arc::clone(setup.sink),
+                redactor: Arc::clone(&self.redactor),
+                body_excerpt_max_bytes: setup.body_excerpt_max_bytes,
+                run_deadline: Some(setup.deadline.into_std()),
+                hooks: self.hooks.take(),
+            })),
+        );
+        Ok(McpLifecycle::Eager(pool))
     }
 
     fn capture_sink(&self, tape: &ScriptTape) -> Arc<dyn EventSink> {
@@ -583,6 +625,49 @@ impl RunPreparation {
 }
 
 #[cfg(feature = "mcp")]
+struct McpSetup<'a> {
+    run_id: &'a str,
+    started_at: Instant,
+    sink: &'a Arc<dyn EventSink>,
+    body_excerpt_max_bytes: usize,
+    deadline: Instant,
+    tape: &'a ScriptTape,
+}
+
+#[cfg(feature = "mcp")]
+enum McpLifecycle {
+    None,
+    Eager(McpSessionPool),
+    Deferred(DeferredMcpOwner),
+}
+
+async fn check_startup_cancelled(
+    cancelled: impl Future<Output = ()>,
+    recorder: Option<&TapeRecorder>,
+    redactor: &Redactor,
+) -> Result<(), RunPreparationError> {
+    tokio::select! {
+        biased;
+        () = cancelled => {
+            let recording_error = finish_recording(
+                recorder,
+                redactor,
+                TerminalRecord {
+                    interruption: Some(InterruptStage::BeforeScript),
+                    queued: Vec::new(),
+                    budget_breach: None,
+                },
+                SyncBound::Bounded,
+            )
+            .await
+            .err();
+            Err(RunPreparationError::Cancelled { recording_error })
+        },
+        () = std::future::ready(()) => Ok(()),
+    }
+}
+
+#[cfg(feature = "mcp")]
 async fn start_mcp(
     spec: &mut PipelineSpec,
     config: McpSessionConfig,
@@ -644,7 +729,7 @@ pub struct PreparedRun {
     downstream: Arc<dyn EventSink>,
     redactor: Arc<Redactor>,
     #[cfg(feature = "mcp")]
-    pool: Option<McpSessionPool>,
+    mcp: McpLifecycle,
 }
 
 impl PreparedRun {
@@ -653,11 +738,12 @@ impl PreparedRun {
     pub async fn run(self, vm: &ScriptVm, cancel: &CancelSignal) -> RunCompletion {
         tokio::select! {
             biased;
-            () = cancel.cancelled() => vm.cancel(),
+            () = cancel.cancelled() => {},
             () = vm.admit_console_async(&self.inputs.spec, &self.redactor) => {},
         }
-        self.run_with(|params| vm.run(params), cancel, || vm.cancel())
-            .await
+        // `Driver::drive` aborts the active run epoch via `ScriptRun::abort` on
+        // cancel, so cancelling one run does not permanently poison `vm`.
+        self.run_with(|params| vm.run(params), cancel, || {}).await
     }
 
     /// Run an external callback with managed teardown.
@@ -708,12 +794,17 @@ impl PreparedRun {
             stop();
             return self.abort_before_start(cancel, error).await;
         } else {
-            let run =
+            let run = {
+                #[cfg(feature = "mcp")]
+                let _cancel_guard = self.arm_deferred_mcp_cancel(cancel);
                 Box::pin(
                     self.runner
                         .run_deferred(&self.inputs, start, Some(cancel), Some(stop)),
                 )
-                .await;
+                .await
+            };
+            #[cfg(feature = "mcp")]
+            self.cancel_deferred_mcp();
             before_terminal().await;
             run
         };
@@ -840,10 +931,27 @@ impl PreparedRun {
         .await
     }
 
+    #[cfg(feature = "mcp")]
+    fn arm_deferred_mcp_cancel(&self, cancel: &CancelSignal) -> CancelForwardGuard {
+        match &self.mcp {
+            McpLifecycle::Deferred(owner) => owner.arm_cancel_forward(cancel),
+            McpLifecycle::None | McpLifecycle::Eager(_) => CancelForwardGuard::inert(),
+        }
+    }
+
+    #[cfg(feature = "mcp")]
+    fn cancel_deferred_mcp(&self) {
+        if let McpLifecycle::Deferred(owner) = &self.mcp {
+            owner.cancel_startup(None);
+        }
+    }
+
     async fn drain(&mut self) {
         #[cfg(feature = "mcp")]
-        if let Some(pool) = self.pool.take() {
-            pool.shutdown().await;
+        match std::mem::replace(&mut self.mcp, McpLifecycle::None) {
+            McpLifecycle::None => {},
+            McpLifecycle::Eager(pool) => pool.shutdown().await,
+            McpLifecycle::Deferred(mut owner) => owner.drain().await,
         }
         #[cfg(not(feature = "mcp"))]
         std::future::ready(()).await;
@@ -977,16 +1085,16 @@ fn assemble_builtin_tools(
 
 /// Inputs for [`build_agent_executor`]. Grouped to keep the call site
 /// under the four-parameter threshold (CLAUDE.md convention).
-struct BuildLoopAgentArgs<'a> {
-    pub transport: Arc<dyn LlmTransport>,
-    pub builtin_tools: Vec<Arc<dyn ToolHandler>>,
-    pub spec: &'a PipelineSpec,
-    pub sink: Arc<dyn EventSink>,
-    pub redactor: Arc<Redactor>,
-    pub body_excerpt_max_bytes: usize,
+pub(super) struct BuildLoopAgentArgs<'a> {
+    pub(super) transport: Arc<dyn LlmTransport>,
+    pub(super) builtin_tools: Vec<Arc<dyn ToolHandler>>,
+    pub(super) spec: &'a PipelineSpec,
+    pub(super) sink: Arc<dyn EventSink>,
+    pub(super) redactor: Arc<Redactor>,
+    pub(super) body_excerpt_max_bytes: usize,
     /// The run's wall-clock end; LLM retry waits that would reach it are not taken.
-    pub run_deadline: Option<std::time::Instant>,
-    pub hooks: Option<Arc<dyn LoopHooks>>,
+    pub(super) run_deadline: Option<std::time::Instant>,
+    pub(super) hooks: Option<Arc<dyn LoopHooks>>,
 }
 
 /// Build the `LoopAgent` inside `Arc::new_cyclic` so each
@@ -999,7 +1107,7 @@ struct BuildLoopAgentArgs<'a> {
 /// One handler per entry in `agents`: the declared form
 /// `subagent.<name>` is the same string the parent's `allowed_tools`
 /// references, so registration key = handler name = allowlist entry.
-fn build_agent_executor(args: BuildLoopAgentArgs<'_>) -> AgentExecutor {
+pub(super) fn build_agent_executor(args: BuildLoopAgentArgs<'_>) -> AgentExecutor {
     let BuildLoopAgentArgs {
         transport,
         builtin_tools,

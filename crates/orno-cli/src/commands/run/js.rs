@@ -681,7 +681,7 @@ async fn run_sdk_live(
     };
     Box::pin(run_managed(
         shutdown,
-        ManagedRuntime::Sdk(Box::new(sdk_runtime)),
+        Runtime::Sdk(Box::new(sdk_runtime)),
         prepared,
         flags,
     ))
@@ -705,16 +705,6 @@ enum StartupAbort {
     BrokenOutput,
 }
 
-enum Runtime<'a> {
-    File {
-        path: &'a Path,
-        vm: &'a ScriptVm,
-        entry_blake3: &'a str,
-    },
-    #[cfg(test)]
-    Sdk(sdk::Session),
-}
-
 struct SdkRuntime {
     session: sdk::Session,
     host: Option<TapeHost>,
@@ -723,7 +713,20 @@ struct SdkRuntime {
     preliminary: Redactor,
 }
 
-enum ManagedRuntime<'a> {
+#[cfg(test)]
+impl SdkRuntime {
+    fn for_test(session: sdk::Session) -> Box<Self> {
+        Box::new(Self {
+            session,
+            host: None,
+            record: None,
+            resume: None,
+            preliminary: Redactor::default(),
+        })
+    }
+}
+
+enum Runtime<'a> {
     File {
         path: &'a Path,
         vm: &'a ScriptVm,
@@ -739,30 +742,9 @@ async fn run_prepared(
     flags: RunFlags,
 ) -> Result<()> {
     let shutdown = ShutdownRequest::new();
-    let (sdk_out, managed): (Option<SdkOut>, _) = match runtime {
-        Runtime::File {
-            path,
-            vm,
-            entry_blake3,
-        } => (
-            None,
-            ManagedRuntime::File {
-                path,
-                vm,
-                entry_blake3,
-            },
-        ),
-        #[cfg(test)]
-        Runtime::Sdk(session) => (
-            Some(session.out.clone()),
-            ManagedRuntime::Sdk(Box::new(SdkRuntime {
-                session,
-                host: None,
-                record: None,
-                resume: None,
-                preliminary: Redactor::default(),
-            })),
-        ),
+    let sdk_out = match &runtime {
+        Runtime::File { .. } => None,
+        Runtime::Sdk(sdk) => Some(sdk.session.out.clone()),
     };
     signals
         .drive_with_hook(
@@ -772,7 +754,7 @@ async fn run_prepared(
                     out.trigger_shutdown();
                 }
             },
-            Box::pin(run_managed(&shutdown, managed, prepared, flags)),
+            Box::pin(run_managed(&shutdown, runtime, prepared, flags)),
         )
         .await
 }
@@ -866,15 +848,15 @@ fn admit_sdk_tape(
 }
 
 async fn admit_managed_tape(
-    runtime: &mut ManagedRuntime<'_>,
+    runtime: &mut Runtime<'_>,
     plan: &PipelineSpec,
     env: &BTreeMap<String, String>,
     redactor: &Redactor,
     flags: &RunFlags,
 ) -> Result<AdmittedTape> {
     match runtime {
-        ManagedRuntime::File { .. } => admit_file_tape(plan, redactor, flags).await,
-        ManagedRuntime::Sdk(sdk) => admit_sdk_tape(sdk, plan, env, redactor),
+        Runtime::File { .. } => admit_file_tape(plan, redactor, flags).await,
+        Runtime::Sdk(sdk) => admit_sdk_tape(sdk, plan, env, redactor),
     }
 }
 
@@ -979,11 +961,11 @@ struct ManagedRecorderInputs<'a> {
 }
 
 async fn open_managed_recorder(
-    runtime: &ManagedRuntime<'_>,
+    runtime: &Runtime<'_>,
     inputs: ManagedRecorderInputs<'_>,
 ) -> Result<Option<Arc<TapeRecorder>>> {
     match runtime {
-        ManagedRuntime::File {
+        Runtime::File {
             path,
             entry_blake3,
             vm,
@@ -1004,7 +986,7 @@ async fn open_managed_recorder(
             )
             .await
         },
-        ManagedRuntime::Sdk(sdk) => match &sdk.record {
+        Runtime::Sdk(sdk) => match &sdk.record {
             Some(path) => {
                 let header = TapeHeader {
                     format_version: TAPE_FORMAT_VERSION,
@@ -1041,7 +1023,7 @@ async fn open_managed_recorder(
 )]
 async fn run_managed(
     shutdown: &ShutdownRequest,
-    mut runtime: ManagedRuntime<'_>,
+    mut runtime: Runtime<'_>,
     prepared: Prepared,
     flags: RunFlags,
 ) -> Result<()> {
@@ -1064,18 +1046,18 @@ async fn run_managed(
     };
     let (run_id, clock_ms) = match (&runtime, &resume) {
         (_, Some(tape)) => (tape.header().run_id.clone(), tape.header().clock_ms),
-        (ManagedRuntime::Sdk(sdk), None) => (sdk.session.run_id.clone(), clock_now_ms()),
-        (ManagedRuntime::File { .. }, None) => (new_run_id(), clock_now_ms()),
+        (Runtime::Sdk(sdk), None) => (sdk.session.run_id.clone(), clock_now_ms()),
+        (Runtime::File { .. }, None) => (new_run_id(), clock_now_ms()),
     };
     let (file_out, sdk_out) = match &runtime {
-        ManagedRuntime::File { .. } => (
+        Runtime::File { .. } => (
             Some(Arc::new(
                 FileOutput::stdout(shutdown.signal.clone())
                     .context("starting the file stdout writer")?,
             )),
             None,
         ),
-        ManagedRuntime::Sdk(sdk) => (None, Some(sdk.session.out.clone())),
+        Runtime::Sdk(sdk) => (None, Some(sdk.session.out.clone())),
     };
     let sdk_sink = sdk_out
         .clone()
@@ -1097,10 +1079,8 @@ async fn run_managed(
     }
     let preparation = match builder.preflight(&secrets) {
         Ok(prep) => prep,
-        Err(RunPreparationError::Setup { message })
-            if matches!(runtime, ManagedRuntime::Sdk(_)) =>
-        {
-            let ManagedRuntime::Sdk(sdk) = runtime else {
+        Err(RunPreparationError::Setup { message }) if matches!(runtime, Runtime::Sdk(_)) => {
+            let Runtime::Sdk(sdk) = runtime else {
                 unreachable!()
             };
             return Err(handle_sdk_preflight_failure(
@@ -1152,10 +1132,10 @@ async fn run_managed(
     let cancelled = async {
         let disconnected = async {
             match &mut runtime {
-                ManagedRuntime::Sdk(sdk) => {
+                Runtime::Sdk(sdk) => {
                     let _ = (&mut sdk.session.disconnected).await;
                 },
-                ManagedRuntime::File { .. } => std::future::pending().await,
+                Runtime::File { .. } => std::future::pending().await,
             }
         };
         let broken = async {
@@ -1199,7 +1179,7 @@ async fn run_managed(
             }
             match abort.into_inner().expect("startup cancellation source") {
                 StartupAbort::Signal => {
-                    if let ManagedRuntime::File { vm, .. } = runtime {
+                    if let Runtime::File { vm, .. } = runtime {
                         vm.cancel();
                     }
                     return Err(
@@ -1219,8 +1199,8 @@ async fn run_managed(
     let run =
         check_startup_output(run, file_out.as_deref().map(FileOutput::streaming_sink)).await?;
     let completion = match runtime {
-        ManagedRuntime::File { vm, .. } => run.run(vm, &shutdown.signal).await,
-        ManagedRuntime::Sdk(sdk) => {
+        Runtime::File { vm, .. } => run.run(vm, &shutdown.signal).await,
+        Runtime::Sdk(sdk) => {
             let sdk_sink = sdk_sink.clone().expect("SDK runtime has an event sink");
             let sdk_hooks = sdk.session.hooks.clone();
             let session = sdk.session;
@@ -1529,7 +1509,7 @@ mod tests {
         prepared.hooks = Some(hooks.clone());
         let mut run = Box::pin(run_prepared(
             ShutdownSignals::install(),
-            Runtime::Sdk(session),
+            Runtime::Sdk(SdkRuntime::for_test(session)),
             prepared,
             flags,
         ));
@@ -1609,7 +1589,7 @@ mod tests {
         let signals = ShutdownSignals::install();
         let run = Box::pin(run_prepared(
             signals,
-            Runtime::Sdk(session),
+            Runtime::Sdk(SdkRuntime::for_test(session)),
             prepared,
             flags,
         ));

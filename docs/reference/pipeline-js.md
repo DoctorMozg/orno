@@ -783,7 +783,7 @@ Script behavior depends on its declared inputs, local modules and data files, an
 
 ## Recording, replay and resume
 
-`orno run x.js --record run.ndjson` writes one NDJSON line per finished call, as it ends, so a killed run leaves a usable file. It creates the file with mode 0600 and fails if it exists. Header fields are the format version (`2`), the host that made the recording (`cli` for `orno run`), the plan's `workflow` when it declares one, the script path and its BLAKE3 hash, the run id, the clock `Date` read, the declared `env`, and the policy digest. Per call, a line holds the node id, a request hash, how the promise settled, the tokens and cost charged, the failure, and every event the call emitted. MCP lifecycle events go in as run-level lines.
+`orno run x.js --record run.ndjson` writes one NDJSON line per finished call, as it ends, so a killed run leaves a usable file. It creates the file with mode 0600 and fails if it exists. The Python (`orno.run(..., record=..., replay=..., resume=...)`) and Node.js (`run(..., { record, replay, resume })`) SDKs share the same format and playback rules. Header fields are the format version (`2`), the host that made the recording (`cli`, `python`, or `node`), the plan's `workflow` when it declares one, the script path and its BLAKE3 hash (for `cli` recordings), the run id, the clock `Date` read, the declared `env`, and the policy digest. Per call, a line holds the node id, a request hash, how the promise settled, the tokens and cost charged, the failure, and every event the call emitted. MCP lifecycle events go in as run-level lines.
 
 This build reads only format 2. A recording from an earlier build is refused with `it is version 1; record the run again with this build`, so record it again.
 
@@ -824,7 +824,7 @@ For record and resume, Orno checks declared environment values as supplied. If e
 
 `ctx.worktree.create` and `ctx.merge` are recorded like any call, and a bound call hashes the worktree's name, not its path, so a recording made in one checkout answers a run in another. A worktree call's hash covers `git.repo`, so raising `max_worktrees` to resume a run that ran out of worktrees is fine. A merge call's covers `repo`, `merge_into` and the verify command's entry.
 
-`orno replay run.ndjson` evaluates `plan()` again using the recorded environment and calls `run()` with the recorded run ID and clock. All host calls are answered from the recording offline and secret values are masked. The entry script must match the recorded hash. Use `--script` if it moved, or if an SDK host made the recording and it names no script. If the recording cannot answer a call, the run ends with `error.kind: "replay_miss"` and exits 1.
+`orno replay run.ndjson` evaluates `plan()` again using the recorded environment and calls `run()` with the recorded run ID and clock. All host calls are answered from the recording offline and secret values are masked. The entry script must match the recorded hash. Use `--script` if it moved, or if an SDK host made the recording and it names no script. On SDK strict replay, the worker supplies the recorded `env` in its `ready` frame and the SDK binds it into `PlanContext.env` and `RunContext.env`. If the recording cannot answer a call, the run ends with `error.kind: "replay_miss"` and exits 1.
 
 Configured recordings carry a `policy_digest` for effective middleware and algorithm versions, including reachable child overrides. Before emitting tape events or starting live resources, replay and resume require a matching digest. A header without a digest matches only a plan with every control off. A policy mismatch also stops a resume that would otherwise go live on a changed call.
 
@@ -839,6 +839,8 @@ Replay preserves the clock and random sequence. Call-block replay can change the
 Under `Promise.all`, if a killed run left calls 1 and 3 finished but not 2, resuming runs 2 and 3 again.
 
 A recording with a missing position resumes too: the matching prefix is reused, and the run goes live from the first miss, the gap's call included. Resume drops recorded run-level events and publishes only the lifecycle events of its own live MCP servers.
+
+On `--resume` (in both the CLI and the SDKs), Orno defers MCP server startup until the first live agent call after a miss. An all-hit resume—or a resume whose only misses are non-agent calls when the run makes no subsequent live agent call—starts zero MCP processes and emits no MCP lifecycle events. When deferred startup runs, its MCP lifecycle events are recorded as run-level lines so a combined `--resume` + `--record` recording replays strictly offline with zero MCP spawns.
 
 Add `--record` to a resumed run to save the replayed prefix and live tail. The combined recording holds complete positions, so it replays strictly. Resume publishes each replayed call as one block in call order. In both replay and resume, recorded tokens and cost are charged against the run budget.
 
