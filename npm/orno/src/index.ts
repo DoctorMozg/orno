@@ -1,4 +1,5 @@
 import { addAbortListener } from "node:events";
+import { resolve } from "node:path";
 import { isNativeError } from "node:util/types";
 import { compatible, version } from "./binary.js";
 import {
@@ -15,7 +16,10 @@ import {
 import type { PlanSpec, SecretRef } from "./pipeline-types.js";
 
 export { OrnoError } from "./errors.js";
-export type { OrnoErrorDetails, ProtocolErrorDetails, UnknownErrorDetails, WorkerErrorDetails, WorkerTimeoutDetails } from "./errors.js";
+export type {
+  OrnoErrorDetails, ProtocolErrorDetails, RefusalErrorDetails, RefusalKind,
+  UnknownErrorDetails, WorkerErrorDetails, WorkerTimeoutDetails,
+} from "./errors.js";
 export { version, workerInfo, type WorkerInfo, type WorkerSource } from "./binary.js";
 
 export type * from "./pipeline-types.js";
@@ -80,6 +84,12 @@ export interface RunOptions {
   tools?: Readonly<Record<string, CallbackToolFn>> | undefined;
   /** A handler allows the agent loop to continue by returning, or aborts it by throwing. */
   hooks?: LoopHooks | undefined;
+  /** Path to record a portable NDJSON execution tape. */
+  record?: string | undefined;
+  /** Path to an existing NDJSON execution tape for strict offline replay. */
+  replay?: string | undefined;
+  /** Path to an existing NDJSON execution tape to resume from. */
+  resume?: string | undefined;
 }
 
 export interface RunResult<Result> {
@@ -198,6 +208,44 @@ function toolMap(tools: unknown): Readonly<Record<string, CallbackToolFn>> {
     if (typeof handler !== "function") throw new TypeError(`tool ${JSON.stringify(name)} must be a function`);
   }
   return Object.freeze({ ...tools } as Record<string, CallbackToolFn>);
+}
+
+function tapePath(name: "record" | "replay" | "resume", value: unknown): string | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "string") throw new TypeError(`${name} must be a string`);
+  if (value.trim() === "") {
+    throw new OrnoError(`${name} path must not be empty`, { kind: "invalid_options" });
+  }
+  if (value.includes("\0")) {
+    throw new OrnoError(`${name} path must not contain a NUL byte`, { kind: "invalid_options" });
+  }
+  return value;
+}
+
+function tapeArgs(options: RunOptions, cwd: string | undefined): { args: readonly string[]; isReplay: boolean } {
+  const record = tapePath("record", options.record);
+  const replay = tapePath("replay", options.replay);
+  const resume = tapePath("resume", options.resume);
+  if (record === undefined && replay === undefined && resume === undefined) {
+    return { args: [], isReplay: false };
+  }
+  if (replay !== undefined && record !== undefined) {
+    throw new OrnoError("replay cannot be combined with record", { kind: "invalid_options" });
+  }
+  if (replay !== undefined && resume !== undefined) {
+    throw new OrnoError("replay cannot be combined with resume", { kind: "invalid_options" });
+  }
+  if (record !== undefined && resume !== undefined) {
+    const base = cwd !== undefined ? resolve(cwd) : process.cwd();
+    if (resolve(base, record) === resolve(base, resume)) {
+      throw new OrnoError("record and resume paths must be different files", { kind: "invalid_options" });
+    }
+  }
+  const args = ["--host", "node"];
+  if (record !== undefined) args.push(`--record=${record}`);
+  if (replay !== undefined) args.push(`--replay=${replay}`);
+  if (resume !== undefined) args.push(`--resume=${resume}`);
+  return { args, isReplay: replay !== undefined };
 }
 
 /** Every declared callback tool needs a handler, and every handler a declaration. */
@@ -358,15 +406,19 @@ export async function run<P extends PlanSpec>(
     );
   }
   const secrets = secretMap(options.secrets);
-  const tools = toolMap(options.tools);
+  const rawTools = options.tools;
+  const hasExplicitTools = rawTools !== undefined;
+  const tools = toolMap(rawTools);
   const hooks = registerHooks(options.hooks);
   checkOnEvent(options.onEvent, options.onEventError);
   const env = stringMap(options.env, "env") ?? Object.freeze({});
   const workerEnv = stringMap(options.workerEnv, "workerEnv");
+  const cwd = options.cwd;
+  if (cwd !== undefined && typeof cwd !== "string") throw new TypeError("cwd must be a string");
+  const { args: extraArgs, isReplay } = tapeArgs(options, cwd);
   const spawnedAt = performance.now();
   const elapsedSecs = (): number => (performance.now() - spawnedAt) / 1000;
-  if (options.cwd !== undefined && typeof options.cwd !== "string") throw new TypeError("cwd must be a string");
-  const engine = new EngineProcess(options.cwd, workerEnv);
+  const engine = new EngineProcess(cwd, workerEnv, extraArgs);
   const pending = new Map<number, PendingCall>();
   const tasks = new Set<Promise<void>>();
   const callbacks = new Map<number, string>();
@@ -381,6 +433,7 @@ export async function run<P extends PlanSpec>(
   let stopped = false;
   let handshake: { ctx: RunContext<P>; runId: string; version: string; capabilities: readonly string[] } | undefined;
   let started = false;
+  let refusal: Extract<EngineFrame, { type: "refused" }> | undefined;
   let terminal: Extract<EngineFrame, { type: "finished" }> | undefined;
   let runFailure: OrnoErrorDetails | undefined;
   let runUsage: RunUsage | undefined;
@@ -556,17 +609,23 @@ export async function run<P extends PlanSpec>(
       frames: for await (const line of engine.lines) {
         if (signal?.aborted) throw abortError();
         const frame = readFrame(line);
-        if (handshake === undefined && frame.type !== "ready") {
+        if (handshake === undefined && frame.type !== "ready" && frame.type !== "refused") {
           throw protocolError("Orno sent an SDK frame before ready");
         }
         switch (frame.type) {
+          case "refused":
+            if (started) throw protocolError("Orno refused an already-started SDK run");
+            refusal = frame;
+            stop();
+            break frames;
           case "ready": {
             if (handshake !== undefined) throw protocolError("Orno sent a repeated ready frame");
             warnOnVersionMismatch(frame.version);
             if (hooks.kinds.length > 0 && !frame.capabilities.includes("hooks")) {
               throw missingCapability("hooks", "loop hooks", frame.version);
             }
-            const base = Object.freeze({ env, run: Object.freeze({ id: frame.runId }) });
+            const effectiveEnv = frame.env !== undefined ? Object.freeze({ ...frame.env }) : env;
+            const base = Object.freeze({ env: effectiveEnv, run: Object.freeze({ id: frame.runId }) });
             const value = plan(base);
             if (!isRecord(value) || typeof value.then === "function") {
               const error = new TypeError("plan() must return a plan object synchronously");
@@ -576,12 +635,12 @@ export async function run<P extends PlanSpec>(
               }
               throw error;
             }
-            checkTools(value, tools);
+            if (!isReplay || hasExplicitTools) checkTools(value, tools);
             handshake = {
               ctx: createRunContext<P>(base, value, dispatch), runId: frame.runId,
               version: frame.version, capabilities: frame.capabilities,
             };
-            engine.send(startFrame(value, env, secrets, options, hooks.kinds));
+            engine.send(startFrame(value, effectiveEnv, secrets, options, hooks.kinds));
             const runPhase = runDeadline(value, timeoutSecs, elapsedSecs());
             arm(runPhase.ms, () => runTimeout(runPhase, elapsedSecs()));
             break;
@@ -620,6 +679,7 @@ export async function run<P extends PlanSpec>(
             break;
           }
           case "finished":
+            if (!started && frame.ok) throw protocolError("Orno finished before the run started");
             terminal = frame;
             stop();
             break frames;
@@ -663,6 +723,7 @@ export async function run<P extends PlanSpec>(
     const exit = await engine.terminate(SHUTDOWN_GRACE_MS);
     if (signal?.aborted) throw abortError();
     if (taskFailure !== undefined) throw taskFailure.error;
+    if (refusal !== undefined) throw new OrnoError(refusal.message, refusal.details);
     if (terminal?.ok !== true || exit.code !== 0) {
       const error = engine.failure(exit);
       const message = terminal?.ok === false ? terminal.error : error.message;

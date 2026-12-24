@@ -35,7 +35,7 @@ pub use run::{
     ScriptRun, SettlementDisposition,
 };
 use run::{Reply, RunLink, RunRequest};
-pub(crate) use run::{SettlementGate, SettlementNotice};
+pub(crate) use run::{SettlementGate, SettlementMeta, SettlementNotice};
 
 /// Bounds on a script. Wall-clock and memory limits are the only thing
 /// standing between a pipeline author's bug and a hung CI job.

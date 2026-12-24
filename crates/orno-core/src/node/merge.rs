@@ -65,11 +65,18 @@ impl MergeExecutor {
     /// Errors: `PipelineError::Validation` for a `merge_into` glob that does
     /// not compile.
     pub fn new(deps: MergeDeps) -> Result<Self, PipelineError> {
-        Ok(Self {
-            allowed: deps.git.merge_matcher()?,
+        let allowed = deps.git.merge_matcher()?;
+        Ok(Self::with_matcher(deps, allowed))
+    }
+
+    /// Construct from a `git.merge_into` matcher already compiled during preflight.
+    #[must_use]
+    pub(crate) fn with_matcher(deps: MergeDeps, allowed: GlobSet) -> Self {
+        Self {
             deps,
+            allowed,
             queues: std::sync::Mutex::new(HashMap::new()),
-        })
+        }
     }
 
     fn queue_of(&self, into: &str) -> Arc<Mutex<()>> {

@@ -28,6 +28,7 @@ use super::schema::{
 use super::secret::{SecretString, credential_env_key, opaque_env_value};
 
 const HANDLE_KEY: &str = "$secret";
+const WORKFLOW_RULE: &str = "workflow must be 1-128 characters of A-Z a-z 0-9 . _ : / -";
 
 /// A validated `plan()` result.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -60,6 +61,19 @@ pub struct PipelineSpec {
     /// Defaults for MCP servers that do not set their own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp_defaults: Option<McpDefaults>,
+    /// Name that lets a recording replay on another host: 1-128 characters of
+    /// `A-Z a-z 0-9 . _ : / -`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow: Option<String>,
+}
+
+/// Whether `name` is a valid plan `workflow`: 1-128 characters of `A-Z a-z 0-9 . _ : / -`.
+#[must_use]
+pub fn is_valid_workflow(name: &str) -> bool {
+    (1..=128).contains(&name.len())
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._:/-".contains(&byte))
 }
 
 impl PipelineSpec {
@@ -76,6 +90,7 @@ impl PipelineSpec {
             middleware: MiddlewareConfig::default(),
             retry: None,
             mcp_defaults: None,
+            workflow: None,
         }
     }
 }
@@ -223,6 +238,7 @@ pub struct ValidationOptions {
     tools: Vec<ToolDescriptor>,
     git_only_workspaces: bool,
     masked_schema_errors: bool,
+    allow_undeclared_secrets: bool,
     pub(super) workspace_paths: Option<WorkspacePaths>,
 }
 
@@ -261,6 +277,14 @@ impl ValidationOptions {
     #[must_use]
     pub fn with_masked_schema_errors(mut self) -> Self {
         self.masked_schema_errors = true;
+        self
+    }
+
+    /// Skip the `undeclared_secrets` check for offline replay plans whose
+    /// secret handles are resolved with masks instead of live values.
+    #[must_use]
+    pub fn with_allow_undeclared_secrets(mut self) -> Self {
+        self.allow_undeclared_secrets = true;
         self
     }
 
@@ -403,7 +427,9 @@ impl PipelineSpec {
             };
             PipelineError::Validation(detail)
         })?;
-        checks::collect_errors(undeclared_secrets(&spec, declared_secrets))?;
+        if !options.allow_undeclared_secrets {
+            checks::collect_errors(undeclared_secrets(&spec, declared_secrets))?;
+        }
         spec.validate_with(options)?;
         Ok(spec)
     }
@@ -433,6 +459,14 @@ impl PipelineSpec {
     /// Errors: `PipelineError::Validation` listing every problem found.
     pub fn validate_with(&self, options: &ValidationOptions) -> Result<(), PipelineError> {
         let mut errors = Vec::new();
+        // The rule text alone: a rejected name may be anything, so it is never echoed.
+        if self
+            .workflow
+            .as_deref()
+            .is_some_and(|name| !is_valid_workflow(name))
+        {
+            errors.push(WORKFLOW_RULE.to_owned());
+        }
         validate_budget(&self.budget, &self.agents, &mut errors);
         validate_commands(&self.commands, &mut errors);
         checks::validate_callback_tools(&self.callback_tools, &mut errors);
@@ -583,6 +617,18 @@ impl PipelineSpec {
         mut visit: impl FnMut(String, SecretSite<'_>, &mut SecretString),
     ) {
         visit_secret_sites!(self, visit, iter_mut, &mut);
+    }
+
+    /// Distinct secret handle names referenced across every secret-bearing site in this plan.
+    #[must_use]
+    pub fn referenced_secret_names(&self) -> BTreeSet<String> {
+        let mut names = BTreeSet::new();
+        self.visit_secret_strings(|_, _, text| {
+            if let Some(name) = text.secret_name() {
+                names.insert(name.to_owned());
+            }
+        });
+        names
     }
 
     /// Literal credential text keyed by path, for the run's `Redactor`: headers, MCP auth (Basic
@@ -831,7 +877,8 @@ fn schema_violations(value: &Value, mask_instances: bool) -> Vec<String> {
             } else {
                 ""
             };
-            let detail = if mask_instances {
+            // jsonschema prints the rejected value, and a workflow name may be sensitive.
+            let detail = if mask_instances || is_workflow_path(&pointer) {
                 masked_schema_detail(&e)
             } else {
                 e.to_string()
@@ -895,6 +942,10 @@ fn masked_schema_detail(error: &jsonschema::ValidationError<'_>) -> String {
         },
         _ => error.masked().to_string(),
     }
+}
+
+fn is_workflow_path(pointer: &str) -> bool {
+    pointer == "/workflow" || pointer.starts_with("/workflow/")
 }
 
 fn is_middleware_path(pointer: &str) -> bool {

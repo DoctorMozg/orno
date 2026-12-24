@@ -17,7 +17,7 @@ use orno_core::events::{
 };
 use orno_core::execution::{
     OnMiss, ReplayTape, RunnerConfig, ScriptRef, ScriptRunInputs, ScriptRunOutcome, ScriptRunner,
-    ScriptTape, TAPE_FORMAT_VERSION, TapeHeader, TapeRecorder,
+    ScriptTape, TAPE_FORMAT_VERSION, TapeHeader, TapeHost, TapeRecorder,
 };
 use orno_core::node::{
     CustomNodeRequest, NodeExecutor, NodeRegistry, NodeRequest, NodeResponse, ShellNodeRequest,
@@ -332,14 +332,17 @@ impl Run {
         let mut inputs = Self::inputs(plan);
         let header = TapeHeader {
             format_version: TAPE_FORMAT_VERSION,
-            script: ScriptRef {
+            host: TapeHost::Cli,
+            workflow: None,
+            script: Some(ScriptRef {
                 path: "fixture.js".into(),
                 blake3: "0".repeat(64),
-            },
+            }),
             run_id: RUN_ID.into(),
             clock_ms: 0.0,
             env: BTreeMap::new(),
             policy_digest: TapeHeader::policy_digest(&inputs.spec),
+            refused: None,
         };
         let recorder = TapeRecorder::create(path, header, sink)
             .await
@@ -2347,6 +2350,11 @@ fn write_call_block_tape(path: &Path, block_path: &Path) {
         if entry["type"] == "call" {
             entry.as_object_mut().expect("call object").remove("order");
         }
+        // Positions stay contiguous only while no shutdown event needs one.
+        assert!(
+            !(entry["type"] == "run_event" && entry["phase"] == "drain"),
+            "a stripped call-block tape holds no shutdown event: {entry}"
+        );
         lines.push_str(&entry.to_string());
         lines.push('\n');
     }
@@ -2482,24 +2490,50 @@ async fn custom_resume_reuses_a_reply_only_for_equivalent_admitted_input(
     }
 }
 
-#[tokio::test]
-async fn strict_custom_replay_reads_legacy_protected_results_without_the_recording_redactor() {
-    let temp = tempfile::tempdir().expect("recording directory");
-    let path = temp.path().join("legacy-protected.ndjson");
-    let header = json!({
-        "type": "header", "format_version": 1,
+/// A strict custom call recorded before admitted-input evidence existed.
+fn write_protected_custom_tape(path: &Path, format_version: u32, protected_reply: &Value) {
+    let mut header = json!({
+        "type": "header", "format_version": format_version,
         "script": { "path": "fixture.js", "blake3": "0".repeat(64) },
         "run_id": RUN_ID, "clock_ms": 0.0, "env": {},
     });
-    let protected_reply = json!({ "echo": "***" });
+    let mut usage = json!({ "total_tokens": 0, "input_tokens": 0, "output_tokens": 0 });
+    if format_version == 1 {
+        usage = json!({ "tokens": 0, "input_tokens": 0, "output_tokens": 0 });
+    } else {
+        header["host"] = json!("cli");
+    }
     // The predecessor fingerprint binds the raw custom call but has no admitted-input evidence.
     let call = json!({
         "type": "call", "node_id": "custom/ok#1",
         "request_hash": "53edfb3f048fd585f12ca65650668150b9f26cd5edc0e2217b13746c11c6d1c9",
         "failure": null, "result": { "resolved": protected_reply },
-        "usage": { "tokens": 0, "input_tokens": 0, "output_tokens": 0 }, "events": [],
+        "usage": usage, "events": [],
     });
-    std::fs::write(&path, format!("{header}\n{call}\n")).expect("legacy tape");
+    std::fs::write(path, format!("{header}\n{call}\n")).expect("protected custom tape");
+}
+
+#[test]
+fn strict_custom_replay_refuses_a_format_1_tape() {
+    let temp = tempfile::tempdir().expect("recording directory");
+    let path = temp.path().join("format-1.ndjson");
+    write_protected_custom_tape(&path, 1, &json!({ "echo": "***" }));
+
+    let err = ReplayTape::load(&path, OnMiss::Fail).expect_err("format 1 is refused");
+
+    assert!(
+        matches!(&err, orno_core::error::TapeError::Header { reason, .. }
+            if reason.contains("it is version 1")),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn strict_custom_replay_reads_protected_results_without_the_recording_redactor() {
+    let temp = tempfile::tempdir().expect("recording directory");
+    let path = temp.path().join("protected.ndjson");
+    let protected_reply = json!({ "echo": "***" });
+    write_protected_custom_tape(&path, TAPE_FORMAT_VERSION, &protected_reply);
 
     let offline = Arc::new(FixtureExecutor::default());
     let mut replay = Run::new(

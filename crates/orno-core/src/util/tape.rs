@@ -140,47 +140,106 @@ fn run_hook(hook: Option<&IoHook>) -> std::io::Result<()> {
     hook.map_or(Ok(()), |hook| hook())
 }
 
-/// Load NDJSON records and report the file and line number of a malformed line.
-/// A malformed unterminated final line is the only recoverable parse error.
-pub fn read_tape<T: DeserializeOwned>(path: impl AsRef<Path>) -> std::io::Result<Vec<T>> {
-    let path = path.as_ref();
-    let at_path = |error: std::io::Error| {
-        std::io::Error::new(error.kind(), format!("{}: {error}", path.display()))
-    };
-    let mut reader = BufReader::new(File::open(path).map_err(at_path)?);
-    let mut entries = Vec::new();
-    let mut line = Vec::new();
-    let mut line_number = 0_u64;
-    loop {
-        line.clear();
-        if reader.read_until(b'\n', &mut line).map_err(at_path)? == 0 {
-            return Ok(entries);
-        }
-        line_number += 1;
-        if line.trim_ascii().is_empty() {
-            continue;
-        }
-        match serde_json::from_slice(&line) {
-            Ok(entry) => entries.push(entry),
-            Err(_) if !line.ends_with(b"\n") => {
-                tracing::warn!(
-                    file.path = %path.display(),
-                    line = line_number,
-                    "skipping truncated final tape line",
-                );
-                #[cfg(all(test, unix, feature = "script"))]
-                let _ = REPLAY_LOAD_PROBE
-                    .try_with(|probe| probe(ReplayLoadCheckpoint::CrashTail(line_number)));
-                return Ok(entries);
-            },
-            Err(error) => {
-                return Err(std::io::Error::other(format!(
-                    "{}:{line_number}: {error}",
-                    path.display()
-                )));
-            },
+fn at_path(path: &Path, error: &std::io::Error) -> std::io::Error {
+    std::io::Error::new(error.kind(), format!("{}: {error}", path.display()))
+}
+
+/// Distinguishes filesystem errors from malformed JSON body lines.
+pub(crate) enum TapeReadError {
+    Io(std::io::Error),
+    CorruptBody {
+        line: u64,
+        #[cfg_attr(
+            all(feature = "script", not(test)),
+            expect(dead_code, reason = "read by test read_tape helper")
+        )]
+        source: serde_json::Error,
+    },
+}
+
+/// One open NDJSON recording, read line by line so the first line can be
+/// checked before the rest is decoded from the same open file.
+pub(crate) struct TapeReader {
+    path: PathBuf,
+    reader: BufReader<File>,
+    line_number: u64,
+}
+
+impl TapeReader {
+    pub(crate) fn open(path: &Path) -> std::io::Result<Self> {
+        let file = File::open(path).map_err(|error| at_path(path, &error))?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            reader: BufReader::new(file),
+            line_number: 0,
+        })
+    }
+
+    /// The next non-blank raw line and whether it ended with `\n`.
+    pub(crate) fn next_raw(&mut self) -> std::io::Result<Option<(Vec<u8>, bool)>> {
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            let read = self
+                .reader
+                .read_until(b'\n', &mut line)
+                .map_err(|error| at_path(&self.path, &error))?;
+            if read == 0 {
+                return Ok(None);
+            }
+            self.line_number += 1;
+            if !line.trim_ascii().is_empty() {
+                let terminated = line.ends_with(b"\n");
+                return Ok(Some((line, terminated)));
+            }
         }
     }
+
+    /// Decode the remaining lines; a malformed final line without `\n` is dropped and reported.
+    /// Any other malformed line is an error naming the line number.
+    pub(crate) fn decode_rest<T: DeserializeOwned>(
+        mut self,
+    ) -> Result<(Vec<T>, bool), TapeReadError> {
+        let mut entries = Vec::new();
+        while let Some((line, terminated)) = self.next_raw().map_err(TapeReadError::Io)? {
+            match serde_json::from_slice(&line) {
+                Ok(entry) => entries.push(entry),
+                Err(_) if !terminated => {
+                    tracing::warn!(
+                        file.path = %self.path.display(),
+                        line = self.line_number,
+                        "skipping truncated final tape line",
+                    );
+                    #[cfg(all(test, unix, feature = "script"))]
+                    let _ = REPLAY_LOAD_PROBE
+                        .try_with(|probe| probe(ReplayLoadCheckpoint::CrashTail(self.line_number)));
+                    return Ok((entries, true));
+                },
+                Err(source) => {
+                    return Err(TapeReadError::CorruptBody {
+                        line: self.line_number,
+                        source,
+                    });
+                },
+            }
+        }
+        Ok((entries, false))
+    }
+}
+
+/// Load every NDJSON record of `path`, dropping a torn final line.
+#[cfg(test)]
+pub(crate) fn read_tape<T: DeserializeOwned>(path: impl AsRef<Path>) -> std::io::Result<Vec<T>> {
+    let path = path.as_ref();
+    let (entries, _) = TapeReader::open(path)?
+        .decode_rest()
+        .map_err(|err| match err {
+            TapeReadError::Io(source) => source,
+            TapeReadError::CorruptBody { line, source } => {
+                std::io::Error::other(format!("{}:{line}: {source}", path.display()))
+            },
+        })?;
+    Ok(entries)
 }
 
 #[cfg(test)]

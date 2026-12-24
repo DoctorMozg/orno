@@ -20,6 +20,8 @@ use serde_json::Value;
 pub use rmcp_client::RmcpClient;
 #[cfg(feature = "mcp")]
 pub use session_pool::{McpSessionConfig, McpSessionPool, McpSessionStartError};
+#[cfg(all(feature = "script", feature = "mcp"))]
+pub(crate) use session_pool::{McpStartupCancel, SHUTDOWN_GRACE};
 
 use crate::error::McpError;
 

@@ -41,19 +41,20 @@ use crate::node::worktree::with_worktree_privacy;
 use crate::pipeline::PipelineSpec;
 use crate::script::{
     ExternalReply, ExternalSettlement, HostCall, HostKind, RunParams, ScriptEvent, ScriptRun,
-    ScriptVm, SettlementDisposition, SettlementGate, SettlementNotice, Thrown,
+    ScriptVm, SettlementDisposition, SettlementGate, SettlementMeta, SettlementNotice, Thrown,
 };
 use crate::tool::CutoffPublication;
 use call::{
     AdmittedInput, AgentCancellation, AgentDispatch, CallAdmission, CallEnv, CallOutput,
     catch_custom_unwind, custom_panic_failure, protect_text,
 };
-pub(super) use tape::QueuedCall;
 pub use tape::{
-    CallEntry, CallResult, CallUsage, InterruptStage, OnMiss, ReplayTape, ScriptRef, ScriptTape,
-    TAPE_FORMAT_VERSION, TapeHeader, TapePhase, TapeRecorder, digest_of, masked_secrets,
+    CallEntry, CallResult, CallUsage, InterruptStage, OnMiss, RecordedCall, ReplayTape, ScriptRef,
+    ScriptTape, TAPE_FORMAT_VERSION, TapeHeader, TapeHost, TapePhase, TapeRecorder, digest_of,
+    masked_secrets,
 };
 use tape::{CallLine, Decision, OrderedCall, Publication};
+pub(super) use tape::{QueuedCall, TerminalRecord};
 
 /// Lines of the JS stack kept on `RunFinished.error`.
 const STACK_TAIL_LINES: usize = 8;
@@ -109,7 +110,11 @@ pub(super) struct DeferredRun {
     boundary: InterruptStage,
     pub started: bool,
     pub(super) queued: Vec<QueuedCall>,
+    pub(super) budget_breach: Option<BudgetKind>,
     refused_worktrees: HashSet<String>,
+    /// Strict replay published every recorded call publication itself, so the
+    /// recording's trailing shutdown events may follow.
+    pub(super) reached_recorded_end: bool,
 }
 
 impl DeferredRun {
@@ -129,7 +134,9 @@ impl DeferredRun {
             boundary: InterruptStage::BeforeScript,
             started,
             queued: Vec::new(),
+            budget_breach: None,
             refused_worktrees: HashSet::new(),
+            reached_recorded_end: false,
         }
     }
 
@@ -157,9 +164,23 @@ enum ReplaySource {
     Callback,
 }
 
+struct ReplayOptions<'a> {
+    cancel: Option<&'a CancelSignal>,
+    source: ReplaySource,
+}
+
+/// Lifecycle hooks for [`ScriptRunner::run_replay_with`].
+pub struct ReplayHooks<B, S, T> {
+    pub before_run_started: B,
+    pub start: S,
+    pub before_terminal: T,
+}
+
 struct ScriptEntry<F> {
     start: F,
     source: ReplaySource,
+    /// The caller publishes the recording's run events around the run.
+    phased: bool,
 }
 
 /// Runs the `run()` of a loaded script against a set of executors.
@@ -234,45 +255,152 @@ impl ScriptRunner {
     ) -> (ScriptRunOutcome, bool) {
         self.replay_with(
             inputs,
-            |params| vm.run(params),
-            Some(cancel),
-            ReplaySource::ManagedVm,
+            ReplayHooks {
+                before_run_started: || Ok(()),
+                start: |params| vm.run(params),
+                before_terminal: || std::future::ready(()),
+            },
+            ReplayOptions {
+                cancel: Some(cancel),
+                source: ReplaySource::ManagedVm,
+            },
         )
         .await
     }
 
-    async fn replay_with(
+    /// Replay an external callback or VM with hooks around `RunStarted` and terminal drain.
+    #[instrument(skip_all, fields(pipeline.run_id = %inputs.run_id))]
+    pub async fn run_replay_with<B, S, T, F>(
         &self,
         inputs: ScriptRunInputs,
-        start: impl FnOnce(RunParams) -> Result<ScriptRun, ScriptError>,
-        cancel: Option<&CancelSignal>,
-        source: ReplaySource,
-    ) -> (ScriptRunOutcome, bool) {
+        cancel: &CancelSignal,
+        hooks: ReplayHooks<B, S, T>,
+    ) -> (ScriptRunOutcome, bool)
+    where
+        B: FnOnce() -> Result<(), ScriptError>,
+        S: FnOnce(RunParams) -> Result<ScriptRun, ScriptError>,
+        T: FnOnce() -> F,
+        F: Future<Output = ()>,
+    {
+        self.replay_with(
+            inputs,
+            hooks,
+            ReplayOptions {
+                cancel: Some(cancel),
+                source: ReplaySource::Callback,
+            },
+        )
+        .await
+    }
+
+    async fn replay_with<B, S, T, F>(
+        &self,
+        inputs: ScriptRunInputs,
+        hooks: ReplayHooks<B, S, T>,
+        options: ReplayOptions<'_>,
+    ) -> (ScriptRunOutcome, bool)
+    where
+        B: FnOnce() -> Result<(), ScriptError>,
+        S: FnOnce(RunParams) -> Result<ScriptRun, ScriptError>,
+        T: FnOnce() -> F,
+        F: Future<Output = ()>,
+    {
+        let ReplayOptions { cancel, source } = options;
         let tape = inputs.tape.replay.as_ref().filter(|tape| tape.is_offline());
         if let Some(tape) = tape {
             self.publish_phase(tape, TapePhase::Before).await;
         }
-        let mut run = if let Some(tape) =
+        if let Some(tape) =
             tape.filter(|tape| tape.interrupt_stage() == Some(InterruptStage::BeforeScript))
         {
             let started = tape.interrupted_run_started() == Some(true);
             if started {
                 self.record_run_started(&inputs.run_id).await;
             }
-            DeferredRun::before_script(started)
-        } else {
-            self.run_deferred_with_source(
+            let mut run = DeferredRun::before_script(started);
+            // Recorded calls the script never ran leave its shutdown events unproven.
+            run.reached_recorded_end =
+                started && tape.unused() == 0 && !cancel.is_some_and(CancelSignal::is_cancelled);
+            return self
+                .finish_replay_run(&inputs, Some(tape), run, cancel)
+                .await;
+        }
+        if let Some(failure) = tape.and_then(ReplayTape::startup_failure) {
+            return self.replay_startup_failure(&inputs, failure, cancel).await;
+        }
+        if cancel.is_some_and(CancelSignal::is_cancelled) {
+            return (DeferredRun::before_script(false).outcome, true);
+        }
+        if let Err(err) = (hooks.before_run_started)() {
+            let defaults = inputs.spec.default_middleware();
+            let metadata_only = inputs.spec.has_any_pii() && defaults.pii.is_none();
+            let outcome = ScriptRunOutcome {
+                ok: false,
+                failed_nodes: Vec::new(),
+                output: None,
+                error: Some(self.script_failure(err, None, &defaults, metadata_only)),
+                kept_worktrees: Vec::new(),
+            };
+            return (outcome, false);
+        }
+        let run = self
+            .run_deferred_with_source(
                 &inputs,
-                ScriptEntry { start, source },
+                ScriptEntry {
+                    start: hooks.start,
+                    source,
+                    phased: true,
+                },
                 cancel,
                 None::<fn()>,
             )
-            .await
+            .await;
+        (hooks.before_terminal)().await;
+        self.finish_replay_run(&inputs, tape, run, cancel).await
+    }
+
+    async fn replay_startup_failure(
+        &self,
+        inputs: &ScriptRunInputs,
+        failure: &RunFailure,
+        cancel: Option<&CancelSignal>,
+    ) -> (ScriptRunOutcome, bool) {
+        self.record_run_started(&inputs.run_id).await;
+        let outcome = ScriptRunOutcome {
+            ok: false,
+            failed_nodes: Vec::new(),
+            output: None,
+            error: Some(failure.clone()),
+            kept_worktrees: Vec::new(),
         };
+        self.sink
+            .record(Event::RunFinished {
+                run_id: inputs.run_id.clone(),
+                ok: false,
+                failed_nodes: Vec::new(),
+                output: None,
+                error: Some(failure.clone()),
+                kept_worktrees: Vec::new(),
+                usage: RunUsage::default(),
+            })
+            .await;
+        (outcome, cancel.is_some_and(CancelSignal::is_cancelled))
+    }
+
+    async fn finish_replay_run(
+        &self,
+        inputs: &ScriptRunInputs,
+        tape: Option<&ReplayTape>,
+        mut run: DeferredRun,
+        cancel: Option<&CancelSignal>,
+    ) -> (ScriptRunOutcome, bool) {
         if !run.started {
             return (run.outcome, cancel.is_some_and(CancelSignal::is_cancelled));
         }
-        if let Some(tape) = tape {
+        if let Some(tape) = tape
+            && run.reached_recorded_end
+            && !cancel.is_some_and(CancelSignal::is_cancelled)
+        {
             self.publish_phase(tape, TapePhase::Drain).await;
         }
         let cancelled = cancel.is_some_and(CancelSignal::is_cancelled);
@@ -301,15 +429,26 @@ impl ScriptRunner {
         start: impl FnOnce(RunParams) -> Result<ScriptRun, ScriptError>,
         cancel: Option<&CancelSignal>,
     ) -> ScriptRunOutcome {
-        if inputs
-            .tape
-            .replay
-            .as_ref()
-            .is_some_and(|tape| tape.is_offline() && tape.interrupt_stage().is_some())
-        {
-            return Box::pin(self.replay_with(inputs, start, cancel, ReplaySource::Callback))
-                .await
-                .0;
+        if inputs.tape.replay.as_ref().is_some_and(|tape| {
+            tape.is_offline()
+                && (tape.interrupt_stage().is_some()
+                    || tape.startup_failure().is_some()
+                    || tape.budget_breach().is_some())
+        }) {
+            return Box::pin(self.replay_with(
+                inputs,
+                ReplayHooks {
+                    before_run_started: || Ok(()),
+                    start,
+                    before_terminal: || std::future::ready(()),
+                },
+                ReplayOptions {
+                    cancel,
+                    source: ReplaySource::Callback,
+                },
+            ))
+            .await
+            .0;
         }
         let mut run = self
             .run_deferred(&inputs, start, cancel, None::<fn()>)
@@ -335,15 +474,16 @@ impl ScriptRunner {
         cancel: Option<&CancelSignal>,
         stop: Option<impl FnOnce()>,
     ) -> DeferredRun {
-        self.run_deferred_with_source(
+        Box::pin(self.run_deferred_with_source(
             inputs,
             ScriptEntry {
                 start,
                 source: ReplaySource::Callback,
+                phased: false,
             },
             cancel,
             stop,
-        )
+        ))
         .await
     }
 
@@ -359,6 +499,7 @@ impl ScriptRunner {
         let mut driver = Driver::new(self, inputs);
         driver.managed_vm_replay = entry.source == ReplaySource::ManagedVm
             && driver.replay.as_ref().is_some_and(ReplayTape::is_offline);
+        driver.publishes_run_events = entry.phased;
         let end = if !driver.replay.as_ref().is_some_and(ReplayTape::is_offline)
             && !cancel.is_some_and(CancelSignal::is_cancelled)
             && Instant::now() >= driver.deadline_at
@@ -373,6 +514,7 @@ impl ScriptRunner {
             stop();
         }
         driver.cancel_in_flight(&end).await;
+        let reached_recorded_end = driver.reached_recorded_end(&end);
         let queued = if capture_queue && matches!(&end, End::Script(..)) {
             driver.queued_evidence()
         } else {
@@ -383,7 +525,16 @@ impl ScriptRunner {
         {
             tracing::info!(unused, "the recording holds calls this run did not make");
         }
+        self.build_deferred_run(inputs, driver, end, (queued, reached_recorded_end))
+    }
 
+    fn build_deferred_run(
+        &self,
+        inputs: &ScriptRunInputs,
+        driver: Driver<'_>,
+        end: End,
+        (queued, reached_recorded_end): (Vec<QueuedCall>, bool),
+    ) -> DeferredRun {
         let defaults = inputs.spec.default_middleware();
         let has_pii = inputs.spec.has_any_pii();
         let usage = run_usage(&driver.budget, has_pii);
@@ -393,6 +544,11 @@ impl ScriptRunner {
             End::Script(..) => (None, InterruptStage::AfterScript),
             _ => (None, InterruptStage::DuringScript),
         };
+        let budget_breach = matches!(
+            end,
+            End::Breach(BudgetKind::WallClock) | End::StartupDeadline
+        )
+        .then_some(BudgetKind::WallClock);
         let outcome = self.outcome_of(
             end,
             driver.failed,
@@ -406,7 +562,9 @@ impl ScriptRunner {
             boundary,
             started: true,
             queued,
+            budget_breach,
             refused_worktrees: driver.refused_worktrees,
+            reached_recorded_end,
         }
     }
 
@@ -533,9 +691,10 @@ impl ScriptRunner {
             End::Breach(budget_kind) => failure(RunFailure::BudgetExceeded { budget_kind }),
             End::Internal(message) | End::DispatchFailed(message) => {
                 failure(RunFailure::Internal {
-                    message: self.protect_diagnostic(message, defaults, metadata_only),
+                    message: self.protect_diagnostic(&message, defaults, metadata_only),
                 })
             },
+            End::ProtocolFailure(message) => failure(RunFailure::Internal { message }),
             End::ReplayMiss(ReplayMiss { node_id, reason }) => {
                 failure(RunFailure::ReplayMiss { node_id, reason })
             },
@@ -566,10 +725,11 @@ impl ScriptRunner {
                 limit_bytes: limit_bytes as u64,
             },
             ScriptError::RunResult { reason } => RunFailure::InvalidOutput {
-                reason: self.protect_diagnostic(reason, defaults, metadata_only),
+                reason: self.protect_diagnostic(&reason, defaults, metadata_only),
             },
+            ScriptError::ProtocolFailure { message } => RunFailure::Internal { message },
             other => RunFailure::Internal {
-                message: self.protect_diagnostic(other.to_string(), defaults, metadata_only),
+                message: self.protect_diagnostic(&other.to_string(), defaults, metadata_only),
             },
         }
     }
@@ -632,20 +792,19 @@ impl ScriptRunner {
 
     fn protect_diagnostic(
         &self,
-        message: String,
+        message: &str,
         defaults: &ResolvedMiddleware,
         metadata_only: bool,
     ) -> String {
-        let mut value = Value::String(message);
-        if !metadata_only
-            && self
-                .redactor
-                .protect_json(&mut value, defaults, Boundary::Content)
-            && let Value::String(allowed) = value
-        {
-            return truncate_excerpt(&allowed, self.config.max_output_bytes);
-        }
-        "script diagnostic details omitted by privacy policy".into()
+        self.redactor.with_snapshot(|snapshot| {
+            crate::events::protect_diagnostic_with_snapshot(
+                message,
+                snapshot,
+                defaults,
+                metadata_only,
+                self.config.max_output_bytes,
+            )
+        })
     }
 }
 
@@ -665,6 +824,7 @@ enum End {
     Script(Result<Option<Value>, ScriptError>, Option<Thrown>),
     Breach(BudgetKind),
     Internal(String),
+    ProtocolFailure(String),
     DispatchFailed(String),
     StartupDeadline,
     ReplayMiss(ReplayMiss),
@@ -681,7 +841,9 @@ impl End {
             Self::StartupDeadline => {
                 "the run's wall-clock budget expired before dispatch".to_owned()
             },
-            Self::Internal(_) | Self::DispatchFailed(_) => "the run failed internally".to_string(),
+            Self::Internal(_) | Self::ProtocolFailure(_) | Self::DispatchFailed(_) => {
+                "the run failed internally".to_string()
+            },
             Self::ReplayMiss(_) => "the recording could not answer a call".to_string(),
             Self::Interrupted(_) => "the run was interrupted".to_string(),
         }
@@ -869,13 +1031,22 @@ struct StrictSlot<'a> {
 }
 
 struct PendingSettlement {
+    key: u64,
     running: Running,
     failure: Option<NodeFailure>,
+    usage: CallUsage,
     worktree: Option<String>,
     _cutoff_publication: Option<CutoffPublication>,
 }
 
-type SettlementPublication = Pin<Box<dyn Future<Output = Option<String>> + Send>>;
+struct PublishedAbandoned {
+    key: u64,
+    running: Running,
+    failure: Option<NodeFailure>,
+    usage: CallUsage,
+}
+
+type SettlementPublication = Pin<Box<dyn Future<Output = PublishedAbandoned> + Send>>;
 
 struct Settlements {
     gate: Arc<SettlementGate>,
@@ -883,6 +1054,7 @@ struct Settlements {
     pending: BTreeMap<u64, PendingSettlement>,
     abandoned: VecDeque<PendingSettlement>,
     publishing: Option<SettlementPublication>,
+    budget_trigger_key: Option<u64>,
     next_key: u64,
 }
 
@@ -895,6 +1067,7 @@ impl Settlements {
             pending: BTreeMap::new(),
             abandoned: VecDeque::new(),
             publishing: None,
+            budget_trigger_key: None,
             next_key: 0,
         }
     }
@@ -1005,6 +1178,15 @@ impl CallAdmissions {
     }
 }
 
+/// Why a replay can no longer show that it reached the recording's end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Divergence {
+    /// A publication did not come from the recording, or one was dropped.
+    Synthesized,
+    /// The run stopped on the host's cancel signal or clock.
+    StoppedLocally,
+}
+
 /// The mutable state of one run: queue, running tasks, counters.
 struct Driver<'a> {
     runner: &'a ScriptRunner,
@@ -1033,18 +1215,42 @@ struct Driver<'a> {
     running: HashMap<Id, Running>,
     undispatched: Option<Box<(Running, NodeFailure)>>,
     settlements: Settlements,
+    recorded_budget_cause: bool,
     failed: Vec<String>,
     refused_worktrees: HashSet<String>,
     replay: Option<ReplayTape>,
     managed_vm_replay: bool,
     publications: VecDeque<Publication>,
     ordered_calls: HashMap<String, OrderedCall>,
+    /// Recorded run events publish with the ordered schedule.
+    publishes_run_events: bool,
+    /// Set only through `diverge`; trailing shutdown events need it unset.
+    diverged: Option<Divergence>,
     legacy_cutoffs: Vec<(usize, Running, Box<CallLine>)>,
     ordinary_call_names: HashMap<String, HostKind>,
     refused_call_names: HashSet<String>,
 }
 
 impl<'a> Driver<'a> {
+    fn call_env(
+        runner: &ScriptRunner,
+        inputs: &ScriptRunInputs,
+        budget: &Arc<BudgetScope>,
+    ) -> Arc<CallEnv> {
+        Arc::new(CallEnv {
+            run_id: inputs.run_id.clone(),
+            spec: Arc::clone(&inputs.spec),
+            registry: Arc::clone(&runner.registry),
+            sink: Arc::clone(&runner.sink),
+            redactor: Arc::clone(&runner.redactor),
+            budget: Arc::clone(budget),
+            max_output_bytes: runner.config.max_output_bytes,
+            max_node_output_bytes: runner.config.max_node_output_bytes,
+            plan_value: inputs.plan_value.clone(),
+            recorder: inputs.tape.recorder.clone(),
+        })
+    }
+
     fn new(runner: &'a ScriptRunner, inputs: &ScriptRunInputs) -> Self {
         let limits = &inputs.spec.budget;
         let budget = BudgetScope::new(
@@ -1053,18 +1259,7 @@ impl<'a> Driver<'a> {
             0,
             None,
         );
-        let env = Arc::new(CallEnv {
-            run_id: inputs.run_id.clone(),
-            spec: Arc::clone(&inputs.spec),
-            registry: Arc::clone(&runner.registry),
-            sink: Arc::clone(&runner.sink),
-            redactor: Arc::clone(&runner.redactor),
-            budget: Arc::clone(&budget),
-            max_output_bytes: runner.config.max_output_bytes,
-            max_node_output_bytes: runner.config.max_node_output_bytes,
-            plan_value: inputs.plan_value.clone(),
-            recorder: inputs.tape.recorder.clone(),
-        });
+        let env = Self::call_env(runner, inputs, &budget);
         let mut replay = inputs.tape.replay.clone();
         let publications = replay
             .as_mut()
@@ -1096,12 +1291,15 @@ impl<'a> Driver<'a> {
             running: HashMap::new(),
             undispatched: None,
             settlements,
+            recorded_budget_cause: false,
             failed: Vec::new(),
             refused_worktrees: HashSet::new(),
             replay,
             managed_vm_replay: false,
             publications,
             ordered_calls: HashMap::new(),
+            publishes_run_events: false,
+            diverged: None,
             legacy_cutoffs: Vec::new(),
             ordinary_call_names: HashMap::new(),
             refused_call_names: HashSet::new(),
@@ -1119,6 +1317,7 @@ impl<'a> Driver<'a> {
         cancel: Option<&CancelSignal>,
     ) -> End {
         if cancel.is_some_and(CancelSignal::is_cancelled) {
+            self.diverge(Divergence::StoppedLocally);
             return End::Interrupted(InterruptStage::BeforeScript);
         }
         if self
@@ -1141,6 +1340,7 @@ impl<'a> Driver<'a> {
         let mut cancellation = pin!(cancellation);
         self.cancel = cancel.cloned();
         if cancel.is_some_and(CancelSignal::is_cancelled) {
+            self.diverge(Divergence::StoppedLocally);
             return End::Interrupted(InterruptStage::BeforeScript);
         }
         let mut script = match start(run_params(inputs, self.deadline_at)) {
@@ -1155,6 +1355,7 @@ impl<'a> Driver<'a> {
 
         loop {
             if cancel.is_some_and(CancelSignal::is_cancelled) {
+                self.diverge(Divergence::StoppedLocally);
                 script.abort();
                 return End::Interrupted(InterruptStage::DuringScript);
             }
@@ -1168,9 +1369,14 @@ impl<'a> Driver<'a> {
                 script.abort();
                 return End::Interrupted(InterruptStage::DuringScript);
             }
+            if self.wall_clock_replay_exhausted() {
+                script.abort();
+                return End::Breach(BudgetKind::WallClock);
+            }
             tokio::select! {
                 biased;
                 () = &mut cancellation => {
+                    self.diverge(Divergence::StoppedLocally);
                     script.abort();
                     return End::Interrupted(InterruptStage::DuringScript);
                 },
@@ -1191,9 +1397,9 @@ impl<'a> Driver<'a> {
                     }
                 },
                 // Commits can publish while the runner's sink has no capacity.
-                failed = async { self.settlements.publishing.as_mut().expect("active publication").await }, if publishing => {
+                published = async { self.settlements.publishing.as_mut().expect("active publication").await }, if publishing => {
                     self.settlements.publishing = None;
-                    self.failed.extend(failed);
+                    self.finish_abandoned_publication(&published, None);
                 },
                 Some(joined) = self.tasks.join_next_with_id(), if !publishing => {
                     if let Some(end) = self.complete(joined).await {
@@ -1238,6 +1444,10 @@ impl<'a> Driver<'a> {
                             }
                         }
                         ScriptEvent::Finished(result) => {
+                            if !script.is_vm() && matches!(result, Err(ScriptError::Cancelled)) {
+                                self.diverge(Divergence::StoppedLocally);
+                                return End::Interrupted(InterruptStage::DuringScript);
+                            }
                             if self.managed_vm_replay
                                 && matches!(result, Err(ScriptError::Timeout { phase: "run()", .. }))
                             {
@@ -1249,10 +1459,16 @@ impl<'a> Driver<'a> {
                                 return end;
                             }
                             if let Some(tape) = self.replay.as_ref()
-                                && tape.is_offline() && tape.interrupt_stage().is_some()
-                                && (tape.unused() > 0
-                                    || tape.next_queued_call().is_some()
-                                    || (!self.publications.is_empty() && !self.ordered_cutoff_pending()))
+                                && tape.is_offline()
+                                && if tape.interrupt_stage().is_some()
+                                    || tape.is_wall_clock_breach()
+                                {
+                                    tape.unused() > 0
+                                        || tape.next_queued_call().is_some()
+                                        || (!self.publications.is_empty() && !self.ordered_cutoff_pending())
+                                } else {
+                                    result.is_ok() && tape.unused() > 0
+                                }
                             {
                                 return End::ReplayMiss(ReplayMiss {
                                     node_id: "<run>".to_owned(),
@@ -1267,7 +1483,16 @@ impl<'a> Driver<'a> {
         }
     }
 
+    /// Record that the published run left the recording; the first reason is kept.
+    fn diverge(&mut self, why: Divergence) {
+        if self.diverged.is_none() {
+            tracing::debug!(divergence = ?why, "replay left the recorded timeline");
+            self.diverged = Some(why);
+        }
+    }
+
     fn deadline_end(&mut self, cancel: Option<&CancelSignal>) -> End {
+        self.diverge(Divergence::StoppedLocally);
         if self.managed_vm_replay && cancel.is_some_and(CancelSignal::is_cancelled) {
             return End::Interrupted(InterruptStage::DuringScript);
         }
@@ -1280,6 +1505,10 @@ impl<'a> Driver<'a> {
             });
         }
         End::Breach(BudgetKind::WallClock)
+    }
+
+    fn is_offline_replay(&self) -> bool {
+        self.replay.as_ref().is_some_and(ReplayTape::is_offline)
     }
 
     fn replays_during_script_interruption(&self) -> bool {
@@ -1300,9 +1529,8 @@ impl<'a> Driver<'a> {
             && self.pending.is_empty()
     }
 
-    fn interrupted_replay_exhausted(&self) -> bool {
-        self.replays_during_script_interruption()
-            && self.replay.as_ref().is_some_and(|tape| tape.unused() == 0)
+    fn replay_idle(&self) -> bool {
+        self.replay.as_ref().is_some_and(|tape| tape.unused() == 0)
             && self.publications.is_empty()
             && self.ordered_calls.is_empty()
             && self.pending.is_empty()
@@ -1310,6 +1538,17 @@ impl<'a> Driver<'a> {
             && self.tasks.is_empty()
             && self.pending_publications.is_empty()
             && self.settlements.pending.is_empty()
+    }
+
+    fn interrupted_replay_exhausted(&self) -> bool {
+        self.replays_during_script_interruption() && self.replay_idle()
+    }
+
+    fn wall_clock_replay_exhausted(&self) -> bool {
+        self.replay
+            .as_ref()
+            .is_some_and(ReplayTape::is_wall_clock_breach)
+            && self.replay_idle()
     }
 
     /// Count a new call against the run budget and queue it.
@@ -2090,6 +2329,7 @@ impl<'a> Driver<'a> {
                 });
                 self.env.protect_settlement(&call, rejected, &start.policy)
             };
+            self.diverge(Divergence::Synthesized);
             return self.settle(&start.running, call, output, false).await;
         }
         if let Decision::Replay(line) = &start.decision {
@@ -2112,6 +2352,7 @@ impl<'a> Driver<'a> {
 
     fn live_dispatch_cutoff(&mut self) -> Option<End> {
         if self.cancel.as_ref().is_some_and(CancelSignal::is_cancelled) {
+            self.diverge(Divergence::StoppedLocally);
             return Some(End::Interrupted(InterruptStage::DuringScript));
         }
         if !self.replay.as_ref().is_some_and(ReplayTape::is_offline)
@@ -2174,10 +2415,12 @@ impl<'a> Driver<'a> {
             ));
             return None;
         }
-        if matches!(entry.result, CallResult::Unsettled)
-            || (self.replays_during_script_interruption()
-                && matches!(entry.result, CallResult::BudgetExceeded { .. }))
-        {
+        if matches!(
+            entry.result,
+            CallResult::Unsettled
+                | CallResult::BudgetExceeded { .. }
+                | CallResult::ProtocolFailure { .. }
+        ) {
             self.env.replay(entry).await;
             self.finish_unsettled(
                 &start.running,
@@ -2189,7 +2432,7 @@ impl<'a> Driver<'a> {
                 entry.usage,
             )
             .await;
-            return None;
+            return self.unsettled_replay_end(&entry.result);
         }
         let prepared = if call.kind == HostKind::Custom
             && !start.identity_blocked
@@ -2211,6 +2454,17 @@ impl<'a> Driver<'a> {
         }
         self.settle(&start.running, call, output, line.terminal_succeeded)
             .await
+    }
+
+    fn unsettled_replay_end(&self, result: &CallResult) -> Option<End> {
+        if self.replays_during_script_interruption() {
+            return None;
+        }
+        match result {
+            CallResult::BudgetExceeded { budget_kind } => Some(End::Breach(*budget_kind)),
+            CallResult::ProtocolFailure { message } => Some(End::ProtocolFailure(message.clone())),
+            _ => None,
+        }
     }
 
     #[expect(
@@ -2451,7 +2705,7 @@ impl<'a> Driver<'a> {
         let call_budget = (!identity_blocked
             && call.kind == HostKind::Agent
             && matches!(decision, Decision::Live))
-        .then(|| BudgetScope::new(0, None, 0, Some(Arc::clone(&self.budget))));
+        .then(|| BudgetScope::for_node(node_id.clone(), Arc::clone(&self.budget)));
         Running {
             node_id,
             node_kind,
@@ -2523,9 +2777,10 @@ impl<'a> Driver<'a> {
                     let running = self.running.remove(&error.id()).expect("known custom call");
                     let failure = custom_panic_failure();
                     let message = failure.message();
+                    let end = End::Internal(message);
                     let output = self.env.custom_panic_output(failure);
-                    self.finish_custom_at_cutoff(&running, output).await;
-                    return Some(End::Internal(message));
+                    self.finish_custom_at_cutoff(&running, output, &end).await;
+                    return Some(end);
                 }
                 if let Some(running) = self.running.remove(&error.id()) {
                     let failure = NodeFailure::ExecutorError {
@@ -2546,8 +2801,7 @@ impl<'a> Driver<'a> {
             },
         };
         if let Some(end) = self.custom_wall_clock(completed.call.kind) {
-            self.finish_task_at_cutoff(Ok((id, completed)), &end.reason())
-                .await;
+            self.finish_task_at_cutoff(Ok((id, completed)), &end).await;
             return Some(end);
         }
         let mut running = self.running.remove(&id)?;
@@ -2593,7 +2847,7 @@ impl<'a> Driver<'a> {
                 Some(snapshot) => env.recheck_custom_output(output, snapshot),
                 None => output,
             };
-            let (end, withheld) = self.immediate_settlement_limit(&call, cutoff);
+            let (end, withheld) = self.immediate_settlement_limit(&running.node_id, &call, cutoff);
             if self.env.recorder.is_some() {
                 self.record_immediate_settlement(running, &output, withheld, terminal_succeeded);
             }
@@ -2639,6 +2893,7 @@ impl<'a> Driver<'a> {
 
     fn immediate_settlement_limit(
         &mut self,
+        node_id: &str,
         call: &HostCall,
         cutoff: Option<End>,
     ) -> (Option<End>, Option<CallResult>) {
@@ -2650,10 +2905,8 @@ impl<'a> Driver<'a> {
         if !self.replays_during_script_interruption()
             && let Some(budget_kind) = self.budget.over_limit()
         {
-            return (
-                Some(End::Breach(budget_kind)),
-                Some(CallResult::BudgetExceeded { budget_kind }),
-            );
+            let result = self.claim_budget_cause(budget_kind, node_id, None);
+            return (Some(End::Breach(budget_kind)), Some(result));
         }
         (None, None)
     }
@@ -2684,10 +2937,9 @@ impl<'a> Driver<'a> {
         call: &HostCall,
         output: CallOutput,
     ) -> Option<CallOutput> {
-        let Some((id, candidates)) = call
-            .settlement()
-            .filter(|_| self.replay.is_none() && self.env.recorder.is_none())
-        else {
+        let Some((id, candidates)) = call.settlement().filter(|_| {
+            !self.is_offline_replay() && self.env.recorder.as_ref().is_none_or(|r| !r.has_inner())
+        }) else {
             return Some(output);
         };
         let worktree = (call.kind == HostKind::Worktree)
@@ -2707,16 +2959,31 @@ impl<'a> Driver<'a> {
         };
         let key = self.settlements.next_key;
         self.settlements.next_key += 1;
+        if self.budget.over_limit().is_some() {
+            self.settlements.budget_trigger_key.get_or_insert(key);
+        }
+        let usage = output.usage;
         self.settlements.pending.insert(
             key,
             PendingSettlement {
+                key,
                 running: running.clone(),
                 failure: output.failure,
+                usage,
                 worktree,
                 _cutoff_publication: output.cutoff_publication,
             },
         );
-        let candidate = ExternalSettlement::new(reply, event, self.settlements.gate.clone(), key);
+        let candidate = ExternalSettlement::new(
+            reply,
+            event,
+            SettlementMeta {
+                request_hash: running.request_hash.clone(),
+                usage,
+            },
+            self.settlements.gate.clone(),
+            key,
+        );
         // A closed publisher drops the candidate into the no-reply path.
         drop(candidates.send(candidate));
         None
@@ -2746,23 +3013,139 @@ impl<'a> Driver<'a> {
 
     fn start_abandoned_publication(&mut self) {
         if self.settlements.publishing.is_none()
-            && let Some(pending) = self.settlements.abandoned.pop_front()
+            && let Some(mut pending) = self.settlements.abandoned.pop_front()
         {
             let mut event = self.node_finished(&pending.running, pending.failure.as_ref());
             self.env.redactor.with_snapshot(|snapshot| {
                 ExternalSettlement::protect_terminal_fields(&mut event, snapshot);
             });
+            // Carry the pre-await scrubbed fields forward so eviction of an OAuth
+            // pattern while `sink.record` awaits cannot restore redacted text.
+            if let Event::NodeFinished {
+                metadata, failure, ..
+            } = &event
+            {
+                pending.running.metadata.clone_from(metadata);
+                pending.failure.clone_from(failure);
+            }
             let sink = Arc::clone(&self.runner.sink);
             self.settlements.publishing = Some(Box::pin(async move {
                 sink.record(event).await;
-                let failed = pending
-                    .failure
-                    .as_ref()
-                    .map(|_| pending.running.node_id.clone());
-                drop(pending);
-                failed
+                let PendingSettlement {
+                    key,
+                    running,
+                    failure,
+                    usage,
+                    ..
+                } = pending;
+                PublishedAbandoned {
+                    key,
+                    running,
+                    failure,
+                    usage,
+                }
             }));
         }
+    }
+
+    fn finish_abandoned_publication(&mut self, published: &PublishedAbandoned, end: Option<&End>) {
+        if published.failure.is_some() {
+            self.failed.push(published.running.node_id.clone());
+        }
+        let result = self.abandoned_call_result(published.key, &published.running.node_id, end);
+        let (protected_running, protected_failure) =
+            self.protect_terminal_record(&published.running, published.failure.as_ref());
+        self.env.record_result(
+            &protected_running,
+            TerminalOutcome {
+                failure: protected_failure.as_ref(),
+                succeeded_before_refusal: false,
+            },
+            result,
+            published.usage,
+        );
+    }
+
+    fn cutoff_call_result(
+        &mut self,
+        end: &End,
+        node_id: &str,
+        fallback_key: Option<u64>,
+    ) -> CallResult {
+        if self.cancel.as_ref().is_some_and(CancelSignal::is_cancelled) {
+            return CallResult::Unsettled;
+        }
+        match end {
+            End::Breach(kind) if *kind != BudgetKind::WallClock => {
+                self.claim_budget_cause(*kind, node_id, fallback_key)
+            },
+            _ => CallResult::Unsettled,
+        }
+    }
+
+    fn abandoned_call_result(&mut self, key: u64, node_id: &str, end: Option<&End>) -> CallResult {
+        if let Some(end) = end {
+            return self.cutoff_call_result(end, node_id, Some(key));
+        }
+        if self.cancel.as_ref().is_some_and(CancelSignal::is_cancelled)
+            || Instant::now() >= self.deadline_at
+        {
+            return CallResult::Unsettled;
+        }
+        match self.budget.over_limit() {
+            Some(kind @ (BudgetKind::Tokens | BudgetKind::Cost)) => {
+                self.claim_budget_cause(kind, node_id, Some(key))
+            },
+            _ => CallResult::Unsettled,
+        }
+    }
+
+    fn claim_budget_cause(
+        &mut self,
+        budget_kind: BudgetKind,
+        node_id: &str,
+        fallback_key: Option<u64>,
+    ) -> CallResult {
+        if budget_kind == BudgetKind::WallClock
+            || self.recorded_budget_cause
+            || self.replays_during_script_interruption()
+        {
+            return CallResult::Unsettled;
+        }
+        let is_cause = match (budget_kind, self.budget.first_breach_node()) {
+            (BudgetKind::Tokens | BudgetKind::Cost, Some(offender)) => offender == node_id,
+            _ => fallback_key.is_none_or(|key| {
+                self.settlements
+                    .budget_trigger_key
+                    .is_none_or(|trigger| trigger == key)
+            }),
+        };
+        if is_cause {
+            self.recorded_budget_cause = true;
+            CallResult::BudgetExceeded { budget_kind }
+        } else {
+            CallResult::Unsettled
+        }
+    }
+
+    fn protect_terminal_record(
+        &self,
+        running: &Running,
+        failure: Option<&NodeFailure>,
+    ) -> (Running, Option<NodeFailure>) {
+        let mut event = self.node_finished(running, failure);
+        self.env.redactor.with_snapshot(|snapshot| {
+            ExternalSettlement::protect_terminal_fields(&mut event, snapshot);
+        });
+        let Event::NodeFinished {
+            metadata, failure, ..
+        } = event
+        else {
+            unreachable!("node_finished always produces Event::NodeFinished");
+        };
+        let mut protected = running.clone();
+        protected.metadata = metadata;
+        (protected, failure)
     }
 
     fn retain_refused_worktree(&mut self, call: &HostCall, failure: Option<&NodeFailure>) {
@@ -2810,9 +3193,19 @@ impl<'a> Driver<'a> {
         result: CallResult,
         usage: CallUsage,
     ) {
-        self.finish_node(running, outcome.event_failure(), false)
+        self.finish_node(running, outcome.event_failure(), true)
             .await;
-        self.env.record_result(running, outcome, result, usage);
+        let (protected_running, protected_failure) =
+            self.protect_terminal_record(running, outcome.failure);
+        self.env.record_result(
+            &protected_running,
+            TerminalOutcome {
+                failure: protected_failure.as_ref(),
+                succeeded_before_refusal: outcome.succeeded_before_refusal,
+            },
+            result,
+            usage,
+        );
     }
 
     /// Abort whatever is still running, so every `node_started` gets its
@@ -2830,7 +3223,7 @@ impl<'a> Driver<'a> {
                     && tape.next_queued_call().is_none())
         });
         self.settlements.gate.close();
-        self.drain_settlements().await;
+        self.drain_settlements(end).await;
         if let Some(undispatched) = self.undispatched.take() {
             let (running, failure) = *undispatched;
             self.finish_unsettled(
@@ -2844,7 +3237,15 @@ impl<'a> Driver<'a> {
             )
             .await;
         }
-        self.cancel_ordered(&reason, replay_unsettled).await;
+        // The interruption marker alone does not prove the recorded cutoff.
+        let cutoff_proven = replay_unsettled
+            && (matches!(end, End::ProtocolFailure(_) | End::Breach(_))
+                || self
+                    .replay
+                    .as_ref()
+                    .is_some_and(ReplayTape::has_after_script_queue));
+        self.cancel_ordered(&reason, replay_unsettled, cutoff_proven)
+            .await;
         self.cancel_legacy_cutoffs(&reason, replay_unsettled).await;
         self.agent_cutoff.send_replace(Some(reason.clone()));
         for task in self
@@ -2855,11 +3256,14 @@ impl<'a> Driver<'a> {
             task.abort();
         }
         self.queued_cancels.shutdown().await;
+        if !self.tasks.is_empty() || !self.pending_publications.is_empty() {
+            self.diverge(Divergence::Synthesized);
+        }
         while let Some(joined) = self.tasks.join_next_with_id().await {
-            self.finish_task_at_cutoff(joined, &reason).await;
+            self.finish_task_at_cutoff(joined, end).await;
         }
         while let Some(joined) = self.pending_publications.join_next_with_id().await {
-            self.finish_task_at_cutoff(joined, &reason).await;
+            self.finish_task_at_cutoff(joined, end).await;
         }
         if matches!(end, End::Interrupted(_))
             && self.replay.as_ref().is_none_or(|tape| !tape.is_offline())
@@ -2892,9 +3296,27 @@ impl<'a> Driver<'a> {
                 )
                 .await;
             } else {
+                self.diverge(Divergence::Synthesized);
                 self.finish_node(&running, Some(&failure), false).await;
             }
         }
+    }
+
+    /// The replay stopped where the recording ended, so nothing remains
+    /// that the recorded trailing shutdown events could have preceded.
+    fn reached_recorded_end(&self, end: &End) -> bool {
+        self.replay.as_ref().is_some_and(|tape| {
+            tape.is_offline() && tape.unused() == 0 && tape.next_queued_call().is_none()
+        }) && self.diverged.is_none()
+            && self.publications.is_empty()
+            && self.ordered_calls.is_empty()
+            && !matches!(
+                end,
+                End::ReplayMiss(_)
+                    | End::Internal(_)
+                    | End::DispatchFailed(_)
+                    | End::StartupDeadline
+            )
     }
 
     async fn finish_queued_at_cutoff(&mut self, reason: &str) {
@@ -2938,11 +3360,12 @@ impl<'a> Driver<'a> {
         if observed_at < self.deadline_at {
             return None;
         }
+        self.diverge(Divergence::StoppedLocally);
         self.wall_clock_at.get_or_insert(observed_at);
         Some(End::Breach(BudgetKind::WallClock))
     }
 
-    async fn drain_settlements(&mut self) {
+    async fn drain_settlements(&mut self, end: &End) {
         while let Ok(notice) = self.settlements.notices.try_recv() {
             self.account_settlement(&notice);
         }
@@ -2954,7 +3377,8 @@ impl<'a> Driver<'a> {
         }
         self.start_abandoned_publication();
         while let Some(publication) = self.settlements.publishing.take() {
-            self.failed.extend(publication.await);
+            let published = publication.await;
+            self.finish_abandoned_publication(&published, Some(end));
             self.start_abandoned_publication();
         }
     }
@@ -2962,7 +3386,7 @@ impl<'a> Driver<'a> {
     async fn finish_task_at_cutoff(
         &mut self,
         mut joined: Result<(Id, CompletedCall), JoinError>,
-        reason: &str,
+        end: &End,
     ) {
         let id = match &joined {
             Ok((id, _)) => *id,
@@ -2975,7 +3399,7 @@ impl<'a> Driver<'a> {
         let failure = match joined {
             Ok((_, completed)) if completed.call.kind == HostKind::Custom => {
                 Self::prepare_completed_custom(&self.env, &mut running, completed.custom).await;
-                self.finish_custom_at_cutoff(&running, completed.output)
+                self.finish_custom_at_cutoff(&running, completed.output, end)
                     .await;
                 return;
             },
@@ -2986,7 +3410,7 @@ impl<'a> Driver<'a> {
             },
             Err(error) if running.custom_timing.is_some() && error.is_panic() => {
                 let output = self.env.custom_panic_output(custom_panic_failure());
-                self.finish_custom_at_cutoff(&running, output).await;
+                self.finish_custom_at_cutoff(&running, output, end).await;
                 return;
             },
             Err(error) => {
@@ -2999,32 +3423,34 @@ impl<'a> Driver<'a> {
                     timing.failure()
                 } else {
                     NodeFailure::Cancelled {
-                        reason: reason.to_owned(),
+                        reason: end.reason(),
                     }
                 };
                 Some(&aborted)
             },
         };
         let usage = call::usage_of(running.call_budget.as_deref(), running.pii);
+        let result = self.cutoff_call_result(end, &running.node_id, None);
         let outcome = TerminalOutcome {
             failure,
             succeeded_before_refusal: false,
         };
-        self.finish_unsettled(&running, outcome, CallResult::Unsettled, usage)
+        self.finish_unsettled(&running, outcome, result, usage)
             .await;
     }
 
-    async fn finish_custom_at_cutoff(&mut self, running: &Running, output: CallOutput) {
+    async fn finish_custom_at_cutoff(&mut self, running: &Running, output: CallOutput, end: &End) {
         let terminal_succeeded = output.failure.is_none();
         self.finish_node(running, output.failure.as_ref(), true)
             .await;
         if self.env.recorder.is_some() {
+            let result = self.cutoff_call_result(end, &running.node_id, None);
             self.env.redactor.with_snapshot(|snapshot| {
                 let output = self.env.recheck_custom_output(output, snapshot);
                 self.record_immediate_settlement(
                     running,
                     &output,
-                    Some(CallResult::Unsettled),
+                    Some(result),
                     terminal_succeeded,
                 );
             });
@@ -3144,6 +3570,8 @@ fn attach_node_id(detail: &mut Value, node_id: &str) {
     }
 }
 
+#[cfg(test)]
+mod hash_tests;
 #[cfg(test)]
 mod merge_tests;
 #[cfg(test)]

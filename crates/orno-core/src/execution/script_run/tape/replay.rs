@@ -1,23 +1,26 @@
 //! The reading side of a recording: loads it and decides, call by call,
 //! whether a call is answered from it.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::OnceLock;
 
+use serde_json::Value;
 use tracing::instrument;
 
 use crate::error::TapeError;
-use crate::events::Event;
+use crate::events::{BudgetKind, Event, RunFailure};
+use crate::pipeline::is_valid_workflow;
 use crate::script::HostCall;
-use crate::util::read_tape;
 #[cfg(all(test, unix))]
 use crate::util::tape::REPLAY_LOAD_PROBE;
+use crate::util::tape::{TapeReadError, TapeReader};
 
 use super::order::Publication;
+use super::timeline::{self, OrderScan, Split};
 use super::{
     CallEntry, CallLine, CallResult, InterruptStage, QueuedCall, TAPE_FORMAT_VERSION, TapeHeader,
-    TapeLine, TapePhase,
+    TapeHost, TapeLine, TapePhase,
 };
 
 /// What to do with a call the recording cannot answer.
@@ -69,13 +72,23 @@ enum AfterScriptQueueMode {
 
 #[derive(Debug, Clone)]
 pub struct ReplayTape {
+    /// The file as given to [`Self::load`], for error messages.
+    path: String,
     header: TapeHeader,
     /// Keyed by node id, with each entry's line order for tie-breaking.
     calls: HashMap<String, (usize, CallLine)>,
     /// Built on the first full-hash fallback from the remaining replayable calls.
     fallback: OnceLock<HashMap<String, VecDeque<String>>>,
+    /// Resume only: recorded ids consumed by a call under another id, so still recorded.
+    displaced: HashSet<String>,
+    /// Unpositioned events before and after the run, in file order.
     run_events: Vec<(TapePhase, Event)>,
+    /// Shutdown events recorded after every call publication, in position order.
+    trailing: Vec<Event>,
     interruption: Option<(InterruptStage, bool)>,
+    startup_failure: Option<RunFailure>,
+    budget_breach: Option<BudgetKind>,
+    has_terminal_call_cutoff: bool,
     queued: VecDeque<QueuedCall>,
     after_script_queue_mode: AfterScriptQueueMode,
     publications: VecDeque<Publication>,
@@ -96,30 +109,66 @@ impl ReplayTape {
 
     /// Load a recording. A torn last line, left by a killed run, is dropped.
     ///
+    /// The file is opened once and its header checked before any other line
+    /// is decoded.
+    ///
+    /// Strict replay (`OnMiss::Fail`) checks that calls and shutdown events
+    /// cover one publication order; resume drops recorded run events.
+    ///
     /// Errors: `TapeError::Io` for an unreadable or malformed file,
     /// `Header` when the first line is not a current header,
-    /// `DuplicateCall` when two entries share a node id.
+    /// `DuplicateCall` when two entries share a node id,
+    /// `Timeline` when strict replay cannot order the recorded positions.
     pub fn load(path: &Path, on_miss: OnMiss) -> Result<Self, TapeError> {
         let shown = path.display().to_string();
-        let lines: Vec<TapeLine> = read_tape(path).map_err(|source| TapeError::Io {
+        let io = |source| TapeError::Io {
             path: shown.clone(),
             source,
+        };
+        let mut reader = TapeReader::open(path).map_err(io)?;
+        let header = read_header(reader.next_raw().map_err(io)?, &shown)?;
+        let (lines, torn_tail) = reader.decode_rest::<TapeLine>().map_err(|err| match err {
+            TapeReadError::Io(source) => io(source),
+            TapeReadError::CorruptBody { line, .. } => TapeError::CorruptBody {
+                path: shown.clone(),
+                line,
+            },
         })?;
-        let mut lines = lines.into_iter();
-        let header = read_header(lines.next(), &shown)?;
-        let (calls, run_events, interruption, queued, publications, after_script_queue_mode) =
-            load_entries(lines, &shown, on_miss)?;
+        if header.refused.is_some() && (!lines.is_empty() || torn_tail) {
+            return Err(header_error(
+                &shown,
+                "a refused recording must not contain trailing data",
+            ));
+        }
+        let LoadedEntries {
+            calls,
+            run_events,
+            trailing,
+            interruption,
+            startup_failure,
+            budget_breach,
+            has_terminal_call_cutoff,
+            queued,
+            publications,
+            after_script_queue_mode,
+        } = load_entries(lines.into_iter(), &shown, on_miss, torn_tail)?;
         tracing::debug!(
             calls = calls.len(),
             ordered_publications = publications.len(),
             "recording loaded"
         );
         Ok(Self {
+            path: shown,
             header,
             calls,
             fallback: OnceLock::new(),
+            displaced: HashSet::new(),
             run_events,
+            trailing,
             interruption,
+            startup_failure,
+            budget_breach,
+            has_terminal_call_cutoff,
             queued,
             after_script_queue_mode,
             publications,
@@ -138,21 +187,30 @@ impl ReplayTape {
         let dispatch = tracing::dispatcher::get_default(Clone::clone);
         #[cfg(all(test, unix))]
         let probe = REPLAY_LOAD_PROBE.try_with(Clone::clone).ok();
-        tokio::task::spawn_blocking(move || {
-            tracing::dispatcher::with_default(&dispatch, || {
-                let load = || Self::load(&path, on_miss);
-                #[cfg(all(test, unix))]
-                if let Some(probe) = probe {
-                    return REPLAY_LOAD_PROBE.sync_scope(probe, load);
-                }
-                load()
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        std::thread::Builder::new()
+            .name("orno-tape-io".into())
+            .spawn(move || {
+                let result = tracing::dispatcher::with_default(&dispatch, || {
+                    let load = || Self::load(&path, on_miss);
+                    #[cfg(all(test, unix))]
+                    if let Some(probe) = probe {
+                        return REPLAY_LOAD_PROBE.sync_scope(probe, load);
+                    }
+                    load()
+                });
+                drop(tx.send(result));
+            })
+            .map_err(|source| TapeError::Io {
+                path: shown.clone(),
+                source,
+            })?;
+        rx.await.unwrap_or_else(|_| {
+            Err(TapeError::Io {
+                path: shown,
+                source: std::io::Error::other("recording loader stopped"),
             })
         })
-        .await
-        .map_err(|source| TapeError::Io {
-            path: shown,
-            source: std::io::Error::other(source),
-        })?
     }
 
     /// The recorded entry digest, environment, and deterministic run inputs.
@@ -161,12 +219,42 @@ impl ReplayTape {
         &self.header
     }
 
-    /// The recorded run-level events of `phase`, in order.
+    /// Whether a `target` host running a plan with `workflow` may play this recording.
+    ///
+    /// Errors: `TapeError::Identity` when the workflows differ, only one side
+    /// names one, or neither does and the hosts differ.
+    pub fn check_playback(
+        &self,
+        target: TapeHost,
+        workflow: Option<&str>,
+    ) -> Result<(), TapeError> {
+        let reason = match (self.header.workflow.as_deref(), workflow) {
+            (Some(recorded), Some(plan)) if recorded != plan => {
+                "the recording's workflow differs from the plan's"
+            },
+            (Some(_), None) => "workflow identity must match: only the recording names a workflow",
+            (None, Some(_)) => "workflow identity must match: only the plan names a workflow",
+            (None, None) if self.header.host != target => {
+                "cross-host playback needs the same plan workflow on both sides"
+            },
+            _ => return Ok(()),
+        };
+        Err(TapeError::Identity {
+            path: self.path.clone(),
+            reason,
+        })
+    }
+
+    /// The recorded run-level events of `phase`, in order. For
+    /// [`TapePhase::Drain`] only the events after every call publication;
+    /// earlier ones publish with the call publication they preceded.
     pub fn run_events(&self, phase: TapePhase) -> impl Iterator<Item = &Event> {
+        let trailing = (phase == TapePhase::Drain).then_some(self.trailing.iter());
         self.run_events
             .iter()
             .filter(move |(p, _)| *p == phase)
             .map(|(_, event)| event)
+            .chain(trailing.into_iter().flatten())
     }
 
     /// The recorded boundary of a graceful interruption, if present.
@@ -179,6 +267,22 @@ impl ReplayTape {
     #[must_use]
     pub fn interrupted_run_started(&self) -> Option<bool> {
         self.interruption.map(|(_, started)| started)
+    }
+
+    /// The recorded pre-script startup failure, if present in strict replay.
+    #[must_use]
+    pub fn startup_failure(&self) -> Option<&RunFailure> {
+        self.startup_failure.as_ref()
+    }
+
+    /// The recorded run-level budget breach, if present in strict replay.
+    #[must_use]
+    pub fn budget_breach(&self) -> Option<BudgetKind> {
+        self.budget_breach
+    }
+
+    pub(in crate::execution::script_run) fn is_wall_clock_breach(&self) -> bool {
+        self.is_offline() && self.budget_breach == Some(BudgetKind::WallClock)
     }
 
     /// Entries no call has used yet.
@@ -281,6 +385,15 @@ impl ReplayTape {
     fn can_replay(&self, result: &CallResult) -> bool {
         result.has_reply()
             || self.is_during_script_interruption()
+            || (self.is_offline()
+                && matches!(
+                    result,
+                    CallResult::BudgetExceeded { .. } | CallResult::ProtocolFailure { .. }
+                ))
+            || (self.is_offline()
+                && self.has_terminal_call_cutoff
+                && matches!(result, CallResult::Unsettled))
+            || (self.is_wall_clock_breach() && matches!(result, CallResult::Unsettled))
             || (self.is_legacy_single_reply_queue() && matches!(result, CallResult::Unsettled))
     }
 
@@ -399,7 +512,12 @@ impl ReplayTape {
         };
         let key = if own_matches && !lacks_reply {
             Some(recorded_id.to_string())
-        } else if ordered_node.is_some() || lacks_reply || self.has_after_script_queue() {
+        } else if ordered_node.is_some()
+            || lacks_reply
+            || self.has_after_script_queue()
+            // Resume runs a never-recorded call live rather than borrow a later equal request.
+            || (own.is_none() && !self.is_offline() && !self.displaced.contains(recorded_id))
+        {
             None
         } else {
             match hash {
@@ -439,6 +557,9 @@ impl ReplayTape {
                         recorded.id = %entry.node_id,
                         "replaying a call recorded under another id"
                     );
+                    if !self.is_offline() {
+                        self.displaced.insert(entry.node_id.clone());
+                    }
                     entry.renumber(node_id);
                 }
                 // Resume publishes the freshly protected result under current conditions.
@@ -460,60 +581,219 @@ impl ReplayTape {
     }
 }
 
-type LoadedEntries = (
-    HashMap<String, (usize, CallLine)>,
-    Vec<(TapePhase, Event)>,
-    Option<(InterruptStage, bool)>,
-    VecDeque<QueuedCall>,
-    VecDeque<Publication>,
-    AfterScriptQueueMode,
-);
+struct LoadedEntries {
+    calls: HashMap<String, (usize, CallLine)>,
+    run_events: Vec<(TapePhase, Event)>,
+    trailing: Vec<Event>,
+    interruption: Option<(InterruptStage, bool)>,
+    startup_failure: Option<RunFailure>,
+    budget_breach: Option<BudgetKind>,
+    has_terminal_call_cutoff: bool,
+    queued: VecDeque<QueuedCall>,
+    publications: VecDeque<Publication>,
+    after_script_queue_mode: AfterScriptQueueMode,
+}
+
+const STARTUP_FAILURE_FORBIDDEN: &str =
+    "a startup failure recording cannot contain calls, interruptions, or budget breaches";
+const STARTUP_FAILURE_BEFORE_ONLY: &str =
+    "a startup failure recording may only contain before-phase run events";
+const BUDGET_BREACH_COMBINED: &str =
+    "recording cannot combine budget breach with interruption or startup failure";
+
+struct EntryLoader<'a> {
+    shown: &'a str,
+    strict: bool,
+    calls: HashMap<String, (usize, CallLine)>,
+    run_events: Vec<super::RunEventLine>,
+    interruption: Option<(InterruptStage, bool)>,
+    startup_failure: Option<RunFailure>,
+    budget_breach: Option<BudgetKind>,
+    saw_non_before_run_event: bool,
+    has_terminal_call_cutoff: bool,
+    queued: VecDeque<QueuedCall>,
+    positions: Option<Vec<(u64, Publication)>>,
+    scan: OrderScan,
+    timeline: TimelineScan,
+}
+
+impl<'a> EntryLoader<'a> {
+    fn new(shown: &'a str, strict: bool) -> Self {
+        Self {
+            shown,
+            strict,
+            calls: HashMap::new(),
+            run_events: Vec::new(),
+            interruption: None,
+            startup_failure: None,
+            budget_breach: None,
+            saw_non_before_run_event: false,
+            has_terminal_call_cutoff: false,
+            queued: VecDeque::new(),
+            positions: strict.then(Vec::new),
+            scan: OrderScan::default(),
+            timeline: TimelineScan::default(),
+        }
+    }
+
+    fn observe_call(&mut self, order: usize, mut line: CallLine) -> Result<(), TapeError> {
+        if self.startup_failure.is_some() {
+            return Err(header_error(self.shown, STARTUP_FAILURE_FORBIDDEN));
+        }
+        if matches!(
+            line.entry.result,
+            CallResult::BudgetExceeded { .. } | CallResult::ProtocolFailure { .. }
+        ) {
+            self.has_terminal_call_cutoff = true;
+        }
+        let node_id = line.entry.node_id.clone();
+        self.timeline.observe_call(&line);
+        if self.strict {
+            self.scan.observe(line.order.as_deref());
+        }
+        collect_call_order(&mut self.positions, &mut line);
+        if self.calls.insert(node_id.clone(), (order, line)).is_some() {
+            return Err(TapeError::DuplicateCall {
+                path: self.shown.to_owned(),
+                node_id,
+            });
+        }
+        Ok(())
+    }
+
+    fn observe_run_event(&mut self, line: super::RunEventLine) -> Result<(), TapeError> {
+        if line.phase != TapePhase::Before || line.position.is_some() {
+            if self.startup_failure.is_some() {
+                return Err(header_error(self.shown, STARTUP_FAILURE_BEFORE_ONLY));
+            }
+            self.saw_non_before_run_event = true;
+        }
+        if self.strict {
+            self.run_events.push(line);
+        }
+        Ok(())
+    }
+
+    fn observe_interrupted(
+        &mut self,
+        stage: InterruptStage,
+        run_started: bool,
+        pending: Vec<QueuedCall>,
+    ) -> Result<(), TapeError> {
+        if self.startup_failure.is_some() {
+            return Err(header_error(self.shown, STARTUP_FAILURE_FORBIDDEN));
+        }
+        if self.budget_breach.is_some() {
+            return Err(header_error(self.shown, BUDGET_BREACH_COMBINED));
+        }
+        if self.interruption.replace((stage, run_started)).is_some() {
+            return Err(header_error(
+                self.shown,
+                "a second interruption marker follows",
+            ));
+        }
+        self.timeline.saw_interrupted = true;
+        if stage == InterruptStage::AfterScript && self.strict {
+            self.queued = pending.into();
+        }
+        Ok(())
+    }
+
+    fn observe_startup_failed(&mut self, failure: RunFailure) -> Result<(), TapeError> {
+        if self.startup_failure.is_some() {
+            return Err(header_error(
+                self.shown,
+                "a second startup failure marker follows",
+            ));
+        }
+        if !matches!(failure, RunFailure::McpServerFailed { .. }) {
+            return Err(header_error(
+                self.shown,
+                "startup failure marker must record an mcp_server_failed error",
+            ));
+        }
+        if !self.calls.is_empty() || self.interruption.is_some() || self.budget_breach.is_some() {
+            return Err(header_error(self.shown, STARTUP_FAILURE_FORBIDDEN));
+        }
+        if self.saw_non_before_run_event {
+            return Err(header_error(self.shown, STARTUP_FAILURE_BEFORE_ONLY));
+        }
+        self.startup_failure = Some(failure);
+        Ok(())
+    }
+
+    fn observe_budget_breached(&mut self, kind: BudgetKind) -> Result<(), TapeError> {
+        if self.budget_breach.is_some() {
+            return Err(header_error(
+                self.shown,
+                "a second budget breach marker follows",
+            ));
+        }
+        if kind != BudgetKind::WallClock {
+            return Err(header_error(
+                self.shown,
+                "recording budget breach marker must be wall_clock",
+            ));
+        }
+        if self.interruption.is_some() || self.startup_failure.is_some() {
+            return Err(header_error(self.shown, BUDGET_BREACH_COMBINED));
+        }
+        self.budget_breach = Some(kind);
+        Ok(())
+    }
+}
 
 fn load_entries(
     lines: impl Iterator<Item = TapeLine>,
     shown: &str,
     on_miss: OnMiss,
+    torn_tail: bool,
 ) -> Result<LoadedEntries, TapeError> {
-    let (mut calls, mut run_events, mut interruption) = (HashMap::new(), Vec::new(), None);
-    let mut queued = VecDeque::new();
-    let mut positions = (on_miss == OnMiss::Fail).then(Vec::new);
-    let mut timeline = TimelineScan::default();
+    let strict = on_miss == OnMiss::Fail;
+    let mut loader = EntryLoader::new(shown, strict);
     for (order, line) in lines.enumerate() {
         match line {
-            TapeLine::Call(mut line) => {
-                let node_id = line.entry.node_id.clone();
-                timeline.observe_call(&line);
-                collect_call_order(&mut positions, &mut line);
-                if calls.insert(node_id.clone(), (order, line)).is_some() {
-                    return Err(TapeError::DuplicateCall {
-                        path: shown.to_owned(),
-                        node_id,
-                    });
-                }
-            },
-            TapeLine::RunEvent(line) => run_events.push((line.phase, line.event)),
+            TapeLine::Call(line) => loader.observe_call(order, line)?,
+            TapeLine::RunEvent(line) => loader.observe_run_event(line)?,
             TapeLine::Interrupted {
                 stage,
                 run_started,
-                queued: pending,
-            } => {
-                if interruption.replace((stage, run_started)).is_some() {
-                    return Err(header_error(shown, "a second interruption marker follows"));
-                }
-                timeline.saw_interrupted = true;
-                if stage == InterruptStage::AfterScript && on_miss == OnMiss::Fail {
-                    queued = pending.into();
-                }
-            },
+                queued,
+            } => loader.observe_interrupted(stage, run_started, queued)?,
+            TapeLine::StartupFailed { failure } => loader.observe_startup_failed(failure)?,
+            TapeLine::BudgetBreached { kind } => loader.observe_budget_breached(kind)?,
             TapeLine::Header(_) => return Err(header_error(shown, "a second header follows")),
         }
     }
-    let mut publications = Publication::schedule(positions.unwrap_or_default());
-    let queued_run_started = interruption.and_then(|(stage, started)| {
-        (stage == InterruptStage::AfterScript && !queued.is_empty()).then_some(started)
+    let (mut split, run_events) = if strict {
+        timeline::split(
+            loader.positions,
+            &loader.scan,
+            loader.run_events,
+            torn_tail,
+            shown,
+        )?
+    } else {
+        (Split::default(), Vec::new())
+    };
+    let queued_run_started = loader.interruption.and_then(|(stage, started)| {
+        (stage == InterruptStage::AfterScript && !loader.queued.is_empty()).then_some(started)
     });
-    let mode = timeline.classify(queued_run_started, &calls, &mut publications);
-    Ok((calls, run_events, interruption, queued, publications, mode))
+    let mode = loader
+        .timeline
+        .classify_schedule(queued_run_started, &loader.calls, &mut split);
+    Ok(LoadedEntries {
+        calls: loader.calls,
+        run_events,
+        trailing: split.trailing,
+        interruption: loader.interruption,
+        startup_failure: strict.then_some(loader.startup_failure).flatten(),
+        budget_breach: strict.then_some(loader.budget_breach).flatten(),
+        has_terminal_call_cutoff: loader.has_terminal_call_cutoff,
+        queued: loader.queued,
+        publications: split.publications,
+        after_script_queue_mode: mode,
+    })
 }
 
 #[derive(Default)]
@@ -569,6 +849,30 @@ impl TimelineScan {
                 self.saw_missing_order = true;
             },
         }
+    }
+
+    fn classify_schedule(
+        &self,
+        queued_run_started: Option<bool>,
+        calls: &HashMap<String, (usize, CallLine)>,
+        split: &mut Split,
+    ) -> AfterScriptQueueMode {
+        let held: usize = split
+            .publications
+            .iter()
+            .map(Publication::run_event_count)
+            .sum();
+        let mode = self.classify(queued_run_started, calls, &mut split.publications);
+        if mode == AfterScriptQueueMode::InsufficientTimeline {
+            split.withheld += held + std::mem::take(&mut split.trailing).len();
+        }
+        if split.withheld > 0 {
+            tracing::warn!(
+                withheld = split.withheld,
+                "recording cannot place its shutdown events; withholding them"
+            );
+        }
+        mode
     }
 
     fn classify(
@@ -639,14 +943,60 @@ fn collect_call_order(capture: &mut Option<Vec<(u64, Publication)>>, line: &mut 
     }
 }
 
-fn read_header(line: Option<TapeLine>, path: &str) -> Result<TapeHeader, TapeError> {
-    let Some(TapeLine::Header(header)) = line else {
-        return Err(header_error(path, "the first line is not a header"));
+/// Check the first raw line before anything else is decoded, so a recording
+/// of another format is refused for its version, not for a later line.
+fn read_header(first: Option<(Vec<u8>, bool)>, path: &str) -> Result<TapeHeader, TapeError> {
+    let not_a_header = || header_error(path, "the first line is not a header");
+    let Some((line, _)) = first else {
+        return Err(not_a_header());
     };
-    if header.format_version != TAPE_FORMAT_VERSION {
+    let Ok(Value::Object(fields)) = serde_json::from_slice::<Value>(&line) else {
+        return Err(not_a_header());
+    };
+    if fields.get("type").and_then(Value::as_str) != Some("header") {
+        return Err(not_a_header());
+    }
+    let version = fields.get("format_version");
+    if version.and_then(Value::as_u64) != Some(u64::from(TAPE_FORMAT_VERSION)) {
+        let shown = match version {
+            Some(Value::Number(number)) => number.to_string(),
+            _ => "unknown".to_owned(),
+        };
         return Err(header_error(
             path,
-            format!("it is version {}", header.format_version),
+            format!("it is version {shown}; record the run again with this build"),
+        ));
+    }
+    // Serde's message could echo header values, so it is not shown.
+    let header: TapeHeader = serde_json::from_value(Value::Object(fields))
+        .map_err(|_| header_error(path, "its header is malformed"))?;
+    match (header.host, header.script.is_some()) {
+        (TapeHost::Cli, false) => {
+            return Err(header_error(path, "a cli recording must name its script"));
+        },
+        (host, true) if host != TapeHost::Cli => {
+            return Err(header_error(
+                path,
+                format!("a {host} recording must not name a script"),
+            ));
+        },
+        _ => {},
+    }
+    if header
+        .workflow
+        .as_deref()
+        .is_some_and(|name| !is_valid_workflow(name))
+    {
+        return Err(header_error(path, "its workflow name is not valid"));
+    }
+    if header
+        .refused
+        .as_ref()
+        .is_some_and(|refusal| refusal.message.is_empty())
+    {
+        return Err(header_error(
+            path,
+            "a refused recording header must carry a non-empty refusal message",
         ));
     }
     Ok(header)
@@ -672,14 +1022,17 @@ mod tape_tests {
         let path = dir.path().join("run.ndjson");
         let header = TapeLine::Header(TapeHeader {
             format_version: TAPE_FORMAT_VERSION,
-            script: ScriptRef {
+            host: TapeHost::Cli,
+            workflow: None,
+            script: Some(ScriptRef {
                 path: "pipeline.js".to_string(),
                 blake3: "test".to_string(),
-            },
+            }),
             run_id: "test".to_string(),
             clock_ms: 0.0,
             env: Default::default(),
             policy_digest: Some("test".to_string()),
+            refused: None,
         });
         let mut lines = vec![header];
         for (ordinal, hash) in [(1, "H"), (2, "K"), (3, "H"), (4, "H")] {
@@ -713,7 +1066,7 @@ mod tape_tests {
 
     #[test]
     fn exact_match_takes_priority_then_fallback_uses_remaining_tape_order() {
-        let mut tape = load_tape(OnMiss::GoLive, false);
+        let mut tape = load_tape(OnMiss::Fail, false);
         for (id, expected) in [("cmd#3", 3), ("cmd#5", 1), ("cmd#6", 4)] {
             let Decision::Replay(entry) = tape.decide(id, "H", None) else {
                 panic!("expected a recorded reply for {id}");
@@ -724,6 +1077,19 @@ mod tape_tests {
             );
         }
         assert_eq!(tape.unused(), 1);
+    }
+
+    #[test]
+    fn missing_id_closes_resume_even_when_another_call_has_the_same_hash() {
+        let mut tape = load_tape(OnMiss::GoLive, false);
+        let Decision::Replay(line) = tape.decide("cmd#3", "H", None) else {
+            panic!("expected the exact reply before the miss");
+        };
+        assert!(matches!(line.entry.result, CallResult::Resolved(value) if value == json!(3)));
+
+        // cmd#1 and cmd#4 still match H, and cmd#2 has its own exact reply.
+        assert!(matches!(tape.decide("cmd#5", "H", None), Decision::Live));
+        assert!(matches!(tape.decide("cmd#2", "K", None), Decision::Live));
     }
 
     #[test]
@@ -769,5 +1135,329 @@ mod tape_tests {
             tape.decide("cmd#2", "H", Some("cmd#2")),
             Decision::Miss(_)
         ));
+    }
+
+    fn header_with_refusal(
+        refused: Option<crate::execution::sdk_protocol::PreStartRefusal>,
+    ) -> TapeHeader {
+        TapeHeader {
+            format_version: TAPE_FORMAT_VERSION,
+            host: TapeHost::Python,
+            workflow: Some("demo".to_owned()),
+            script: None,
+            run_id: "run_val".to_owned(),
+            clock_ms: 0.0,
+            env: Default::default(),
+            policy_digest: None,
+            refused,
+        }
+    }
+
+    fn write_tape_lines(
+        dir: &Path,
+        lines: &[TapeLine],
+        raw_tail: Option<&str>,
+    ) -> std::path::PathBuf {
+        let path = dir.join("tape.ndjson");
+        let mut body = lines
+            .iter()
+            .map(|line| serde_json::to_string(line).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        body.push('\n');
+        if let Some(tail) = raw_tail {
+            body.push_str(tail);
+        }
+        std::fs::write(&path, body).unwrap();
+        path
+    }
+
+    fn sample_call_line() -> TapeLine {
+        TapeLine::Call(CallLine {
+            entry: CallEntry {
+                node_id: "cmd#1".to_owned(),
+                metadata: Default::default(),
+                request_hash: "H".to_owned(),
+                failure: None,
+                result: CallResult::Resolved(json!(1)),
+                usage: Default::default(),
+                events: Vec::new(),
+            },
+            order: Some(vec![0, 1]),
+            terminal_succeeded: false,
+        })
+    }
+
+    fn mcp_before_event() -> super::super::RunEventLine {
+        super::super::RunEventLine {
+            phase: TapePhase::Before,
+            event: Event::McpServerStarting {
+                run_id: "run_val".to_owned(),
+                server: "docs".to_owned(),
+                transport: "stdio".to_owned(),
+            },
+            position: None,
+        }
+    }
+
+    fn assert_header_reason(path: &Path, on_miss: OnMiss, expected: &str) {
+        let err = ReplayTape::load(path, on_miss).expect_err("expected header error");
+        assert!(
+            matches!(err, TapeError::Header { ref reason, .. } if reason == expected),
+            "expected reason `{expected}`, got {err:?}"
+        );
+    }
+
+    fn assert_refused_header_loads_and_rejects_empty() {
+        use crate::execution::sdk_protocol::{PreStartRefusal, RefusalKind};
+
+        let dir = tempfile::tempdir().unwrap();
+        let refusal = PreStartRefusal {
+            kind: RefusalKind::PreflightFailed,
+            message: "missing credentials".to_owned(),
+        };
+        let valid = write_tape_lines(
+            dir.path(),
+            &[TapeLine::Header(header_with_refusal(Some(refusal.clone())))],
+            None,
+        );
+        for mode in [OnMiss::Fail, OnMiss::GoLive] {
+            let loaded = ReplayTape::load(&valid, mode).expect("refused header loads");
+            assert_eq!(loaded.header().refused.as_ref(), Some(&refusal));
+            assert_eq!(loaded.unused(), 0);
+        }
+
+        let empty = write_tape_lines(
+            dir.path(),
+            &[TapeLine::Header(header_with_refusal(Some(
+                PreStartRefusal {
+                    kind: RefusalKind::PreflightFailed,
+                    message: String::new(),
+                },
+            )))],
+            None,
+        );
+        assert!(matches!(
+            ReplayTape::load(&empty, OnMiss::Fail),
+            Err(TapeError::Header { .. })
+        ));
+    }
+
+    fn assert_refused_header_rejects_trailing_data() {
+        use crate::events::{BudgetKind, RunFailure};
+        use crate::execution::sdk_protocol::{PreStartRefusal, RefusalKind};
+
+        let dir = tempfile::tempdir().unwrap();
+        let refusal = PreStartRefusal {
+            kind: RefusalKind::PreflightFailed,
+            message: "missing credentials".to_owned(),
+        };
+        let expected = "a refused recording must not contain trailing data";
+        let trailing_cases = [
+            sample_call_line(),
+            TapeLine::RunEvent(mcp_before_event()),
+            TapeLine::Interrupted {
+                stage: InterruptStage::BeforeScript,
+                run_started: false,
+                queued: Vec::new(),
+            },
+            TapeLine::StartupFailed {
+                failure: RunFailure::McpServerFailed {
+                    server: "docs".to_owned(),
+                    reason: "boom".to_owned(),
+                },
+            },
+            TapeLine::BudgetBreached {
+                kind: BudgetKind::WallClock,
+            },
+            TapeLine::Header(header_with_refusal(None)),
+        ];
+        for trailing in trailing_cases {
+            let header = TapeLine::Header(header_with_refusal(Some(refusal.clone())));
+            let path = write_tape_lines(dir.path(), &[header, trailing], None);
+            assert_header_reason(&path, OnMiss::Fail, expected);
+        }
+        let header = TapeLine::Header(header_with_refusal(Some(refusal)));
+        let torn = write_tape_lines(dir.path(), &[header], Some(r#"{"type":"call","#));
+        assert_header_reason(&torn, OnMiss::Fail, expected);
+    }
+
+    fn assert_corrupt_body_hides_canary() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_tape_lines(
+            dir.path(),
+            &[TapeLine::Header(header_with_refusal(None))],
+            Some("{\"corrupt\":\"SECRET_BODY_CANARY\"\n"),
+        );
+        let err = ReplayTape::load(&path, OnMiss::Fail).expect_err("corrupt body rejected");
+        assert!(
+            matches!(err, TapeError::CorruptBody { line: 2, .. }),
+            "expected CorruptBody at line 2, got {err:?}"
+        );
+        assert!(
+            !err.to_string().contains("SECRET_BODY_CANARY"),
+            "error must not echo body contents: {err}"
+        );
+    }
+
+    fn assert_startup_failed_loads() {
+        use crate::events::RunFailure;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mcp_fail = RunFailure::McpServerFailed {
+            server: "docs".to_owned(),
+            reason: "exit 1".to_owned(),
+        };
+        let valid = write_tape_lines(
+            dir.path(),
+            &[
+                TapeLine::Header(header_with_refusal(None)),
+                TapeLine::RunEvent(mcp_before_event()),
+                TapeLine::StartupFailed {
+                    failure: mcp_fail.clone(),
+                },
+            ],
+            None,
+        );
+        let strict = ReplayTape::load(&valid, OnMiss::Fail).expect("valid startup failure");
+        assert!(
+            matches!(
+                strict.startup_failure(),
+                Some(RunFailure::McpServerFailed { server, reason })
+                    if server == "docs" && reason == "exit 1"
+            ),
+            "{:?}",
+            strict.startup_failure()
+        );
+        let resume = ReplayTape::load(&valid, OnMiss::GoLive).expect("resume ignores marker");
+        assert!(resume.startup_failure().is_none());
+    }
+
+    fn phase_run_event(phase: TapePhase, position: Option<u64>) -> TapeLine {
+        TapeLine::RunEvent(super::super::RunEventLine {
+            phase,
+            position,
+            ..mcp_before_event()
+        })
+    }
+
+    fn assert_header_rejections(cases: Vec<(Vec<TapeLine>, &str)>) {
+        let dir = tempfile::tempdir().unwrap();
+        for (body, expected) in cases {
+            let mut lines = vec![TapeLine::Header(header_with_refusal(None))];
+            lines.extend(body);
+            let path = write_tape_lines(dir.path(), &lines, None);
+            assert_header_reason(&path, OnMiss::Fail, expected);
+        }
+    }
+
+    fn assert_startup_failed_rejections() {
+        use crate::events::{BudgetKind, RunFailure};
+
+        let mcp_fail = RunFailure::McpServerFailed {
+            server: "docs".to_owned(),
+            reason: "exit 1".to_owned(),
+        };
+        let sf = || TapeLine::StartupFailed {
+            failure: mcp_fail.clone(),
+        };
+        let interrupted = TapeLine::Interrupted {
+            stage: InterruptStage::DuringScript,
+            run_started: true,
+            queued: Vec::new(),
+        };
+        let wc = TapeLine::BudgetBreached {
+            kind: BudgetKind::WallClock,
+        };
+        let wrong_kind = TapeLine::StartupFailed {
+            failure: RunFailure::BudgetExceeded {
+                budget_kind: BudgetKind::Tokens,
+            },
+        };
+        let forbidden =
+            "a startup failure recording cannot contain calls, interruptions, or budget breaches";
+        let before_only = "a startup failure recording may only contain before-phase run events";
+        let drain_event = || phase_run_event(TapePhase::Drain, Some(0));
+        let after_event = || phase_run_event(TapePhase::After, None);
+        assert_header_rejections(vec![
+            (vec![sf(), sf()], "a second startup failure marker follows"),
+            (vec![sample_call_line(), sf()], forbidden),
+            (vec![sf(), sample_call_line()], forbidden),
+            (vec![interrupted, sf()], forbidden),
+            (vec![wc, sf()], forbidden),
+            (
+                vec![wrong_kind],
+                "startup failure marker must record an mcp_server_failed error",
+            ),
+            (vec![drain_event(), sf()], before_only),
+            (vec![sf(), drain_event()], before_only),
+            (vec![after_event(), sf()], before_only),
+            (vec![sf(), after_event()], before_only),
+        ]);
+    }
+
+    fn assert_budget_breached_loads() {
+        use crate::events::BudgetKind;
+
+        let dir = tempfile::tempdir().unwrap();
+        let valid = write_tape_lines(
+            dir.path(),
+            &[
+                TapeLine::Header(header_with_refusal(None)),
+                sample_call_line(),
+                TapeLine::BudgetBreached {
+                    kind: BudgetKind::WallClock,
+                },
+            ],
+            None,
+        );
+        let strict = ReplayTape::load(&valid, OnMiss::Fail).expect("valid budget breach");
+        assert_eq!(strict.budget_breach(), Some(BudgetKind::WallClock));
+        let resume = ReplayTape::load(&valid, OnMiss::GoLive).expect("resume ignores breach");
+        assert!(resume.budget_breach().is_none());
+    }
+
+    fn assert_budget_breached_rejections() {
+        use crate::events::{BudgetKind, RunFailure};
+
+        let wc = || TapeLine::BudgetBreached {
+            kind: BudgetKind::WallClock,
+        };
+        let interrupted = || TapeLine::Interrupted {
+            stage: InterruptStage::DuringScript,
+            run_started: true,
+            queued: Vec::new(),
+        };
+        let startup_failed = TapeLine::StartupFailed {
+            failure: RunFailure::McpServerFailed {
+                server: "docs".to_owned(),
+                reason: "boom".to_owned(),
+            },
+        };
+        let combined =
+            "recording cannot combine budget breach with interruption or startup failure";
+        assert_header_rejections(vec![
+            (vec![wc(), wc()], "a second budget breach marker follows"),
+            (
+                vec![TapeLine::BudgetBreached {
+                    kind: BudgetKind::Tokens,
+                }],
+                "recording budget breach marker must be wall_clock",
+            ),
+            (vec![interrupted(), wc()], combined),
+            (vec![wc(), interrupted()], combined),
+            (vec![startup_failed, wc()], combined),
+        ]);
+    }
+
+    #[test]
+    fn tape_header_refused_corrupt_body_startup_failed_and_budget_breached_validation() {
+        assert_refused_header_loads_and_rejects_empty();
+        assert_refused_header_rejects_trailing_data();
+        assert_corrupt_body_hides_canary();
+        assert_startup_failed_loads();
+        assert_startup_failed_rejections();
+        assert_budget_breached_loads();
+        assert_budget_breached_rejections();
     }
 }

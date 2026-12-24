@@ -75,7 +75,9 @@ impl CallOutput {
             js: match &entry.result {
                 CallResult::Resolved(value) => Ok(value.clone()),
                 CallResult::Rejected(detail) => Err(detail.clone()),
-                CallResult::Unsettled | CallResult::BudgetExceeded { .. } => return None,
+                CallResult::Unsettled
+                | CallResult::BudgetExceeded { .. }
+                | CallResult::ProtocolFailure { .. } => return None,
             },
             usage: entry.usage,
             cutoff_publication: None,
@@ -104,6 +106,10 @@ pub(super) struct AdmittedInput {
     pub(super) prompt: String,
     /// The `history` option, not yet parsed; `null` when the call gave none.
     pub(super) history: Value,
+    /// Unfenced prompt and structured input after the first privacy pass, for the request hash.
+    pub(super) identity: Option<(String, Value)>,
+    /// Whether the second privacy pass changed the rendered prompt, so the hash must see it.
+    pub(super) render_redacted: bool,
 }
 
 /// Agent-specific inputs prepared by the driver.
@@ -348,12 +354,7 @@ impl CallEnv {
             HostKind::Custom => unreachable!("custom requests have their own tape key"),
         };
         let mut payload = portable_payload(&call.payload);
-        match prepared_input {
-            Some(Ok(input)) => payload["prompt"] = json!(input.prompt),
-            // A refusal cannot reuse a recording made before structured admission.
-            Some(Err(_)) => payload["input_refused"] = json!(true),
-            None => {},
-        }
+        agent_payload_identity(&mut payload, call, prepared_input);
         let request = json!([call.kind.as_str(), call.name, payload, config]);
         blake3::hash(canonical_json(&request).as_bytes())
             .to_hex()
@@ -1046,6 +1047,10 @@ impl CallEnv {
             payload["prompt"] = json!(input.prompt);
             payload["input"] = original.clone();
             self.admit_agent_payload(call, &mut payload, policy)?;
+            let identity = (
+                payload["prompt"].as_str().unwrap_or_default().to_string(),
+                payload["input"].clone(),
+            );
 
             // Keep the JS serializer's exact JSON bytes whenever policy left them alone.
             let mut allowed = std::borrow::Cow::Borrowed(input.json.as_str());
@@ -1054,11 +1059,14 @@ impl CallEnv {
             }
             let prompt = input.fence(payload["prompt"].as_str().unwrap_or_default(), &allowed);
             // A rule on the legacy /prompt field still covers the whole rendered prompt.
-            let mut rendered = json!({ "prompt": prompt });
+            let mut rendered = json!({ "prompt": &prompt });
             self.admit_agent_payload(call, &mut rendered, policy)?;
+            let effective = rendered["prompt"].as_str().unwrap_or_default().to_string();
             Ok(AdmittedInput {
-                prompt: rendered["prompt"].as_str().unwrap_or_default().to_string(),
+                render_redacted: effective != prompt,
+                prompt: effective,
                 history: payload["history"].take(),
+                identity: Some(identity),
             })
         })();
         #[cfg(test)]
@@ -1088,6 +1096,8 @@ impl CallEnv {
         Ok(AdmittedInput {
             prompt: payload["prompt"].as_str().unwrap_or_default().to_string(),
             history: payload["history"].take(),
+            identity: None,
+            render_redacted: false,
         })
     }
 
@@ -1673,6 +1683,89 @@ fn portable_payload(payload: &Value) -> Value {
         }
     }
     payload
+}
+
+/// Structured input hashes by value, so the random fence tag never enters identity.
+fn agent_payload_identity(
+    payload: &mut Value,
+    call: &HostCall,
+    prepared_input: Option<&Result<AdmittedInput, NodeFailure>>,
+) {
+    match (call.agent_input.as_deref(), prepared_input) {
+        (
+            _,
+            Some(Ok(AdmittedInput {
+                identity: Some((prompt, input)),
+                prompt: effective,
+                render_redacted,
+                ..
+            })),
+        ) => {
+            let mut input = input.clone();
+            normalize_numbers(&mut input);
+            payload["prompt"] = json!(prompt);
+            payload["input"] = input;
+            // Only a changed render enters identity, normalizing intact fence delimiters.
+            if *render_redacted {
+                let normalized = call.agent_input.as_deref().map_or_else(
+                    || effective.clone(),
+                    |input| normalize_fence_tag(effective, input.tag()),
+                );
+                payload["rendered_prompt"] = json!(normalized);
+            }
+        },
+        (_, Some(Ok(input))) => payload["prompt"] = json!(input.prompt),
+        // A refusal cannot reuse a recording made before structured admission.
+        (Some(input), Some(Err(_))) => {
+            payload["prompt"] = json!(input.prompt);
+            payload["input_refused"] = json!(true);
+        },
+        (None, Some(Err(_))) => payload["input_refused"] = json!(true),
+        (Some(input), None) if input.inspectable => {
+            payload["prompt"] = json!(input.prompt);
+            match serde_json::from_str::<Value>(&input.json) {
+                Ok(mut value) => {
+                    normalize_numbers(&mut value);
+                    payload["input"] = value;
+                },
+                Err(_) => payload["input_text"] = json!(input.json),
+            }
+        },
+        // No structured input, or opaque input without privacy, keeps the rendered prompt.
+        (_, None) => {},
+    }
+}
+
+/// Replaces intact `<tag>` / `</tag>` fence delimiters with fixed markers so
+/// non-tag rendered-pass redactions stay independent of random fence nonces.
+fn normalize_fence_tag(effective: &str, tag: &str) -> String {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    effective
+        .replace(&open, "<untrusted-fence>")
+        .replace(&close, "</untrusted-fence>")
+}
+
+/// Whole floats up to 2^53 become integers, so `1.0` from one host matches `1` from another.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the value is whole and within 2^53, so the cast is exact"
+)]
+fn normalize_numbers(value: &mut Value) {
+    const EXACT_LIMIT: f64 = 9_007_199_254_740_992.0;
+    match value {
+        Value::Number(number) if number.is_f64() => {
+            if let Some(float) = number.as_f64()
+                && float.fract() == 0.0
+                && float.abs() <= EXACT_LIMIT
+            {
+                *value = Value::from(float as i64);
+            }
+        },
+        Value::Array(items) => items.iter_mut().for_each(normalize_numbers),
+        Value::Object(map) => map.values_mut().for_each(normalize_numbers),
+        _ => {},
+    }
 }
 
 /// The `history` option as chat messages; `null` is an empty history. The

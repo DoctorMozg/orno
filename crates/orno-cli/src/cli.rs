@@ -31,11 +31,31 @@ pub struct EnvArgs {
     pub env_file: Vec<PathBuf>,
 }
 
+/// CLI flags for the hidden `sdk-run` worker subcommand.
+#[derive(Args, Debug, Default)]
+pub struct SdkRunCli {
+    /// SDK host identifier (`python` or `node`).
+    #[arg(long = "host", value_name = "HOST")]
+    pub host: Option<String>,
+
+    /// Record every agent and command call to this file.
+    #[arg(long = "record", value_name = "PATH")]
+    pub record: Option<PathBuf>,
+
+    /// Replay a recorded run offline.
+    #[arg(long = "replay", value_name = "PATH")]
+    pub replay: Option<PathBuf>,
+
+    /// Resume a recorded run, running live from the first miss.
+    #[arg(long = "resume", value_name = "PATH")]
+    pub resume: Option<PathBuf>,
+}
+
 #[derive(Subcommand, Debug)]
 pub enum Command {
     /// Private worker protocol for SDK clients.
     #[command(hide = true)]
-    SdkRun,
+    SdkRun(SdkRunCli),
 
     /// Execute a JS pipeline: a `.js` / `.mjs` file with `plan()` and `run()`.
     Run {

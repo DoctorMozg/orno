@@ -56,9 +56,11 @@ worker validates the plan and applies Orno's budgets and policies to calls made
 through `ctx`. `RunResult.output` contains the original callback value.
 `run_finished` events carry Orno's redacted copy.
 
-Use the `cwd`, `env`, `secrets`, and `on_event` keyword arguments to set the
-worker directory, pass pipeline data to `ctx.env`, supply secrets, or receive
-structured events. To cancel a run, cancel the asyncio task awaiting it.
+Use the `cwd`, `env`, `secrets`, `on_event`, `record`, `replay`, and `resume`
+keyword arguments to set the worker directory, pass pipeline data to `ctx.env`,
+supply secrets, receive structured events, or
+[record, replay, and resume runs](#recording-replay-and-resume). To cancel a
+run, cancel the asyncio task awaiting it.
 
 `secrets` maps each secret name to its value, for example
 `secrets={"OPENAI_API_KEY": key}`. Its keys are the names the plan may
@@ -232,7 +234,8 @@ If you register any handlers, the worker's `ready` frame must advertise
 sending `start`. In the `start` frame, the SDK lists just the registered
 hooks and omits the list when it is empty. For each invocation, the worker
 sends a `hook` frame and waits for a matching `hook_result` with an optional
-abort reason. SDK runs execute live, and replay does not fire hooks.
+abort reason. Strict replay and replayed prefix calls on resume do not fire
+hooks; live runs and live calls after a miss on resume do.
 
 In `before_dispatch`, the model's `turn.calls[].fn_arguments` and
 `turn.reasoning` reach the hook unredacted. Both skip `pii` filtering and
@@ -360,12 +363,12 @@ enough text to redact a known secret split across chunks.
 
 Only top-level conversation turns stream. The worker skips streaming for
 subagents, history-compaction summaries and calls under `pii` middleware.
-SDK runs always execute live. CLI replay of JavaScript pipelines reads
-recorded results without streaming. Streamed Anthropic turns keep the provider
-blocks the provider finished streaming, the same `raw` blocks a non-streamed
-turn returns, with the same privacy filtering. A turn keeps at most 64 blocks
-and 4 MiB of block data per attempt; blocks past either bound, and a block
-still open when the stream ends, are left out.
+Strict replay and replayed prefix calls on resume read recorded results without
+streaming in both the CLI and the SDK. Streamed Anthropic turns keep the
+provider blocks the provider finished streaming, the same `raw` blocks a
+non-streamed turn returns, with the same privacy filtering. A turn keeps at
+most 64 blocks and 4 MiB of block data per attempt; blocks past either bound,
+and a block still open when the stream ends, are left out.
 
 ## Middleware
 
@@ -418,6 +421,60 @@ def on_event(envelope: orno.EventEnvelope) -> None:
     if orno.is_event(event, "run_finished") and not event["ok"]:
         print(event["failed_nodes"], event.get("error"))
 ```
+
+## Recording, replay and resume
+
+Pass `record`, `replay`, or `resume` (each a `str` or `os.PathLike[str]`) to
+`orno.run()` to record a live run, replay a recording offline, or resume from a
+recording and write a combined tape:
+
+```python
+# Record a live run (creates a mode 0600 file; fails if it already exists)
+await orno.run(plan, pipeline, env={"STAGE": "prod"}, record="run.ndjson")
+
+# Replay offline with zero live commands, LLM calls, or MCP servers
+await orno.run(plan, pipeline, replay="run.ndjson")
+
+# Resume from a prefix and write a combined recording that replays strictly offline
+await orno.run(
+    plan,
+    pipeline,
+    env={"STAGE": "prod"},
+    resume="run.ndjson",
+    record="combined.ndjson",
+)
+```
+
+- **Recorded `env` binding on replay:** On strict `replay`, the worker sends
+  the recorded `env` in its `ready` frame and the SDK binds it as a read-only
+  mapping into `PlanContext.env` (before `plan(ctx)` runs) and `RunContext.env`,
+  overriding any live `env` argument. On `resume`, `PlanContext.env` and
+  `RunContext.env` keep your live `env`.
+- **Cross-host playback:** Recordings use format version 2 across the CLI,
+  Python, and Node.js. Set the same `workflow` name in `PlanSpec` on both sides
+  to replay or resume across hosts. To replay an SDK recording on the CLI, pass
+  `--script <pipeline.js>` to `orno replay <tape> --script <pipeline.js>`.
+- **Deferred MCP startup on resume:** When a resumed pipeline references MCP
+  servers, Orno defers MCP startup until the first live agent call after a miss.
+  An all-hit resume—or a resume with only non-agent misses when the run makes no
+  subsequent live agent call—starts zero MCP processes.
+- **Offline `callback_tools` on replay:** Omitting `tools` (`tools=None`) is
+  allowed during strict `replay` because callback tools are never invoked.
+  Passing `tools` explicitly (including `tools={}`) still runs normal handler
+  validation against `callback_tools`.
+- **Pre-start refusals:** Conflicting options (`replay` with `record` or
+  `resume`, the same normalized path for `record` and `resume`, or empty,
+  whitespace-only, or NUL-containing paths) raise `OrnoError` with
+  `kind="invalid_options"` before spawning the worker (wrong types raise
+  `TypeError`). Worker Stage 1 refusals (`tape_io`, `tape_format`, symlink
+  `invalid_options`) fail before `plan()` or the run callback runs; Stage 2
+  refusals (`plan_invalid`, `tape_identity`, `tape_privacy`,
+  `preflight_failed`) fail before the run callback runs. Both `orno.RefusalKind`
+  and `orno.RefusalErrorDetails` are exported (see
+  [SDK `refused`](https://github.com/DoctorMozg/orno/blob/master/docs/reference/errors.md#sdk-refused)).
+- **Cancellation while recording:** Cancelling the asyncio task awaiting a
+  recording run closes worker stdin and allows the worker's bounded grace exit
+  so the recording captures the interruption cleanly for later resume or replay.
 
 ## Testing offline
 

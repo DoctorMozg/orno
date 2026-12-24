@@ -6,6 +6,7 @@
 //! servers are never spawned, and their recorded lifecycle events are
 //! re-emitted around the run.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -14,6 +15,7 @@ use anyhow::{Context, Result, bail, ensure};
 use orno_core::events::{Redactor, StreamingSink};
 use orno_core::execution::{
     OnMiss, ReplayTape, RunnerConfig, ScriptRunInputs, ScriptRunner, ScriptTape, TapeHeader,
+    TapeHost,
 };
 use orno_core::node::NodeRegistry;
 use orno_core::pipeline::PipelineSpec;
@@ -35,19 +37,31 @@ struct Prepared {
 
 async fn prepare(tape: ReplayTape, recording: &Path, script: Option<&Path>) -> Result<Prepared> {
     let header = tape.header();
-    let path = script.map_or_else(|| header.script.resolve(recording), Path::to_path_buf);
+    let path = match (&header.script, script) {
+        (_, Some(script)) => script.to_path_buf(),
+        (Some(recorded), None) => recorded.resolve(recording),
+        (None, None) => bail!(
+            "`{}` was recorded by {}; pass --script <pipeline.js>",
+            recording.display(),
+            header.host,
+        ),
+    };
     let entry = ScriptEntry::read_async(&path).await?;
-    let found = entry.blake3();
-    if found != header.script.blake3 {
-        bail!(
-            "`{}` changed since it was recorded (recorded {}, found {}); \
-             replay the recording with the script it was made from, or use `orno run --resume`",
-            path.display(),
-            header.script.blake3,
-            found,
-        );
+    // A recording without a script came from an SDK host; its identity is the workflow.
+    if let Some(recorded) = &header.script {
+        let found = entry.blake3();
+        if found != recorded.blake3 {
+            bail!(
+                "`{}` changed since it was recorded (recorded {}, found {}); \
+                 replay the recording with the script it was made from, or use `orno run --resume`",
+                path.display(),
+                recorded.blake3,
+                found,
+            );
+        }
     }
     let loaded = load_script_recorded(entry, &header.env).await?;
+    tape.check_playback(TapeHost::Cli, loaded.spec.workflow.as_deref())?;
     ensure!(
         header.policy_digest == TapeHeader::policy_digest(&loaded.spec),
         "recording middleware policy does not match the pipeline"
@@ -62,7 +76,7 @@ async fn prepare(tape: ReplayTape, recording: &Path, script: Option<&Path>) -> R
         .with_context(|| format!("resolving secrets of `{}`", path.display()))?;
     let redactor = Arc::new(Redactor::for_pipeline(
         &loaded.spec,
-        &loaded.secrets,
+        &BTreeMap::new(),
         super::run::secrets::host_env,
     ));
     loaded.vm.admit_console_async(&loaded.spec, &redactor).await;
@@ -97,6 +111,13 @@ pub async fn run(recording: &Path, script: Option<&Path>, progress: bool) -> Res
         }
         result = prepare(tape, recording, script) => result?,
     };
+    if let Some(refusal) = tape.header().refused.as_ref() {
+        bail!(
+            "recording refused before start ({}): {}",
+            refusal.kind,
+            refusal.message
+        );
+    }
 
     let runner = ScriptRunner::new(
         sink.clone(),

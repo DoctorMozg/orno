@@ -361,6 +361,7 @@ class PlanSpec(TypedDict):
     mcp_servers: NotRequired[dict[str, McpServerConfig]]
     middleware: NotRequired[MiddlewareConfig]
     retry: NotRequired[RetryPolicy | None]
+    workflow: NotRequired[str | None]
 
 
 ToggleMiddlewareSettings: TypeAlias = (
@@ -574,6 +575,23 @@ class MergeResult:
     into: str
     head_sha: str
     results: tuple[MergeBranchResult, ...]
+
+
+RefusalKind: TypeAlias = Literal[
+    "invalid_options",
+    "tape_io",
+    "tape_format",
+    "tape_identity",
+    "tape_privacy",
+    "plan_invalid",
+    "preflight_failed",
+]
+
+
+class RefusalErrorDetails(TypedDict):
+    """``OrnoError.details`` for a pre-start SDK refusal."""
+
+    kind: RefusalKind
 
 
 class WorkerTimeoutDetails(TypedDict):

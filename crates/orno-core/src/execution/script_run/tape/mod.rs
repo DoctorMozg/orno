@@ -17,6 +17,7 @@
 mod order;
 mod recorder;
 mod replay;
+mod timeline;
 
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
@@ -26,7 +27,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::error::TapeError;
-use crate::events::{BudgetKind, CallMetadata, Event, NodeFailure};
+use crate::events::{BudgetKind, CallMetadata, Event, NodeFailure, RunFailure};
+use crate::execution::sdk_protocol::PreStartRefusal;
 use crate::middleware::ResolvedMiddleware;
 use crate::middleware::privacy;
 use crate::pipeline::PipelineSpec;
@@ -40,7 +42,7 @@ pub(crate) use replay::Decision;
 pub use replay::{OnMiss, ReplayTape};
 
 /// Version of the recording layout, checked on load.
-pub const TAPE_FORMAT_VERSION: u32 = 1;
+pub const TAPE_FORMAT_VERSION: u32 = 2;
 
 /// How a run records and replays its calls. The default does neither.
 #[derive(Debug, Clone, Default)]
@@ -134,13 +136,42 @@ fn relative_to(path: &Path, base: &Path) -> Option<PathBuf> {
     Some(out)
 }
 
+/// The kind of host that wrote a recording.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum TapeHost {
+    /// `orno run` with a pipeline file.
+    Cli,
+    /// The Python SDK.
+    Python,
+    /// The TypeScript SDK.
+    Node,
+}
+
+impl std::fmt::Display for TapeHost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Cli => "cli",
+            Self::Python => "python",
+            Self::Node => "node",
+        })
+    }
+}
+
 /// First line of a recording: everything a replay must pin to get the same
 /// run. `run_id` and `clock_ms` seed `Math.random`, `Date` and the fence
 /// nonce.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TapeHeader {
     pub format_version: u32,
-    pub script: ScriptRef,
+    pub host: TapeHost,
+    /// The plan's `workflow`, which lets another host play the recording.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow: Option<String>,
+    /// The pipeline file; present exactly when `host` is `cli`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script: Option<ScriptRef>,
     pub run_id: String,
     pub clock_ms: f64,
     /// The original declared `env` values, checked before recording.
@@ -148,6 +179,9 @@ pub struct TapeHeader {
     /// Effective middleware identity. An absent identity is the all-off format.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy_digest: Option<String>,
+    /// Pre-start refusal outcome when the worker refused before `started`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused: Option<PreStartRefusal>,
 }
 
 impl TapeHeader {
@@ -225,6 +259,26 @@ pub enum CallResult {
     Unsettled,
     /// The run budget withheld the reply at this finish publication.
     BudgetExceeded { budget_kind: BudgetKind },
+    /// Publisher admitted `NodeFinished` without a reply, ending the run with an internal error.
+    ProtocolFailure { message: String },
+}
+
+/// A settled call handed from an external SDK publisher to an external [`TapeRecorder`].
+#[derive(Debug, Clone)]
+pub struct RecordedCall {
+    pub node_id: String,
+    pub metadata: CallMetadata,
+    pub request_hash: String,
+    pub failure: Option<NodeFailure>,
+    pub result: CallResult,
+    pub usage: CallUsage,
+}
+
+/// Terminal run-level state committed when a recording finishes.
+pub(in crate::execution) struct TerminalRecord {
+    pub interruption: Option<InterruptStage>,
+    pub queued: Vec<QueuedCall>,
+    pub budget_breach: Option<BudgetKind>,
 }
 
 impl CallResult {
@@ -236,8 +290,7 @@ impl CallResult {
 /// What a call charged to the run budget, so a replay spends the same.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct CallUsage {
-    /// Tokens charged to the token budget; tapes before 3.0 call it `tokens`.
-    #[serde(alias = "tokens")]
+    /// Tokens charged to the token budget.
     pub total_tokens: u64,
     pub input_tokens: u64,
     pub output_tokens: u64,
@@ -296,6 +349,9 @@ impl CallEntry {
 pub(crate) struct RunEventLine {
     pub(crate) phase: TapePhase,
     pub(crate) event: Event,
+    /// Publication position of a shutdown-phase event, shared with call `order`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) position: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -354,6 +410,14 @@ pub(crate) enum TapeLine {
         run_started: bool,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         queued: Vec<QueuedCall>,
+    },
+    /// Managed startup (e.g. MCP initialization) failed before script start.
+    StartupFailed {
+        failure: RunFailure,
+    },
+    /// Run-level budget breach (specifically `BudgetKind::WallClock`, including zero-call timeouts).
+    BudgetBreached {
+        kind: BudgetKind,
     },
 }
 

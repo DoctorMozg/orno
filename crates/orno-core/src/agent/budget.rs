@@ -6,7 +6,7 @@
 //! deliberately not shared: each loop keeps its own `max_iterations`.
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use crate::events::BudgetKind;
 
@@ -60,6 +60,8 @@ pub struct BudgetScope {
     tool_calls: AtomicU32,
     /// Calls held back for this loop's own final answer.
     reserved_tool_calls: AtomicU32,
+    node_id: Option<String>,
+    first_breach: OnceLock<(BudgetKind, Option<String>)>,
     parent: Option<Arc<BudgetScope>>,
 }
 
@@ -70,6 +72,27 @@ impl BudgetScope {
         max_tokens: u64,
         max_cost_usd: Option<f64>,
         max_tool_calls: u32,
+        parent: Option<Arc<BudgetScope>>,
+    ) -> Arc<Self> {
+        Self::new_inner(max_tokens, max_cost_usd, max_tool_calls, None, parent)
+    }
+
+    /// Open an unbounded child scope tagged with `node_id` so root token/cost
+    /// breaches record the first offending call.
+    #[cfg_attr(
+        not(feature = "script"),
+        expect(dead_code, reason = "per-node attribution only serves script_run")
+    )]
+    #[must_use]
+    pub(crate) fn for_node(node_id: impl Into<String>, parent: Arc<BudgetScope>) -> Arc<Self> {
+        Self::new_inner(0, None, 0, Some(node_id.into()), Some(parent))
+    }
+
+    fn new_inner(
+        max_tokens: u64,
+        max_cost_usd: Option<f64>,
+        max_tool_calls: u32,
+        node_id: Option<String>,
         parent: Option<Arc<BudgetScope>>,
     ) -> Arc<Self> {
         Arc::new(Self {
@@ -86,8 +109,23 @@ impl BudgetScope {
             spend: Mutex::new(()),
             tool_calls: AtomicU32::new(0),
             reserved_tool_calls: AtomicU32::new(0),
+            node_id,
+            first_breach: OnceLock::new(),
             parent,
         })
+    }
+
+    /// First tagged node whose charge pushed the root scope over its token or cost limit.
+    #[cfg_attr(
+        not(feature = "script"),
+        expect(dead_code, reason = "breach attribution only serves script_run")
+    )]
+    #[must_use]
+    pub(crate) fn first_breach_node(&self) -> Option<String> {
+        let root = self.chain().last().expect("the chain includes self");
+        root.first_breach
+            .get()
+            .and_then(|(_, node_id)| node_id.clone())
     }
 
     /// USD spent by this loop and its descendants.
@@ -123,6 +161,9 @@ impl BudgetScope {
     /// a breach from the `Err` its own charge returns.
     #[must_use]
     pub fn over_limit(&self) -> Option<BudgetKind> {
+        if self.parent.is_none() {
+            return self.first_breach.get().map(|(kind, _)| *kind);
+        }
         if self.max_tokens > 0 && self.tokens_used() > self.max_tokens {
             return Some(BudgetKind::Tokens);
         }
@@ -138,10 +179,19 @@ impl BudgetScope {
     pub fn charge_cost(&self, usd: f64) -> Result<(), BudgetKind> {
         let delta = usd_to_nanos(usd);
         let _spend = self.lock_spend();
+        let node_id = self.charging_node_id();
         let mut over = false;
         for scope in self.chain() {
             let spent = saturating_fetch_add(&scope.cost_nanos, delta);
-            over |= scope.max_cost_nanos.is_some_and(|max| spent > max);
+            let crossed = scope.max_cost_nanos.is_some_and(|max| spent > max);
+            if crossed && scope.parent.is_none() {
+                drop(
+                    scope
+                        .first_breach
+                        .set((BudgetKind::Cost, node_id.map(str::to_owned))),
+                );
+            }
+            over |= crossed;
         }
         if over { Err(BudgetKind::Cost) } else { Ok(()) }
     }
@@ -227,10 +277,19 @@ impl BudgetScope {
     /// Errors: [`BudgetKind::Tokens`] when any scope on the chain is over its limit.
     pub fn charge_tokens(&self, delta: u64) -> Result<(), BudgetKind> {
         let _spend = self.lock_spend();
+        let node_id = self.charging_node_id();
         let mut over = false;
         for scope in self.chain() {
             let used = saturating_fetch_add(&scope.tokens, delta);
-            over |= scope.max_tokens > 0 && used > scope.max_tokens;
+            let crossed = scope.max_tokens > 0 && used > scope.max_tokens;
+            if crossed && scope.parent.is_none() {
+                drop(
+                    scope
+                        .first_breach
+                        .set((BudgetKind::Tokens, node_id.map(str::to_owned))),
+                );
+            }
+            over |= crossed;
         }
         if over {
             Err(BudgetKind::Tokens)
@@ -302,6 +361,10 @@ impl BudgetScope {
 
     fn chain(&self) -> impl Iterator<Item = &BudgetScope> {
         std::iter::successors(Some(self), |s| s.parent.as_deref())
+    }
+
+    fn charging_node_id(&self) -> Option<&str> {
+        self.chain().find_map(|scope| scope.node_id.as_deref())
     }
 
     pub(crate) fn lock_spend(&self) -> Option<MutexGuard<'_, ()>> {

@@ -2,7 +2,7 @@ import {
   EVENT_TYPES, HookAbort, isEvent, isReportedUsage, OrnoError, run, version, workerInfo, type AgentConfig, type AgentResult,
   type AssistantTurn, type BudgetKind, type ChatMessage, type ChatToolCall, type CmdCallOptions, type CallbackToolFn, type Effort, type EffortResolution,
   type EventEnvelope, type EventType, type HookContext, type KnownEvent, type LlmCallKind, type LoopHooks,
-  type McpDefaults, type MiddlewareConfig, type NodeFailureDetails, type RawBlock, type ReasoningPart, type ReportedUsage,
+  type McpDefaults, type MiddlewareConfig, type NodeFailureDetails, type OrnoErrorDetails, type RawBlock, type ReasoningPart, type RefusalErrorDetails, type RefusalKind, type ReportedUsage,
   type RunOptions, type RunResult, type RunUsage, type TokenUsage, type ToolDenialCode, type Plan, type PlanContext,
   type PlanSpec, type RunContext, type WorkerTimeoutDetails, type AgentCallOptions, type RunSignal,
   type SdkAgentCallOptions, type StreamDelta,
@@ -526,3 +526,57 @@ const contextualTool: CallbackToolFn = (args, context) => {
 };
 const oneArgumentTool: CallbackToolFn = (args) => args.name ?? null;
 void contextualTool, oneArgumentTool;
+
+const refusalKinds: Equal<
+  RefusalKind,
+  | "invalid_options"
+  | "tape_io"
+  | "tape_format"
+  | "tape_identity"
+  | "tape_privacy"
+  | "plan_invalid"
+  | "preflight_failed"
+> = true;
+// @ts-expect-error RefusalKind is limited to the seven snake_case refusal codes.
+const invalidRefusalKind: RefusalKind = "unknown_refusal";
+const refusalDetails: RefusalErrorDetails = { kind: "preflight_failed" };
+const refusalAsErrorDetails: OrnoErrorDetails = refusalDetails;
+void refusalKinds, invalidRefusalKind, refusalAsErrorDetails;
+
+const tapeOptionShape: Equal<
+  Pick<RunOptions, "record" | "replay" | "resume">,
+  {
+    record?: string | undefined;
+    replay?: string | undefined;
+    resume?: string | undefined;
+  }
+> = true;
+const omittedTapeOptions: RunOptions = { record: undefined, replay: undefined, resume: undefined };
+void tapeOptionShape, omittedTapeOptions;
+
+void run(broadPlan, () => undefined, { record: "run.ndjson" });
+void run(broadPlan, () => undefined, { replay: "run.ndjson" });
+void run(broadPlan, () => undefined, { resume: "base.ndjson", record: "combined.ndjson" });
+// @ts-expect-error Tape record path must be a string.
+void run(broadPlan, () => undefined, { record: 123 });
+// @ts-expect-error Tape replay path must be a string.
+void run(broadPlan, () => undefined, { replay: true });
+// @ts-expect-error Tape resume path must be a string.
+void run(broadPlan, () => undefined, { resume: ["tape.ndjson"] });
+// @ts-expect-error Tape paths cannot be null.
+const nullTapeOption: RunOptions = { record: null };
+void nullTapeOption;
+
+function inspectRefusal(error: unknown): RefusalKind | undefined {
+  if (!(error instanceof OrnoError)) return undefined;
+  if (error.details.kind === "invalid_options") {
+    const kind: RefusalKind = error.details.kind;
+    return kind;
+  }
+  if (error.details.kind === "tape_identity") {
+    const kind: RefusalKind = error.details.kind;
+    return kind;
+  }
+  return undefined;
+}
+void inspectRefusal;

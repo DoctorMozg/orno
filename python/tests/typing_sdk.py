@@ -1,6 +1,7 @@
 """Compile-time checks for the public SDK without invoking the worker."""
 
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Literal, TypedDict, assert_type
 
 import orno
@@ -31,6 +32,8 @@ from orno import (
     PlanContext,
     PlanSpec,
     ReasoningPart,
+    RefusalErrorDetails,
+    RefusalKind,
     ReportedUsage,
     RunContext,
     RunFinishedEvent,
@@ -262,6 +265,67 @@ async def run_options(secrets: Mapping[str, str]) -> None:
     await run(plan, pipeline, secrets=["API_TOKEN"])  # type: ignore[arg-type]
     await run(plan, pipeline, secrets={"API_TOKEN": 1})  # type: ignore[dict-item]
     await run(plan, pipeline, on_event_error="ignore")  # type: ignore[arg-type]
+
+
+async def check_tape_options() -> None:
+    assert_type(
+        await run(plan, pipeline, record="tape.ndjson"),
+        RunResult[dict[str, str]],
+    )
+    assert_type(
+        await run(plan, pipeline, record=Path("tape.ndjson")),
+        RunResult[dict[str, str]],
+    )
+    assert_type(
+        await run(plan, pipeline, replay="tape.ndjson"),
+        RunResult[dict[str, str]],
+    )
+    assert_type(
+        await run(plan, pipeline, replay=Path("tape.ndjson")),
+        RunResult[dict[str, str]],
+    )
+    assert_type(
+        await run(plan, pipeline, resume="tape.ndjson"),
+        RunResult[dict[str, str]],
+    )
+    assert_type(
+        await run(plan, pipeline, resume=Path("tape.ndjson")),
+        RunResult[dict[str, str]],
+    )
+    assert_type(
+        await run(plan, pipeline, resume="seed.ndjson", record=Path("combined.ndjson")),
+        RunResult[dict[str, str]],
+    )
+    await run(plan, pipeline, record=123)  # type: ignore[arg-type]
+    await run(plan, pipeline, record=b"tape.ndjson")  # type: ignore[arg-type]
+    await run(plan, pipeline, record=True)  # type: ignore[arg-type]
+    await run(plan, pipeline, replay=123)  # type: ignore[arg-type]
+    await run(plan, pipeline, replay=b"tape.ndjson")  # type: ignore[arg-type]
+    await run(plan, pipeline, replay=True)  # type: ignore[arg-type]
+    await run(plan, pipeline, resume=123)  # type: ignore[arg-type]
+    await run(plan, pipeline, resume=b"tape.ndjson")  # type: ignore[arg-type]
+    await run(plan, pipeline, resume=True)  # type: ignore[arg-type]
+
+
+def check_refusal_types(kind: RefusalKind, details: RefusalErrorDetails) -> None:
+    assert_type(
+        kind,
+        Literal[
+            "invalid_options",
+            "tape_io",
+            "tape_format",
+            "tape_identity",
+            "tape_privacy",
+            "plan_invalid",
+            "preflight_failed",
+        ],
+    )
+    assert_type(details["kind"], RefusalKind)
+    invalid: RefusalErrorDetails = {"kind": "invalid_options"}
+    identity: RefusalErrorDetails = {"kind": "tape_identity"}
+    _bad: RefusalErrorDetails = {"kind": "not_a_refusal"}  # type: ignore[typeddict-item]
+    assert_type(invalid, RefusalErrorDetails)
+    assert_type(identity, RefusalErrorDetails)
 
 
 def check_worker_info() -> None:

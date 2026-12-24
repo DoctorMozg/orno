@@ -28,7 +28,10 @@ pub use event::{CallMetadata, Event, MergeStatus, RunUsage};
 pub use failure::{BudgetKind, LlmFailure, NodeFailure, RunFailure, ToolDenialCode};
 pub use git_sink::GitEventSink;
 pub use in_memory_sink::InMemorySink;
-pub use redactor::{DeltaRedactor, RedactionSnapshot, Redactor, valid_output_schema};
+pub use redactor::{
+    DeltaRedactor, RedactionSnapshot, Redactor, protect_diagnostic_with_snapshot,
+    valid_output_schema,
+};
 pub use sink::EventSink;
 pub use streaming_sink::StreamingSink;
 
@@ -149,7 +152,8 @@ pub const ORNO_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// a rendered prompt starts with the operator instruction, and a model
 /// response starts with the direct answer — truncating either from
 /// the back keeps the part a human would actually read first.
-pub(crate) fn truncate_excerpt(s: &str, max_bytes: usize) -> String {
+#[must_use]
+pub fn truncate_excerpt(s: &str, max_bytes: usize) -> String {
     if s.len() <= max_bytes {
         return s.to_string();
     }

@@ -954,8 +954,9 @@ the call. Read the root `node_finished` event through `on_event` if you need
 the worker's outcome.
 
 On SIGTERM the SDK worker stops admitting new hooks before it publishes the
-terminal event. A hook frame already admitted can still arrive. SDK runs
-execute live, and replay does not invoke hooks.
+terminal event. A hook frame already admitted can still arrive. Strict replay
+and replayed prefix calls on resume do not invoke hooks; live runs and live
+calls after a miss on resume do.
 
 A custom `LlmTransport` and your own `McpClient` are Rust only. The SDK worker uses its built-in transport, so pick providers and endpoints with each agent's `provider`, `model` and `base_url`. For your own tools, use callback tools. Declare MCP servers under the plan's `mcp_servers`. The worker starts stdio servers and connects to HTTP servers that are already running.
 

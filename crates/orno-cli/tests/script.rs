@@ -2170,6 +2170,7 @@ fn assert_legacy_agent_input(script: &str) {
     let header = serde_json::json!({
         "type": "header",
         "format_version": TAPE_FORMAT_VERSION,
+        "host": "cli",
         "script": ScriptRef::for_recording(&path, &seed).expect("script reference"),
         "run_id": "run_test",
         "clock_ms": 1_700_000_000_000.0,

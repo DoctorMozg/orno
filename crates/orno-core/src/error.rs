@@ -81,6 +81,10 @@ pub enum ScriptError {
     /// The VM thread exited before it answered.
     #[error("the JS VM thread is gone")]
     VmUnavailable,
+
+    /// Publisher admitted `NodeFinished` without a reply, ending the run with a protected diagnostic.
+    #[error("{message}")]
+    ProtocolFailure { message: String },
 }
 
 /// A host call rejected before it becomes a node.
@@ -163,6 +167,36 @@ pub enum TapeError {
     /// Two entries claim one call id.
     #[error("recording `{path}` holds call `{node_id}` twice")]
     DuplicateCall { path: String, node_id: String },
+
+    /// The recording's host or workflow does not allow playback under this plan.
+    #[error("recording `{path}` cannot be played here: {reason}")]
+    Identity { path: String, reason: &'static str },
+
+    /// Strict replay cannot place the recorded publications in one order.
+    #[error("recording `{path}` cannot be replayed in its recorded order: {fault}")]
+    Timeline { path: String, fault: TimelineFault },
+
+    /// A recording body line could not be decoded.
+    #[error("recording `{path}` has a malformed entry at line {line}")]
+    CorruptBody { path: String, line: u64 },
+}
+
+/// Why a recording's positions do not form one publication order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[non_exhaustive]
+pub enum TimelineFault {
+    /// A shutdown-phase run event has no position.
+    #[error("a shutdown event has no position")]
+    Unpositioned,
+    /// A run event before or after the run carries a position.
+    #[error("a positioned event is outside the shutdown phase")]
+    OutsideDrain,
+    /// Two publications claim one position.
+    #[error("position {position} is used twice")]
+    Duplicate { position: u64 },
+    /// No publication holds a position below the highest one.
+    #[error("position {position} is missing")]
+    Gap { position: u64 },
 }
 
 /// Failures of the node execution dispatch path.

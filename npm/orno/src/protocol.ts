@@ -1,4 +1,6 @@
-import { protocolError, type OrnoErrorDetails } from "./errors.js";
+import {
+  protocolError, type OrnoErrorDetails, type RefusalErrorDetails, type RefusalKind, type UnknownErrorDetails,
+} from "./errors.js";
 import type { ReportedUsage, RunUsage } from "./events.js";
 import type { AssistantTurn, HookContext, HookKind, LlmCallKind, ToolResultMessage } from "./hooks.js";
 import type { BudgetKind, ToolDenialCode, ChatToolCall, ImagePart, PlanSpec, RawBlock } from "./pipeline-types.js";
@@ -113,7 +115,14 @@ export type HookFrame = HookFrameBase & (
 );
 
 export type EngineFrame =
-  | { type: "ready"; runId: string; version: string; capabilities: readonly string[] }
+  | {
+    type: "ready";
+    runId: string;
+    version: string;
+    capabilities: readonly string[];
+    env?: Readonly<Record<string, string>>;
+  }
+  | { type: "refused"; details: RefusalErrorDetails | UnknownErrorDetails; message: string }
   | { type: "started" }
   | { type: "event"; event: EventEnvelope }
   | { type: "reply"; id: number; ok: boolean; value: unknown }
@@ -210,6 +219,29 @@ function readHookFrame(data: Record<string, unknown>): HookFrame | undefined {
   return undefined;
 }
 
+const refusalKinds = new Set<string>([
+  "invalid_options", "tape_io", "tape_format", "tape_identity",
+  "tape_privacy", "plan_invalid", "preflight_failed",
+] satisfies readonly RefusalKind[]);
+
+function isRefusalKind(value: string): value is RefusalKind {
+  return refusalKinds.has(value);
+}
+
+function readReadyEnv(value: unknown): Readonly<Record<string, string>> | undefined {
+  if (value === undefined) return undefined;
+  if (!isRecord(value) || ![Object.prototype, null].includes(Object.getPrototypeOf(value))) {
+    throw protocolError("Orno emitted a ready frame with an invalid env");
+  }
+  const entries = Object.entries(value);
+  for (const [, item] of entries) {
+    if (typeof item !== "string") {
+      throw protocolError("Orno emitted a ready frame with an invalid env");
+    }
+  }
+  return Object.freeze(Object.fromEntries(entries) as Record<string, string>);
+}
+
 export function readFrame(line: string): EngineFrame {
   let data: unknown;
   try {
@@ -229,7 +261,20 @@ export function readFrame(line: string): EngineFrame {
       if (typeof data.run_id === "string" && data.run_id.length > 0
           && typeof data.version === "string" && data.version.length > 0
           && (data.capabilities === undefined || isStringArray(data.capabilities))) {
-        return { type: "ready", runId: data.run_id, version: data.version, capabilities: data.capabilities ?? [] };
+        const env = readReadyEnv(data.env);
+        return {
+          type: "ready", runId: data.run_id, version: data.version, capabilities: data.capabilities ?? [],
+          ...(env === undefined ? {} : { env }),
+        };
+      }
+      break;
+    case "refused":
+      if (typeof data.kind === "string" && data.kind.length > 0
+          && typeof data.message === "string" && data.message.length > 0) {
+        const details: RefusalErrorDetails | UnknownErrorDetails = isRefusalKind(data.kind)
+          ? { kind: data.kind }
+          : { kind: "unknown", worker_kind: data.kind };
+        return { type: "refused", details, message: data.message };
       }
       break;
     case "started":

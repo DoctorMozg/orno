@@ -40,8 +40,10 @@ Failures reading or writing a [recording](pipeline-js.md#recording-replay-and-re
 | Variant         | Fields                       | Cause                                                                                              |
 | --------------- | ---------------------------- | -------------------------------------------------------------------------------------------------- |
 | `Io`            | `path`, `#[source]`          | The file cannot be created (`--record` target exists), read, or written. A torn last line from a killed run is dropped, not an error. |
-| `Header`        | `path`, `expected`, `reason` | The first line is not a header of the format version this build reads (currently 1).               |
+| `Header`        | `path`, `expected`, `reason` | The first line is not a header of the format version this build reads, `2`. `reason` says which rule failed: the first line is missing, torn or not a header, the header names a different version (`it is version 1; record the run again with this build`), the header is malformed, a `cli` recording names no script or an SDK recording names one, or the `workflow` name is not valid. |
 | `DuplicateCall` | `path`, `node_id`            | Two entries claim one call id.                                                                     |
+| `Identity`      | `path`, `reason`             | The recording's host or workflow does not allow playback under this plan: the workflows differ, only one side names a workflow, or neither does and the hosts differ. `reason` is fixed text and never holds a workflow name, path or value. Raised by replay and resume. |
+| `Timeline`      | `path`, `fault`              | Strict replay cannot place the recorded publications in one order. `fault` is a `TimelineFault`: `Unpositioned` (`a shutdown event has no position`), `OutsideDrain` (`a positioned event is outside the shutdown phase`), `Duplicate { position }` (`position N is used twice`) or `Gap { position }` (`position N is missing`). Resume does not check positions. |
 
 ## `NodeError`
 
@@ -220,6 +222,25 @@ The worker's `ready` frame lists its `capabilities`, and the SDK treats a missin
 For an already-aborted signal, the npm SDK rejects the call locally with kind `cancelled` before the capability check.
 
 With a worker that lacks `cancel`, the Python SDK still propagates `asyncio.CancelledError` from the agent await. It logs one warning per run on `orno._run` with the worker version and raises no capability error. The worker call keeps running until it finishes or the run ends, whichever comes first. Python drops any late reply.
+
+## SDK `refused`
+
+The Python and npm SDKs raise an `OrnoError` when the SDK or the `orno sdk-run` worker refuses a run before it starts. The error's `kind` is one of the `RefusalKind` values below, and its `details` (`RefusalErrorDetails` in both SDKs) is `{ "kind": "<refusal_kind>" }`.
+
+| `kind`             | Stage                | Cause                                                                                                                                                                           |
+| ------------------ | -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `invalid_options`  | Pre-spawn, Stage 1, or Stage 2 | Invalid or conflicting SDK or tape options: combining `replay` with `record` or `resume`, passing the same file for `record` and `resume` (including symlink collisions), an empty/whitespace/NUL tape path, an invalid or missing `--host` with tape flags, an out-of-range numeric run limit, or a malformed `start` frame. |
+| `tape_io`          | Stage 1 or Stage 2   | The recording file cannot be read (`replay` or `resume`), the `record` target already exists, or the recording file cannot be created.                                          |
+| `tape_format`      | Stage 1              | The recording file is malformed, uses an unsupported format version (this build reads format `2`), contains a duplicate call entry, or fails strict replay timeline position checks. |
+| `tape_identity`    | Stage 1 or Stage 2   | The recording's host, `workflow`, middleware `policy_digest`, or (on strict replay) `env` does not match the current plan or start request.                                     |
+| `tape_privacy`     | Stage 2              | Declared `env` values or the plan's `workflow` name would be altered or blocked by secret redaction or active privacy rules when opening a `record` or `resume` run.           |
+| `plan_invalid`     | Stage 2              | The plan returned by `plan()` failed schema, secret, or semantic validation, or could not be serialized for request hashing.                                                    |
+| `preflight_failed` | Stage 2              | Runtime preflight failed before the run started (for example, missing provider credentials, an invalid endpoint, sandbox setup failure, or a missing git work tree). When `record` is active, the worker writes a refused-header recording so replaying it reproduces the same refusal. |
+
+Pre-start refusals stop the run without emitting `run_started` or `run_finished`:
+
+- **Pre-spawn and Stage 1 (before `ready`)**: local option validation (`invalid_options`) and Stage 1 worker refusals (missing or invalid input recording, existing `record` target, symlink collision) fail before `plan()` or the run callback executes.
+- **Stage 2 (after `start`, before `started`)**: plan validation, identity/policy/privacy admission, recorded pre-start refusals, and runtime preflight failures fail after `plan()` returns and before the run callback executes.
 
 ## See also
 

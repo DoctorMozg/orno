@@ -7,6 +7,19 @@ export interface ProtocolErrorDetails {
   readonly worker_version?: string | undefined;
 }
 
+export type RefusalKind =
+  | "invalid_options"
+  | "tape_io"
+  | "tape_format"
+  | "tape_identity"
+  | "tape_privacy"
+  | "plan_invalid"
+  | "preflight_failed";
+
+export interface RefusalErrorDetails {
+  readonly kind: RefusalKind;
+}
+
 export interface WorkerErrorDetails {
   readonly kind: "worker" | "transport";
   readonly exit_code?: number | null | undefined;
@@ -29,8 +42,8 @@ export interface UnknownErrorDetails {
 }
 
 export type OrnoErrorDetails = (
-  | NodeFailureDetails | RunFailure | ProtocolErrorDetails | WorkerErrorDetails
-  | WorkerTimeoutDetails | UnknownErrorDetails
+  | NodeFailureDetails | RunFailure | ProtocolErrorDetails | RefusalErrorDetails
+  | WorkerErrorDetails | WorkerTimeoutDetails | UnknownErrorDetails
 ) & {
   readonly node_id?: string | undefined;
   /** A failed run's spend, from run_finished.usage. */
