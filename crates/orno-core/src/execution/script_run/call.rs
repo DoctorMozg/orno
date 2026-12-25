@@ -1953,7 +1953,7 @@ impl MessageGuard<'_> {
     }
 }
 
-// Same denylist as `BLOCK_OPAQUE_KEYS` in `agent/loop_agent/turns.rs`.
+// Same denylist as `BLOCK_OPAQUE_KEYS` in `agent/loop_agent/turns/blocks.rs`.
 const REASONING_OPAQUE_KEYS: [&str; 7] = [
     "type",
     "id",

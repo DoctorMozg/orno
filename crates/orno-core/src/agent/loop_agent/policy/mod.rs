@@ -3,10 +3,9 @@
 //! Effect-based denials are non-terminal: the denial string goes back
 //! to the model as a `ToolResult` and the loop continues.
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, PoisonError};
+mod arguments;
+mod network;
 
-use jsonschema::Validator;
 use serde_json::Value;
 
 use crate::agent::AgentPublications;
@@ -14,21 +13,13 @@ use crate::error::{AgentError, RecoverableKind, ToolError};
 use crate::events::{Event, ToolDenialCode, redactor::Keep};
 use crate::llm::{ImagePart, OrnoChatToolCall};
 use crate::middleware::ResolvedMiddleware;
-use crate::middleware::privacy::{BlockReason, Boundary, Decision, Disposition, Payload};
 use crate::middleware::privacy::{check_json_cap, check_rendered_json};
 use crate::pipeline::{AgentPolicy, DenialRecovery};
-use crate::tool::net_guard::{first_blocked_ip, is_blocked_ip, literal_ip};
-use crate::tool::{
-    DomainRules, DomainVerdict, ToolEffects, ToolHandler, ToolInvocation, ToolOutput,
-    request_timed_out,
-};
+use crate::tool::{ToolEffects, ToolHandler, ToolInvocation, ToolOutput};
 
 use super::LoopAgent;
+pub(super) use arguments::ArgumentValidators;
 
-/// Argument names tools conventionally use for their destination. A
-/// value under one of them is gated whatever its scheme, so `file://`
-/// is denied rather than ignored.
-const URL_KEYS: [&str; 5] = ["url", "endpoint", "uri", "target", "link"];
 const TOOL_ERROR_PREFIX: &str = "error: ";
 
 // Per-call MiB bounds after Anthropic's 5 MB of base64 per image on Bedrock (10 MB on the Claude
@@ -40,35 +31,6 @@ pub(super) const MAX_TOOL_IMAGES: usize = 20;
 /// Largest sum of base64 bytes over all images one tool call may return.
 pub(super) const MAX_TOOL_IMAGES_TOTAL_BYTES: usize = 20 * 1024 * 1024;
 
-/// Every http(s) URL in a tool call's arguments, at any nesting depth,
-/// so a tool that hides its destination under an unexpected key or
-/// inside an array still goes through the gate. `Url::parse` lowercases
-/// the scheme, which makes `HTTP://` count too.
-fn extract_network_urls(args: &Value) -> Vec<reqwest::Url> {
-    let mut urls = Vec::new();
-    collect_urls(args, None, &mut urls);
-    urls
-}
-
-fn collect_urls(value: &Value, key: Option<&str>, out: &mut Vec<reqwest::Url>) {
-    match value {
-        Value::String(s) => {
-            if let Some(url) = network_url(s, key) {
-                out.push(url);
-            }
-        },
-        Value::Array(items) => items.iter().for_each(|v| collect_urls(v, key, out)),
-        Value::Object(map) => map.iter().for_each(|(k, v)| collect_urls(v, Some(k), out)),
-        _ => {},
-    }
-}
-
-fn network_url(value: &str, key: Option<&str>) -> Option<reqwest::Url> {
-    let url = reqwest::Url::parse(value).ok()?;
-    (matches!(url.scheme(), "http" | "https") || key.is_some_and(|k| URL_KEYS.contains(&k)))
-        .then_some(url)
-}
-
 /// One model-issued tool call with everything the policy gate needs.
 pub(super) struct ToolCall<'a> {
     pub(super) handler: &'a dyn ToolHandler,
@@ -77,35 +39,6 @@ pub(super) struct ToolCall<'a> {
     pub(super) middleware: &'a ResolvedMiddleware,
     pub(super) model_cap: usize,
     pub(super) validators: &'a ArgumentValidators,
-}
-
-/// Each tool's argument validator, built on its first checked call and kept for the run.
-#[derive(Default)]
-pub(super) struct ArgumentValidators(Mutex<HashMap<String, Arc<Validator>>>);
-
-impl ArgumentValidators {
-    fn for_tool(&self, handler: &dyn ToolHandler) -> Option<Arc<Validator>> {
-        let name = handler.name();
-        if let Some(validator) = self.cached(name) {
-            return Some(validator);
-        }
-        #[cfg(test)]
-        crate::middleware::pipeline::counters::record(|c| c.validator_compiles += 1);
-        let validator = Arc::new(jsonschema::validator_for(&handler.schema()).ok()?);
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(name.to_owned(), Arc::clone(&validator));
-        Some(validator)
-    }
-
-    fn cached(&self, name: &str) -> Option<Arc<Validator>> {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(name)
-            .cloned()
-    }
 }
 
 /// One refused call, as the `ToolDenied` event reports it.
@@ -136,78 +69,6 @@ impl ToolFeedback {
             images: Vec::new(),
             denial: None,
         }
-    }
-}
-
-fn protected_arguments(handler: &dyn ToolHandler, args: &Value) -> Vec<String> {
-    let mut pointers = handler.protected_argument_pointers(args);
-    let network = handler.gate_network_arguments();
-    let remote_paths = handler.protect_target_paths();
-    if network || remote_paths {
-        collect_targets(args, "", None, (network, remote_paths), &mut pointers);
-    }
-    pointers
-}
-
-fn collect_targets(
-    value: &Value,
-    pointer: &str,
-    key: Option<&str>,
-    effects: (bool, bool),
-    pointers: &mut Vec<String>,
-) {
-    let (network, remote_paths) = effects;
-    let target_key = key.is_some_and(|key| {
-        (network && URL_KEYS.contains(&key))
-            || (remote_paths && matches!(key, "path" | "paths" | "cwd" | "directory"))
-    });
-    if target_key
-        || (network
-            && value
-                .as_str()
-                .is_some_and(|text| network_url(text, key).is_some()))
-    {
-        pointers.push(pointer.to_owned());
-        return;
-    }
-    match value {
-        Value::Array(items) => {
-            for (index, item) in items.iter().enumerate() {
-                collect_targets(item, &format!("{pointer}/{index}"), key, effects, pointers);
-            }
-        },
-        Value::Object(entries) => {
-            for (key, item) in entries {
-                let token = key.replace('~', "~0").replace('/', "~1");
-                collect_targets(
-                    item,
-                    &format!("{pointer}/{token}"),
-                    Some(key),
-                    effects,
-                    pointers,
-                );
-            }
-        },
-        _ => {},
-    }
-}
-
-fn args_schema_error(name: &str, message: &str) -> AgentError {
-    AgentError::Tool {
-        name: name.to_owned(),
-        source: ToolError::InvalidArgs {
-            name: name.to_owned(),
-            message: message.to_owned(),
-        },
-    }
-}
-
-fn privacy_refusal(reason: BlockReason) -> AgentError {
-    AgentError::PrivacyBlocked {
-        decision: Decision {
-            disposition: Disposition::Blocked(reason),
-            rules: Vec::new(),
-        },
     }
 }
 
@@ -379,214 +240,6 @@ impl LoopAgent {
         })
         .await;
         format!("denied: tool `{declared}` blocked by {reason}")
-    }
-
-    async fn gate_network_urls(
-        &self,
-        call: &ToolCall<'_>,
-        inv: &mut ToolInvocation<'_>,
-        args: &Value,
-    ) -> Result<Option<(ToolDenialCode, String)>, ToolError> {
-        let name = call.handler.name();
-        let network_check = async {
-            if !call.handler.gate_network_arguments() {
-                return None;
-            }
-            if call.policy.allowed_domains.is_empty() {
-                tracing::warn!(
-                    tool.name = %name,
-                    "allow_network=true but allowed_domains is empty; every non-blocked domain is reachable",
-                );
-            }
-            for url in extract_network_urls(args) {
-                if let Some(denial) = self.url_denial(&url, call).await {
-                    return Some(denial);
-                }
-            }
-            None
-        };
-        let deadline = call
-            .handler
-            .request_timeout(args)
-            .and_then(|timeout| inv.cap_deadline(timeout));
-        if let Some(deadline) = deadline {
-            tokio::select! {
-                biased;
-                () = tokio::time::sleep_until(deadline.into()) => Err(request_timed_out(name)),
-                denial = network_check => Ok(denial),
-            }
-        } else {
-            Ok(network_check.await)
-        }
-    }
-
-    /// Why `url` must not be requested under `policy`, or `None` when it
-    /// may proceed.
-    async fn url_denial(
-        &self,
-        url: &reqwest::Url,
-        call: &ToolCall<'_>,
-    ) -> Option<(ToolDenialCode, String)> {
-        let policy = call.policy;
-        let scheme = url.scheme();
-        if scheme != "http" && scheme != "https" {
-            return Some((
-                ToolDenialCode::SchemeNotPermitted,
-                format!("scheme `{scheme}` not permitted; only http and https are allowed"),
-            ));
-        }
-        let host = url.host_str()?;
-        // Literal IPs are rejected before the domain lists so a blocked
-        // address never costs a DNS round-trip.
-        let literal = literal_ip(url);
-        if let Some(ip) = literal
-            && is_blocked_ip(ip)
-        {
-            return Some((
-                ToolDenialCode::BlockedAddress,
-                format!("IP `{ip}` is not a routable public address"),
-            ));
-        }
-        let verdict = DomainRules {
-            allowed: &policy.allowed_domains,
-            blocked: &policy.blocked_domains,
-        }
-        .check(host);
-        match verdict {
-            DomainVerdict::Blocked => {
-                return Some((
-                    ToolDenialCode::DomainBlocked,
-                    format!("blocked_domains contains `{host}`"),
-                ));
-            },
-            DomainVerdict::NotAllowed => {
-                return Some((
-                    ToolDenialCode::DomainNotAllowed,
-                    format!("allowed_domains does not contain `{host}`"),
-                ));
-            },
-            _ => {},
-        }
-        if literal.is_some() {
-            return None;
-        }
-        self.resolved_denial(host, verdict).await
-    }
-
-    /// Pre-resolve so the denial names the offending address. Open
-    /// egress fails closed on DNS errors; an allowlisted host is
-    /// trusted by the operator and its lookup failure only warns (the
-    /// connect-time guard still filters what is dialed).
-    async fn resolved_denial(
-        &self,
-        host: &str,
-        verdict: DomainVerdict,
-    ) -> Option<(ToolDenialCode, String)> {
-        match self.resolver.resolve(host).await {
-            Ok(addrs) => first_blocked_ip(&addrs, is_blocked_ip).map(|ip| {
-                (
-                    ToolDenialCode::BlockedAddress,
-                    format!("host `{host}` resolved to blocked IP `{ip}`"),
-                )
-            }),
-            Err(_) if verdict == DomainVerdict::Allowlisted => {
-                tracing::warn!(
-                    net.outcome = "allowlisted_dns_failed",
-                    "DNS resolution failed for allowlisted host; allowing request",
-                );
-                None
-            },
-            Err(e) => {
-                tracing::warn!(
-                    net.outcome = "dns_failed",
-                    "DNS resolution failed; denying request",
-                );
-                Some((
-                    ToolDenialCode::DnsFailed,
-                    format!("DNS resolution failed for host `{host}`: {e}"),
-                ))
-            },
-        }
-    }
-
-    pub(super) fn protect_denied_arguments(
-        &self,
-        middleware: &ResolvedMiddleware,
-        args: &mut Value,
-    ) {
-        if self
-            .apply_privacy(middleware, Payload::Json(args), Boundary::Content)
-            .is_err()
-        {
-            *args = Value::Object(serde_json::Map::new());
-        }
-        self.config.redactor.redact_json(args);
-    }
-
-    fn prepare_arguments(&self, call: &ToolCall<'_>, args: &mut Value) -> Result<(), AgentError> {
-        let pii = call.middleware.pii.is_some();
-        if !pii && call.handler.preserve_arguments_without_pii() {
-            return Ok(());
-        }
-
-        let secret_candidate = (!pii && !self.config.redactor.is_noop())
-            .then(|| {
-                let mut candidate = args.clone();
-                self.config.redactor.redact_json(&mut candidate);
-                candidate
-            })
-            .filter(|candidate| candidate != args);
-        if !pii && secret_candidate.is_none() {
-            return Ok(());
-        }
-
-        // The handler's full declaration is authoritative even if tool selection
-        // omitted it from the provider request.
-        let wire_name = &call.tool_call.fn_name;
-        let validator = call
-            .validators
-            .for_tool(call.handler)
-            .ok_or_else(|| args_schema_error(wire_name, "tool has an invalid argument schema"))?;
-        let protected = protected_arguments(call.handler, args);
-        let is_valid = |value: &Value| validator.is_valid(value);
-        if pii {
-            let pointers = protected.iter().map(String::as_str).collect::<Vec<_>>();
-            self.apply_privacy(
-                call.middleware,
-                Payload::Json(args),
-                Boundary::Structured {
-                    protected: &pointers,
-                    is_valid: &is_valid,
-                },
-            )?;
-        } else if let Some(candidate) = secret_candidate {
-            if protected
-                .iter()
-                .any(|path| args.pointer(path) != candidate.pointer(path))
-            {
-                return Err(privacy_refusal(BlockReason::Identity));
-            }
-            if !is_valid(&candidate) {
-                return Err(privacy_refusal(BlockReason::Schema));
-            }
-            *args = candidate;
-        }
-        let original = &call.tool_call.fn_arguments;
-        if args != original
-            && protected_arguments(call.handler, args)
-                .iter()
-                .any(|path| args.pointer(path) != original.pointer(path))
-        {
-            return Err(privacy_refusal(BlockReason::Identity));
-        }
-
-        if call.handler.validate_protected_arguments() && !is_valid(args) {
-            return Err(args_schema_error(
-                wire_name,
-                "arguments do not match the tool schema",
-            ));
-        }
-        Ok(())
     }
 
     /// The tool's output, or the denial text with its code when the policy gate refused the call.
