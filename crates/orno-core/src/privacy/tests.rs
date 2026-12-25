@@ -582,3 +582,88 @@ fn unsafe_rescan_and_evaluation_limits_block_without_mutation() {
     );
     assert_eq!(text, EMAIL);
 }
+
+#[rstest]
+#[case::no_policy_no_secret("none", "none", "clean", None)]
+#[case::no_policy_no_secret_email("none", "none", EMAIL, None)]
+#[case::no_policy_noop_secret("none", "noop", "fixture-secret-token", None)]
+#[case::no_policy_active_clean("none", "active", "clean", None)]
+#[case::no_policy_active_email("none", "active", EMAIL, None)]
+#[case::no_policy_active_secret(
+    "none",
+    "active",
+    "fixture-secret-token",
+    Some(BlockReason::Identity)
+)]
+#[case::redact_no_secret_clean("redact", "none", "clean", None)]
+#[case::redact_no_secret_email("redact", "none", EMAIL, Some(BlockReason::Identity))]
+#[case::redact_active_secret(
+    "redact",
+    "active",
+    "fixture-secret-token",
+    Some(BlockReason::Identity)
+)]
+#[case::redact_active_both(
+    "redact",
+    "active",
+    "synthetic@example.test fixture-secret-token",
+    Some(BlockReason::Identity)
+)]
+#[case::block_no_secret_email("block", "none", EMAIL, Some(BlockReason::Rule))]
+#[case::block_active_both(
+    "block",
+    "active",
+    "synthetic@example.test fixture-secret-token",
+    Some(BlockReason::Rule)
+)]
+#[case::invalid_no_secret_clean("invalid", "none", "clean", Some(BlockReason::InvalidPolicy))]
+#[case::invalid_active_secret(
+    "invalid",
+    "active",
+    "fixture-secret-token",
+    Some(BlockReason::InvalidPolicy)
+)]
+fn check_identity_covers_policy_and_secret_matrix(
+    #[case] pii_mode: &str,
+    #[case] secret_mode: &str,
+    #[case] input: &str,
+    #[case] expected_block: Option<BlockReason>,
+) {
+    let middleware = match pii_mode {
+        "none" => None,
+        "redact" => Some(policy(vec![email(PrivacyAction::Redact)], vec![])),
+        "block" => Some(policy(vec![email(PrivacyAction::Block)], vec![])),
+        "invalid" => Some(policy(
+            vec![regex("fixture", "[", PrivacyAction::Redact)],
+            vec![],
+        )),
+        other => panic!("unexpected pii mode: {other}"),
+    };
+    let noop = Redactor::default();
+    let active = Redactor::new(&BTreeMap::from([(
+        "fixture".to_owned(),
+        "fixture-secret-token".to_owned(),
+    )]));
+    let secrets = match secret_mode {
+        "none" => None,
+        "noop" => Some(&noop),
+        "active" => Some(&active),
+        other => panic!("unexpected secret mode: {other}"),
+    };
+
+    let got = crate::middleware::privacy::check_identity(input, middleware.as_ref(), secrets);
+    match expected_block {
+        None => assert_eq!(got, Ok(())),
+        Some(reason) => {
+            let decision = got.expect_err("identity check must block");
+            assert_eq!(decision.disposition, Disposition::Blocked(reason));
+            if pii_mode == "redact" && input.contains(EMAIL)
+                || pii_mode == "block" && input.contains(EMAIL)
+            {
+                assert_eq!(decision.rules, vec![report("email", EntityType::Email, 1)]);
+            } else {
+                assert!(decision.rules.is_empty());
+            }
+        },
+    }
+}

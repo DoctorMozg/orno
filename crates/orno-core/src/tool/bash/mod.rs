@@ -13,7 +13,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use tracing::{debug, instrument};
 
-use super::{ToolEffect, ToolHandler, ToolInvocation, deadline_expired, protect_jail_diagnostic};
+use super::{ToolEffect, ToolHandler, ToolInvocation, deadline_expired};
 use crate::error::ToolError;
 use crate::middleware::command::CommandIdentity;
 use crate::sandbox::SandboxBackend;
@@ -146,14 +146,15 @@ impl BashHandler {
         let requested = requested_timeout(timeout_secs)?;
         inv.effective_timeout("Bash", Some(requested))?;
 
-        let private_capture = inv.pii_policy().is_some();
+        let privacy = inv.privacy();
+        let private_capture = privacy.pii_policy().is_some();
         if private_capture {
-            inv.check_effect_identity(&command)?;
+            privacy.check_identity(&command)?;
         }
         if let Some(cwd) = &cwd
             && (private_capture || inv.sandbox.is_some())
         {
-            inv.check_effect_identity(cwd)?;
+            privacy.check_identity(cwd)?;
         }
         let prepare = self.command(&inv, &command, cwd.as_deref());
         let mut cmd = match inv.deadline {
@@ -162,7 +163,7 @@ impl BashHandler {
                 .map_err(|_| deadline_expired("Bash"))?,
             None => prepare.await,
         }
-        .map_err(|error| protect_jail_diagnostic(&inv, error))?;
+        .map_err(|error| privacy.protect_jail_diagnostic(error))?;
         apply_child_env(&mut cmd, inv.bash_env, inv.sandbox.is_some())?;
 
         let identity = enable_projection
@@ -178,7 +179,7 @@ impl BashHandler {
         );
         let mut captured = capture_command_for(&mut cmd, timeout, identity, private_capture)
             .await
-            .map_err(|error| protect_jail_diagnostic(&inv, error))?;
+            .map_err(|error| privacy.protect_jail_diagnostic(error))?;
         captured.protect_streams(&inv)?;
         captured.trace_completion();
         Ok(captured)

@@ -2,7 +2,7 @@
 
 use crate::error::ToolError;
 use crate::events::ToolDenialCode;
-use crate::middleware::privacy::{self, BlockReason, Boundary, Decision, Disposition, Payload};
+use crate::middleware::privacy::Decision;
 
 use super::super::ToolInvocation;
 use super::super::net_guard::{DomainRules, DomainVerdict, is_blocked_ip, literal_ip};
@@ -48,9 +48,8 @@ impl WebFetchHandler {
         target: &str,
         inv: &ToolInvocation<'_>,
     ) -> Result<(), Decision> {
-        let pii = inv.middleware.filter(|policy| policy.pii.is_some());
-        let redactor = inv.redactor.filter(|redactor| !redactor.is_noop());
-        if pii.is_none() && redactor.is_none() {
+        let privacy = inv.privacy();
+        if !privacy.has_identity_protection() {
             return Ok(());
         }
         let normalized = reqwest::Url::parse(target).ok();
@@ -61,24 +60,9 @@ impl WebFetchHandler {
                 .filter(|normalized| *normalized != target),
         );
         for candidate in candidates {
-            for mut value in std::iter::once(candidate.to_owned()).chain(decode_target(candidate)) {
-                let decision = if let Some(middleware) = pii {
-                    privacy::apply(
-                        Payload::Text(&mut value),
-                        Boundary::Identity,
-                        middleware,
-                        redactor,
-                    )
-                } else if redactor.is_some_and(|redactor| redactor.redact(&value).as_ref() != value)
-                {
-                    Decision {
-                        disposition: Disposition::Blocked(BlockReason::Identity),
-                        rules: Vec::new(),
-                    }
-                } else {
-                    continue;
-                };
-                if matches!(decision.disposition, Disposition::Blocked(_)) {
+            let decoded = decode_target(candidate);
+            for value in std::iter::once(candidate).chain(decoded.as_deref()) {
+                if let Err(decision) = privacy.check_identity_decision(value) {
                     tracing::event!(
                         target: "orno_core::tool::web_fetch",
                         tracing::Level::WARN,

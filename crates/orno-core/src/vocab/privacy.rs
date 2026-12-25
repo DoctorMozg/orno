@@ -84,3 +84,14 @@ pub struct Decision {
     pub disposition: Disposition,
     pub rules: Vec<RuleCount>,
 }
+
+impl Decision {
+    /// Return `Err(self)` when blocked, otherwise `Ok(self)`.
+    pub(crate) fn into_result(self) -> Result<Self, Self> {
+        if matches!(self.disposition, Disposition::Blocked(_)) {
+            Err(self)
+        } else {
+            Ok(self)
+        }
+    }
+}

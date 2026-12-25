@@ -1,4 +1,4 @@
-use super::super::super::{ToolInvocation, protect_jail_diagnostic};
+use super::super::super::ToolInvocation;
 use super::*;
 use crate::error::RecoverableKind;
 
@@ -74,7 +74,7 @@ fn directory_revalidation_preserves_io_kind_with_safe_diagnostic(
         ))
     })
     .unwrap_err();
-    let err = protect_jail_diagnostic(&inv, err);
+    let err = inv.privacy().protect_jail_diagnostic(err);
 
     match err {
         ToolError::Invocation { name, source } => {

@@ -10,7 +10,7 @@ use crate::control::{BudgetScope, CancelSignal};
 use crate::error::ToolError;
 use crate::events::Redactor;
 use crate::middleware::ResolvedMiddleware;
-use crate::middleware::privacy::{self, BlockReason, Boundary, Decision, Disposition, Payload};
+use crate::middleware::privacy::{self, Decision};
 use crate::pipeline::{BashEnv, Root, SearchPolicy};
 use crate::sandbox::SandboxSpec;
 use crate::util::render_error_chain;
@@ -18,9 +18,6 @@ use crate::util::render_error_chain;
 use super::DomainRules;
 
 /// Per-call context threaded from `LoopAgent` into `ToolHandler::invoke`.
-/// Bundled into a struct so the handler surface stays below the project's
-/// four-parameter threshold and so additions (tracing spans, cancellation
-/// tokens, …) land without churning every handler signature.
 ///
 /// `SubagentHandler` uses `depth` to bound recursion and `run_id` /
 /// `node_id` to emit `SubagentStarted` / `SubagentCompleted` events on
@@ -152,37 +149,98 @@ impl<'a> ToolInvocation<'a> {
         self.deadline
     }
 
+    pub(super) fn privacy(&self) -> ToolPrivacy<'a> {
+        ToolPrivacy {
+            middleware: self.middleware,
+            redactor: self.redactor,
+        }
+    }
+
     pub(crate) fn pii_policy(&self) -> Option<&ResolvedMiddleware> {
+        self.privacy().pii_policy()
+    }
+}
+
+/// Privacy and secret-redaction view over a [`ToolInvocation`].
+#[derive(Clone, Copy)]
+pub(super) struct ToolPrivacy<'a> {
+    middleware: Option<&'a ResolvedMiddleware>,
+    redactor: Option<&'a Redactor>,
+}
+
+impl<'a> ToolPrivacy<'a> {
+    pub(super) fn pii_policy(self) -> Option<&'a ResolvedMiddleware> {
         self.middleware.filter(|policy| policy.pii.is_some())
     }
 
-    pub(super) fn has_identity_protection(&self) -> bool {
-        self.pii_policy().is_some() || self.redactor.is_some_and(|redactor| !redactor.is_noop())
+    pub(super) fn active_redactor(self) -> Option<&'a Redactor> {
+        self.redactor.filter(|redactor| !redactor.is_noop())
     }
 
-    pub(super) fn check_effect_identity(&self, value: &str) -> Result<(), ToolError> {
-        let decision = if let Some(policy) = self.pii_policy() {
-            privacy::apply(
-                Payload::Text(&mut value.to_owned()),
-                Boundary::Identity,
-                policy,
-                self.redactor,
-            )
-        } else if self
-            .redactor
-            .is_some_and(|redactor| redactor.redact(value) != value)
-        {
-            Decision {
-                disposition: Disposition::Blocked(BlockReason::Identity),
-                rules: Vec::new(),
-            }
-        } else {
-            return Ok(());
-        };
-        if matches!(decision.disposition, Disposition::Blocked(_)) {
-            return Err(ToolError::PrivacyBlocked { decision });
+    pub(super) fn has_identity_protection(self) -> bool {
+        self.pii_policy().is_some() || self.active_redactor().is_some()
+    }
+
+    pub(super) fn check_identity_decision(self, value: &str) -> Result<(), Decision> {
+        privacy::check_identity(value, self.middleware, self.redactor)
+    }
+
+    pub(super) fn check_identity(self, value: &str) -> Result<(), ToolError> {
+        self.check_identity_decision(value)
+            .map_err(|decision| ToolError::PrivacyBlocked { decision })
+    }
+
+    pub(super) fn protect_jail_diagnostic(self, error: ToolError) -> ToolError {
+        // Failed resolution can contain both the supplied alias and the unchecked canonical path.
+        let protect_all = self.pii_policy().is_some();
+        match error {
+            ToolError::Denied { code, reason } => ToolError::Denied {
+                code,
+                reason: if protect_all {
+                    "file path failed jail validation".into()
+                } else {
+                    match self.redactor {
+                        Some(redactor) => redactor.redact(&reason).into_owned(),
+                        None => reason,
+                    }
+                },
+            },
+            ToolError::Invocation { name, source } => {
+                let kind = source
+                    .downcast_ref::<std::io::Error>()
+                    .map_or(std::io::ErrorKind::Other, std::io::Error::kind);
+                let source = if protect_all {
+                    Box::new(std::io::Error::new(kind, "file path resolution failed"))
+                } else if let Some(redactor) = self.redactor {
+                    let diagnostic = render_error_chain(source.as_ref());
+                    let safe = redactor.redact(&diagnostic);
+                    if safe == diagnostic {
+                        source
+                    } else {
+                        Box::new(std::io::Error::new(kind, safe.into_owned()))
+                    }
+                } else {
+                    source
+                };
+                ToolError::Invocation { name, source }
+            },
+            ToolError::Recoverable {
+                name,
+                kind,
+                message,
+            } => ToolError::Recoverable {
+                name,
+                kind,
+                message: if protect_all {
+                    "file path resolution failed".into()
+                } else if let Some(redactor) = self.redactor {
+                    redactor.redact(&message).into_owned()
+                } else {
+                    message
+                },
+            },
+            other => other,
         }
-        Ok(())
     }
 }
 
@@ -200,59 +258,6 @@ pub(crate) fn request_timed_out(name: &str) -> ToolError {
         name: name.to_owned(),
         kind: crate::error::RecoverableKind::Timeout,
         message: "request timed out".to_owned(),
-    }
-}
-
-pub(super) fn protect_jail_diagnostic(inv: &ToolInvocation<'_>, error: ToolError) -> ToolError {
-    // Failed resolution can contain both the supplied alias and the unchecked canonical path.
-    let protect_all = inv.pii_policy().is_some();
-    match error {
-        ToolError::Denied { code, reason } => ToolError::Denied {
-            code,
-            reason: if protect_all {
-                "file path failed jail validation".into()
-            } else {
-                match inv.redactor {
-                    Some(redactor) => redactor.redact(&reason).into_owned(),
-                    None => reason,
-                }
-            },
-        },
-        ToolError::Invocation { name, source } => {
-            let kind = source
-                .downcast_ref::<std::io::Error>()
-                .map_or(std::io::ErrorKind::Other, std::io::Error::kind);
-            let source = if protect_all {
-                Box::new(std::io::Error::new(kind, "file path resolution failed"))
-            } else if let Some(redactor) = inv.redactor {
-                let diagnostic = render_error_chain(source.as_ref());
-                let safe = redactor.redact(&diagnostic);
-                if safe == diagnostic {
-                    source
-                } else {
-                    Box::new(std::io::Error::new(kind, safe.into_owned()))
-                }
-            } else {
-                source
-            };
-            ToolError::Invocation { name, source }
-        },
-        ToolError::Recoverable {
-            name,
-            kind,
-            message,
-        } => ToolError::Recoverable {
-            name,
-            kind,
-            message: if protect_all {
-                "file path resolution failed".into()
-            } else if let Some(redactor) = inv.redactor {
-                redactor.redact(&message).into_owned()
-            } else {
-                message
-            },
-        },
-        other => other,
     }
 }
 

@@ -13,7 +13,7 @@ use tracing::instrument;
 
 use super::fs_util::{MAX_FILE_BYTES, run_blocking};
 use super::path_guard::{Access, jail_file_with_trace};
-use super::{ToolEffect, ToolHandler, ToolInvocation, protect_jail_diagnostic};
+use super::{ToolEffect, ToolHandler, ToolInvocation};
 use crate::error::ToolError;
 use crate::events::redactor::ReadMatcher;
 use crate::middleware::privacy::{BlockReason, Decision, Disposition};
@@ -103,12 +103,13 @@ impl ToolHandler for ReadHandler {
             max_bytes: byte_budget(inv.output_cap),
         };
 
-        let protected = inv.has_identity_protection();
+        let privacy = inv.privacy();
+        let protected = privacy.has_identity_protection();
         let resolved = jail_file_with_trace(inv.roots, &path, Access::Read, protected)
             .await
-            .map_err(|e| protect_jail_diagnostic(&inv, e))?;
-        inv.check_effect_identity(&resolved.to_string_lossy())?;
-        let scan = if inv.pii_policy().is_some() {
+            .map_err(|e| privacy.protect_jail_diagnostic(e))?;
+        privacy.check_identity(&resolved.to_string_lossy())?;
+        let scan = if privacy.pii_policy().is_some() {
             Scan::Configured
         } else if let Some(redactor) = inv.redactor.filter(|_| protected) {
             let matcher = redactor.snapshot_for_read();
@@ -121,7 +122,7 @@ impl ToolHandler for ReadHandler {
         };
         let page = run_blocking("Read", move || read_window(&resolved, window, scan))
             .await
-            .map_err(|e| protect_jail_diagnostic(&inv, e))?;
+            .map_err(|e| privacy.protect_jail_diagnostic(e))?;
         match inv.redactor {
             Some(redactor) => {
                 redactor.with_snapshot(|snapshot| render(page, window, &inv, Some(snapshot)))

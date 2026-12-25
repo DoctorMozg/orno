@@ -20,11 +20,11 @@ use super::path_guard::{Access, jail_path};
 use super::search_util::{
     PathMatcher, Skipped, push_skipped_line, run_search, visit_ordered_files,
 };
-use super::{ToolEffect, ToolHandler, ToolInvocation, protect_jail_diagnostic};
+use super::{ToolEffect, ToolHandler, ToolInvocation};
 use crate::error::ToolError;
 use crate::events::Redactor;
 use crate::middleware::ResolvedMiddleware;
-use crate::middleware::privacy::{self, Boundary, Disposition, Payload};
+use crate::middleware::privacy::{self, Boundary, Payload};
 use crate::pipeline::SearchPolicy;
 
 const DEFAULT_MAX_RESULTS: u32 = 200;
@@ -100,10 +100,11 @@ impl ToolHandler for GrepHandler {
         };
         let limit = query.limit;
 
-        let pii = inv.pii_policy();
+        let privacy = inv.privacy();
+        let pii = privacy.pii_policy();
         let safe_error = |error| {
             if pii.is_some() {
-                protect_jail_diagnostic(&inv, error)
+                privacy.protect_jail_diagnostic(error)
             } else {
                 error
             }
@@ -231,10 +232,9 @@ fn protect_match(
     middleware: &ResolvedMiddleware,
     redactor: Option<&Redactor>,
 ) -> Result<(), ToolError> {
-    let decision = privacy::apply(Payload::Text(text), Boundary::Content, middleware, redactor);
-    if matches!(decision.disposition, Disposition::Blocked(_)) {
-        return Err(ToolError::PrivacyBlocked { decision });
-    }
+    privacy::apply(Payload::Text(text), Boundary::Content, middleware, redactor)
+        .into_result()
+        .map_err(|decision| ToolError::PrivacyBlocked { decision })?;
     Ok(())
 }
 

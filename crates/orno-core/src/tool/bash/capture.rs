@@ -9,7 +9,7 @@ use tokio::process::Command;
 use crate::error::{RecoverableKind, ToolError};
 use crate::events::{Redactor, truncate_excerpt};
 use crate::middleware::command::{self, CapturedOutput, CommandIdentity, Termination};
-use crate::middleware::privacy::{self, Boundary, Disposition, Payload};
+use crate::middleware::privacy::{self, Boundary, Payload};
 use crate::util::child_guard::{
     CaptureOptions, ChildGuard, Collected, Finished, StreamCapture, signal_from_status,
 };
@@ -227,7 +227,9 @@ fn render_stream<'a>(stream: &'a StreamCapture, omitted: bool, name: &str) -> Co
 }
 
 fn protect_stream(stream: &mut StreamCapture, inv: &ToolInvocation<'_>) -> Result<bool, ToolError> {
-    let pii = inv.middleware.filter(|policy| policy.pii.is_some());
+    let privacy = inv.privacy();
+    let pii = privacy.pii_policy();
+    let redactor = privacy.active_redactor();
     if !stream.is_complete() {
         if pii.is_some() {
             stream.prefix.bytes.clear();
@@ -235,13 +237,12 @@ fn protect_stream(stream: &mut StreamCapture, inv: &ToolInvocation<'_>) -> Resul
             stream.verified_line_prefix_end = None;
             return Ok(true);
         }
-        if let Some(redactor) = inv.redactor.filter(|redactor| !redactor.is_noop()) {
+        if let Some(redactor) = redactor {
             redact_partial_stream(stream, redactor);
         }
         return Ok(false);
     }
 
-    let redactor = inv.redactor.filter(|redactor| !redactor.is_noop());
     if pii.is_none() && redactor.is_none() {
         return Ok(false);
     }
@@ -253,15 +254,14 @@ fn protect_stream(stream: &mut StreamCapture, inv: &ToolInvocation<'_>) -> Resul
     let decoded = String::from_utf8_lossy(&bytes);
     let mut text = decoded.to_string();
     if let Some(policy) = pii {
-        let decision = privacy::apply(
+        privacy::apply(
             Payload::Text(&mut text),
             Boundary::Content,
             policy,
             redactor,
-        );
-        if matches!(decision.disposition, Disposition::Blocked(_)) {
-            return Err(ToolError::PrivacyBlocked { decision });
-        }
+        )
+        .into_result()
+        .map_err(|decision| ToolError::PrivacyBlocked { decision })?;
     } else if let Some(redactor) = redactor {
         text = redactor.redact(&text).into_owned();
     }
