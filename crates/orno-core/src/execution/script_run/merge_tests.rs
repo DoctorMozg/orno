@@ -608,13 +608,22 @@ async fn a_missing_git_identity_rejects_the_merge_before_anything_is_committed(
     for (key, value) in known {
         fx.git(&["config", key, value]);
     }
-    let author = crate::util::git::attempt(&fx.path(), &["var", "GIT_AUTHOR_IDENT"]).await;
-    assert!(!author.expect("git runs").success, "git knows an author");
+    for (role, identified) in [
+        ("GIT_COMMITTER_IDENT", !known.is_empty()),
+        ("GIT_AUTHOR_IDENT", false),
+    ] {
+        let found = crate::util::git::attempt(&fx.path(), &["var", role]).await;
+        assert_eq!(found.expect("git runs").success, identified, "{role}");
+    }
     let s = merge_script(
         r#"const a = await mk("a"); await put(a, "fa.txt", "A");
            let message = "merged";
            try { await ctx.merge({ into, branches: [a] }); } catch (e) { message = e.message; }
-           const git = async (...args) => (await ctx.cmd.git(args, { workspace: a })).stdout.trim();
+           const git = async (...args) => {
+             const done = await ctx.cmd.git(args, { workspace: a });
+             if (!done.ok) throw new Error(done.stderr);
+             return done.stdout.trim();
+           };
            return {
              message,
              base: a.base_sha,
