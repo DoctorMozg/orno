@@ -1,6 +1,8 @@
 use rstest::rstest;
 
 use super::*;
+#[cfg(unix)]
+use crate::error::MergeError;
 use crate::events::InMemorySink;
 use crate::util::git::test_repo;
 
