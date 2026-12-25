@@ -1122,31 +1122,8 @@ mod bootstrap_isolation {
     use crate::script::run_tests::with_recovery_deadline;
     use crate::script::{RunParams, ScriptEvent};
     use crate::test_support::trace_capture::{
-        TRACE_CAPTURE_LOCK, capture_drain, install_global_capture,
+        BufferWriter, TRACE_CAPTURE_LOCK, capture_drain, install_global_capture,
     };
-
-    #[derive(Clone)]
-    struct CaptureWriter(Arc<Mutex<Vec<u8>>>);
-
-    struct CaptureGuard(Arc<Mutex<Vec<u8>>>);
-
-    impl std::io::Write for CaptureGuard {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().expect("capture lock").write(buf)
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CaptureWriter {
-        type Writer = CaptureGuard;
-
-        fn make_writer(&'a self) -> Self::Writer {
-            CaptureGuard(Arc::clone(&self.0))
-        }
-    }
 
     #[test]
     fn host_handoff_is_absent_during_top_level_of_entry_without_orno_import() {
@@ -1329,7 +1306,7 @@ mod bootstrap_isolation {
         );
         let buf = Arc::new(Mutex::new(Vec::new()));
         let subscriber = tracing_subscriber::fmt()
-            .with_writer(CaptureWriter(Arc::clone(&buf)))
+            .with_writer(BufferWriter(Arc::clone(&buf)))
             .with_max_level(tracing::Level::WARN)
             .finish();
         let redactor = Arc::new(Redactor::new(&BTreeMap::new()));
@@ -1631,7 +1608,7 @@ mod bootstrap_isolation {
             }\n";
         let buf = Arc::new(Mutex::new(Vec::new()));
         let subscriber = tracing_subscriber::fmt()
-            .with_writer(CaptureWriter(Arc::clone(&buf)))
+            .with_writer(BufferWriter(Arc::clone(&buf)))
             .with_max_level(tracing::Level::INFO)
             .finish();
         let redactor = Arc::new(Redactor::new(&BTreeMap::new()));

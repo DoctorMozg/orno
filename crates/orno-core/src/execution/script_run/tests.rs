@@ -15,6 +15,8 @@ use crate::node::{
     ShellExecutor, WorktreeExecutor,
 };
 use crate::script::{CallRequest, ExternalReply, ExternalSettlement, ScriptLimits};
+use crate::test_support::agent::HighEffortTransport;
+use crate::test_support::sink::HoldingSink;
 use crate::tool::SubagentHandler;
 use crate::util::read_tape;
 
@@ -3130,27 +3132,6 @@ async fn pii_child_cache_counts_stay_out_of_a_plain_parent_result_and_tape() {
     );
 }
 
-/// Echoes the prompt and reports that the endpoint received `high`.
-struct HighEffortTransport;
-
-#[async_trait::async_trait]
-impl LlmTransport for HighEffortTransport {
-    async fn complete(&self, req: LlmRequest) -> Result<LlmResponse, LlmError> {
-        Ok(text_reply(&format!("echo: {}", req.prompt)))
-    }
-
-    async fn resolve_effort(
-        &self,
-        req: &LlmRequest,
-        _policy: &crate::llm::DestinationPolicy,
-    ) -> Option<crate::llm::EffortResolution> {
-        req.effort.map(|requested| crate::llm::EffortResolution {
-            requested,
-            resolved: Some("high".to_string()),
-        })
-    }
-}
-
 #[rstest::rstest]
 #[case::substituted(Some("XHIGH"), true, json!({ "requested": "XHIGH", "resolved": "high" }))]
 #[case::endpoint_default(Some("HIGH"), false, json!({ "requested": "HIGH", "resolved": null }))]
@@ -3172,7 +3153,9 @@ async fn agent_result_effort_reports_the_requested_and_resolved_level(
     let setup = TapeSetup {
         agent_executor: resolving.then(|| {
             Arc::new(AgentExecutor::with_defaults(
-                Arc::new(HighEffortTransport),
+                Arc::new(HighEffortTransport(crate::llm::ScriptedTransport::new(
+                    vec![text_reply("done")],
+                ))),
                 Arc::new(InMemorySink::new()),
             )) as Arc<dyn NodeExecutor>
         }),
@@ -3745,24 +3728,6 @@ mod u11_nested_cutoff {
         })
     }
 
-    #[derive(Default)]
-    struct LeafTerminalGate {
-        events: InMemorySink,
-        parked: Notify,
-        release: Notify,
-    }
-
-    #[async_trait]
-    impl EventSink for LeafTerminalGate {
-        async fn record(&self, event: Event) {
-            if matches!(&event, Event::LlmRequestFailed { model, .. } if model == "fixture-leaf") {
-                self.parked.notify_one();
-                self.release.notified().await;
-            }
-            self.events.record(event).await;
-        }
-    }
-
     #[derive(Clone, Copy)]
     enum RunnerCutoff {
         CancelCall,
@@ -3832,7 +3797,9 @@ mod u11_nested_cutoff {
     ) {
         let run_timeout = matches!(cutoff, RunnerCutoff::RunTimeout);
         let budget_secs = if run_timeout { 2 } else { 20 };
-        let sink = Arc::new(LeafTerminalGate::default());
+        let sink = Arc::new(HoldingSink::before(
+            |event| matches!(event, Event::LlmRequestFailed { model, .. } if model == "fixture-leaf"),
+        ));
         let (runner, inputs) = backpressured_runner(sink.clone(), budget_secs);
         let (events, receiver) = tokio::sync::mpsc::unbounded_channel();
         let (replies, mut reply) = tokio::sync::mpsc::unbounded_channel();
@@ -3846,7 +3813,7 @@ mod u11_nested_cutoff {
         }
         events.send(ScriptEvent::Call(call)).expect("queue call");
         let host = async {
-            sink.parked.notified().await;
+            sink.entered.notified().await;
             if !matches!(cutoff, RunnerCutoff::CallTimeout) {
                 handle.cancel();
             }

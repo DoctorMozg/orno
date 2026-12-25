@@ -5,9 +5,9 @@ use crate::llm::{ScriptedTransport, Usage};
 use crate::middleware::cache::ReportedUsage;
 use crate::pipeline::Price;
 use crate::test_support::agent;
+use crate::test_support::trace_capture::BufferWriter;
 use rstest::rstest;
 use serde_json::{Value, json};
-use std::io::{self, Write};
 use tracing::instrument::WithSubscriber;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -360,19 +360,6 @@ async fn old_scripted_response_json_retains_its_fields() {
     assert_eq!(response.tool_calls[0].fn_arguments, json!({"path": "a"}));
 }
 
-#[derive(Clone, Default)]
-struct TraceBuffer(Arc<Mutex<Vec<u8>>>);
-
-impl Write for TraceBuffer {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0.lock().unwrap().write(bytes)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
 fn assert_canaries_absent(rendered: &str, canaries: &[&str], surface: &str) {
     assert!(
         canaries.iter().all(|&canary| !rendered.contains(canary)),
@@ -423,10 +410,9 @@ async fn provider_bodies_stay_out_of_trace_diagnostics_and_success_errors() {
     const USAGE_CANARY: &str = "u6-malformed-usage-canary";
     const TRACE_MARKER: &str = "U6 trace capture is active";
 
-    let traces = TraceBuffer::default();
-    let writer = traces.clone();
+    let traces = BufferWriter::default();
     let subscriber = tracing_subscriber::fmt()
-        .with_writer(move || writer.clone())
+        .with_writer(traces.clone())
         .with_max_level(tracing::Level::TRACE)
         .json()
         .finish();

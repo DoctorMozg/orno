@@ -3,13 +3,14 @@ use crate::agent::{Agent, AgentOutput, AgentRequest, BudgetScope};
 use crate::error::{AgentError, LlmError};
 use crate::events::{Event, EventEnvelope, InMemorySink, LlmFailure, Redactor};
 use crate::llm::{
-    DestinationPolicy, DummyTransport, Effort, EffortResolution, LlmRequest, LlmResponse,
-    LlmTransport, ScriptedTransport, Usage,
+    DummyTransport, Effort, EffortResolution, LlmRequest, LlmResponse, LlmTransport,
+    ScriptedTransport, Usage,
 };
 use crate::middleware::ResolvedMiddleware;
 use crate::middleware::cache::{CacheTtl, PromptCacheSettings};
 use crate::middleware::privacy::{PiiSettings, PrivacyAction, Recognizer};
 use crate::pipeline::Price;
+use crate::test_support::agent::HighEffortTransport;
 use crate::test_support::agent::{FailingTransport, request};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -1120,27 +1121,6 @@ async fn cache_write_without_a_ttl_split_is_priced_at_the_prompt_cache_ttl(
         "expected {expected_cost}, got {wire_cost}"
     );
     assert!((output.total_cost_usd.unwrap() - expected_cost).abs() < 1e-9);
-}
-
-/// Scripted replies from a transport that reports the endpoint received `high`.
-struct HighEffortTransport(ScriptedTransport);
-
-#[async_trait::async_trait]
-impl LlmTransport for HighEffortTransport {
-    async fn complete(&self, req: LlmRequest) -> Result<LlmResponse, LlmError> {
-        self.0.complete(req).await
-    }
-
-    async fn resolve_effort(
-        &self,
-        req: &LlmRequest,
-        _policy: &DestinationPolicy,
-    ) -> Option<EffortResolution> {
-        req.effort.map(|requested| EffortResolution {
-            requested,
-            resolved: Some("high".into()),
-        })
-    }
 }
 
 #[rstest::rstest]

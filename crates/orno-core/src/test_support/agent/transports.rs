@@ -4,7 +4,11 @@ use std::sync::Mutex;
 use async_trait::async_trait;
 
 use crate::error::LlmError;
-use crate::llm::{Effort, LlmRequest, LlmResponse, LlmTransport, OrnoChatMessage};
+use crate::llm::dummy::ScriptedTransport;
+use crate::llm::{
+    DestinationPolicy, Effort, EffortResolution, LlmRequest, LlmResponse, LlmTransport,
+    OrnoChatMessage,
+};
 use crate::pipeline::RetryPolicy;
 
 /// Transport stub that returns a caller-chosen `LlmError`. Lives in the test
@@ -233,5 +237,26 @@ impl LlmTransport for CapturingTransport {
             0
         };
         crate::middleware::budget::wire_input_bytes(req) + overhead
+    }
+}
+
+/// Scripted replies from a transport that reports the endpoint received `high`.
+pub(crate) struct HighEffortTransport(pub(crate) ScriptedTransport);
+
+#[async_trait]
+impl LlmTransport for HighEffortTransport {
+    async fn complete(&self, req: LlmRequest) -> Result<LlmResponse, LlmError> {
+        self.0.complete(req).await
+    }
+
+    async fn resolve_effort(
+        &self,
+        req: &LlmRequest,
+        _policy: &DestinationPolicy,
+    ) -> Option<EffortResolution> {
+        req.effort.map(|requested| EffortResolution {
+            requested,
+            resolved: Some("high".into()),
+        })
     }
 }
