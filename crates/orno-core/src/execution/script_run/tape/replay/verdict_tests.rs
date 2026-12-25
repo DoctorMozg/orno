@@ -237,7 +237,7 @@ fn queued_calls_set_how_strictly_they_are_replayed(
     #[case] expected: AfterScriptQueueMode,
 ) {
     for recorded in results(ending) {
-        let mode = |on_miss| load(ending, recorded, on_miss).after_script_queue_mode;
+        let mode = |on_miss| load(ending, recorded, on_miss).mode.after_script_queue();
 
         assert_eq!(mode(OnMiss::Fail), expected, "{recorded}");
         assert_eq!(
