@@ -125,5 +125,22 @@ async fn post_seal_callback_drain_pairs_descendants_during_teardown() {
         reply.try_recv().is_err(),
         "the sealed callback must not produce an ordinary SDK reply"
     );
-    assert_callback_agent_terminals(&sink.events);
+    assert_post_seal_cancelled(&sink.events, "lens#1");
+}
+
+fn assert_post_seal_cancelled(sink: &InMemorySink, expected_node: &str) {
+    assert_callback_agent_terminals(sink);
+    let node_failure = sink
+        .snapshot()
+        .into_iter()
+        .find_map(|entry| match entry.event {
+            Event::NodeFinished {
+                node_id, failure, ..
+            } if node_id == expected_node => Some(failure),
+            _ => None,
+        });
+    assert!(
+        matches!(node_failure, Some(Some(NodeFailure::Cancelled { .. }))),
+        "expected Cancelled on non-timeout post-seal teardown: {node_failure:?}"
+    );
 }
