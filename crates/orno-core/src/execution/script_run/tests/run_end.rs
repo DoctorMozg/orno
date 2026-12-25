@@ -233,3 +233,120 @@ async fn run_started_carries_the_orno_core_version() {
     assert_eq!(started["orno_version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(done.events.first().expect("events")["schema_version"], 10);
 }
+
+#[test]
+fn failure_shaper_formats_exception_without_runner() {
+    use super::super::outcomes::FailureShaper;
+
+    let redactor = Redactor::default();
+    redactor.register("shaper-secret-token");
+    let shaper = FailureShaper::new(&redactor, 256);
+    let defaults = ResolvedMiddleware::default();
+
+    let failure = shaper.script_failure(
+        ScriptError::Exception {
+            message: "failed with shaper-secret-token".into(),
+            stack: (0..12)
+                .map(|idx| format!("frame-{idx}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        },
+        None,
+        &defaults,
+        false,
+    );
+    let RunFailure::Exception {
+        message,
+        stack_tail,
+    } = failure
+    else {
+        panic!("expected exception failure, got {failure:?}");
+    };
+    assert!(!message.contains("shaper-secret-token"), "{message}");
+    assert_eq!(stack_tail.lines().count(), 8);
+    assert!(stack_tail.starts_with("frame-4"));
+
+    let omitted = shaper.script_failure(
+        ScriptError::Exception {
+            message: "private".into(),
+            stack: "frame-0".into(),
+        },
+        None,
+        &defaults,
+        true,
+    );
+    assert!(matches!(
+        omitted,
+        RunFailure::Exception { ref message, ref stack_tail }
+            if message == "script exception details omitted by privacy policy"
+                && stack_tail.is_empty()
+    ));
+}
+
+#[derive(Default)]
+struct StandaloneOrderTracker {
+    steps: Mutex<Vec<&'static str>>,
+}
+
+#[async_trait::async_trait]
+impl EventSink for StandaloneOrderTracker {
+    async fn record(&self, event: Event) {
+        if matches!(event, Event::RunFinished { .. }) {
+            self.steps.lock().unwrap().push("run_finished");
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::node::WorkspaceProvider for StandaloneOrderTracker {
+    async fn locate(
+        &self,
+        _run_id: &str,
+        _name: &str,
+        _path: &str,
+    ) -> Result<std::path::PathBuf, NodeError> {
+        unreachable!("no workspace call made")
+    }
+
+    async fn finish_run(&self, _run_id: &str, _run_ok: bool) -> Vec<String> {
+        self.steps.lock().unwrap().push("clean_worktrees");
+        vec!["kept-branch".into()]
+    }
+}
+
+#[tokio::test]
+async fn standalone_terminator_cleans_worktrees_before_run_finished() {
+    let tracker = Arc::new(StandaloneOrderTracker::default());
+    let mut registry = NodeRegistry::new();
+    registry.register_workspace_provider(tracker.clone());
+    let runner = ScriptRunner::new(
+        tracker.clone(),
+        Arc::new(registry),
+        Arc::new(Redactor::default()),
+        RunnerConfig::default(),
+    );
+    let plan = spec_json(&budget(1, 30));
+    let inputs = ScriptRunInputs {
+        run_id: "run_order".into(),
+        spec: Arc::new(PipelineSpec::from_plan_value(plan.clone(), &[]).unwrap()),
+        env: BTreeMap::new(),
+        clock_ms: 0.0,
+        plan_value: plan,
+        tape: ScriptTape::default(),
+        started_at: Instant::now(),
+    };
+    let outcome = runner
+        .run_with(inputs, |_| {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            tx.send(ScriptEvent::Finished(Ok(Some(json!("ok")))))
+                .expect("send finish");
+            Ok(ScriptRun::external(rx))
+        })
+        .await;
+    assert!(outcome.ok);
+    assert_eq!(outcome.kept_worktrees, ["kept-branch"]);
+    assert_eq!(
+        *tracker.steps.lock().unwrap(),
+        ["clean_worktrees", "run_finished"]
+    );
+}

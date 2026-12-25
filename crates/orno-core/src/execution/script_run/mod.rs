@@ -17,6 +17,7 @@ mod outcomes;
 mod replay_entry;
 mod runner;
 mod tape;
+mod terminator;
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
@@ -42,6 +43,7 @@ pub use tape::{
     masked_secrets,
 };
 pub(super) use tape::{QueuedCall, TerminalRecord};
+pub(in crate::execution) use terminator::{ManagedCommit, ManagedTerminal, RunTerminator};
 
 /// What a run needs besides the VM. The spec's secret references must
 /// already be resolved: `run()` is told nothing about them.
@@ -78,6 +80,26 @@ pub struct ScriptRunOutcome {
 }
 
 impl ScriptRunOutcome {
+    pub(in crate::execution) fn failed(error: Option<RunFailure>) -> Self {
+        Self::failed_with_nodes(Vec::new(), error)
+    }
+
+    pub(super) fn failed_with_nodes(failed_nodes: Vec<String>, error: Option<RunFailure>) -> Self {
+        Self {
+            ok: false,
+            failed_nodes,
+            output: None,
+            error,
+            kept_worktrees: Vec::new(),
+        }
+    }
+
+    pub(super) fn fail_internal(&mut self, message: String) {
+        self.ok = false;
+        self.output = None;
+        self.error = Some(RunFailure::Internal { message });
+    }
+
     pub(super) fn interrupt(&mut self) {
         self.ok = false;
         self.output = None;
@@ -103,13 +125,7 @@ pub(super) struct DeferredRun {
 
 impl DeferredRun {
     pub(super) fn before_script(started: bool) -> Self {
-        let mut outcome = ScriptRunOutcome {
-            ok: false,
-            failed_nodes: Vec::new(),
-            output: None,
-            error: None,
-            kept_worktrees: Vec::new(),
-        };
+        let mut outcome = ScriptRunOutcome::failed(None);
         outcome.interrupt();
         Self {
             outcome,
@@ -117,6 +133,20 @@ impl DeferredRun {
             stage: Some(InterruptStage::BeforeScript),
             boundary: InterruptStage::BeforeScript,
             started,
+            queued: Vec::new(),
+            budget_breach: None,
+            refused_worktrees: HashSet::new(),
+            reached_recorded_end: false,
+        }
+    }
+
+    pub(super) fn startup_failure(error: RunFailure) -> Self {
+        Self {
+            outcome: ScriptRunOutcome::failed(Some(error)),
+            usage: RunUsage::default(),
+            stage: None,
+            boundary: InterruptStage::BeforeScript,
+            started: true,
             queued: Vec::new(),
             budget_breach: None,
             refused_worktrees: HashSet::new(),

@@ -3,12 +3,12 @@
 use std::future::Future;
 
 use super::{
-    DeferredRun, InterruptStage, ReplayHooks, ReplayOptions, ReplayTape, ScriptEntry,
-    ScriptRunInputs, ScriptRunOutcome, ScriptRunner, TapePhase,
+    DeferredRun, InterruptStage, ReplayHooks, ReplayOptions, ReplayTape, RunTerminator,
+    ScriptEntry, ScriptRunInputs, ScriptRunOutcome, ScriptRunner, TapePhase,
 };
 use crate::agent::CancelSignal;
 use crate::error::ScriptError;
-use crate::events::{Event, RunFailure, RunUsage};
+use crate::events::RunFailure;
 use crate::script::{RunParams, ScriptRun};
 
 impl ScriptRunner {
@@ -25,9 +25,10 @@ impl ScriptRunner {
         F: Future<Output = ()>,
     {
         let ReplayOptions { cancel, source } = options;
+        let terminator = RunTerminator::new(self, &inputs);
         let tape = inputs.tape.replay.as_ref().filter(|tape| tape.is_offline());
         if let Some(tape) = tape {
-            self.publish_phase(tape, TapePhase::Before).await;
+            terminator.publish_phase(tape, TapePhase::Before).await;
         }
         if let Some(tape) =
             tape.filter(|tape| tape.interrupt_stage() == Some(InterruptStage::BeforeScript))
@@ -40,12 +41,12 @@ impl ScriptRunner {
             // Recorded calls the script never ran leave its shutdown events unproven.
             run.reached_recorded_end =
                 started && tape.unused() == 0 && !cancel.is_some_and(CancelSignal::is_cancelled);
-            return self
-                .finish_replay_run(&inputs, Some(tape), run, cancel)
-                .await;
+            return terminator.finish_replay(Some(tape), run, cancel).await;
         }
         if let Some(failure) = tape.and_then(ReplayTape::startup_failure) {
-            return self.replay_startup_failure(&inputs, failure, cancel).await;
+            return self
+                .replay_startup_failure(&terminator, &inputs, failure, cancel)
+                .await;
         }
         if cancel.is_some_and(CancelSignal::is_cancelled) {
             return (DeferredRun::before_script(false).outcome, true);
@@ -53,14 +54,10 @@ impl ScriptRunner {
         if let Err(err) = (hooks.before_run_started)() {
             let defaults = inputs.spec.default_middleware();
             let metadata_only = inputs.spec.has_any_pii() && defaults.pii.is_none();
-            let outcome = ScriptRunOutcome {
-                ok: false,
-                failed_nodes: Vec::new(),
-                output: None,
-                error: Some(self.script_failure(err, None, &defaults, metadata_only)),
-                kept_worktrees: Vec::new(),
-            };
-            return (outcome, false);
+            let failure = self
+                .failure_shaper()
+                .script_failure(err, None, &defaults, metadata_only);
+            return (ScriptRunOutcome::failed(Some(failure)), false);
         }
         let run = self
             .run_deferred_with_source(
@@ -75,70 +72,19 @@ impl ScriptRunner {
             )
             .await;
         (hooks.before_terminal)().await;
-        self.finish_replay_run(&inputs, tape, run, cancel).await
+        terminator.finish_replay(tape, run, cancel).await
     }
 
     async fn replay_startup_failure(
         &self,
+        terminator: &RunTerminator<'_>,
         inputs: &ScriptRunInputs,
         failure: &RunFailure,
         cancel: Option<&CancelSignal>,
     ) -> (ScriptRunOutcome, bool) {
         self.record_run_started(&inputs.run_id).await;
-        let outcome = ScriptRunOutcome {
-            ok: false,
-            failed_nodes: Vec::new(),
-            output: None,
-            error: Some(failure.clone()),
-            kept_worktrees: Vec::new(),
-        };
-        self.sink
-            .record(Event::RunFinished {
-                run_id: inputs.run_id.clone(),
-                ok: false,
-                failed_nodes: Vec::new(),
-                output: None,
-                error: Some(failure.clone()),
-                kept_worktrees: Vec::new(),
-                usage: RunUsage::default(),
-            })
-            .await;
-        (outcome, cancel.is_some_and(CancelSignal::is_cancelled))
-    }
-
-    async fn finish_replay_run(
-        &self,
-        inputs: &ScriptRunInputs,
-        tape: Option<&ReplayTape>,
-        mut run: DeferredRun,
-        cancel: Option<&CancelSignal>,
-    ) -> (ScriptRunOutcome, bool) {
-        if !run.started {
-            return (run.outcome, cancel.is_some_and(CancelSignal::is_cancelled));
-        }
-        if let Some(tape) = tape
-            && run.reached_recorded_end
-            && !cancel.is_some_and(CancelSignal::is_cancelled)
-        {
-            self.publish_phase(tape, TapePhase::Drain).await;
-        }
-        let cancelled = cancel.is_some_and(CancelSignal::is_cancelled);
-        if cancelled
-            || (tape.and_then(ReplayTape::interrupt_stage) == Some(InterruptStage::AfterScript)
-                && run.boundary == InterruptStage::AfterScript)
-        {
-            run.interrupt();
-        }
-        self.sink.record(run.terminal_event(&inputs.run_id)).await;
-        if let Some(tape) = tape {
-            self.publish_phase(tape, TapePhase::After).await;
-        }
-        (run.outcome, cancelled)
-    }
-
-    async fn publish_phase(&self, tape: &ReplayTape, phase: TapePhase) {
-        for event in tape.run_events(phase) {
-            self.sink.record(event.clone()).await;
-        }
+        let run = DeferredRun::startup_failure(failure.clone());
+        terminator.publish_terminal(&*self.sink, &run).await;
+        (run.outcome, cancel.is_some_and(CancelSignal::is_cancelled))
     }
 }

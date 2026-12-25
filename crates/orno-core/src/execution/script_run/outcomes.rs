@@ -1,10 +1,10 @@
-//! Run outcome mapping and privacy-protected script exception formatting.
+//! Privacy-aware run outcome mapping and script exception formatting.
 
 use serde_json::{Value, json};
 
 use super::{End, ReplayMiss, ScriptRunOutcome, ScriptRunner};
 use crate::error::ScriptError;
-use crate::events::{BudgetKind, RunFailure, truncate_excerpt, truncate_tail};
+use crate::events::{BudgetKind, Redactor, RunFailure, truncate_excerpt, truncate_tail};
 use crate::middleware::ResolvedMiddleware;
 use crate::middleware::privacy::Boundary;
 use crate::script::Thrown;
@@ -12,7 +12,20 @@ use crate::script::Thrown;
 /// Lines of the JS stack kept on `RunFinished.error`.
 const STACK_TAIL_LINES: usize = 8;
 
-impl ScriptRunner {
+/// Shapes run failures and JS exceptions under the run's redactor and byte cap.
+pub(super) struct FailureShaper<'a> {
+    redactor: &'a Redactor,
+    max_output_bytes: usize,
+}
+
+impl<'a> FailureShaper<'a> {
+    pub(super) fn new(redactor: &'a Redactor, max_output_bytes: usize) -> Self {
+        Self {
+            redactor,
+            max_output_bytes,
+        }
+    }
+
     pub(super) fn outcome_of(
         &self,
         end: End,
@@ -20,13 +33,8 @@ impl ScriptRunner {
         defaults: &ResolvedMiddleware,
         metadata_only: bool,
     ) -> ScriptRunOutcome {
-        let failure = |error| ScriptRunOutcome {
-            ok: false,
-            failed_nodes: failed_nodes.clone(),
-            output: None,
-            error: Some(error),
-            kept_worktrees: Vec::new(),
-        };
+        let failure =
+            |error| ScriptRunOutcome::failed_with_nodes(failed_nodes.clone(), Some(error));
         match end {
             End::Script(Ok(mut output), _) => {
                 if let Some(value) = output.as_mut()
@@ -50,13 +58,7 @@ impl ScriptRunner {
                 failure(self.script_failure(error, thrown, defaults, metadata_only))
             },
             End::Interrupted(_) => {
-                let mut outcome = ScriptRunOutcome {
-                    ok: false,
-                    failed_nodes,
-                    output: None,
-                    error: None,
-                    kept_worktrees: Vec::new(),
-                };
+                let mut outcome = ScriptRunOutcome::failed_with_nodes(failed_nodes, None);
                 outcome.interrupt();
                 outcome
             },
@@ -155,7 +157,7 @@ impl ScriptRunner {
         {
             return omitted();
         }
-        let cap = self.config.max_output_bytes;
+        let cap = self.max_output_bytes;
         RunFailure::Exception {
             message: truncate_excerpt(detail["message"].as_str().unwrap_or_default(), cap),
             stack_tail: truncate_tail(
@@ -177,9 +179,26 @@ impl ScriptRunner {
                 snapshot,
                 defaults,
                 metadata_only,
-                self.config.max_output_bytes,
+                self.max_output_bytes,
             )
         })
+    }
+}
+
+impl ScriptRunner {
+    pub(super) fn failure_shaper(&self) -> FailureShaper<'_> {
+        FailureShaper::new(&self.redactor, self.config.max_output_bytes)
+    }
+
+    pub(super) fn outcome_of(
+        &self,
+        end: End,
+        failed_nodes: Vec<String>,
+        defaults: &ResolvedMiddleware,
+        metadata_only: bool,
+    ) -> ScriptRunOutcome {
+        self.failure_shaper()
+            .outcome_of(end, failed_nodes, defaults, metadata_only)
     }
 }
 

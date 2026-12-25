@@ -198,6 +198,24 @@ pub(in crate::execution) struct TerminalRecord {
     pub budget_breach: Option<BudgetKind>,
 }
 
+impl TerminalRecord {
+    pub(in crate::execution) fn empty() -> Self {
+        Self {
+            interruption: None,
+            queued: Vec::new(),
+            budget_breach: None,
+        }
+    }
+
+    pub(in crate::execution) fn interrupted(stage: InterruptStage) -> Self {
+        Self {
+            interruption: Some(stage),
+            queued: Vec::new(),
+            budget_breach: None,
+        }
+    }
+}
+
 impl CallResult {
     pub(super) fn has_reply(&self) -> bool {
         matches!(self, Self::Resolved(_) | Self::Rejected(_))
