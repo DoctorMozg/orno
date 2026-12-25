@@ -11,6 +11,10 @@ The project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html
 
 - Git commands start without forking the host process on Unix, which took up to half a second in a large host. ([#98](https://github.com/DoctorMozg/orno/pull/98), [SGO-219](https://linear.app/sgonai/issue/SGO-219))
 
+### Fixes
+
+- `ctx.merge` no longer asks to upgrade Git when another process briefly holds the new hook file open. ([#99](https://github.com/DoctorMozg/orno/pull/99), [SGO-219](https://linear.app/sgonai/issue/SGO-219))
+
 ## 3.0.0 - 2026-12-24
 
 Upgrading from 2.x: [How to upgrade from 2.3 to 3.0](docs/how-to/upgrade-to-3.md).
