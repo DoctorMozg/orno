@@ -61,13 +61,21 @@ pub(crate) struct Tree {
     pub(crate) admin: PathBuf,
 }
 
+/// A `git` command without the caller's credentials. `GIT_DIR` and friends
+/// from an outer hook would redirect git, so they are dropped too.
+pub(crate) fn command() -> Command {
+    let mut cmd = Command::new("git");
+    child_env::scrub_in_place(&mut cmd);
+    cmd
+}
+
 /// Run git at `at` to completion.
 ///
 /// A non-zero exit is not an error here; the caller decides what it means.
 ///
 /// Errors: `std::io::Error` when `git` cannot be started or supervised.
 pub(crate) async fn run(at: impl Into<At<'_>>, args: &[&str]) -> std::io::Result<GitOutput> {
-    let mut cmd = Command::new("git");
+    let mut cmd = command();
     let at = at.into();
     match at {
         At::Repo(dir) => {
@@ -92,8 +100,6 @@ pub(crate) async fn run(at: impl Into<At<'_>>, args: &[&str]) -> std::io::Result
         .args(["-c", "core.fsmonitor=false"])
         .args(["-c", "diff.ignoreSubmodules=dirty"])
         .args(args);
-    // `GIT_DIR` and friends from an outer hook would redirect git.
-    child_env::scrub(&mut cmd, false);
     if let At::TreeWithIndex(_, index) = at {
         cmd.env("GIT_INDEX_FILE", index);
     }
@@ -193,6 +199,44 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     use super::test_repo;
+    use crate::test_support::rerun::{current_test, is_rerun, with_env};
+
+    /// Setting `PATH` or clearing the environment would make std fork the host for each call.
+    #[test]
+    fn a_git_command_leaves_path_to_the_child() {
+        if !is_rerun() {
+            with_env(&current_test!(), &[("PATH", "/usr/bin:/bin".as_ref())]);
+            return;
+        }
+        let cmd = super::command();
+        let cmd = cmd.as_std();
+
+        assert_eq!(cmd.get_program(), "git");
+        assert!(
+            cmd.get_envs()
+                .all(|(name, value)| name != "PATH" && value.is_none())
+        );
+        // Only the debug form shows that a command clears its environment.
+        assert!(!format!("{cmd:?}").contains("env -i"), "{cmd:?}");
+    }
+
+    #[tokio::test]
+    async fn an_outer_git_dir_does_not_redirect_git() {
+        if !is_rerun() {
+            with_env(&current_test!(), &[("GIT_DIR", "/nonexistent".as_ref())]);
+            return;
+        }
+        let repo = tempfile::tempdir().expect("tempdir");
+        super::checked(repo.path(), &["init", "-q"])
+            .await
+            .expect("init");
+
+        let git_dir = super::checked(repo.path(), &["rev-parse", "--git-dir"])
+            .await
+            .expect("find the repository");
+
+        assert_eq!(git_dir, ".git");
+    }
 
     #[tokio::test]
     async fn hooks_from_the_work_tree_never_run() {

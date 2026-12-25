@@ -15,7 +15,7 @@ use crate::sandbox::{canonical_or_absolute, overlaps_ro_root};
 use crate::tool::command::command_root_violations;
 use crate::tool::net_guard::{is_blocked_ip, literal_ip};
 use crate::tool::{ToolDescriptor, ToolEffect, ToolEffects, builtin_descriptor};
-use crate::util::child_env;
+use crate::util::git;
 
 use super::schema::{
     AgentConfig, AgentPolicy, MAX_RECOVERY_RETRIES, McpAuthConfig, McpDefaults, McpServerConfig,
@@ -1110,9 +1110,8 @@ fn managed_worktree_root(repo: &Path) -> Option<PathBuf> {
 }
 
 fn git_common_dir(repo: &Path) -> Option<PathBuf> {
-    let mut command = tokio::process::Command::new("git");
     // Match runtime discovery even when validation is called inside a Git hook.
-    child_env::scrub(&mut command, false);
+    let mut command = git::command();
     command
         .arg("-C")
         .arg(repo)
@@ -1203,6 +1202,31 @@ mod tests {
     use serde_json::{Value, json};
 
     use crate::pipeline::PipelineSpec;
+    use crate::test_support::rerun::{current_test, is_rerun, with_env};
+    use crate::util::git::test_repo;
+
+    #[test]
+    fn an_outer_git_dir_does_not_hide_the_managed_worktree_root() {
+        if !is_rerun() {
+            let repo = test_repo::init();
+            with_env(
+                &current_test!(),
+                &[
+                    ("GIT_DIR", "/nonexistent".as_ref()),
+                    ("ORNO_TEST_REPO", repo.path().as_os_str()),
+                ],
+            );
+            return;
+        }
+        let repo = std::path::PathBuf::from(std::env::var_os("ORNO_TEST_REPO").expect("repo"))
+            .canonicalize()
+            .expect("resolve the repository");
+
+        assert_eq!(
+            super::managed_worktree_root(&repo),
+            Some(repo.join(".git/orno-worktrees"))
+        );
+    }
 
     fn agent(tools: &[&str], policy_patch: &Value) -> Value {
         let mut policy = json!({
