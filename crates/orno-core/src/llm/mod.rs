@@ -9,8 +9,6 @@ mod genai;
 pub mod providers;
 pub mod stream;
 
-use std::collections::BTreeMap;
-use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -18,14 +16,16 @@ use std::time::Instant;
 
 use async_trait::async_trait;
 use reqwest::Url;
-use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{AgentError, LlmError};
 use crate::events::Redactor;
 use crate::middleware::ResolvedMiddleware;
-use crate::middleware::cache::{PromptCacheSettings, ReportedUsage};
-use crate::middleware::privacy::{self, BlockReason, Boundary, Decision, Disposition, Payload};
+use crate::middleware::privacy::{self, Boundary, Payload};
+use crate::vocab::{
+    BlockReason, Decision, Disposition, PromptCacheSettings, ReportedUsage, RetryPolicy,
+};
+pub use crate::vocab::{Effort, EffortResolution, EndpointOverride, Usage};
 
 pub use dummy::DummyTransport;
 pub use dummy::ScriptedTransport;
@@ -34,95 +34,6 @@ pub use genai::{GenAiTransport, GenAiTransportOptions};
 pub use providers::{KNOWN_PROVIDERS, ProviderDescriptor, ProviderProtocol, provider_api_key_env};
 pub(crate) use providers::{header_credentials, is_credential_header};
 pub use stream::{StreamDelta, StreamObserver};
-
-/// Requested reasoning effort, in increasing order. Each provider maps it
-/// onto the settings the configured model supports.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, JsonSchema)]
-#[serde(rename_all = "UPPERCASE")]
-#[non_exhaustive]
-pub enum Effort {
-    /// Reasoning off, where the model can turn it off.
-    None,
-    /// The lowest reasoning level.
-    Low,
-    /// A moderate reasoning level.
-    Medium,
-    /// A high reasoning level.
-    High,
-    /// Above `HIGH`, for models that offer it.
-    XHigh,
-    /// The highest reasoning level the model offers.
-    Max,
-}
-
-impl Effort {
-    const VALUES: [Self; 6] = [
-        Self::None,
-        Self::Low,
-        Self::Medium,
-        Self::High,
-        Self::XHigh,
-        Self::Max,
-    ];
-
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::None => "NONE",
-            Self::Low => "LOW",
-            Self::Medium => "MEDIUM",
-            Self::High => "HIGH",
-            Self::XHigh => "XHIGH",
-            Self::Max => "MAX",
-        }
-    }
-}
-
-impl<'de> Deserialize<'de> for Effort {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value = String::deserialize(deserializer)?;
-        Self::VALUES
-            .into_iter()
-            .find(|effort| effort.as_str().eq_ignore_ascii_case(&value))
-            .ok_or_else(|| {
-                serde::de::Error::custom(format_args!(
-                    "unknown effort `{value}`; expected NONE, LOW, MEDIUM, HIGH, XHIGH or MAX"
-                ))
-            })
-    }
-}
-
-/// The effort a request asked for and the level the transport sends for it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct EffortResolution {
-    /// The agent's configured effort.
-    pub requested: Effort,
-    /// The level the transport selected for this model (`"none"`, `"minimal"`, `"low"`,
-    /// `"medium"`, `"high"`, `"xhigh"` or `"max"`); `None` leaves the endpoint default.
-    pub resolved: Option<String>,
-}
-
-/// Where and how to reach a provider when the agent does not use its
-/// default endpoint. Destinations and header values can hold credentials,
-/// so `Debug` hides them and the type is never serialized.
-#[derive(Clone, PartialEq, Eq, Hash)]
-pub struct EndpointOverride {
-    /// Replaces the provider's default base URL (and `OLLAMA_HOST`).
-    pub base_url: Option<String>,
-    /// Extra request headers; they win over the ones built from the API key.
-    pub headers: BTreeMap<String, String>,
-}
-
-impl fmt::Debug for EndpointOverride {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let headers: BTreeMap<&String, &str> =
-            self.headers.keys().map(|k| (k, "<redacted>")).collect();
-        f.debug_struct("EndpointOverride")
-            .field("base_url", &self.base_url.as_ref().map(|_| "<redacted>"))
-            .field("headers", &headers)
-            .finish()
-    }
-}
 
 /// One chat-completion request. The string fields are `Arc<str>` so the
 /// agent loop clones pointers, not text, on every iteration.
@@ -163,7 +74,7 @@ pub struct LlmRequest {
     pub endpoint: Option<Arc<EndpointOverride>>,
     /// Retries of a failed call. Skipped on the wire so tape keys stay stable.
     #[serde(skip)]
-    pub retry: crate::pipeline::RetryPolicy,
+    pub retry: RetryPolicy,
     /// When the call's or run's wall clock ends; a retry wait reaching it is not taken.
     /// Runtime-only, so request hashes and tapes do not change.
     #[serde(skip)]
@@ -195,7 +106,7 @@ impl LlmRequest {
             tools: Arc::new(Vec::new()),
             prompt_cache: None,
             endpoint: None,
-            retry: crate::pipeline::RetryPolicy::default(),
+            retry: RetryPolicy::default(),
             deadline: None,
             cache_telemetry: false,
         }
@@ -495,39 +406,6 @@ impl LlmResponse {
             tool_calls: calls,
             ..Self::default()
         }
-    }
-}
-
-/// Token counts for one LLM call.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct Usage {
-    /// Tokens in the request. Reads the pre-3.0 name `prompt_tokens` so old tapes replay.
-    #[serde(alias = "prompt_tokens")]
-    pub input_tokens: u32,
-    /// Tokens in the reply. Reads the pre-3.0 name `completion_tokens`.
-    #[serde(alias = "completion_tokens")]
-    pub output_tokens: u32,
-    /// Sum charged against the token budget.
-    pub total_tokens: u32,
-    /// Part of `input_tokens` served from the provider cache, when reported.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cache_read_tokens: Option<u32>,
-    /// Part of `input_tokens` written to the provider cache, when reported.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cache_write_tokens: Option<u32>,
-    /// Part of `cache_write_tokens` written with the one-hour TTL, when the
-    /// provider reports the split.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cache_write_1h_tokens: Option<u32>,
-}
-
-impl Usage {
-    /// The provider total, widened to at least the prompt/completion split so
-    /// a short or missing total cannot under-report; never below `input_tokens`.
-    #[must_use]
-    pub fn raw_total_tokens(&self) -> u64 {
-        u64::from(self.total_tokens)
-            .max(u64::from(self.input_tokens) + u64::from(self.output_tokens))
     }
 }
 

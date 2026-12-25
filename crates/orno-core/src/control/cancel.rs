@@ -47,7 +47,7 @@ impl CancelSignal {
 
 /// Runs `work` to completion, or drops it and returns `None` once `signal` cancels.
 /// Biased to the cancel branch so a cancelled call never starts new work.
-pub(super) async fn unless_cancelled<F: Future>(
+pub(crate) async fn unless_cancelled<F: Future>(
     signal: Option<&CancelSignal>,
     work: F,
 ) -> Option<F::Output> {
@@ -63,7 +63,7 @@ pub(super) async fn unless_cancelled<F: Future>(
 
 /// Like [`unless_cancelled`] but biased to the answer, so a ready hook answer wins
 /// over a cancel set with it; an already-cancelled call starts no hook.
-pub(super) async fn answer_unless_cancelled<F: Future>(
+pub(crate) async fn answer_unless_cancelled<F: Future>(
     signal: Option<&CancelSignal>,
     work: F,
 ) -> Option<F::Output> {

@@ -16,7 +16,7 @@ use serde_json::Value;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::time::Instant;
 
-use crate::agent::BudgetScope;
+use crate::control::BudgetScope;
 use crate::error::ScriptError;
 use crate::events::redactor::RedactionSnapshot;
 use crate::events::{CallMetadata, Event, NodeFailure};

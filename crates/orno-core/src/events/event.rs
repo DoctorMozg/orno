@@ -7,7 +7,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::{LlmFailure, NodeFailure, RunFailure, ToolDenialCode, Usage};
-use crate::llm::EffortResolution;
+use crate::vocab::{EffortResolution, ReportedUsage};
 
 /// Presentation metadata on a top-level pipeline call.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
@@ -156,7 +156,7 @@ pub enum Event {
         usage: Option<Usage>,
         /// Separate provider observations, emitted only under opt-in policy.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        reported_usage: Option<crate::middleware::cache::ReportedUsage>,
+        reported_usage: Option<ReportedUsage>,
         /// Cost of this call in USD; absent when the agent has no `price`
         /// or the provider reported no usage.
         #[serde(default, skip_serializing_if = "Option::is_none")]

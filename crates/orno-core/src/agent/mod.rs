@@ -9,8 +9,9 @@
 //! that converts `NodeRequest::Agent` into [`AgentRequest`] and an
 //! [`AgentOutput`] back into `NodeResponse` JSON.
 
-pub mod budget;
-mod cancel;
+pub mod budget {
+    pub use crate::control::budget::BudgetScope;
+}
 pub mod loop_agent;
 pub(crate) mod output_schema;
 
@@ -32,8 +33,7 @@ use crate::llm::{
 use crate::middleware::ResolvedMiddleware;
 use crate::pipeline::schema::{AgentPolicy, Price, RetryPolicy, Root};
 
-pub use budget::BudgetScope;
-pub use cancel::{CancelHandle, CancelSignal, cancel_pair};
+pub use crate::control::{BudgetScope, CancelHandle, CancelSignal, cancel_pair};
 pub use loop_agent::{
     AssistantTurn, HookAbort, HookContext, LlmCallKind, LoopAgent, LoopAgentConfig, LoopHooks,
     NoopHooks,

@@ -103,29 +103,7 @@ pub(crate) fn selects_tool(selection: &str, tool: &str) -> bool {
     )
 }
 
-/// A request that cannot be sent within the configured context budget.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[non_exhaustive]
-pub enum ContextBudgetError {
-    #[error(
-        "completion reserve {completion_reserve} must be positive and below context window {window_tokens}"
-    )]
-    InvalidCompletionReserve {
-        window_tokens: u32,
-        completion_reserve: u32,
-    },
-    #[error("the request has no completion capacity")]
-    NoCompletionCapacity,
-    #[error("the required Respond schema is missing from the request")]
-    MissingRespondSchema,
-    #[error(
-        "protected input is estimated at {estimated_input_tokens} tokens, above the {available_input_tokens}-token input budget"
-    )]
-    ProtectedInputOverflow {
-        estimated_input_tokens: u32,
-        available_input_tokens: u32,
-    },
-}
+pub use crate::vocab::ContextBudgetError;
 
 /// Project provider-visible schemas in request order. `allowed` contains
 /// concrete authorized declaration names after MCP expansion. Keep it and the

@@ -8,7 +8,7 @@
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
-use crate::events::BudgetKind;
+use crate::vocab::BudgetKind;
 
 /// Cost is counted in whole nano-dollars so the shared counter can be an
 /// integer atomic; a float sum would depend on the order children finish.
