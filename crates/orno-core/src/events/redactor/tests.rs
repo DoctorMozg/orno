@@ -7,8 +7,10 @@ mod oauth;
 mod text;
 
 use super::*;
+use base64::Engine as _;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use rstest::rstest;
-use serde_json::json;
+use serde_json::{Map, json};
 
 fn redactor_with(secrets: &[(&str, &str)]) -> Redactor {
     let map: BTreeMap<String, String> = secrets
