@@ -1664,6 +1664,35 @@ pub(in crate::commands::run) mod tests {
         assert_empty_drain_guard_closes_cleanly().await;
     }
 
+    /// A second signal must not buy a stuck stdout more time.
+    #[tokio::test(start_paused = true)]
+    async fn a_repeated_shutdown_only_shortens_the_deadline() {
+        let out = SdkOut::new(SharedBuf::default(), BIG_CAP).expect("start writer");
+        let latched = || {
+            let queue = out.0.lines.lock().unwrap().shutdown_deadline;
+            let state = *out.0.state.shutdown_deadline.borrow();
+            assert_eq!(queue, state.map(tokio::time::Instant::into_std));
+            state.expect("a latched deadline")
+        };
+        let start = tokio::time::Instant::now();
+
+        out.trigger_shutdown();
+        assert_eq!(latched(), start + STDOUT_DRAIN_GRACE);
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        out.trigger_shutdown();
+        assert_eq!(latched(), start + STDOUT_DRAIN_GRACE);
+
+        let run_deadline = start + Duration::from_secs(2);
+        out.set_deadline(run_deadline);
+        out.trigger_shutdown();
+        assert_eq!(latched(), run_deadline);
+
+        tokio::time::advance(Duration::from_secs(3)).await;
+        out.trigger_shutdown();
+        assert_eq!(latched(), run_deadline);
+    }
+
     async fn assert_signal_bounds_permit_exhaustion_and_drain_guard() {
         use std::future::poll_fn;
         use std::task::Poll;
