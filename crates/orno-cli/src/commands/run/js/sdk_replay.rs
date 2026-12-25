@@ -18,9 +18,10 @@ use orno_core::script::ScriptRun;
 use serde_json::Value;
 
 use super::super::sdk_out::SdkOut;
+use super::super::shared::sdk_refusal;
 use super::super::{RunFlags, runner_config, sdk, secrets};
-use super::sdk_entry::check_sdk_playback;
-use super::{check_run_outcome, sdk_refusal};
+use super::check_run_outcome;
+use super::tape::check_sdk_playback;
 use crate::commands::ShutdownRequest;
 
 pub(super) struct PreparedSdkReplay {

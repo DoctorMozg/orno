@@ -16,9 +16,9 @@ use orno_core::tool::{CallbackCall, CallbackHub};
 use serde_json::Value;
 
 use super::super::sdk_out::SdkOut;
+use super::super::stdout_frame::{FrameGate, StdoutFrame};
 use super::STDOUT_STOPPED;
 use super::channels::ReplySender;
-use super::frame::{FrameGate, StdoutFrame};
 use super::in_flight::{AgentCall, PendingCall};
 use super::session::Session;
 use super::wire_repair::encode_frame;

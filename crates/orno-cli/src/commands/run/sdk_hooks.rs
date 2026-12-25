@@ -11,7 +11,7 @@ use orno_core::execution::sdk_protocol::{EngineFrame, HookKind, HookPayload, Tur
 use orno_core::llm::{OrnoChatMessage, OrnoChatToolCall};
 use tokio::sync::oneshot;
 
-use super::{sdk, sdk_out::SdkOut};
+use super::sdk_out::SdkOut;
 
 const HOST_DISCONNECTED: &str = "the SDK host disconnected";
 
@@ -142,8 +142,10 @@ impl SdkHooks {
                     payload,
                 };
                 // Admit and register under one lock so close and incoming answers see both.
-                let receipt =
-                    sdk::send(&self.out, &frame).map_err(|_| HookAbort::new(HOST_DISCONNECTED))?;
+                let receipt = self
+                    .out
+                    .send_json(&frame)
+                    .map_err(|_| HookAbort::new(HOST_DISCONNECTED))?;
                 state.active.insert(
                     id,
                     PendingHook {

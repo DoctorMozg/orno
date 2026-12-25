@@ -8,26 +8,20 @@ use std::thread;
 
 use anyhow::{Context, Result, anyhow};
 use orno_core::agent::CancelSignal;
-use orno_core::events::Redactor;
 use orno_core::execution::RunnerConfig;
 use orno_core::execution::sdk_protocol::{
     CAPABILITIES, ClientFrame as Incoming, EngineFrame, PROTOCOL, StartRequest,
 };
 use orno_core::middleware::ResolvedMiddleware;
 use orno_core::pipeline::PipelineSpec;
-use orno_core::script::{ScriptEvent, ScriptRun};
 use orno_core::tool::{CallbackCall, CallbackHub};
 use tokio::sync::{mpsc, oneshot};
-use tokio::time::Instant;
 
 use super::super::sdk_hooks::SdkHooks;
 use super::super::sdk_out::SdkOut;
-use super::bridge::{BridgeChannels, BridgeContext, run_bridge};
-use super::channels::{ReplyChannels, ReplyReceiver};
-use super::frame::{FrameGate, StdoutFrame};
+use super::channels::ReplyChannels;
 use super::reply_privacy::StructuredReply;
-use super::sink::SdkEventSink;
-use super::{CANCEL_SETTLE_GRACE, INPUT_QUEUE_CAPACITY, STDOUT_STOPPED, send};
+use super::{INPUT_QUEUE_CAPACITY, STDOUT_STOPPED, send};
 
 macro_rules! sdk_debug {
     ($($tt:tt)*) => {
@@ -50,60 +44,6 @@ pub(in crate::commands::run) struct SessionOpen<'a> {
     pub(in crate::commands::run) cancel: &'a CancelSignal,
     pub(in crate::commands::run) run_id: String,
     pub(in crate::commands::run) ready_env: Option<&'a BTreeMap<String, String>>,
-}
-
-pub(in crate::commands::run) struct BridgeHandle {
-    pub(super) cutoff: Option<oneshot::Sender<()>>,
-    pub(super) task: tokio::task::JoinHandle<()>,
-    out: SdkOut,
-}
-
-impl BridgeHandle {
-    /// Signal bridge cutoff and await bounded drain (`min(now + CANCEL_SETTLE_GRACE, shutdown_deadline)`),
-    /// observing signal deadline updates immediately while waiting.
-    pub(in crate::commands::run) async fn drain(mut self) {
-        if let Some(cutoff) = self.cutoff.take() {
-            let _ = cutoff.send(());
-        }
-        let fallback = Instant::now() + CANCEL_SETTLE_GRACE;
-        let mut shutdown_rx = self.out.subscribe_shutdown_deadline();
-        loop {
-            let effective =
-                (*shutdown_rx.borrow_and_update()).map_or(fallback, |dl| fallback.min(dl));
-            tokio::select! {
-                biased;
-                res = &mut self.task => {
-                    drop(res);
-                    return;
-                },
-                changed = shutdown_rx.changed() => {
-                    if changed.is_err() {
-                        break;
-                    }
-                },
-                () = tokio::time::sleep_until(effective) => {
-                    tracing::warn!(
-                        target: "orno::commands::run::sdk",
-                        "SDK bridge did not exit within cutoff drain grace; aborting"
-                    );
-                    self.task.abort();
-                    drop((&mut self.task).await);
-                    return;
-                },
-            }
-        }
-    }
-}
-
-impl Drop for BridgeHandle {
-    fn drop(&mut self) {
-        if let Some(cutoff) = self.cutoff.take() {
-            let _ = cutoff.send(());
-        }
-        if !self.task.is_finished() {
-            self.task.abort();
-        }
-    }
 }
 
 pub(in crate::commands::run) struct Session {
@@ -145,15 +85,23 @@ impl Default for DiagnosticPolicy {
 }
 
 impl Session {
-    /// Opens the session; callback tool calls sent through `callbacks` reach the host
-    /// once the run starts, and the hub closes when the host goes away.
+    /// Opens the session reading host frames from process stdin.
     pub(in crate::commands::run) async fn open_with(
         inputs: SessionOpen<'_>,
+    ) -> std::result::Result<(Self, StartRequest), SessionOpenError> {
+        Self::open_with_reader(inputs, io::BufReader::new(io::stdin())).await
+    }
+
+    /// Opens the session reading NDJSON frames from `reader`; callback tool calls sent
+    /// through `callbacks` reach the host once the run starts, and the hub closes on EOF.
+    pub(in crate::commands::run) async fn open_with_reader<R: BufRead + Send + 'static>(
+        inputs: SessionOpen<'_>,
+        reader: R,
     ) -> std::result::Result<(Self, StartRequest), SessionOpenError> {
         if inputs.cancel.is_cancelled() {
             return Err(SessionOpenError::Interrupted);
         }
-        let (receiver, disconnected) = spawn_stdin_reader(Arc::clone(&inputs.callbacks))
+        let (receiver, disconnected) = spawn_stdin_reader(Arc::clone(&inputs.callbacks), reader)
             .map_err(SessionOpenError::BrokenOutput)?;
         let mut session = Self {
             run_id: inputs.run_id,
@@ -243,60 +191,6 @@ impl Session {
         self.structured_replies.get(name).map(Arc::clone)
     }
 
-    pub(in crate::commands::run) fn start_managed(
-        self,
-        redactor: Arc<Redactor>,
-        sink: Arc<SdkEventSink>,
-    ) -> Result<(ScriptRun, BridgeHandle)> {
-        let started = StdoutFrame::json(&EngineFrame::Started, FrameGate::None)?;
-        self.out
-            .enqueue_line(started)
-            .context("queuing the SDK started frame")?;
-        let out = self.out.clone();
-        let (events, receiver) = mpsc::unbounded_channel();
-        let (cutoff_tx, cutoff_rx) = oneshot::channel();
-        let task = tokio::spawn(async move {
-            self.run_bridge_task(events, redactor, sink, cutoff_rx)
-                .await;
-        });
-        let handle = BridgeHandle {
-            cutoff: Some(cutoff_tx),
-            task,
-            out,
-        };
-        Ok((ScriptRun::external(receiver), handle))
-    }
-
-    async fn run_bridge_task(
-        mut self,
-        events: mpsc::UnboundedSender<ScriptEvent>,
-        redactor: Arc<Redactor>,
-        sink: Arc<SdkEventSink>,
-        cutoff: oneshot::Receiver<()>,
-    ) {
-        let ReplyChannels {
-            sender,
-            mut candidates,
-            mut immediate,
-        } = std::mem::take(&mut self.replies);
-        let channels = BridgeChannels {
-            events,
-            sender,
-            redactor: Arc::clone(&redactor),
-        };
-        let mut ctx = BridgeContext {
-            session: &mut self,
-            redactor: redactor.as_ref(),
-            cutoff: Some(cutoff),
-        };
-        let mut replies = ReplyReceiver {
-            sink: &sink,
-            candidates: &mut candidates,
-            immediate: &mut immediate,
-        };
-        run_bridge(&mut ctx, &channels, &mut replies).await;
-    }
-
     pub(super) fn resolve_hook(&self, id: NonZeroU64, abort: Option<String>) {
         if let Some(hooks) = &self.hooks {
             hooks.resolve(id, abort);
@@ -324,7 +218,10 @@ impl Drop for Session {
 type StdinChannels = (mpsc::Receiver<Result<Incoming>>, oneshot::Receiver<()>);
 
 /// Spawns the `orno-sdk-stdin` reader thread.
-fn spawn_stdin_reader(callbacks: Arc<CallbackHub>) -> Result<StdinChannels> {
+fn spawn_stdin_reader<R: BufRead + Send + 'static>(
+    callbacks: Arc<CallbackHub>,
+    reader: R,
+) -> Result<StdinChannels> {
     let (incoming, receiver) = mpsc::channel(INPUT_QUEUE_CAPACITY);
     let (connection, disconnected) = oneshot::channel();
     // A blocked stdin read cannot delay Tokio shutdown on a budget breach.
@@ -335,7 +232,7 @@ fn spawn_stdin_reader(callbacks: Arc<CallbackHub>) -> Result<StdinChannels> {
             // and still be reading replies from stdout.
             // Startup watches `disconnected` while MCP servers spawn; the running bridge
             // sees the closed `incoming` channel instead.
-            if !read_requests(&incoming) {
+            if !read_requests(reader, &incoming) {
                 // Nothing can answer a pending callback once stdin is gone.
                 callbacks.close();
             }
@@ -345,10 +242,10 @@ fn spawn_stdin_reader(callbacks: Arc<CallbackHub>) -> Result<StdinChannels> {
     Ok((receiver, disconnected))
 }
 
-/// Forwards host frames until stdin ends; true when a `finish` or `fail` was queued.
-fn read_requests(incoming: &mpsc::Sender<Result<Incoming>>) -> bool {
+/// Forwards host frames until `reader` ends; true when a `finish` or `fail` was queued.
+fn read_requests<R: BufRead>(reader: R, incoming: &mpsc::Sender<Result<Incoming>>) -> bool {
     let mut terminal = false;
-    for line in io::stdin().lock().lines() {
+    for line in reader.lines() {
         let message = line
             .context("reading an SDK run request")
             .and_then(|line| Incoming::decode(&line).map_err(Into::into));

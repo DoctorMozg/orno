@@ -11,7 +11,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::*;
-use crate::commands::run::sdk;
+use crate::commands::run::stdout_frame::FrameGate;
 
 pub(in crate::commands::run) fn queue_is_locked(out: &SdkOut) -> bool {
     match out.0.lines.try_lock() {
@@ -141,5 +141,5 @@ fn shutdown_within(out: &SdkOut, grace: Duration) -> Drain {
 }
 
 fn plain_frame(line: &[u8]) -> StdoutFrame {
-    StdoutFrame::new(line.to_vec(), sdk::FrameGate::None)
+    StdoutFrame::new(line.to_vec(), FrameGate::None)
 }

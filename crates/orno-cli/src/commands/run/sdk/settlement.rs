@@ -11,11 +11,10 @@ use tokio::sync::oneshot;
 use tokio::time::{Instant, timeout_at};
 
 use super::super::sdk_out::{SdkOut, SettlementAdmission, SettlementFrames};
-use super::bridge::{BridgeContext, SettleExit, await_cutoff};
+use super::super::stdout_frame::{FrameGate, StdoutFrame};
 use super::channels::ReplyReceiver;
-use super::frame::{FrameGate, StdoutFrame};
-use super::in_flight::{BridgeWrite, InFlight, PendingCall, ReplyPhase, ReplyWindow};
-use super::session::DiagnosticPolicy;
+use super::in_flight::{BridgeWrite, CommitError, InFlight, PendingCall, ReplyPhase, ReplyWindow};
+use super::session::{DiagnosticPolicy, Session};
 use super::sink::{SdkEventSink, SettlementSlot, reserve_settlement};
 use super::{CANCEL_SETTLE_GRACE, protocol_error, stdout_stopped};
 
@@ -41,9 +40,25 @@ struct SettlementSnapshot<'a> {
     diag: &'a DiagnosticPolicy,
 }
 
-pub(super) enum CommitError {
-    ProtocolFailure(String),
-    Other(anyhow::Error),
+pub(super) struct BridgeContext<'a> {
+    pub(super) session: &'a mut Session,
+    pub(super) redactor: &'a Redactor,
+    pub(super) cutoff: Option<oneshot::Receiver<()>>,
+}
+
+pub(super) enum SettleExit {
+    Done(std::result::Result<(), ScriptError>),
+    Cutoff,
+}
+
+pub(super) async fn await_cutoff(cutoff: &mut Option<oneshot::Receiver<()>>) {
+    match cutoff {
+        Some(rx) => {
+            let _ = rx.await;
+            *cutoff = None;
+        },
+        None => std::future::pending::<()>().await,
+    }
 }
 
 fn prepare_settlement_frames(

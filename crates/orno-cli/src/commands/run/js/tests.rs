@@ -22,7 +22,8 @@ use crate::commands::run::sdk::tests::{
     CapturedFrames, drain_captured_frames, invocation, lookup, signal_fixture_session,
 };
 use crate::commands::run::sdk_hooks::SdkHooks;
-use crate::commands::run::sdk_out::{Drain, DrainGuard, STDOUT_DRAIN_GRACE, SdkOut};
+use crate::commands::run::sdk_out::{Drain, DrainGuard, SdkOut};
+use crate::commands::run::shared::STDOUT_DRAIN_GRACE;
 use crate::commands::{Interrupted, ShutdownRequest};
 
 const STEP_BOUND: Duration = Duration::from_secs(5);
@@ -488,10 +489,7 @@ enum SyncSignal {
 }
 
 fn signal_recording(shutdown: &ShutdownRequest) {
-    shutdown
-        .first
-        .set(Some(crate::commands::ShutdownSignal::Terminate));
-    shutdown.handle.cancel();
+    shutdown.trigger(crate::commands::ShutdownSignal::Terminate);
 }
 
 async fn recording_fixture(

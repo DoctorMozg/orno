@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Result, ensure};
+use orno_core::error::TapeError;
 use orno_core::events::{EventSink, Redactor};
 use orno_core::execution::sdk_protocol::{PreStartRefusal, RefusalKind};
 use orno_core::execution::{ReplayTape, TAPE_FORMAT_VERSION, TapeHeader, TapeHost, TapeRecorder};
@@ -15,10 +16,22 @@ use orno_core::pipeline::PipelineSpec;
 use super::super::js_tape::{
     HeaderInputs, admit_workflow, check_tape_env, open_resume, start_recording, start_sdk_recording,
 };
+use super::super::shared::sdk_refusal;
 use super::super::{RunFlags, sdk};
-use super::sdk_entry::check_sdk_playback;
-use super::{Runtime, SdkRuntime, sdk_refusal};
+use super::{Runtime, SdkRuntime};
 use crate::commands::ShutdownRequest;
+
+pub(super) fn check_sdk_playback(
+    tape: &ReplayTape,
+    host: TapeHost,
+    workflow: Option<&str>,
+) -> Result<()> {
+    tape.check_playback(host, workflow)
+        .map_err(|err| match err {
+            TapeError::Identity { reason, .. } => sdk_refusal(RefusalKind::TapeIdentity, reason),
+            other => sdk_refusal(RefusalKind::TapeIdentity, format!("{other:#}")),
+        })
+}
 
 pub(super) struct AdmittedTape {
     pub(super) resume: Option<ReplayTape>,

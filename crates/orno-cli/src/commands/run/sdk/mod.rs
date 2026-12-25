@@ -1,20 +1,17 @@
-//! Private stdio protocol between SDK clients and the Rust runner.
+//! SDK bridge, settlement engine, reply privacy, and wire repair.
 
 mod bridge;
 mod channels;
 mod deltas;
-mod frame;
 mod in_flight;
 mod reply_privacy;
 mod session;
 mod settlement;
 mod sink;
-#[path = "../sdk_stdout.rs"]
-mod stdout;
 mod wire_repair;
 
 use std::future::Future;
-use std::io::{self, Write};
+use std::io;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
@@ -26,14 +23,12 @@ use serde_json::Number;
 use tokio::sync::oneshot;
 
 use super::sdk_out::SdkOut;
+#[cfg(test)]
+use super::stdout_frame::{FrameGate, StdoutFrame, open_stdout};
 use super::{RunFlags, max_parallel_calls};
-pub(super) use frame::{FrameGate, StdoutFrame, stdout_timeout};
-pub(super) use session::{BridgeHandle, Session, SessionOpen, SessionOpenError};
+pub(super) use bridge::BridgeHandle;
+pub(super) use session::{Session, SessionOpen, SessionOpenError};
 pub(super) use sink::SdkEventSink;
-
-pub(super) fn open_stdout() -> io::Result<impl Write> {
-    stdout::open()
-}
 
 /// How long `finish` or `fail` waits for cancelled calls to reply, so they end with
 /// their own `cancelled` reason rather than the run's teardown.
@@ -41,7 +36,6 @@ const CANCEL_SETTLE_GRACE: Duration = Duration::from_secs(2);
 const INPUT_QUEUE_CAPACITY: usize = 32;
 const REPLY_BATCH: usize = 16;
 const STDOUT_STOPPED: &str = "SDK host stopped reading stdout";
-const STDOUT_RETRY_INTERVAL: Duration = Duration::from_millis(1);
 
 /// Match the limits and defaults of the corresponding CLI flags.
 pub(super) fn run_flags(request: &StartRequest) -> Result<RunFlags> {
@@ -110,8 +104,7 @@ pub(super) fn send(
     out: &SdkOut,
     message: &impl Serialize,
 ) -> Result<oneshot::Receiver<io::Result<bool>>> {
-    let frame = StdoutFrame::json(message, FrameGate::None)?;
-    Ok(out.enqueue_frame(frame)?)
+    out.send_json(message)
 }
 
 async fn wait_for_flush(

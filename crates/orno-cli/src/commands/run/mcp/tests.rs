@@ -1,6 +1,7 @@
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
+use std::pin::pin;
 use std::time::Duration;
 
 use orno_core::events::{InMemorySink, Redactor};
@@ -87,7 +88,7 @@ async fn file_mode_broken_stdout_at_pool_handoff_refuses_script_and_drains() {
             .err()
             .expect("file script must be refused")
             .to_string(),
-        crate::commands::run::js::STREAM_WRITE_FAILED
+        STREAM_WRITE_FAILED
     );
     assert!(matches!(
         events.snapshot().last().unwrap().event,

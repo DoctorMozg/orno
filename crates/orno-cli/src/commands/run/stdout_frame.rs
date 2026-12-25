@@ -8,7 +8,12 @@ use orno_core::tool::CallbackHub;
 use serde::Serialize;
 use tokio::time::Instant;
 
-use super::STDOUT_RETRY_INTERVAL;
+use super::sdk_stdout;
+use super::shared::STDOUT_RETRY_INTERVAL;
+
+pub(super) fn open_stdout() -> io::Result<impl Write> {
+    sdk_stdout::open()
+}
 
 pub(in crate::commands::run) struct StdoutFrame {
     pub(super) line: Vec<u8>,
@@ -32,7 +37,10 @@ impl StdoutFrame {
         Self { line, gate }
     }
 
-    pub(super) fn json(message: &impl Serialize, gate: FrameGate) -> serde_json::Result<Self> {
+    pub(in crate::commands::run) fn json(
+        message: &impl Serialize,
+        gate: FrameGate,
+    ) -> serde_json::Result<Self> {
         let mut line = serde_json::to_vec(message)?;
         line.push(b'\n');
         Ok(Self::new(line, gate))

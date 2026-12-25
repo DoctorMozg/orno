@@ -16,10 +16,11 @@ use orno_core::tool::CallbackHub;
 use super::super::js_tape::paths_collide;
 use super::super::sdk_hooks::SdkHooks;
 use super::super::sdk_out::{DrainGuard, SdkOut};
+use super::super::shared::{SdkRefusal, sdk_refusal};
 use super::super::{SdkRunArgs, sdk, secrets};
 use super::managed::run_managed;
 use super::sdk_replay::{prepare_sdk_replay, run_sdk_replay, validate_sdk_plan};
-use super::{Prepared, Runtime, SdkRefusal, SdkRuntime, sdk_refusal};
+use super::{Prepared, Runtime, SdkRuntime};
 use crate::commands::{ShutdownRequest, ShutdownSignals};
 
 pub async fn run_sdk(args: SdkRunArgs) -> Result<()> {
@@ -47,14 +48,9 @@ async fn emit_sdk_refusal(out: &SdkOut, result: Result<()>) -> Result<()> {
         && let Some(refusal) = error.downcast_ref::<SdkRefusal>()
         && !out.is_broken()
     {
-        let message = if refusal.message.trim().is_empty() {
-            "***"
-        } else {
-            refusal.message.as_str()
-        };
         let frame = EngineFrame::Refused {
             kind: refusal.kind,
-            message,
+            message: refusal.wire_message(),
         };
         if let Ok(receipt) = sdk::send(out, &frame) {
             drop(out.wait_for_terminal_flush(receipt).await);
@@ -189,18 +185,6 @@ fn map_stage1_tape_error(error: TapeError) -> anyhow::Error {
         TapeError::Identity { reason, .. } => sdk_refusal(RefusalKind::TapeIdentity, reason),
         _ => sdk_refusal(RefusalKind::TapeFormat, "recording cannot be loaded"),
     }
-}
-
-pub(super) fn check_sdk_playback(
-    tape: &ReplayTape,
-    host: TapeHost,
-    workflow: Option<&str>,
-) -> Result<()> {
-    tape.check_playback(host, workflow)
-        .map_err(|err| match err {
-            TapeError::Identity { reason, .. } => sdk_refusal(RefusalKind::TapeIdentity, reason),
-            other => sdk_refusal(RefusalKind::TapeIdentity, format!("{other:#}")),
-        })
 }
 
 async fn open_sdk_session(

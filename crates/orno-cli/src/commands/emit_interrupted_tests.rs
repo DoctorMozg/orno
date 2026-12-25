@@ -1,4 +1,6 @@
-use orno_core::events::InMemorySink;
+use std::sync::Arc;
+
+use orno_core::events::{Event, EventSink, InMemorySink};
 
 use super::*;
 
