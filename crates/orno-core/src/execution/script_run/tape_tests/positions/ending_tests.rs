@@ -56,10 +56,10 @@ impl Interrupted {
     }
 }
 
-/// The second call is compared by a different path for each combination of these three.
+/// The recording had started the second call. These three pick the path that compares it.
 #[rstest::rstest]
 #[tokio::test]
-async fn every_admission_path_refuses_a_changed_request(
+async fn a_changed_started_call_is_refused_on_every_admission_path(
     #[values(false, true)] queued: bool,
     #[values(false, true)] ordered: bool,
     #[values(false, true)] over_limit: bool,

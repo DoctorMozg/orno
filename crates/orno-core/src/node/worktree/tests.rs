@@ -390,8 +390,11 @@ async fn a_worktree_git_cannot_check_is_kept() {
     let repo = test_repo::init();
     let exec = executor(repo.path());
     let made = exec.create("run_x", "t", "HEAD").await.expect("created");
-    let index = test_repo::git(Path::new(&made.path), &["rev-parse", "--git-path", "index"]);
-    std::fs::write(&index, "not an index").expect("damage the index");
+    let tree = exec.tree(Path::new(&made.path)).await.expect("tree");
+    std::fs::write(tree.admin.join("index"), "not an index").expect("damage the index");
+    git::checked(&tree, &["status", "--porcelain"])
+        .await
+        .expect_err("git reads the damaged index");
 
     let kept = exec.end_run("run_x", true).await;
 
