@@ -13,7 +13,7 @@ use tokio::time::{Instant, timeout_at};
 use super::super::sdk_out::{SdkOut, SettlementAdmission, SettlementFrames};
 use super::super::stdout_frame::{FrameGate, StdoutFrame};
 use super::channels::ReplyReceiver;
-use super::in_flight::{BridgeWrite, CommitError, InFlight, PendingCall, ReplyPhase, ReplyWindow};
+use super::in_flight::{BridgeWrite, CommitError, InFlight, PendingCall, ReplyWindow};
 use super::session::{DiagnosticPolicy, Session};
 use super::sink::{SdkEventSink, SettlementSlot, reserve_settlement};
 use super::{CANCEL_SETTLE_GRACE, protocol_error, stdout_stopped};
@@ -250,7 +250,7 @@ impl InFlight {
         // Offline replay never dispatches callbacks, so skip callback cutoff waiting there.
         let cutoff =
             (!ctx.session.is_offline_replay()).then(|| ctx.session.callbacks.close_dispatch());
-        *self.reply_window.lock() = ReplyPhase::Grace(deadline);
+        self.reply_window.begin_grace(deadline);
         let drained = tokio::select! {
             biased;
             () = await_cutoff(&mut ctx.cutoff) => {

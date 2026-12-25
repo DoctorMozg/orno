@@ -18,9 +18,9 @@ use super::super::sdk_hooks::SdkHooks;
 use super::super::sdk_out::{DrainGuard, SdkOut};
 use super::super::shared::{SdkRefusal, sdk_refusal};
 use super::super::{SdkRunArgs, sdk, secrets};
-use super::managed::run_managed;
+use super::host::{RunHost, SdkRuntime};
+use super::managed::{Prepared, run_managed};
 use super::sdk_replay::{prepare_sdk_replay, run_sdk_replay, validate_sdk_plan};
-use super::{Prepared, Runtime, SdkRuntime};
 use crate::commands::{ShutdownRequest, ShutdownSignals};
 
 pub async fn run_sdk(args: SdkRunArgs) -> Result<()> {
@@ -272,6 +272,7 @@ async fn run_sdk_live(
         redactor: Arc::clone(&redactor),
         callbacks: Some(callbacks),
         hooks,
+        clock_ms: None,
     };
     let (record, resume) = match stage1.mode {
         SdkTapeMode::Live => (None, None),
@@ -289,7 +290,7 @@ async fn run_sdk_live(
     };
     Box::pin(run_managed(
         shutdown,
-        Runtime::Sdk(Box::new(sdk_runtime)),
+        RunHost::Sdk(Box::new(sdk_runtime)),
         prepared,
         flags,
     ))

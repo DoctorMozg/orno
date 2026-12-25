@@ -46,7 +46,6 @@ struct OutQueue {
     closed_clean: bool,
     broken: bool,
     writer_alive: bool,
-    shutdown_deadline: Option<std::time::Instant>,
 }
 
 #[cfg(test)]
@@ -185,7 +184,6 @@ impl SdkOut {
             closed_clean: false,
             broken: false,
             writer_alive: true,
-            shutdown_deadline: None,
         }));
         let condvar = Arc::new(Condvar::new());
         let writer_lines = Arc::clone(&lines);
@@ -227,24 +225,17 @@ impl SdkOut {
         self.0.state.deadline.get().copied()
     }
 
-    /// Latch `shutdown_deadline = min(run_deadline, now + STDOUT_DRAIN_GRACE)` in `OutQueue`
-    /// (waking `Condvar`) and in the async `watch` channel.
+    /// Latch the shutdown deadline once a signal arrives and wake both async
+    /// `watch` waiters and the blocking `Condvar` drain loop.
     pub(super) fn trigger_shutdown(&self) {
         let now = Instant::now();
         let tokio_target = match self.deadline() {
             Some(run_dl) => run_dl.min(now + STDOUT_DRAIN_GRACE),
             None => now + STDOUT_DRAIN_GRACE,
         };
-        let std_target = tokio_target.into_std();
-        {
-            let mut queue = self.0.lines.lock().unwrap_or_else(PoisonError::into_inner);
-            let updated = match queue.shutdown_deadline {
-                Some(existing) => existing.min(std_target),
-                None => std_target,
-            };
-            queue.shutdown_deadline = Some(updated);
-            self.0.condvar.notify_all();
-        }
+        // Hold `lines` while updating the watch and notifying the condvar so
+        // `shutdown_inner` cannot miss a wakeup before entering `wait_timeout`.
+        let _queue = self.0.lines.lock().unwrap_or_else(PoisonError::into_inner);
         self.0.state.shutdown_deadline.send_if_modified(|current| {
             let updated = match *current {
                 Some(existing) => existing.min(tokio_target),
@@ -257,6 +248,7 @@ impl SdkOut {
                 true
             }
         });
+        self.0.condvar.notify_all();
     }
 
     /// Remaining grace before `shutdown_deadline` (or `STDOUT_DRAIN_GRACE` if no signal arrived).

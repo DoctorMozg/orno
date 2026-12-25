@@ -5,18 +5,19 @@ use std::sync::mpsc;
 use std::task::Poll;
 use std::time::Duration;
 
-use orno_core::agent::loop_agent::{HookContext, LlmCallKind};
+use orno_core::agent::loop_agent::{HookContext, LlmCallKind, LoopHooks};
 use orno_core::error::ToolError;
 use orno_core::events::EventSink;
 use orno_core::execution::sdk_protocol::{HookKind, StartRequest};
-use orno_core::execution::{RunBindings, RunBuilder, ScriptTape, TapeHeader};
+use orno_core::execution::{RunBindings, RunBuilder, ScriptTape, TapeHeader, TapeHost};
 use orno_core::pipeline::BashEnv;
-use orno_core::tool::ToolHandler;
+use orno_core::tool::{CallbackHub, ToolHandler};
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 
-use super::managed::commit_cli_completion;
+use super::host::{RunHost, SdkRuntime};
+use super::managed::{Prepared, commit_cli_completion};
 use super::*;
 use crate::commands::run::sdk::tests::{
     CapturedFrames, drain_captured_frames, invocation, lookup, signal_fixture_session,
@@ -50,7 +51,7 @@ async fn sigterm_seals_hook_admission_before_publishing_the_terminal_event() {
     prepared.hooks = Some(hooks.clone());
     let mut run = Box::pin(run_prepared(
         ShutdownSignals::install(),
-        Runtime::Sdk(SdkRuntime::for_test(session)),
+        RunHost::Sdk(SdkRuntime::for_test(session)),
         prepared,
         flags,
     ));
@@ -130,7 +131,7 @@ async fn assert_sigterm_with_completed_call(fixture: InterruptFixture) {
     let signals = ShutdownSignals::install();
     let run = Box::pin(run_prepared(
         signals,
-        Runtime::Sdk(SdkRuntime::for_test(session)),
+        RunHost::Sdk(SdkRuntime::for_test(session)),
         prepared,
         flags,
     ));
@@ -356,6 +357,7 @@ fn failed_command_fixture(hub: Arc<CallbackHub>) -> (Prepared, RunFlags) {
             redactor: Arc::new(Redactor::default()),
             callbacks: Some(hub),
             hooks: None,
+            clock_ms: None,
         },
         flags,
     )

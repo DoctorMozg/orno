@@ -13,16 +13,14 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail, ensure};
 
 use orno_core::events::{Redactor, StreamingSink};
-use orno_core::execution::{
-    OnMiss, ReplayTape, RunnerConfig, ScriptRunInputs, ScriptRunner, ScriptTape, TapeHeader,
-    TapeHost,
-};
+use orno_core::execution::{OnMiss, ReplayTape, RunnerConfig, ScriptRunner, TapeHeader, TapeHost};
 use orno_core::node::NodeRegistry;
 use orno_core::pipeline::PipelineSpec;
 use orno_core::script::ScriptEntry;
 use serde_json::Value;
 
 use super::run::js::finish_script_run;
+use super::run::replay_run_inputs;
 use super::script::{LoadedScript, load_script_recorded};
 use super::{Interrupted, ShutdownRequest, emit_interrupted, progress::with_progress};
 
@@ -125,18 +123,13 @@ pub async fn run(recording: &Path, script: Option<&Path>, progress: bool) -> Res
         redactor,
         RunnerConfig::default(),
     );
-    let inputs = ScriptRunInputs {
-        run_id: run_id.clone(),
-        spec: Arc::new(spec),
-        env: loaded.env,
-        clock_ms: tape.header().clock_ms,
+    let inputs = replay_run_inputs(
+        tape,
+        spec,
+        loaded.env,
         plan_value,
-        tape: ScriptTape {
-            recorder: None,
-            replay: Some(tape),
-        },
-        started_at: tokio::time::Instant::now(),
-    };
+        tokio::time::Instant::now(),
+    );
     let shutdown = ShutdownRequest::new();
     let replay = Box::pin(runner.run_replay(&loaded.vm, inputs, &shutdown.signal));
     signals

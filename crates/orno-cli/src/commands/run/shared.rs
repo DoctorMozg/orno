@@ -1,8 +1,14 @@
 //! Leaf constants and error types shared across `commands::run` without cycles.
 
+use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use orno_core::execution::sdk_protocol::RefusalKind;
+use orno_core::execution::{ReplayTape, ScriptRunInputs, ScriptTape};
+use orno_core::pipeline::PipelineSpec;
+use serde_json::Value;
+use tokio::time::Instant;
 
 /// The SDK and file runner both fail when their output stream loses frames.
 pub(super) const STREAM_WRITE_FAILED: &str =
@@ -52,4 +58,28 @@ impl std::error::Error for SdkRefusal {}
 
 pub(super) fn sdk_refusal(kind: RefusalKind, message: impl Into<String>) -> anyhow::Error {
     anyhow::Error::new(SdkRefusal::new(kind, message))
+}
+
+/// Build `ScriptRunInputs` for offline CLI and SDK replay from the loaded tape header.
+pub(in crate::commands) fn replay_run_inputs(
+    tape: ReplayTape,
+    spec: PipelineSpec,
+    env: BTreeMap<String, String>,
+    plan_value: Value,
+    started_at: Instant,
+) -> ScriptRunInputs {
+    let run_id = tape.header().run_id.clone();
+    let clock_ms = tape.header().clock_ms;
+    ScriptRunInputs {
+        run_id,
+        spec: Arc::new(spec),
+        env,
+        clock_ms,
+        plan_value,
+        tape: ScriptTape {
+            recorder: None,
+            replay: Some(tape),
+        },
+        started_at,
+    }
 }
