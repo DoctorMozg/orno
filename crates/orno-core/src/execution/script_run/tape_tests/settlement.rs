@@ -1,6 +1,7 @@
 //! Settlement of admitted external calls.
 
 use super::*;
+use crate::script::SettlementDisposition;
 
 #[tokio::test]
 async fn duplicate_external_settlements_send_one_reply_without_notifying_the_gate() {

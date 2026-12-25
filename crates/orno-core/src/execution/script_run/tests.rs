@@ -13,6 +13,7 @@ mod usage;
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -22,11 +23,15 @@ use crate::agent::loop_agent::{LoopAgent, LoopAgentConfig};
 use crate::error::{AgentError, LlmError, NodeError};
 use crate::events::{GitEventSink, InMemorySink};
 use crate::llm::{LlmRequest, LlmResponse, LlmTransport, Usage};
+use crate::middleware::ResolvedMiddleware;
 use crate::node::{
     AgentExecutor, MergeDeps, MergeExecutor, NodeExecutor, NodeRequest, NodeResponse,
     ShellExecutor, WorktreeExecutor,
 };
-use crate::script::{CallRequest, ExternalReply, ExternalSettlement, ScriptLimits};
+use crate::script::{
+    CallRequest, ExternalReply, ExternalSettlement, HostKind, ScriptEvent, ScriptLimits, ScriptRun,
+    ScriptVm,
+};
 use crate::test_support::agent::HighEffortTransport;
 use crate::test_support::sink::HoldingSink;
 use crate::tool::SubagentHandler;

@@ -22,9 +22,11 @@ mod strict_fifo;
 mod timeline;
 mod usage;
 
+use super::observer::DeadlineSource;
 use super::tests::fixture_id;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 use tokio::sync::Notify;
@@ -44,6 +46,9 @@ use crate::node::{
     WorktreeExecutor,
 };
 use crate::pipeline::Root;
+use crate::script::{
+    ExternalReply, ExternalSettlement, HostKind, ScriptEvent, ScriptRun, ScriptVm,
+};
 use crate::test_support::sink::HoldingSink;
 
 /// Three agent calls, each fed the previous answer.

@@ -38,7 +38,6 @@ const OVERSIZED_FILES: &[(&str, usize)] = &[
     ("orno-cli/src/commands/run/sdk.rs", 2_543),
     ("orno-cli/src/commands/run/sdk_out.rs", 791),
     ("orno-core/src/events/event.rs", 444),
-    ("orno-core/src/execution/script_run/mod.rs", 3_563),
 ];
 
 #[test]

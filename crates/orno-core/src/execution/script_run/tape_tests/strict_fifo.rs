@@ -1,5 +1,6 @@
 //! Strict matching of queued calls against the recorded queue.
 
+use super::super::tape::Publication;
 use super::*;
 
 fn strict_fifo_fixture(
