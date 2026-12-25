@@ -1,3 +1,4 @@
+use super::capture::{Capture, MAX_VERIFIED_LINE_BYTES, VerifiedLinePrefix};
 use super::*;
 use rstest::rstest;
 

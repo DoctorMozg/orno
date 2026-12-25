@@ -60,9 +60,6 @@ const OVERSIZED_FILES: &[(&str, usize)] = &[
     ("orno-core/src/llm/mod.rs", 485),
     ("orno-core/src/mcp/rmcp_client.rs", 1_200),
     ("orno-core/src/mcp/rmcp_client/oauth.rs", 636),
-    ("orno-core/src/middleware/budget.rs", 515),
-    ("orno-core/src/middleware/command/diagnostics.rs", 456),
-    ("orno-core/src/middleware/command/test.rs", 563),
     ("orno-core/src/node/command_tool.rs", 413),
     ("orno-core/src/node/merge.rs", 905),
     ("orno-core/src/node/shell.rs", 401),
@@ -84,7 +81,6 @@ const OVERSIZED_FILES: &[(&str, usize)] = &[
     ("orno-core/src/tool/read.rs", 706),
     ("orno-core/src/tool/search_util.rs", 500),
     ("orno-core/src/tool/web_fetch.rs", 523),
-    ("orno-core/src/util/child_guard.rs", 481),
     ("orno-core/src/validate/mod.rs", 1_147),
 ];
 
