@@ -68,16 +68,23 @@ fn an_identity_is_refused_only_by_a_protection_that_matches_it(
 
     let (blocked, admission) = with_env(pii, secret, |env| {
         let blocked = env.identity_blocked(&call, requested, &env.policy(&call));
-        (
-            blocked,
+        // The driver passes no snapshot when there are no secrets to look for.
+        let admission = if env.redactor.is_noop() {
+            env.admission(&call, requested, false, None)
+        } else {
             env.redactor
-                .with_snapshot(|secrets| env.admission(&call, requested, false, Some(secrets))),
-        )
+                .with_snapshot(|secrets| env.admission(&call, requested, false, Some(secrets)))
+        };
+        (blocked, admission)
     });
 
     assert_eq!(blocked, refused);
     assert_eq!(admission.identity_blocked, refused);
-    let published = if refused { "privacy-refusal:1" } else { requested };
+    let published = if refused {
+        "privacy-refusal:1"
+    } else {
+        requested
+    };
     assert_eq!(admission.node_id, published);
 }
 
