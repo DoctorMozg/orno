@@ -1,6 +1,7 @@
 use super::*;
 use crate::error::RecoverableKind;
 use crate::pipeline::Root;
+use crate::test_support::scoped_dispatch::scoped_dispatch;
 use serde_json::json;
 
 #[tokio::test]
@@ -489,7 +490,7 @@ fn read_with_worker_trace(
         .with_ansi(false)
         .with_writer(trace.try_clone().unwrap())
         .finish();
-    let dispatch = tracing::Dispatch::new(subscriber);
+    let dispatch = scoped_dispatch(subscriber);
     // Read and the jail both do filesystem work on Tokio's blocking threads.
     let runtime = tokio::runtime::Builder::new_current_thread()
         .on_thread_start(move || {

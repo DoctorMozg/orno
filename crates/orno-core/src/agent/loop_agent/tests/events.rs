@@ -12,6 +12,7 @@ use crate::middleware::privacy::{PiiSettings, PrivacyAction, Recognizer};
 use crate::pipeline::Price;
 use crate::test_support::agent::HighEffortTransport;
 use crate::test_support::agent::{FailingTransport, request};
+use crate::test_support::scoped_dispatch::scoped_dispatch;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -229,7 +230,7 @@ async fn trace_agent_run(
         tracing::trace!("agent response fixture trace capture");
         agent.run("run_test", node_id, req).await.result
     }
-    .with_subscriber(subscriber)
+    .with_subscriber(scoped_dispatch(subscriber))
     .await;
     trace.rewind().unwrap();
     let mut traces = String::new();

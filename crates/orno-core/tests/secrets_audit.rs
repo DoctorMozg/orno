@@ -2,6 +2,9 @@
 //! events, or the text of an `LlmError` / `AgentError`, on the complete and
 //! stream paths. Public API only, as an embedder would drive it.
 
+#[path = "../src/test_support/scoped_dispatch.rs"]
+mod scoped_dispatch;
+
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::future::Future;
@@ -23,6 +26,8 @@ use tracing::instrument::WithSubscriber;
 use tracing_subscriber::fmt::format::FmtSpan;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
+
+use scoped_dispatch::scoped_dispatch;
 
 /// The provider key, held in the secrets map as `ANTHROPIC_API_KEY`.
 const KEY_SENTINEL: &str = "sentinelA-3f9c1b7e-d24a-4c6e-9b1f-7a2e5d8c0f13";
@@ -83,7 +88,7 @@ async fn captured<T>(call: impl Future<Output = T>) -> (T, String) {
         .with_span_events(FmtSpan::FULL)
         .json()
         .finish();
-    let out = call.with_subscriber(subscriber).await;
+    let out = call.with_subscriber(scoped_dispatch(subscriber)).await;
     let text = String::from_utf8(capture.0.lock().unwrap().clone()).expect("JSON lines");
     (out, text)
 }

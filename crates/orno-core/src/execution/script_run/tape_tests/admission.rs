@@ -1,6 +1,7 @@
 //! Admission of external calls: duplicates, refusals and call limits.
 
 use super::*;
+use crate::test_support::scoped_dispatch::scoped_dispatch;
 
 #[rstest::rstest]
 #[case::publication_id([
@@ -406,7 +407,9 @@ async fn coherent_admission_rejects_against_one_secret_view(#[case] registration
             redactor: redactor.clone(),
             registered: std::sync::atomic::AtomicBool::new(false),
         });
-        tracing::subscriber::with_default(subscriber, || driver.admit(call(incoming)))
+        tracing::dispatcher::with_default(&scoped_dispatch(subscriber), || {
+            driver.admit(call(incoming))
+        })
     } else {
         driver.admit(call(incoming))
     };

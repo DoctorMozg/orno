@@ -1,6 +1,7 @@
 //! Recordings with missing, torn or contradictory positions.
 
 use super::*;
+use crate::test_support::scoped_dispatch::scoped_dispatch;
 
 const THREE: &str = "const out = [];\n\
     for (const arg of [\"a\", \"b\", \"c\"]) out.push((await ctx.cmd.echo([arg])).stdout);\n\
@@ -158,7 +159,9 @@ fn withheld_warnings(lines: &[Value]) -> Vec<u64> {
 
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
     let subscriber = tracing_subscriber::registry().with(Withheld(seen.clone()));
-    tracing::subscriber::with_default(subscriber, || load(lines, None, OnMiss::Fail));
+    tracing::dispatcher::with_default(&scoped_dispatch(subscriber), || {
+        load(lines, None, OnMiss::Fail)
+    });
     Arc::try_unwrap(seen)
         .expect("the subscriber is dropped")
         .into_inner()

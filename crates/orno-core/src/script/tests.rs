@@ -1121,6 +1121,7 @@ mod bootstrap_isolation {
     use crate::script::modules::{JailLoader, ORNO_SPECIFIER};
     use crate::script::run_tests::with_recovery_deadline;
     use crate::script::{RunParams, ScriptEvent};
+    use crate::test_support::scoped_dispatch::scoped_dispatch;
     use crate::test_support::trace_capture::{
         BufferWriter, TRACE_CAPTURE_LOCK, capture_drain, install_global_capture,
     };
@@ -1311,15 +1312,16 @@ mod bootstrap_isolation {
             .finish();
         let redactor = Arc::new(Redactor::new(&BTreeMap::new()));
 
-        let captured_before = tracing::subscriber::with_default(subscriber, || {
-            let vm = load_in(&dir, &js).expect("loads");
-            let value = vm.plan(BTreeMap::new()).expect("plans");
-            let spec =
-                PipelineSpec::from_plan_value(value, &vm.declared().secrets).expect("valid spec");
-            let before = String::from_utf8(buf.lock().expect("lock").clone()).expect("utf8");
-            vm.admit_console(&spec, &redactor);
-            before
-        });
+        let captured_before =
+            tracing::dispatcher::with_default(&scoped_dispatch(subscriber), || {
+                let vm = load_in(&dir, &js).expect("loads");
+                let value = vm.plan(BTreeMap::new()).expect("plans");
+                let spec = PipelineSpec::from_plan_value(value, &vm.declared().secrets)
+                    .expect("valid spec");
+                let before = String::from_utf8(buf.lock().expect("lock").clone()).expect("utf8");
+                vm.admit_console(&spec, &redactor);
+                before
+            });
 
         let captured_after = String::from_utf8(buf.lock().expect("lock").clone()).expect("utf8");
         assert!(
@@ -1613,24 +1615,27 @@ mod bootstrap_isolation {
             .finish();
         let redactor = Arc::new(Redactor::new(&BTreeMap::new()));
 
-        let captured_before = tracing::subscriber::with_default(subscriber, || {
-            let vm = load_in(&dir, js).expect("loads");
-            let err = vm
-                .plan(BTreeMap::from([("MODE".to_string(), "fail".to_string())]))
-                .expect_err("failing plan() must return error");
-            assert!(
-                matches!(err, ScriptError::Exception { ref message, .. } if message.contains("plan failed")),
-                "{err:?}"
-            );
-            let value = vm
-                .plan(BTreeMap::from([("MODE".to_string(), "ok".to_string())]))
-                .expect("subsequent valid plan() must succeed");
-            let spec =
-                PipelineSpec::from_plan_value(value, &vm.declared().secrets).expect("valid spec");
-            let before = String::from_utf8(buf.lock().expect("lock").clone()).expect("utf8");
-            vm.admit_console(&spec, &redactor);
-            before
-        });
+        let captured_before = tracing::dispatcher::with_default(
+            &scoped_dispatch(subscriber),
+            || {
+                let vm = load_in(&dir, js).expect("loads");
+                let err = vm
+                    .plan(BTreeMap::from([("MODE".to_string(), "fail".to_string())]))
+                    .expect_err("failing plan() must return error");
+                assert!(
+                    matches!(err, ScriptError::Exception { ref message, .. } if message.contains("plan failed")),
+                    "{err:?}"
+                );
+                let value = vm
+                    .plan(BTreeMap::from([("MODE".to_string(), "ok".to_string())]))
+                    .expect("subsequent valid plan() must succeed");
+                let spec = PipelineSpec::from_plan_value(value, &vm.declared().secrets)
+                    .expect("valid spec");
+                let before = String::from_utf8(buf.lock().expect("lock").clone()).expect("utf8");
+                vm.admit_console(&spec, &redactor);
+                before
+            },
+        );
 
         let captured_after = String::from_utf8(buf.lock().expect("lock").clone()).expect("utf8");
         assert!(

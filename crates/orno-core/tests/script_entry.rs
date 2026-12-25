@@ -1,5 +1,8 @@
 #![cfg(feature = "script")]
 
+#[path = "../src/test_support/scoped_dispatch.rs"]
+mod scoped_dispatch;
+
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -1135,7 +1138,7 @@ mod async_lifecycle {
             })
             .finish();
         (
-            tracing::Dispatch::new(subscriber),
+            crate::scoped_dispatch::scoped_dispatch(subscriber),
             ConsoleGate {
                 started,
                 release,
