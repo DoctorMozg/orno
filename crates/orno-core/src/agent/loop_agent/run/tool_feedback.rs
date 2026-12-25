@@ -5,10 +5,6 @@ use crate::error::AgentError;
 use crate::events::redactor::Keep;
 use crate::events::{Event, ToolDenialCode};
 use crate::llm::{OrnoChatMessage, OrnoChatToolCall};
-use crate::middleware::ResolvedMiddleware;
-use crate::middleware::privacy::{
-    BlockReason, Decision, Disposition, check_json_cap, check_rendered_json,
-};
 
 use super::super::LoopAgent;
 use super::super::policy::ToolFeedback;
@@ -37,7 +33,8 @@ impl LoopAgent {
             .find_handler(tool_name)
             .is_some_and(|handler| handler.structured_output());
         let content = if middleware.pii.is_some() && structured {
-            self.bound_structured_feedback(middleware, &feedback.content, cap)?
+            self.guard
+                .bound_structured_feedback(middleware, &feedback.content, cap)?
         } else {
             self.config
                 .redactor
@@ -55,37 +52,6 @@ impl LoopAgent {
             images: feedback.images,
         };
         Ok((feedback.call, result))
-    }
-
-    pub(in crate::agent::loop_agent) fn bound_structured_feedback(
-        &self,
-        middleware: &ResolvedMiddleware,
-        rendered: &str,
-        cap: usize,
-    ) -> Result<String, AgentError> {
-        let mut content = self
-            .config
-            .redactor
-            .redact_bounded(rendered, cap, Keep::Head);
-        if content != rendered {
-            // Check the exact history entry before it or the generic tool
-            // event can be published. A head cap can split a JSON document
-            // or introduce a new text match via its omission marker.
-            check_json_cap(rendered, &content)
-                .map_err(|decision| AgentError::PrivacyBlocked { decision })?;
-            self.protect_text(middleware, &mut content)?;
-            if content.len() > cap {
-                return Err(AgentError::PrivacyBlocked {
-                    decision: Decision {
-                        disposition: Disposition::Blocked(BlockReason::Limit),
-                        rules: Vec::new(),
-                    },
-                });
-            }
-            check_rendered_json(rendered, &content, middleware, &self.config.redactor)
-                .map_err(|decision| AgentError::PrivacyBlocked { decision })?;
-        }
-        Ok(content)
     }
 
     pub(super) async fn record_tool_call(

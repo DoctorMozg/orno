@@ -1,18 +1,19 @@
-//! Message, tool-call, image, and raw-block privacy protection for [`LoopAgent`].
+//! Message, tool-call, image, and raw-block privacy protection for [`PrivacyGuard`].
 
 use crate::error::AgentError;
 use crate::llm::{ImagePart, OrnoChatMessage, OrnoChatToolCall, RawBlock, ReasoningPart};
 use crate::middleware::ResolvedMiddleware;
 use crate::middleware::privacy::{BlockReason, Boundary, Decision, Disposition};
 
-use super::{LoopAgent, turns};
+use super::super::turns;
+use super::PrivacyGuard;
 
 /// An assistant turn's text, reasoning and raw blocks.
 type AssistantParts = (String, Vec<ReasoningPart>, Vec<RawBlock>);
 
-impl LoopAgent {
+impl PrivacyGuard {
     /// The protected form of `message`, or `None` when the policy leaves it unchanged.
-    pub(super) fn protected_message(
+    pub(in crate::agent::loop_agent) fn protected_message(
         &self,
         middleware: &ResolvedMiddleware,
         message: &OrnoChatMessage,

@@ -57,8 +57,8 @@ impl Agent for LoopAgent {
         fields(
             node.id = %node_id,
             pipeline.run_id = %run_id,
-            llm.provider = %self.safe_diagnostic(&req.middleware, &req.provider),
-            llm.model = %self.safe_diagnostic(&req.middleware, &req.model),
+            llm.provider = %self.guard.safe_diagnostic(&req.middleware, &req.provider),
+            llm.model = %self.guard.safe_diagnostic(&req.middleware, &req.model),
             agent.depth = req.depth,
         ),
     )]
@@ -122,7 +122,8 @@ impl LoopAgent {
         let raw = std::mem::take(&mut response.raw_blocks);
         let reasoning = std::mem::take(&mut response.reasoning);
         let transcript_reasoning =
-            self.transcript_reasoning(&st.req.middleware, st.node_id, &reasoning)?;
+            self.guard
+                .transcript_reasoning(&st.req.middleware, st.node_id, &reasoning);
         let Some(contract) = st.output.as_mut() else {
             st.transcript.push(OrnoChatMessage::Assistant {
                 content: response.content.clone(),
@@ -143,7 +144,7 @@ impl LoopAgent {
                     st.push_reply(response.content, reasoning, transcript_reasoning, raw);
                 }
                 let mut content = missing_respond_feedback();
-                self.protect_text(&st.req.middleware, &mut content)?;
+                self.guard.protect_text(&st.req.middleware, &mut content)?;
                 st.push_turn(OrnoChatMessage::user(content));
                 self.compact_history(st).await?;
                 Ok(None)
@@ -180,7 +181,8 @@ impl LoopAgent {
         let reasoning = std::mem::take(&mut response.reasoning);
         let raw = std::mem::take(&mut response.raw_blocks);
         let transcript_reasoning =
-            self.transcript_reasoning(&st.req.middleware, st.node_id, &reasoning)?;
+            self.guard
+                .transcript_reasoning(&st.req.middleware, st.node_id, &reasoning);
         let turn = AssistantTurn {
             content: &response.content,
             calls: &response.tool_calls,
@@ -267,7 +269,7 @@ impl LoopAgent {
         AgentError::OutputSchemaViolation {
             errors: errors
                 .into_iter()
-                .map(|error| self.safe_diagnostic(middleware, &error))
+                .map(|error| self.guard.safe_diagnostic(middleware, &error))
                 .collect(),
         }
     }

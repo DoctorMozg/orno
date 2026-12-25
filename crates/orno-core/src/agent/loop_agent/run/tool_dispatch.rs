@@ -50,7 +50,7 @@ impl LoopAgent {
         tool_name: &str,
     ) -> Result<ToolFeedback, AgentError> {
         // The model chose this name, so it can carry private data.
-        self.apply_privacy(
+        self.guard.apply_privacy(
             &st.req.middleware,
             Payload::Text(&mut tool_name.to_owned()),
             Boundary::Identity,
@@ -71,7 +71,8 @@ impl LoopAgent {
             });
         }
         let mut call = tool_call.clone();
-        self.protect_denied_arguments(&st.req.middleware, &mut call.fn_arguments);
+        self.guard
+            .protect_denied_arguments(&st.req.middleware, &mut call.fn_arguments);
         Ok(ToolFeedback {
             call,
             content: format!("denied: {NOT_LISTED_REASON}; call one of the tools you were given"),
@@ -99,7 +100,8 @@ impl LoopAgent {
         if allowed && st.kept_for_answers(held) {
             run_info!(tool.name = %tool_name, "tool call not run: the calls left are kept for answers");
             let mut call = tool_call.clone();
-            self.protect_denied_arguments(&st.req.middleware, &mut call.fn_arguments);
+            self.guard
+                .protect_denied_arguments(&st.req.middleware, &mut call.fn_arguments);
             return Ok(Dispatched::Continue(ToolFeedback::from_loop(
                 call,
                 reserved_turn_feedback(st.output.is_some()),
@@ -130,7 +132,8 @@ impl LoopAgent {
         // allowlist is enforced here.
         if !allowed {
             let mut feedback = self.refuse_unlisted(st, tool_call, tool_name).await?;
-            self.protect_text(&st.req.middleware, &mut feedback.content)?;
+            self.guard
+                .protect_text(&st.req.middleware, &mut feedback.content)?;
             return Ok(Dispatched::Continue(feedback));
         }
 
@@ -140,7 +143,8 @@ impl LoopAgent {
             .await;
         st.parse_retries_used = parse_retries_used;
         let mut feedback = feedback?;
-        self.protect_text(&st.req.middleware, &mut feedback.content)?;
+        self.guard
+            .protect_text(&st.req.middleware, &mut feedback.content)?;
         Ok(Dispatched::Continue(feedback))
     }
 
@@ -166,7 +170,8 @@ impl LoopAgent {
         };
         if let Some(content) = depth_denial {
             let mut call = tool_call.clone();
-            self.protect_denied_arguments(&st.req.middleware, &mut call.fn_arguments);
+            self.guard
+                .protect_denied_arguments(&st.req.middleware, &mut call.fn_arguments);
             return Ok(ToolFeedback::from_loop(call, content));
         }
 
@@ -199,7 +204,7 @@ impl LoopAgent {
         let middleware = &st.req.middleware;
         let mut call = tool_call.clone();
         let verdict = if let Some(settings) = &middleware.pii {
-            let mut decision = self.apply_privacy(
+            let mut decision = self.guard.apply_privacy(
                 middleware,
                 Payload::Json(&mut call.fn_arguments),
                 Boundary::Content,
@@ -235,7 +240,7 @@ impl LoopAgent {
                     "Respond arguments rejected by output_schema; feeding the errors back"
                 );
                 let mut feedback = invalid_args_feedback(&errors);
-                self.protect_text(middleware, &mut feedback)?;
+                self.guard.protect_text(middleware, &mut feedback)?;
                 self.config.redactor.redact_json(&mut call.fn_arguments);
                 Ok(Dispatched::Continue(ToolFeedback::from_loop(
                     call, feedback,

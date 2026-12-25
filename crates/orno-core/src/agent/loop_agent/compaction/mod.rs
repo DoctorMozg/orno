@@ -178,7 +178,7 @@ impl LoopAgent {
     ) -> Result<String, AgentError> {
         if middleware.pii.is_some() {
             let mut task = prompt.to_owned();
-            self.protect_text(middleware, &mut task)?;
+            self.guard.protect_text(middleware, &mut task)?;
             Ok(crate::events::truncate_excerpt(&task, TASK_EXCERPT_BYTES))
         } else {
             Ok(self
@@ -245,7 +245,7 @@ impl LoopAgent {
         }
         for message in unit {
             // `write_turns` leaves reasoning out of the prompt, so it needs no check.
-            let protected = self.protected_message(middleware, message)?;
+            let protected = self.guard.protected_message(middleware, message)?;
             write_turns(
                 &mut text,
                 slice::from_ref(protected.as_ref().unwrap_or(message)),

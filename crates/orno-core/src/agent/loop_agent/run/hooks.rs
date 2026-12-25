@@ -136,7 +136,9 @@ impl LoopAgent {
                 else {
                     continue;
                 };
-                let protected = self.transcript_reasoning(middleware, st.node_id, reasoning)?;
+                let protected = self
+                    .guard
+                    .transcript_reasoning(middleware, st.node_id, reasoning);
                 if protected != *reasoning {
                     let (OrnoChatMessage::Assistant { reasoning, .. }
                     | OrnoChatMessage::ToolCalls { reasoning, .. }) =
@@ -165,10 +167,12 @@ impl LoopAgent {
         let mut observed = response.clone();
         let middleware = &st.req.middleware;
         for call in &mut observed.tool_calls {
-            self.protect_denied_arguments(middleware, &mut call.fn_arguments);
+            self.guard
+                .protect_denied_arguments(middleware, &mut call.fn_arguments);
         }
         observed.reasoning =
-            self.transcript_reasoning(middleware, st.node_id, &response.reasoning)?;
+            self.guard
+                .transcript_reasoning(middleware, st.node_id, &response.reasoning);
         observed.usage = Self::event_usage(st.req, response);
         let ctx = st.hook_context();
         let answer = self.hooks.after_llm_call(&ctx, kind.call_kind(), &observed);
@@ -204,16 +208,22 @@ impl LoopAgent {
         let middleware = &st.req.middleware;
         if middleware.pii.is_some() {
             if request.prompt != before.prompt {
-                self.protect_request_string(middleware, &mut request.prompt, Boundary::Content)?;
+                self.guard.protect_request_string(
+                    middleware,
+                    &mut request.prompt,
+                    Boundary::Content,
+                )?;
             }
             if request.system != before.system
                 && let Some(system) = &mut request.system
             {
-                self.protect_request_string(middleware, system, Boundary::Content)?;
+                self.guard
+                    .protect_request_string(middleware, system, Boundary::Content)?;
             }
             let history_len = before.messages.len();
             drop(before);
-            self.protect_messages(middleware, &mut request.messages, history_len)?;
+            self.guard
+                .protect_messages(middleware, &mut request.messages, history_len)?;
         }
         Ok(())
     }
@@ -237,7 +247,7 @@ impl LoopAgent {
         stage_outcome(st, check_response(&before, response))?;
         let middleware = &st.req.middleware;
         if middleware.pii.is_some() {
-            self.protect_text(middleware, &mut response.content)?;
+            self.guard.protect_text(middleware, &mut response.content)?;
         }
         Ok(())
     }

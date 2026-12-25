@@ -178,7 +178,7 @@ impl LoopAgent {
             // The error prefix can introduce a match that was absent
             // when the MCP handler checked its structured reply.
             let original = feedback.clone();
-            self.protect_text(call.middleware, &mut feedback)?;
+            self.guard.protect_text(call.middleware, &mut feedback)?;
             if let Some(prefix) = feedback.strip_suffix(message) {
                 if prefix != TOOL_ERROR_PREFIX && feedback.len() > call.model_cap {
                     // The body is unchanged, but the rewritten prefix can
@@ -189,8 +189,11 @@ impl LoopAgent {
                             .redact_bounded(&feedback, call.model_cap, Keep::Head);
                     check_json_cap(message, capped.strip_prefix(prefix).unwrap_or_default())
                         .map_err(|decision| AgentError::PrivacyBlocked { decision })?;
-                    let bounded =
-                        self.bound_structured_feedback(call.middleware, &feedback, call.model_cap)?;
+                    let bounded = self.guard.bound_structured_feedback(
+                        call.middleware,
+                        &feedback,
+                        call.model_cap,
+                    )?;
                     check_rendered_json(
                         message,
                         bounded.strip_prefix(prefix).unwrap_or_default(),
@@ -251,7 +254,7 @@ impl LoopAgent {
     ) -> Result<(ToolOutput, Option<ToolDenialCode>), AgentError> {
         let name = call.handler.name();
         if let Some(reason) = effect_denial(call.handler.effects(), call.policy) {
-            self.protect_denied_arguments(call.middleware, args);
+            self.guard.protect_denied_arguments(call.middleware, args);
             let code = ToolDenialCode::EffectDisallowed;
             let denied = self.deny(&inv, name, code, reason).await;
             return Ok((denied.into(), Some(code)));
@@ -269,7 +272,7 @@ impl LoopAgent {
             },
         };
         if let Some((code, reason)) = denial {
-            let safe = self.safe_diagnostic(call.middleware, &reason);
+            let safe = self.guard.safe_diagnostic(call.middleware, &reason);
             let reason = if safe.is_empty() {
                 "network policy"
             } else {
@@ -316,7 +319,7 @@ impl LoopAgent {
         reason: &str,
     ) -> Result<String, AgentError> {
         let name = call.handler.name();
-        let reason = self.safe_diagnostic(call.middleware, reason);
+        let reason = self.guard.safe_diagnostic(call.middleware, reason);
         let fed_back =
             call.policy.on_tool_denied == DenialRecovery::Feedback && code.model_can_fix();
         self.record_denial(Denial {
@@ -353,7 +356,7 @@ impl LoopAgent {
                 name,
                 source: ToolError::InvalidArgs { message, .. },
             }) => {
-                let safe = self.safe_diagnostic(call.middleware, &message);
+                let safe = self.guard.safe_diagnostic(call.middleware, &message);
                 let error = if safe.is_empty() {
                     "invalid arguments".to_owned()
                 } else {
@@ -363,7 +366,7 @@ impl LoopAgent {
                     return Err(AgentError::ParseFailed { tool: name, error });
                 }
                 *parse_retries_used += 1;
-                self.protect_denied_arguments(call.middleware, args);
+                self.guard.protect_denied_arguments(call.middleware, args);
                 (
                     ToolOutput::from(format!("tool args invalid: {error}")),
                     None,

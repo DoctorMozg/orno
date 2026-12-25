@@ -8,15 +8,11 @@ use std::collections::HashSet;
 use tracing::{debug, info};
 
 use crate::agent::{AgentRequest, INTERRUPTED_TOOL_RESULT};
-use crate::error::AgentError;
 use crate::llm::{OrnoChatMessage, OrnoChatToolCall, RawBlock, ReasoningPart};
-use crate::middleware::ResolvedMiddleware;
-use crate::middleware::privacy::{Boundary, Disposition, Payload};
 
 use super::LoopAgent;
 use super::run::RunState;
-use blocks::{block_text, is_text_block};
-pub(super) use blocks::{raw_block_text, write_raw_block_text};
+pub(super) use blocks::{block_text, is_text_block, raw_block_text, write_raw_block_text};
 
 /// One tool-call turn while its calls run. Every exit closes it into the
 /// transcript, so the caller's next history never holds an unanswered call.
@@ -26,7 +22,7 @@ pub(super) struct OpenBatch {
     /// The provider's reasoning, sent back verbatim through the history.
     reasoning: Vec<ReasoningPart>,
     /// The transcript copy, without reasoning the privacy policy would change; see
-    /// `LoopAgent::transcript_reasoning`.
+    /// `PrivacyGuard::transcript_reasoning`.
     transcript_reasoning: Vec<ReasoningPart>,
     /// Provider blocks orno does not model, already protected, so history and transcript share them.
     raw: Vec<RawBlock>,
@@ -186,7 +182,8 @@ impl LoopAgent {
         for call in pending {
             let mut call = call.clone();
             // Arguments of a call that never ran get the same protection as a denied one.
-            self.protect_denied_arguments(&st.req.middleware, &mut call.fn_arguments);
+            self.guard
+                .protect_denied_arguments(&st.req.middleware, &mut call.fn_arguments);
             let result =
                 OrnoChatMessage::tool_result(call.call_id.clone(), INTERRUPTED_TOOL_RESULT);
             batch.push(call, result);
@@ -198,72 +195,6 @@ impl LoopAgent {
             "run failed mid tool-call turn; closing the turn in the transcript",
         );
         st.transcript.extend(batch.into_transcript());
-    }
-
-    /// Reasoning for the transcript: text parts and text-bearing blocks the privacy policy would
-    /// change are dropped, and a dropped text part takes the message's text-bearing blocks with it.
-    pub(super) fn transcript_reasoning(
-        &self,
-        middleware: &ResolvedMiddleware,
-        node_id: &str,
-        reasoning: &[ReasoningPart],
-    ) -> Result<Vec<ReasoningPart>, AgentError> {
-        if middleware.pii.is_none() {
-            return Ok(reasoning.to_vec());
-        }
-        let mut unchanged = Vec::with_capacity(reasoning.len());
-        let mut text_dropped = false;
-        for part in reasoning {
-            let part_unchanged = match part {
-                ReasoningPart::Text { text } => {
-                    let text_unchanged =
-                        self.unchanged_by_privacy(middleware, Payload::Text(&mut text.clone()))?;
-                    text_dropped |= !text_unchanged;
-                    text_unchanged
-                },
-                // Opaque keys are skipped: encrypted data and signatures would trip false
-                // positives and the scanner's size caps.
-                ReasoningPart::Block { data } => match block_text(data) {
-                    Some(mut projection) => {
-                        self.unchanged_by_privacy(middleware, Payload::Json(&mut projection))?
-                    },
-                    None => true,
-                },
-                ReasoningPart::Signature { .. } => true,
-            };
-            unchanged.push(part_unchanged);
-        }
-        // A text-bearing block can repeat a text part's thinking in another shape, so a
-        // changed text part takes those blocks along even when they pass on their own.
-        let kept: Vec<ReasoningPart> = reasoning
-            .iter()
-            .zip(unchanged)
-            .filter(|(part, unchanged)| *unchanged && !(text_dropped && is_text_block(part)))
-            .map(|(part, _)| part.clone())
-            .collect();
-        let dropped_parts = reasoning.len() - kept.len();
-        if dropped_parts > 0 {
-            info!(
-                node.id = %node_id,
-                dropped_parts,
-                "reasoning changed by the privacy policy left out of the transcript",
-            );
-        }
-        Ok(kept)
-    }
-
-    /// Whether the privacy policy leaves `payload` as it is; a block counts as a change.
-    fn unchanged_by_privacy(
-        &self,
-        middleware: &ResolvedMiddleware,
-        payload: Payload<'_>,
-    ) -> Result<bool, AgentError> {
-        match self.apply_privacy(middleware, payload, Boundary::Content) {
-            Ok(decision) => Ok(decision.disposition == Disposition::Unchanged),
-            // The provider already saw this text; a block only keeps it out of the transcript.
-            Err(AgentError::PrivacyBlocked { .. }) => Ok(false),
-            Err(err) => Err(err),
-        }
     }
 }
 

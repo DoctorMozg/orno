@@ -1,14 +1,13 @@
-//! LLM request assembly, context-window fitting, and response protection.
+//! LLM request assembly and context-window fitting.
 
 use std::sync::Arc;
 
 use crate::agent::AgentRequest;
 use crate::error::AgentError;
 use crate::events::BudgetKind;
-use crate::llm::{LlmRequest, LlmResponse};
+use crate::llm::LlmRequest;
 use crate::middleware::budget::{self, ContextBudgetError};
-use crate::middleware::privacy::{Boundary, Payload};
-use crate::middleware::{ResolvedMiddleware, compress};
+use crate::middleware::compress;
 
 use super::super::{LoopAgent, wire_name};
 use super::state::{RequestKind, RunState};
@@ -98,7 +97,8 @@ impl LoopAgent {
                 self.verbatim_tool_output(st, name, seeded)
             });
         }
-        self.protect_provider_request(middleware, &mut llm_req)?;
+        self.guard
+            .protect_provider_request(middleware, &mut llm_req)?;
         let history_len = llm_req.messages.len();
         self.stage_request(st, kind, &mut llm_req).await?;
 
@@ -159,34 +159,6 @@ impl LoopAgent {
         })
     }
 
-    pub(super) fn protect_llm_response(
-        &self,
-        middleware: &ResolvedMiddleware,
-        response: &mut LlmResponse,
-    ) -> Result<(), AgentError> {
-        if middleware.pii.is_none() {
-            return Ok(());
-        }
-        self.protect_text(middleware, &mut response.content)?;
-        if let Some(reason) = &mut response.finish_reason {
-            self.protect_text(middleware, reason)?;
-        }
-        for call in &mut response.tool_calls {
-            self.apply_privacy(
-                middleware,
-                Payload::Text(&mut call.fn_name),
-                Boundary::Identity,
-            )?;
-            self.apply_privacy(
-                middleware,
-                Payload::Text(&mut call.call_id),
-                Boundary::Identity,
-            )?;
-        }
-        // Raw blocks reach history and the transcript verbatim, so they are protected here once.
-        self.protect_raw_blocks(middleware, &mut response.raw_blocks)
-    }
-
     /// A seeded run sends its prompt inside `messages`; the excerpt still
     /// names the new turn, protected like the provider copy.
     pub(super) fn prompt_excerpt(
@@ -198,7 +170,7 @@ impl LoopAgent {
             return Ok(self.excerpt_for_wire(&llm_req.prompt));
         }
         let mut prompt = req.initial_prompt.to_string();
-        self.protect_text(&req.middleware, &mut prompt)?;
+        self.guard.protect_text(&req.middleware, &mut prompt)?;
         Ok(self.excerpt_for_wire(&prompt))
     }
 }
