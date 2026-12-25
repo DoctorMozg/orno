@@ -206,13 +206,17 @@ async fn oversize_on_new_key_removes_it_on_rollback() {
     let buf = empty_buffer();
     let h = handler(Redactor::default(), 32);
     let big = "y".repeat(200);
-    let _unused = h
+    let err = h
         .invoke(
             invocation_with(&buf, "c1"),
             json!({ "key": "plan", "value": big }),
         )
         .await
         .unwrap_err();
+    assert!(
+        matches!(err, ToolError::StateTooLarge { cap: 32, .. }),
+        "{err:?}"
+    );
     assert!(
         buf.lock().unwrap().as_object().unwrap().is_empty(),
         "oversize write on a new key must not leave the key behind"

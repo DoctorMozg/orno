@@ -277,7 +277,7 @@ fn status_429_maps_to_rate_limited() {
 }
 
 #[test]
-fn status_500_falls_through_to_api_error() {
+fn status_503_falls_through_to_api_error() {
     match status_to_error("x", "m", 503, "upstream boom") {
         LlmError::ApiError {
             provider,

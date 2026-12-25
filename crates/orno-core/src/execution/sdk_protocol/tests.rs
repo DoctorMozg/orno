@@ -60,3 +60,29 @@ fn engine_frame_refused_and_ready_env_serialize_contract() {
     .unwrap();
     assert_eq!(ready_replay["env"], json!({ "TARGET": "alpha" }));
 }
+
+#[rstest::rstest]
+#[case::call(json!({"type": "call", "kind": "cmd", "name": "fixture", "payload": {}}))]
+#[case::cancel(json!({"type": "cancel"}))]
+#[case::tool_result(json!({"type": "tool_result", "ok": true, "content": "fixture"}))]
+#[case::hook_result(json!({"type": "hook_result"}))]
+fn only_a_positive_integer_correlates_a_frame(#[case] frame: Value) {
+    let decode = |id: Value| {
+        let mut frame = frame.clone();
+        frame["id"] = id;
+        ClientFrame::decode(&frame.to_string())
+    };
+    let decoded = decode(json!(1)).expect("the frame is valid with ID 1");
+    let (ClientFrame::Call(Call { id, .. })
+    | ClientFrame::Cancel { id }
+    | ClientFrame::ToolResult { id, .. }
+    | ClientFrame::HookResult { id, .. }) = decoded
+    else {
+        panic!("decoded into a frame without an ID");
+    };
+    assert_eq!(id.get(), 1);
+
+    for id in [json!(0), json!(-1), json!(1.5), json!("7"), json!(null)] {
+        assert!(decode(id.clone()).is_err(), "accepted {id}");
+    }
+}

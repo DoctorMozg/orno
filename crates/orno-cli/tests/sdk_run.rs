@@ -978,7 +978,13 @@ fn a_secret_cannot_also_appear_in_env() {
 fn a_secrets_list_or_string_is_refused() {
     // 3.0 sends values, so the 2.x names list must not start a run.
     for secrets in [json!(["API_TOKEN"]), json!("API_TOKEN")] {
-        refused_start(&start_frame(&small_budget(), &secrets));
+        let refusal = refused_start(&start_frame(&small_budget(), &secrets));
+        let [refused] = refusal.frames.as_slice() else {
+            panic!("expected one refusal: {:?}", refusal.frames);
+        };
+        assert_eq!(refused["kind"], "invalid_options", "{refused}");
+        let message = refused["message"].as_str().expect("refusal message");
+        assert!(message.contains("start frame"), "{message}");
     }
 }
 
@@ -6085,10 +6091,11 @@ async fn u20_sdk_v1_rejects_zero_and_malformed_correlation_ids() {
             "accepted {call}: {stdout}\n{stderr}"
         );
         assert!(!stdout.contains("\"type\":\"reply\""), "{stdout}");
-        assert!(
-            format!("{stdout}\n{stderr}").contains("invalid"),
-            "{stdout}\n{stderr}"
+        let refusal = format!(
+            "invalid SDK run request (Data): {} frame",
+            call["type"].as_str().expect("frame type")
         );
+        assert!(stderr.contains(&refusal), "{call}: {stderr}");
     }
 }
 

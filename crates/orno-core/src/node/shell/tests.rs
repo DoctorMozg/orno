@@ -81,11 +81,7 @@ async fn captures_non_zero_exit() {
         .await
         .expect("execute should return Ok on non-zero exit");
 
-    let code = resp.output["exit_code"].as_i64().expect("exit_code is i64");
-    assert_ne!(
-        code, 0,
-        "exit_code for `false` should be non-zero: got {code}"
-    );
+    assert_eq!(resp.output["exit_code"], json!(1));
 }
 
 #[tokio::test]
