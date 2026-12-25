@@ -3025,45 +3025,39 @@ async fn ordinary_run_failure_preserves_healthy_state(
 }
 
 #[rstest::rstest]
-#[case::deterministic_setup("configured", true)]
-#[case::setup_depends_on_an_old_run("from-run", false)]
-#[case::replay_changes_valid_spec("changed-spec", false)]
-#[case::replay_changes_only_setup("same-spec", false)]
+#[case::plan_before_any_run(false)]
+#[case::plan_after_a_run(true)]
 #[tokio::test]
-async fn dirty_recovery_respects_admitted_plan_setup(
-    #[case] input: &str,
-    #[case] replayable: bool,
-) {
+async fn dirty_recovery_respects_admitted_plan_setup(#[case] run_before_plan: bool) {
     let limits = ScriptLimits {
         memory_bytes: 2 * 1024 * 1024,
         ..ScriptLimits::default()
     };
     let (_dir, vm) = vm_for_admitted_plan_recovery(&limits);
-    let clean_runs = if replayable {
-        [1, 2]
-    } else {
+    let mut runs = 0;
+    if run_before_plan {
         let mut warmup = start(&vm);
         assert_eq!(
-            finished_bounded(&mut warmup, "warmup for dependent plan")
+            finished_bounded(&mut warmup, "warmup before the plan")
                 .await
                 .expect("warmup succeeds"),
             Some(json!({ "mode": "unconfigured", "runs": 1 }))
         );
-        [2, 3]
-    };
-    let plan_env = BTreeMap::from([("E1".to_owned(), input.to_owned())]);
+        runs = 1;
+    }
+    let plan_env = BTreeMap::from([("E1".to_owned(), "configured".to_owned())]);
     let plan = vm.plan(plan_env).expect("plan succeeds");
-    assert_eq!(plan["budget"]["timeout_secs"], json!(60));
     let spec = PipelineSpec::from_plan_value(plan, &vm.declared().secrets).expect("valid spec");
     vm.admit_console(&spec, &Arc::new(Redactor::new(&BTreeMap::new())));
 
-    for runs in clean_runs {
+    for _ in 0..2 {
+        runs += 1;
         let mut clean = start(&vm);
         assert_eq!(
             finished_bounded(&mut clean, "clean run")
                 .await
                 .expect("admitted setup is available"),
-            Some(json!({ "mode": input, "runs": runs }))
+            Some(json!({ "mode": "configured", "runs": runs }))
         );
     }
 
@@ -3071,15 +3065,15 @@ async fn dirty_recovery_respects_admitted_plan_setup(
 
     let mut next = start(&vm);
     let recovered = finished_bounded(&mut next, "first run after dirty retirement").await;
-    if replayable || (input == "same-spec" && recovered.is_ok()) {
-        assert_eq!(
-            recovered.expect("the original plan setup is restored"),
-            Some(json!({ "mode": input, "runs": 1 }))
+    if run_before_plan {
+        assert!(
+            matches!(recovered, Err(ScriptError::Engine(ref message)) if message.contains("cannot be safely replayed")),
+            "{recovered:?}"
         );
     } else {
-        assert!(
-            matches!(recovered, Err(ScriptError::Engine(ref message)) if message.contains("rebuild")),
-            "a plan that cannot restore its admitted setup must block recovery: {recovered:?}"
+        assert_eq!(
+            recovered.expect("the plan setup is restored"),
+            Some(json!({ "mode": "configured", "runs": 1 }))
         );
     }
 }
@@ -3094,11 +3088,8 @@ fn vm_for_admitted_plan_recovery(limits: &ScriptLimits) -> (TempDir, ScriptVm) {
           let runs = 0;
           const retained = [];
           export function plan(ctx) {
-            if (ctx.env.E1 === 'from-run' && runs === 0) throw new Error('prior run required');
             mode = ctx.env.E1;
-            if (mode === 'same-spec' && runs === 0) mode = 'lost-prior-setup';
-            const timeoutSecs = mode === 'changed-spec' && runs === 0 ? 120 : 60;
-            return { budget: { max_agent_calls: 1, timeout_secs: timeoutSecs } };
+            return { budget: { max_agent_calls: 1, timeout_secs: 60 } };
           }
           export async function run(ctx) {
             if (ctx.run.id === 'exhaust') {

@@ -286,9 +286,21 @@ async fn pool_drains_started_servers_even_when_crash_record_stalls() {
     .await
     .expect("crash publication and partial cleanup must complete within the grace period");
     assert!(matches!(result, Err(McpSessionStartError::Server { .. })));
+    assert_crash_record_was_held(&sink).await;
     assert_eq!(
         lifecycle(&sink.events).last(),
         Some(&("exit", "first".into()))
+    );
+}
+
+async fn assert_crash_record_was_held(sink: &HoldingSink) {
+    tokio::time::timeout(Duration::ZERO, sink.entered.notified())
+        .await
+        .expect("the crash event reached the sink");
+    let recorded = lifecycle(&sink.events);
+    assert!(
+        recorded.iter().all(|(kind, _)| *kind != "crashed"),
+        "{recorded:?}"
     );
 }
 
@@ -374,6 +386,7 @@ async fn server_failure_drain_observes_deadline_upgrade_after_unbounded_cancel()
         elapsed < Duration::from_secs(3),
         "deadline upgrade after Cancelled(None) must shorten failure drain: {elapsed:?}"
     );
+    assert_crash_record_was_held(&sink).await;
     assert_eq!(
         lifecycle(&sink.events).last(),
         Some(&("exit", "first".into()))
