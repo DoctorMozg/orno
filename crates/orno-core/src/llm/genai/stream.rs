@@ -2337,6 +2337,38 @@ mod tests {
             Some((Some(20), Some(7), Some(0), None)),
         )]
         #[case::no_usage_frames(AdapterKind::Anthropic, vec![json!({"type": "ping"})], None)]
+        // Anthropic's prompt total is a sum, so one unreadable part makes it unknown.
+        #[case::anthropic_unreadable_cache_read(
+            AdapterKind::Anthropic,
+            vec![json!({"usage": {"input_tokens": 20, "output_tokens": 7, "cache_read_input_tokens": -1, "cache_creation_input_tokens": 10}})],
+            Some((None, Some(7), None, Some(10))),
+        )]
+        #[case::anthropic_unreadable_count_corrected_later(
+            AdapterKind::Anthropic,
+            vec![
+                json!({"message": {"usage": {"input_tokens": 20, "cache_read_input_tokens": "many"}}}),
+                json!({"usage": {"output_tokens": 7, "cache_read_input_tokens": 30}}),
+            ],
+            Some((Some(50), Some(7), Some(30), None)),
+        )]
+        #[case::anthropic_sum_too_large(
+            AdapterKind::Anthropic,
+            vec![json!({"usage": {"input_tokens": u32::MAX, "output_tokens": 7, "cache_read_input_tokens": 1}})],
+            Some((None, Some(7), Some(1), None)),
+        )]
+        #[case::openai_unreadable_count_replaces_a_good_one(
+            AdapterKind::OpenAI,
+            vec![
+                json!({"usage": {"prompt_tokens": 20, "completion_tokens": 1, "total_tokens": 90}}),
+                json!({"usage": {"prompt_tokens": 1.5, "completion_tokens": 7, "total_tokens": 4_294_967_296_u64}}),
+            ],
+            Some((None, Some(7), None, None)),
+        )]
+        #[case::adapter_without_a_reader(
+            AdapterKind::Gemini,
+            vec![json!({"usage": {"prompt_tokens": 20, "completion_tokens": 7}})],
+            None,
+        )]
         fn usage_frames_merge_like_one_raw_body(
             #[case] adapter: AdapterKind,
             #[case] frames: Vec<Value>,
