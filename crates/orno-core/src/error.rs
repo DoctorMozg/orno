@@ -346,16 +346,14 @@ pub enum AgentError {
     #[error("allowed_tools names `{name}`, but no handler is registered for it")]
     UnregisteredTool { name: String },
 
-    /// A running budget dimension was exceeded. `kind` is from
-    /// `crate::events::BudgetKind` so the wire format shares the
-    /// classification type between the error surface and the event
-    /// surface.
+    /// A running budget dimension was exceeded. `kind` is shared between
+    /// the error surface and the event surface.
     #[error("agent exceeded budget: {kind:?}")]
-    BudgetExceeded { kind: crate::events::BudgetKind },
+    BudgetExceeded { kind: crate::vocab::BudgetKind },
 
     /// The provider request could not fit under its configured context budget.
     #[error(transparent)]
-    ContextOverflow(crate::middleware::budget::ContextBudgetError),
+    ContextOverflow(crate::vocab::ContextBudgetError),
 
     /// The model never produced an answer matching `output_schema`: the
     /// correction budget for invalid or missing `Respond` calls ran out.
@@ -365,9 +363,7 @@ pub enum AgentError {
 
     /// The agent cannot safely send or publish a payload under its privacy policy.
     #[error("agent blocked by privacy policy")]
-    PrivacyBlocked {
-        decision: crate::middleware::privacy::Decision,
-    },
+    PrivacyBlocked { decision: crate::vocab::Decision },
 
     /// A tool's arguments failed to parse and `max_parse_retries` is spent.
     #[error("tool `{tool}` arguments failed to parse: {error}")]
@@ -554,9 +550,7 @@ impl std::fmt::Display for RecoverableKind {
 pub enum ToolError {
     /// An effect target or payload cannot leave the process under local privacy.
     #[error("tool blocked by privacy policy")]
-    PrivacyBlocked {
-        decision: crate::middleware::privacy::Decision,
-    },
+    PrivacyBlocked { decision: crate::vocab::Decision },
 
     /// The tool ran and failed in a way the model can react to (missing
     /// file, timeout, tool-reported error). The agent loop feeds
@@ -605,7 +599,7 @@ pub enum ToolError {
     /// root-jail when the requested path escapes the configured roots.
     #[error("tool access denied: {reason}")]
     Denied {
-        code: crate::events::ToolDenialCode,
+        code: crate::vocab::ToolDenialCode,
         reason: String,
     },
 

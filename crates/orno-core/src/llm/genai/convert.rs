@@ -33,7 +33,7 @@ use crate::llm::{
 use crate::middleware::budget::{
     images_bytes, json_bytes, message_bytes, raw_bytes, reasoning_bytes, text_message_bytes,
 };
-use crate::middleware::cache::ReportedUsage;
+use crate::vocab::ReportedUsage;
 
 /// The genai adapter that speaks `protocol`.
 pub(super) fn adapter_kind(protocol: ProviderProtocol) -> AdapterKind {

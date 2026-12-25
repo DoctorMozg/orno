@@ -11,6 +11,7 @@
 #![allow(clippy::unnecessary_literal_bound)] // dynamic ToolHandler::name() lifetime bound
 
 pub mod agent;
+pub(crate) mod control;
 pub mod error;
 pub mod events;
 #[cfg_attr(
@@ -59,6 +60,7 @@ pub mod tool;
     )
 )]
 pub(crate) mod util;
+pub(crate) mod vocab;
 
 pub use error::{
     AgentError, LlmError, McpAuthFailure, McpError, McpStartupTimeout, MergeError, NodeError,

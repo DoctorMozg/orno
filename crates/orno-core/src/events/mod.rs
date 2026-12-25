@@ -37,7 +37,7 @@ pub use streaming_sink::StreamingSink;
 
 /// Re-export of `llm::Usage` so `LlmResponseReceived` can carry it
 /// without cross-module coupling at the event-consumer layer.
-pub use crate::llm::Usage;
+pub use crate::vocab::Usage;
 
 /// Wire envelope for every event persisted or broadcast.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]

@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use super::*;
 
 #[test]
@@ -106,7 +108,7 @@ fn llm_request_retry_policy_leaves_the_wire_unchanged() {
     req.max_tokens = Some(64);
     let before = serde_json::to_string(&req).expect("serializes");
 
-    req.retry = crate::pipeline::RetryPolicy {
+    req.retry = RetryPolicy {
         max_attempts: 7,
         base_delay_ms: 11,
         max_delay_ms: 1_300,
@@ -116,7 +118,7 @@ fn llm_request_retry_policy_leaves_the_wire_unchanged() {
     assert_eq!(after, before);
     assert!(!after.contains("max_attempts"), "{after}");
     let back: LlmRequest = serde_json::from_str(&after).expect("deserializes");
-    assert_eq!(back.retry, crate::pipeline::RetryPolicy::default());
+    assert_eq!(back.retry, RetryPolicy::default());
 }
 
 #[test]

@@ -37,9 +37,9 @@ use crate::llm::{
     provider_api_key_env,
 };
 use crate::middleware::budget::wire_input_bytes;
-use crate::middleware::cache::CacheTtl;
+use crate::vocab::CacheTtl;
 #[cfg(test)]
-use crate::pipeline::RetryPolicy;
+use crate::vocab::RetryPolicy;
 
 use super::{
     EndpointOverride, LlmRequest, LlmResponse, LlmTransport, OrnoChatToolCall, PreparedCompletion,

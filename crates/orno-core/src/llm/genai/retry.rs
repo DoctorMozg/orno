@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use crate::error::LlmError;
 use crate::llm::LlmRequest;
-use crate::pipeline::RetryPolicy;
+use crate::vocab::RetryPolicy;
 
 use super::convert::retry_after;
 

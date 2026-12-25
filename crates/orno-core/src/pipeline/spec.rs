@@ -18,7 +18,7 @@ use crate::error::PipelineError;
 use crate::llm::ProviderDescriptor;
 use crate::middleware::{MiddlewareConfig, ResolvedMiddleware};
 use crate::sandbox::{SandboxSite, SandboxSpec};
-use crate::tool::ToolDescriptor;
+use crate::vocab::ToolDescriptor;
 
 use super::checks;
 use super::git::GitSpec;

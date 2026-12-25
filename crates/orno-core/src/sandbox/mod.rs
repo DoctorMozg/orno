@@ -21,7 +21,7 @@ pub use bwrap::Bwrap;
 use probe_test::Probe;
 
 use crate::error::SandboxError;
-use crate::pipeline::{Root, RootMode};
+use crate::vocab::{Root, RootMode};
 
 /// Builds a command that enforces a sandbox's filesystem and network policy.
 pub trait SandboxBackend: Send + Sync + Debug {
