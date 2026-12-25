@@ -10,7 +10,7 @@ use crate::llm::{
     DestinationPolicy, LlmRequest, check_url_shape, header_credentials, malformed_destination,
     provider_api_key_env,
 };
-use crate::middleware::privacy::Payload;
+use crate::vocab::Payload;
 
 use super::convert::{map_genai_error, request_headers};
 use super::effort::MetadataProbe;

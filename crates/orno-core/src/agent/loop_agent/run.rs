@@ -29,12 +29,12 @@ use crate::llm::{
 use crate::middleware::budget::{self, ContextBudgetError, ContextFit};
 use crate::middleware::cache::CacheTtl;
 use crate::middleware::pipeline::{StageAbort, check_response};
-use crate::middleware::privacy::{BlockReason, Boundary, Decision, Disposition, Payload};
+use crate::middleware::privacy::{
+    BlockReason, Boundary, Decision, Disposition, Payload, check_json_cap, check_rendered_json,
+};
 use crate::middleware::{ResolvedMiddleware, compress};
 use crate::pipeline::{DEFAULT_OUTPUT_CORRECTIONS, DenialRecovery, OnIterationLimit};
-use crate::tool::{
-    CallbackFailure, DomainRules, StateHandle, ToolInvocation, check_json_cap, check_rendered_json,
-};
+use crate::tool::{CallbackFailure, DomainRules, StateHandle, ToolInvocation};
 
 use super::history::History;
 use super::hooks::{AssistantTurn, HookAbort, HookContext, LlmCallKind};

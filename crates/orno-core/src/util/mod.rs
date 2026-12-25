@@ -10,6 +10,8 @@ pub(crate) mod json_scan;
 #[cfg(unix)]
 pub(crate) mod process_group;
 pub mod tape;
+#[cfg(test)]
+pub(crate) mod test_counters;
 
 pub use tape::TapeFile;
 #[cfg(test)]

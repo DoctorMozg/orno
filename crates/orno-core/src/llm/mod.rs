@@ -20,10 +20,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{AgentError, LlmError};
 use crate::events::Redactor;
-use crate::middleware::ResolvedMiddleware;
-use crate::middleware::privacy::{self, Boundary, Payload};
+use crate::privacy::{self, PiiSettings};
 use crate::vocab::{
-    BlockReason, Decision, Disposition, PromptCacheSettings, ReportedUsage, RetryPolicy,
+    BlockReason, Boundary, Decision, Disposition, Payload, PromptCacheSettings, ReportedUsage,
+    RetryPolicy,
 };
 pub use crate::vocab::{Effort, EffortResolution, EndpointOverride, Usage};
 
@@ -486,7 +486,7 @@ pub trait LlmTransport: Send + Sync {
 /// whether an unprepared capability probe may run.
 #[derive(Debug, Clone, Default)]
 pub struct DestinationPolicy {
-    middleware: Arc<ResolvedMiddleware>,
+    pii: Option<PiiSettings>,
 }
 
 impl DestinationPolicy {
@@ -496,17 +496,14 @@ impl DestinationPolicy {
         Self::default()
     }
 
-    /// The policy an agent's middleware implies; with `pii` set it checks
-    /// destinations through the privacy identity boundary and forbids unprepared probes.
-    #[must_use]
-    pub fn from_middleware(middleware: Arc<ResolvedMiddleware>) -> Self {
-        Self { middleware }
+    pub(crate) fn from_pii(pii: Option<PiiSettings>) -> Self {
+        Self { pii }
     }
 
     /// Whether a transport may probe an endpoint it did not prepare through `prepare_protected`.
     #[must_use]
     pub fn allows_unprepared_probe(&self) -> bool {
-        self.middleware.pii.is_none()
+        self.pii.is_none()
     }
 
     /// Refuse a destination that is not http(s), carries userinfo, has no host,
@@ -540,7 +537,7 @@ impl DestinationPolicy {
         payload: Payload<'_>,
         secrets: Option<&Redactor>,
     ) -> Result<(), AgentError> {
-        let decision = privacy::apply(payload, Boundary::Identity, &self.middleware, secrets);
+        let decision = privacy::apply_pii(payload, Boundary::Identity, self.pii.as_ref(), secrets);
         if let Disposition::Blocked(reason) = decision.disposition {
             tracing::warn!(privacy.reason = ?reason, privacy.rule_count = decision.rules.len(), "privacy policy blocked provider destination");
             return Err(AgentError::PrivacyBlocked { decision });

@@ -57,7 +57,6 @@ pub use edit::EditHandler;
 pub use glob::GlobHandler;
 pub use grep::GrepHandler;
 pub use mcp_handler::{McpToolHandler, McpToolHandlerConfig};
-pub(crate) use mcp_handler::{check_json_cap, check_rendered_json};
 pub use net_guard::{DomainRules, DomainVerdict};
 pub use read::ReadHandler;
 pub use set_state::SetStateHandler;
