@@ -1,0 +1,585 @@
+//! Replacing old turns with a summary.
+
+use super::*;
+
+fn summary_text(msg: &OrnoChatMessage) -> &str {
+    match msg {
+        OrnoChatMessage::User { content, .. } => content,
+        other => panic!("history must open with the summary message, got {other:?}"),
+    }
+}
+
+// The summary call is built apart from the turn requests; it must keep the agent's retry policy.
+#[tokio::test]
+async fn summarize_retry_policy_reaches_the_summary_request() {
+    let transport = Arc::new(RecordingScriptedTransport::new(vec![
+        tool_turn("c1"),
+        tool_turn("c2"),
+        summary("read c1, nothing found"),
+        summary("done"),
+    ]));
+    let mut req = capped_request(OnHistoryOverflow::Summarize, 2);
+    req.retry = super::super::llm_request_fields::CUSTOM_RETRY;
+
+    let out = agent(transport.clone(), Arc::new(InMemorySink::new()))
+        .run("run_test", "n", req)
+        .await
+        .result
+        .expect("loop must complete");
+
+    assert_eq!(out.content, "done");
+    assert!(
+        transport.systems_seen()[2]
+            .as_deref()
+            .is_some_and(|s| s.contains("compress")),
+        "the third call must be the summary"
+    );
+    assert_eq!(
+        transport.retry_seen(),
+        [super::super::llm_request_fields::CUSTOM_RETRY; 4]
+    );
+}
+
+#[tokio::test]
+async fn summarize_replaces_the_oldest_turn_with_a_summary() {
+    let sink = Arc::new(InMemorySink::new());
+    let transport = Arc::new(RecordingScriptedTransport::new(vec![
+        tool_turn("c1"),
+        tool_turn("c2"),
+        summary("read c1, nothing found"),
+        summary("done"),
+    ]));
+
+    let mut req = capped_request(OnHistoryOverflow::Summarize, 2);
+    req.effort = Some(Effort::Medium);
+    let out = agent(transport.clone(), sink.clone())
+        .run("run_test", "n", req)
+        .await
+        .result
+        .expect("loop must complete");
+    assert_eq!(out.content, "done");
+    assert_eq!(transport.effort_seen(), [Some(Effort::Medium); 4]);
+
+    // The third call is the summary: no tools, no history, its own system
+    // prompt, the task and the evicted turn flattened into the prompt.
+    let prompt = &transport.prompts_seen()[2];
+    assert!(transport.messages_seen()[2].is_empty());
+    assert!(
+        transport.systems_seen()[2]
+            .as_deref()
+            .is_some_and(|s| s.contains("compress"))
+    );
+    assert!(prompt.contains("say hi"), "task missing: {prompt}");
+    assert!(prompt.contains("TOOL CALL c1 LongOutputTool({})"));
+    assert!(prompt.contains("TOOL RESULT c1:"));
+    assert!(
+        !prompt.contains("c2"),
+        "the newest turn must stay out of the summary"
+    );
+    // Capped at an eighth of the cap, about 4 bytes per token.
+    assert_eq!(transport.max_tokens_seen()[2], Some(31));
+
+    let last = &transport.messages_seen()[3];
+    assert_eq!(last.len(), 3, "summary + newest turn: {last:?}");
+    let text = summary_text(&last[0]);
+    assert!(text.starts_with("[orno: summary of earlier turns"));
+    assert!(text.ends_with("read c1, nothing found"));
+
+    let summary_bytes = text.len() as u64;
+    assert_eq!(
+        compactions(&sink),
+        vec![(
+            "summarize".to_string(),
+            2,
+            2 * TURN_BYTES,
+            TURN_BYTES + summary_bytes
+        )],
+    );
+}
+
+#[tokio::test]
+async fn a_later_summary_folds_in_the_earlier_one() {
+    let sink = Arc::new(InMemorySink::new());
+    let transport = Arc::new(RecordingScriptedTransport::new(vec![
+        tool_turn("c1"),
+        tool_turn("c2"),
+        summary("first summary"),
+        tool_turn("c3"),
+        summary("second summary"),
+        summary("done"),
+    ]));
+
+    agent(transport.clone(), sink.clone())
+        .run(
+            "run_test",
+            "n",
+            capped_request(OnHistoryOverflow::Summarize, 3),
+        )
+        .await
+        .result
+        .expect("loop must complete");
+
+    let second_prompt = &transport.prompts_seen()[4];
+    assert!(second_prompt.contains("USER:\n[orno: summary of earlier turns"));
+    assert!(second_prompt.contains("first summary"));
+    assert!(second_prompt.contains("TOOL RESULT c2:"));
+
+    let last = &transport.messages_seen()[5];
+    assert_eq!(last.len(), 3, "one summary + newest turn: {last:?}");
+    assert!(summary_text(&last[0]).ends_with("second summary"));
+    assert_eq!(compactions(&sink).len(), 2);
+}
+
+#[tokio::test]
+async fn summary_tokens_count_against_the_budget() {
+    let sink = Arc::new(InMemorySink::new());
+    let mut costly = summary("summary");
+    costly.usage = Some(Usage {
+        input_tokens: 900,
+        output_tokens: 200,
+        total_tokens: 1100,
+        ..Default::default()
+    });
+    let transport = Arc::new(RecordingScriptedTransport::new(vec![
+        tool_turn("c1"),
+        tool_turn("c2"),
+        costly,
+    ]));
+
+    let err = agent(transport, sink)
+        .run(
+            "run_test",
+            "n",
+            capped_request(OnHistoryOverflow::Summarize, 2),
+        )
+        .await
+        .result
+        .expect_err("a summary over max_total_tokens must end the node");
+    assert!(
+        matches!(
+            err,
+            AgentError::BudgetExceeded {
+                kind: BudgetKind::Tokens
+            }
+        ),
+        "got {err:?}",
+    );
+}
+
+#[tokio::test]
+async fn a_failed_summary_call_ends_the_node() {
+    let sink = Arc::new(InMemorySink::new());
+    // Nothing scripted for the summary call, so the transport rejects it.
+    let transport = Arc::new(RecordingScriptedTransport::new(vec![
+        tool_turn("c1"),
+        tool_turn("c2"),
+    ]));
+
+    let err = agent(transport, sink.clone())
+        .run(
+            "run_test",
+            "n",
+            capped_request(OnHistoryOverflow::Summarize, 2),
+        )
+        .await
+        .result
+        .expect_err("a failed summary call must end the node");
+    assert!(
+        matches!(err, AgentError::Llm(LlmError::Rejected(_))),
+        "got {err:?}"
+    );
+    let events = sink.snapshot();
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e.event, Event::LlmRequestFailed { .. }))
+    );
+    assert!(compactions(&sink).is_empty());
+}
+
+const TASK_PREFIX: &str =
+    "The agent's task:\n<task>\nsay hi\n</task>\n\nEarlier turns, oldest first:\n<turns>\n";
+const PROMPT_SUFFIX: &str = "</turns>\n\nWrite the summary of these turns.";
+const PII_PAYLOAD_CAP: usize = 1024 * 1024;
+
+/// The flattened form of one `QueuedOutputTool` call and its result.
+fn unit_text(call_id: &str, output: &str) -> String {
+    format!("TOOL CALL {call_id} QueuedOutputTool({{}})\n\nTOOL RESULT {call_id}:\n{output}\n\n")
+}
+
+fn assert_framed(prompt: &str) {
+    assert!(prompt.starts_with(TASK_PREFIX), "task prefix changed");
+    assert!(
+        prompt.ends_with(PROMPT_SUFFIX),
+        "closing instruction changed"
+    );
+}
+
+/// Three 400 KB units are evicted at once; only the newest two fit under the 1 MiB privacy cap.
+#[tokio::test]
+async fn summarize_keeps_the_newest_units_under_the_privacy_cap() {
+    let outputs: Vec<String> = ['a', 'b', 'c', 'd', 'e']
+        .into_iter()
+        .map(|fill| fill.to_string().repeat(400_000))
+        .collect();
+    let mut responses: Vec<_> = (1..=5).map(|n| queued_turn(&format!("c{n}"))).collect();
+    responses.extend([summary("kept c2 and c3"), summary("done")]);
+    let transport = Arc::new(CapturingTransport::new(responses));
+    let sink = Arc::new(InMemorySink::new());
+    let mut req = summarizing_request(1_700_000, 5);
+    req.middleware = resolved_pii(&[email_rule()]);
+
+    let out = queued_agent(transport.clone(), sink.clone(), outputs.clone())
+        .run("run_test", "n", req)
+        .await
+        .result
+        .expect("a bounded summary must not trip the privacy payload cap");
+
+    assert_eq!(out.content, "done");
+    // Five 400 KB units pass the 1.7 MB cap; evicting to half of it takes c1..c3.
+    assert_eq!(
+        evicted_messages(&sink),
+        [6],
+        "three whole units are evicted"
+    );
+    let prompt = transport.summary_prompt();
+    assert!(prompt.len() <= PII_PAYLOAD_CAP, "{} bytes", prompt.len());
+    assert_framed(&prompt);
+    let newest = format!(
+        "{}{}",
+        unit_text("c2", &outputs[1]),
+        unit_text("c3", &outputs[2])
+    );
+    assert!(
+        prompt.contains(&newest),
+        "newest evicted units must stay, oldest first"
+    );
+    assert!(
+        !prompt.contains("c1"),
+        "the oldest unit must be dropped whole"
+    );
+}
+
+/// A three-call turn whose results total 1.2 MB is one unit; it is dropped whole, not split.
+#[tokio::test]
+async fn summarize_drops_an_oversized_older_unit_whole() {
+    let mut outputs = vec!["a".repeat(400_000); 3];
+    outputs.extend(["b".repeat(450_000), "c".repeat(450_000)]);
+    let call = |id| (id, QueuedOutputTool::NAME, serde_json::json!({}));
+    let transport = Arc::new(CapturingTransport::new(vec![
+        tool_calls_response(&[call("p1"), call("p2"), call("p3")]),
+        queued_turn("c2"),
+        queued_turn("c3"),
+        summary("kept c2"),
+        summary("done"),
+    ]));
+    let sink = Arc::new(InMemorySink::new());
+    let mut req = summarizing_request(1_700_000, 5);
+    req.middleware = literal_pii(vec![email_rule()]);
+
+    let out = queued_agent(transport.clone(), sink.clone(), outputs.clone())
+        .run("run_test", "n", req)
+        .await
+        .result
+        .expect("the oversized unit must be left out instead of failing the summary");
+
+    assert_eq!(out.content, "done");
+    // c3 pushes the history past 1.7 MB; evicting to half of it takes the p-unit and c2.
+    assert_eq!(
+        evicted_messages(&sink),
+        [6],
+        "one call turn with three results, then c2"
+    );
+    let prompt = transport.summary_prompt();
+    assert!(prompt.len() <= PII_PAYLOAD_CAP, "{} bytes", prompt.len());
+    assert_framed(&prompt);
+    assert!(prompt.contains(&unit_text("c2", &outputs[3])));
+    for id in ["p1", "p2", "p3"] {
+        assert!(
+            !prompt.contains(id),
+            "no part of the oversized unit may stay: {id}"
+        );
+    }
+    assert!(
+        !prompt.contains("TOOL CALL c3"),
+        "c3 was not evicted, so it is not summarized"
+    );
+    let after = transport.requests().pop().expect("final turn").messages;
+    assert!(
+        after
+            .iter()
+            .any(|msg| format!("{msg:?}").contains(&outputs[4])),
+        "c3 stays in the live history"
+    );
+}
+
+/// Three 4 KB units are evicted; the summary keeps the newest that fit the context window,
+/// measured with the transport's own estimator, between the unchanged task and closing text.
+#[tokio::test]
+async fn summarize_keeps_the_newest_units_that_fit_the_context_window() {
+    const WINDOW: u32 = 3700;
+    const RESERVE: u32 = 1000;
+    let outputs = vec!["x".repeat(4000); 5];
+    let mut responses: Vec<_> = (1..=5).map(|n| queued_turn(&format!("c{n}"))).collect();
+    responses.extend([summary("kept c2 and c3"), summary("done")]);
+    let transport = Arc::new(CapturingTransport::new(responses));
+    let sink = Arc::new(InMemorySink::new());
+    let mut req = summarizing_request(20_000, 5);
+    req.middleware = Arc::new(ResolvedMiddleware {
+        context_budget: Some(ContextBudgetSettings {
+            window_tokens: WINDOW,
+            completion_reserve: RESERVE,
+            tools: None,
+        }),
+        ..ResolvedMiddleware::default()
+    });
+
+    let out = queued_agent(transport.clone(), sink.clone(), outputs.clone())
+        .run("run_test", "n", req)
+        .await
+        .result
+        .expect("a bounded summary must fit the context window");
+
+    assert_eq!(out.content, "done");
+    // The fifth 4 KB unit overflows the 20 000-byte cap, and evicting to half of it takes c1..c3.
+    assert_eq!(
+        evicted_messages(&sink),
+        [6],
+        "three whole units are evicted"
+    );
+    let summary_req = transport.summary_request();
+    let input_bytes = |r: &LlmRequest| transport.estimate_input_bytes(r);
+    assert!(estimate_input_tokens(&summary_req, &input_bytes) <= WINDOW - RESERVE);
+    let prompt = summary_req.prompt.to_string();
+    assert_framed(&prompt);
+    let mut all_evicted = summary_req.clone();
+    all_evicted.prompt = prompt
+        .replacen(
+            TASK_PREFIX,
+            &format!("{TASK_PREFIX}{}", unit_text("c1", &outputs[0])),
+            1,
+        )
+        .into();
+    assert!(
+        estimate_input_tokens(&all_evicted, &input_bytes) > WINDOW - RESERVE,
+        "the window, not the eviction, must be what leaves c1 out"
+    );
+    let newest = format!(
+        "{}{}",
+        unit_text("c2", &outputs[1]),
+        unit_text("c3", &outputs[2])
+    );
+    assert!(
+        prompt.contains(&newest),
+        "the newest units that fit must stay"
+    );
+    assert!(
+        !prompt.contains("c1"),
+        "the oldest unit must be dropped whole"
+    );
+}
+
+#[tokio::test]
+async fn summary_stage_edits_cannot_displace_the_newest_evicted_unit() {
+    let outputs = vec!["x".repeat(4000); 5];
+    let mut responses: Vec<_> = (1..=5).map(|n| queued_turn(&format!("c{n}"))).collect();
+    responses.extend([summary("kept c3"), summary("done")]);
+    let transport = Arc::new(CapturingTransport::new(responses));
+    let mut req = summarizing_request(20_000, 5);
+    req.middleware = Arc::new(ResolvedMiddleware {
+        context_budget: Some(ContextBudgetSettings {
+            window_tokens: 3_000,
+            completion_reserve: 1_000,
+            tools: None,
+        }),
+        ..ResolvedMiddleware::default()
+    });
+
+    queued_agent(
+        transport.clone(),
+        Arc::new(InMemorySink::new()),
+        outputs.clone(),
+    )
+    .with_middleware_stage(Arc::new(SummaryLeakStage::default()))
+    .run("run_test", "n", req)
+    .await
+    .result
+    .expect("the original summary still fits");
+    let sent = transport.summary_request();
+    assert!(
+        sent.system
+            .as_deref()
+            .unwrap()
+            .starts_with("You compress the earlier part")
+    );
+    assert!(!sent.system.as_deref().unwrap().contains("long long"));
+    assert!(sent.messages.is_empty());
+    assert_framed(&sent.prompt);
+    assert!(!sent.prompt.contains(SYNTHETIC_EMAIL));
+    assert!(sent.prompt.contains(&unit_text("c3", &outputs[2])));
+    assert!(!sent.prompt.contains("c1") && !sent.prompt.contains("c2"));
+}
+
+/// When the summary's own system prompt and task cannot fit, nothing is sent and the
+/// typed context overflow ends the node.
+#[tokio::test]
+async fn summarize_fails_before_sending_when_its_fixed_overhead_cannot_fit() {
+    let sink = Arc::new(InMemorySink::new());
+    let transport = Arc::new(
+        CapturingTransport::new(vec![
+            tool_turn("c1"),
+            tool_turn("c2"),
+            summary("never sent"),
+            summary("done"),
+        ])
+        .with_summary_overhead(1_000_000),
+    );
+    let mut req = capped_request(OnHistoryOverflow::Summarize, 2);
+    req.middleware = Arc::new(ResolvedMiddleware {
+        context_budget: Some(ContextBudgetSettings {
+            window_tokens: 100_000,
+            completion_reserve: 1000,
+            tools: None,
+        }),
+        ..ResolvedMiddleware::default()
+    });
+
+    let err = agent(transport.clone(), sink.clone())
+        .run("run_test", "n", req)
+        .await
+        .result
+        .expect_err("a summary whose fixed overhead overflows must not be sent");
+
+    assert!(
+        matches!(
+            err,
+            AgentError::ContextOverflow(ContextBudgetError::ProtectedInputOverflow { .. })
+        ),
+        "got {err:?}",
+    );
+    assert_eq!(transport.turns_sent(), 2, "only the two turns were sent");
+    assert!(compactions(&sink).is_empty());
+}
+
+#[tokio::test]
+async fn seeded_summary_rejects_an_invalid_completion_reserve_before_dispatch() {
+    let transport = Arc::new(CapturingTransport::new(Vec::new()));
+    let mut req = capped_request(OnHistoryOverflow::Summarize, 1);
+    req.history = vec![OrnoChatMessage::user("x".repeat(2 * CAP))];
+    req.middleware = Arc::new(ResolvedMiddleware {
+        context_budget: Some(ContextBudgetSettings {
+            window_tokens: 1_000,
+            completion_reserve: 1_001,
+            tools: None,
+        }),
+        ..ResolvedMiddleware::default()
+    });
+
+    let err = agent(transport.clone(), Arc::new(InMemorySink::new()))
+        .run("run_test", "n", req)
+        .await
+        .result
+        .expect_err("an invalid reserve must fail startup compaction");
+
+    assert!(matches!(
+        err,
+        AgentError::ContextOverflow(ContextBudgetError::InvalidCompletionReserve {
+            window_tokens: 1_000,
+            completion_reserve: 1_001,
+        })
+    ));
+    assert!(transport.requests().is_empty());
+}
+
+/// With every evicted unit fitting, the summary prompt is byte-for-byte what it was,
+/// with or without a privacy policy that finds nothing.
+#[rstest::rstest]
+#[case::no_policy(false)]
+#[case::clean_privacy_check(true)]
+#[tokio::test]
+async fn summarize_prompt_is_unchanged_when_every_unit_fits(#[case] privacy: bool) {
+    let transport = Arc::new(RecordingScriptedTransport::new(vec![
+        tool_turn("c1"),
+        tool_turn("c2"),
+        summary("read c1, nothing found"),
+        summary("done"),
+    ]));
+    let mut req = capped_request(OnHistoryOverflow::Summarize, 2);
+    if privacy {
+        req.middleware = literal_pii(vec![email_rule()]);
+    }
+
+    let out = agent(transport.clone(), Arc::new(InMemorySink::new()))
+        .run("run_test", "n", req)
+        .await
+        .result
+        .expect("loop must complete");
+
+    assert_eq!(out.content, "done");
+    let expected = format!(
+        "{TASK_PREFIX}TOOL CALL c1 LongOutputTool({{}})\n\nTOOL RESULT c1:\n{}\n\n{PROMPT_SUFFIX}",
+        "a".repeat(600)
+    );
+    assert_eq!(transport.prompts_seen()[2], expected);
+}
+
+/// A match that only exists once evicted messages are joined is protected in the flattened
+/// prompt, and a sensitive summary reply never reaches events or the next request raw.
+#[tokio::test]
+async fn summarize_protects_cross_message_matches_and_the_summary_reply() {
+    let outputs = vec![
+        format!("{}split-left", "a".repeat(290)),
+        format!("split-right{}", "b".repeat(289)),
+        "c".repeat(300),
+        "d".repeat(300),
+    ];
+    let sink = Arc::new(InMemorySink::new());
+    let transport = Arc::new(CapturingTransport::new(vec![
+        queued_turn("c1"),
+        queued_turn("c2"),
+        queued_turn("c3"),
+        queued_turn("c4"),
+        summary(&format!("owner is {SYNTHETIC_EMAIL}")),
+        summary("done"),
+    ]));
+    let mut req = summarizing_request(1000, 4);
+    req.middleware = literal_pii(vec![
+        email_rule(),
+        regex_rule("split_marker", r"split-left[\s\S]{0,120}split-right"),
+    ]);
+
+    let out = queued_agent(transport.clone(), sink.clone(), outputs)
+        .run("run_test", "n", req)
+        .await
+        .result
+        .expect("loop must complete");
+
+    assert_eq!(out.content, "done");
+    let requests = transport.requests();
+    let turn_history = format!("{:?}", requests[1].messages);
+    assert!(
+        turn_history.contains("split-left"),
+        "separate messages hold no match on their own"
+    );
+    let prompt = transport.summary_prompt();
+    assert!(prompt.contains("[REDACTED:REGEX]"), "{prompt}");
+    assert!(!prompt.contains("split-left") && !prompt.contains("split-right"));
+    let after = format!("{:?}", requests.last().expect("final turn").messages);
+    assert!(after.contains("[REDACTED:EMAIL]"), "{after}");
+    assert!(!after.contains(SYNTHETIC_EMAIL));
+    let excerpts: Vec<String> = sink
+        .snapshot()
+        .into_iter()
+        .filter_map(|env| match env.event {
+            Event::LlmResponseReceived {
+                content_excerpt, ..
+            } => Some(content_excerpt),
+            _ => None,
+        })
+        .collect();
+    assert!(!excerpts.is_empty(), "replies are reported");
+    assert!(
+        excerpts.iter().all(|e| !e.contains(SYNTHETIC_EMAIL)),
+        "{excerpts:?}"
+    );
+}
