@@ -6,7 +6,9 @@ use std::task::Poll;
 
 use tokio::sync::watch;
 
-use super::super::super::call::{AgentCancellation, AgentDispatch, CallEnv, CallOutput};
+use super::super::super::call::{
+    AgentCancellation, AgentDispatch, CallEnv, CallEnvParts, CallOutput,
+};
 use super::super::super::observer::Unobserved;
 use super::*;
 use crate::agent::AgentPublications;
@@ -381,19 +383,22 @@ fn call_env_with_agent(sink: Arc<InMemorySink>, agent: Arc<dyn NodeExecutor>) ->
     let plan_value = spec.to_plan_value().expect("plan serializes");
     let mut registry = NodeRegistry::new();
     registry.register("agent", agent);
-    CallEnv {
+    CallEnv::new(CallEnvParts {
         run_id: "run_test".into(),
         spec,
         registry: Arc::new(registry),
         sink,
         redactor: Arc::new(Redactor::default()),
         budget: BudgetScope::new(0, None, 0, None),
-        max_output_bytes: 16 * 1024,
-        max_node_output_bytes: 64 * 1024,
+        config: RunnerConfig {
+            max_output_bytes: 16 * 1024,
+            max_node_output_bytes: 64 * 1024,
+            ..RunnerConfig::default()
+        },
         plan_value,
         recorder: None,
         observer: Arc::new(Unobserved),
-    }
+    })
 }
 
 #[tokio::test(start_paused = true)]

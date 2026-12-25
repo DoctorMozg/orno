@@ -148,7 +148,7 @@ impl Driver<'_> {
                 completed.output.failure.as_ref()
             },
             Err(error) if running.custom_timing.is_some() && error.is_panic() => {
-                let output = self.env.custom_panic_output(custom_panic_failure());
+                let output = self.env.guard.custom_panic_output(custom_panic_failure());
                 self.finish_custom_at_cutoff(&running, output, end).await;
                 return;
             },
@@ -187,10 +187,10 @@ impl Driver<'_> {
         let terminal_succeeded = output.failure.is_none();
         self.finish_node(running, output.failure.as_ref(), true)
             .await;
-        if self.env.recorder.is_some() {
+        if self.env.recorder.is_recording() {
             let result = self.cutoff_call_result(end, &running.node_id, None);
-            self.env.redactor.with_snapshot(|snapshot| {
-                let output = self.env.recheck_custom_output(output, snapshot);
+            self.env.guard.redactor().with_snapshot(|snapshot| {
+                let output = self.env.guard.recheck_custom_output(output, snapshot);
                 self.record_immediate_settlement(
                     running,
                     &output,
@@ -217,7 +217,8 @@ impl Driver<'_> {
 
     async fn record_custom_timeout(env: &CallEnv, running: &Running, elapsed: Option<Duration>) {
         if let (Some(timing), Some(elapsed)) = (running.custom_timing, elapsed) {
-            env.record_timeout(&running.node_id, timing.limit, elapsed)
+            env.recorder
+                .record_timeout(&running.node_id, timing.limit, elapsed)
                 .await;
         }
     }

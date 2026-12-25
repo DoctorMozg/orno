@@ -1,17 +1,42 @@
 //! Settlement, rejection, and custom-publication privacy protection.
 
+use std::sync::Arc;
+
 use serde_json::{Value, json};
 
 use crate::events::redactor::RedactionSnapshot;
-use crate::events::{NodeFailure, truncate_excerpt, truncate_tail};
+use crate::events::{NodeFailure, Redactor, truncate_excerpt, truncate_tail};
 use crate::middleware::ResolvedMiddleware;
 use crate::middleware::privacy::{self, Boundary, Disposition, Payload};
+use crate::pipeline::PipelineSpec;
 use crate::script::{HostCall, HostKind};
 
+use super::CallOutput;
 use super::messages::{MessageGuard, take_array};
-use super::{CallEnv, CallOutput};
 
-impl CallEnv {
+/// Privacy and size-bounding guard for host-call inputs, outputs, and failures.
+pub(in crate::execution::script_run) struct ResultGuard {
+    pub(super) redactor: Arc<Redactor>,
+    pub(super) spec: Arc<PipelineSpec>,
+    pub(super) max_output_bytes: usize,
+    pub(super) max_node_output_bytes: usize,
+}
+
+impl ResultGuard {
+    pub(in crate::execution::script_run) fn new(
+        redactor: Arc<Redactor>,
+        spec: Arc<PipelineSpec>,
+        max_output_bytes: usize,
+        max_node_output_bytes: usize,
+    ) -> Self {
+        Self {
+            redactor,
+            spec,
+            max_output_bytes,
+            max_node_output_bytes,
+        }
+    }
+
     pub(in crate::execution::script_run) fn protect_settlement(
         &self,
         call: &HostCall,

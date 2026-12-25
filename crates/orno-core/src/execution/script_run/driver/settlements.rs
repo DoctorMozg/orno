@@ -181,7 +181,7 @@ impl Driver<'_> {
             && let Some(mut pending) = self.settlements.abandoned.pop_front()
         {
             let mut event = self.node_finished(&pending.running, pending.failure.as_ref());
-            self.env.redactor.with_snapshot(|snapshot| {
+            self.env.guard.redactor().with_snapshot(|snapshot| {
                 ExternalSettlement::protect_terminal_fields(&mut event, snapshot);
             });
             // Carry the pre-await scrubbed fields forward so eviction of an OAuth
@@ -225,7 +225,7 @@ impl Driver<'_> {
         let result = self.abandoned_call_result(published.key, &published.running.node_id, end);
         let (protected_running, protected_failure) =
             self.protect_terminal_record(&published.running, published.failure.as_ref());
-        self.env.record_result(
+        self.env.recorder.record_result(
             &protected_running,
             TerminalOutcome {
                 failure: protected_failure.as_ref(),
@@ -289,7 +289,7 @@ impl Driver<'_> {
         failure: Option<&NodeFailure>,
     ) -> (Running, Option<NodeFailure>) {
         let mut event = self.node_finished(running, failure);
-        self.env.redactor.with_snapshot(|snapshot| {
+        self.env.guard.redactor().with_snapshot(|snapshot| {
             ExternalSettlement::protect_terminal_fields(&mut event, snapshot);
         });
         let Event::NodeFinished {
@@ -311,7 +311,7 @@ impl Driver<'_> {
     ) {
         let mut event = self.node_finished(running, failure);
         if protect_terminal_fields {
-            self.env.redactor.with_snapshot(|snapshot| {
+            self.env.guard.redactor().with_snapshot(|snapshot| {
                 ExternalSettlement::protect_terminal_fields(&mut event, snapshot);
             });
         }
@@ -343,7 +343,7 @@ impl Driver<'_> {
             .await;
         let (protected_running, protected_failure) =
             self.protect_terminal_record(running, outcome.failure);
-        self.env.record_result(
+        self.env.recorder.record_result(
             &protected_running,
             TerminalOutcome {
                 failure: protected_failure.as_ref(),

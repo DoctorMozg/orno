@@ -1,119 +1,30 @@
-//! Call admission, metadata scrubbing, and deterministic request hashing.
+//! Pure deterministic request hashing for host calls and replay keys.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Value, json};
 
-use crate::events::redactor::RedactionSnapshot;
-use crate::events::{CallMetadata, NodeFailure};
-use crate::middleware::ResolvedMiddleware;
-use crate::middleware::privacy::{self, Boundary, Disposition, Payload};
+use crate::events::NodeFailure;
 use crate::script::{HostCall, HostKind};
 use crate::util::{canonical_json, mcp_tool_parts};
 
-use super::{AdmittedInput, CallAdmission, CallEnv};
+use super::AdmittedInput;
 
-impl CallEnv {
-    pub(in crate::execution::script_run) fn admission(
-        &self,
-        call: &HostCall,
-        requested: &str,
-        recorded_refusal: bool,
-        secrets: Option<&RedactionSnapshot<'_>>,
-    ) -> CallAdmission {
-        let policy = self.policy(call);
-        let identity_blocked =
-            recorded_refusal || Self::identity_blocked_in_view(call, requested, &policy, secrets);
-        let node_id = if identity_blocked {
-            call.identity_refusal_id()
-        } else {
-            requested.to_owned()
-        };
-        CallAdmission {
-            policy,
-            node_id,
-            identity_blocked,
-        }
+/// Pure request-identity hasher bound only to the unresolved `plan()` value.
+pub(in crate::execution::script_run) struct RequestIdentity {
+    /// Unresolved declarations. Request hashes include the call's reachable specs.
+    plan_value: Value,
+}
+
+impl RequestIdentity {
+    pub(in crate::execution::script_run) fn new(plan_value: Value) -> Self {
+        Self { plan_value }
     }
 
-    pub(in crate::execution::script_run) fn identity_blocked(
-        &self,
-        call: &HostCall,
-        requested: &str,
-        policy: &ResolvedMiddleware,
-    ) -> bool {
-        if self.redactor.is_noop() {
-            return Self::identity_blocked_in_view(call, requested, policy, None);
-        }
-        self.redactor.with_snapshot(|secrets| {
-            Self::identity_blocked_in_view(call, requested, policy, Some(secrets))
-        })
-    }
-
-    pub(in crate::execution::script_run) fn identity_blocked_in_view(
-        call: &HostCall,
-        requested: &str,
-        policy: &ResolvedMiddleware,
-        secrets: Option<&RedactionSnapshot<'_>>,
-    ) -> bool {
-        let blocked = |value: &str| {
-            if secrets.is_some_and(|secrets| {
-                !secrets.protect_json(&mut Value::String(value.to_owned()), Boundary::Identity)
-            }) {
-                return true;
-            }
-            if policy.pii.is_none() {
-                return false;
-            }
-            let decision = privacy::apply(
-                Payload::Text(&mut value.to_owned()),
-                Boundary::Identity,
-                policy,
-                None,
-            );
-            matches!(decision.disposition, Disposition::Blocked(_))
-        };
-        [call.name.as_str(), requested].into_iter().any(blocked)
-            || (call.kind == HostKind::Custom && blocked(&call.node_kind(false)))
-    }
-
-    pub(in crate::execution::script_run) fn policy(&self, call: &HostCall) -> ResolvedMiddleware {
-        if call.kind == HostKind::Agent
-            && let Some(policy) = self.spec.resolved_middleware(&call.name)
-        {
-            return policy;
-        }
-        self.spec.default_middleware()
-    }
-
-    pub(in crate::execution::script_run) fn scrub_metadata(
-        &self,
-        metadata: &CallMetadata,
-        policy: &ResolvedMiddleware,
-    ) -> CallMetadata {
-        if policy.pii.is_none() {
-            let redact = |text: &str| self.redactor.redact_capped(text, self.max_output_bytes);
-            return CallMetadata {
-                phase: metadata.phase.as_deref().map(redact),
-                label: metadata.label.as_deref().map(redact),
-            };
-        }
-        let mut value = json!(metadata);
-        if !self
-            .redactor
-            .protect_json(&mut value, policy, Boundary::Content)
-        {
-            return CallMetadata::default();
-        }
-        let bounded = |key: &str| {
-            value[key]
-                .as_str()
-                .map(|value| value[..value.floor_char_boundary(self.max_output_bytes)].to_string())
-        };
-        CallMetadata {
-            phase: bounded("phase"),
-            label: bounded("label"),
-        }
+    pub(super) fn is_declared_secret_env(&self, command: &str, key: &str) -> bool {
+        self.plan_value["commands"][command]["env"][key]
+            .get("$secret")
+            .is_some()
     }
 
     /// Hash of what the script asked for and of the declared config it asks

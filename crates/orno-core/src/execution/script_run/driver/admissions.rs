@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use tokio::task::{AbortHandle, JoinSet};
 
-use super::super::call::{CallAdmission, CallEnv};
+use super::super::call::{CallAdmission, CallEnv, ResultGuard};
 use super::super::{End, QueuedCall, reject_duplicate_call};
 use super::limits::RunLimits;
 use crate::error::CallAdmissionError;
@@ -184,7 +184,12 @@ impl AdmissionQueue {
             .filter_map(|(&id, pending)| {
                 self.claims
                     .refresh_identity(&pending.call, &mut pending.admission, |id, policy| {
-                        CallEnv::identity_blocked_in_view(&pending.call, id, policy, Some(secrets))
+                        ResultGuard::identity_blocked_in_view(
+                            &pending.call,
+                            id,
+                            policy,
+                            Some(secrets),
+                        )
                     })
                     .err()
                     .map(|error| (id, error))
@@ -213,7 +218,7 @@ impl AdmissionQueue {
         if let Err(error) =
             self.claims
                 .refresh_identity(&pending.call, &mut pending.admission, |id, policy| {
-                    env.identity_blocked(&pending.call, id, policy)
+                    env.guard.identity_blocked(&pending.call, id, policy)
                 })
         {
             self.refund(&pending, limits);
@@ -241,14 +246,20 @@ impl AdmissionQueue {
                 let requested = pending.call.node_id();
                 let refusal_id = pending.call.identity_refusal_id();
                 let (node_id, hash) = if pending.admission.identity_blocked
-                    || env.identity_blocked(&pending.call, &requested, &pending.admission.policy)
-                {
-                    (refusal_id, env.identity_refusal_hash(&pending.call))
+                    || env.guard.identity_blocked(
+                        &pending.call,
+                        &requested,
+                        &pending.admission.policy,
+                    ) {
+                    (
+                        refusal_id,
+                        env.identity.identity_refusal_hash(&pending.call),
+                    )
                 } else {
                     let input = env.prepare_agent_input(&pending.call, &pending.admission.policy);
                     (
                         pending.admission.node_id.clone(),
-                        env.request_hash(&pending.call, input.as_ref()),
+                        env.identity.request_hash(&pending.call, input.as_ref()),
                     )
                 };
                 QueuedCall::new(&node_id, hash)

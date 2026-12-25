@@ -154,7 +154,9 @@ impl Driver<'_> {
             let rejected = CallOutput::rejected(NodeFailure::Cancelled {
                 reason: "cancelled by the embedder".to_string(),
             });
-            self.env.protect_settlement(&call, rejected, &start.policy)
+            self.env
+                .guard
+                .protect_settlement(&call, rejected, &start.policy)
         };
         self.diverge(Divergence::Synthesized);
         self.settle(&start.running, call, output, false).await
@@ -245,7 +247,7 @@ async fn run_call_task(payload: TaskPayload) -> CompletedCall {
                 custom_input_hash = None;
                 (CallOutput::rejected(timing.failure()), Some(elapsed))
             },
-            Err(failure) => (payload.env.custom_panic_output(failure), None),
+            Err(failure) => (payload.env.guard.custom_panic_output(failure), None),
         }
     } else {
         (execute.await, None)

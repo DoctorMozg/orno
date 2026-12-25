@@ -32,7 +32,7 @@ async fn queued_identity_uses_the_current_matcher(
     let (reply_to, mut replies) = tokio::sync::mpsc::unbounded_channel();
     let request = AdmissionRequest::agent(71, PRIVATE_FIRST, 1, "unused").request();
     let call = HostCall::external(fixture_id(71), request, reply_to).expect("external agent");
-    let expected_hash = driver.env.identity_refusal_hash(&call);
+    let expected_hash = driver.env.identity.identity_refusal_hash(&call);
     assert!(driver.admit(call).is_none());
     if refresh {
         redactor.register(PRIVATE_FIRST);
