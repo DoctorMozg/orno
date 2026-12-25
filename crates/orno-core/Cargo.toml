@@ -69,5 +69,5 @@ tracing-subscriber = { workspace = true }
 # streamable-HTTP client without a live network dep.
 wiremock = { workspace = true }
 # Verifies the private_key_jwt assertions sent to the fake identity provider
-# in mcp_oauth.rs; test-only.
+# in tests/mcp_oauth/; test-only.
 jsonwebtoken = { workspace = true }
