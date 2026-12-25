@@ -2,8 +2,12 @@ use super::*;
 
 use std::collections::BTreeMap;
 
+#[cfg(all(unix, not(feature = "sandbox")))]
+use crate::error::SandboxError;
 use crate::events::{InMemorySink, Redactor};
 use crate::pipeline::{AgentPolicy, OnHistoryOverflow};
+#[cfg(all(unix, not(feature = "sandbox")))]
+use crate::sandbox::{Bwrap, SandboxSpec};
 #[cfg(unix)]
 use crate::test_support::shell_deadline::{SHELL_DEADLINE_FIXTURE, run_past_shell_deadline};
 

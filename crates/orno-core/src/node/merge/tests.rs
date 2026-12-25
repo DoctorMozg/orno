@@ -7,7 +7,8 @@ use std::path::PathBuf;
 use rstest::rstest;
 
 use super::super::worktree::{CheckoutHead, SOURCE_INDEX_PENDING};
-use super::{Source, SourceIndexLock, hook_stops_updates, install_hook};
+use super::index_lock::SourceIndexLock;
+use super::source::{Source, hook_stops_updates, install_hook};
 use crate::error::MergeError;
 use crate::util::git::{Tree, test_repo};
 
@@ -18,7 +19,7 @@ use crate::util::git::{Tree, test_repo};
 async fn a_hook_still_open_for_writing_elsewhere_is_tried_again() {
     use std::cell::Cell;
 
-    use super::{HookTrial, retry_until_started, try_hook};
+    use super::source::{HookTrial, retry_until_started, try_hook};
 
     let dir = tempfile::tempdir().expect("tempdir");
     install_hook(dir.path()).await.expect("install the hook");
