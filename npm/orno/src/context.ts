@@ -1,5 +1,5 @@
 import { isAsyncFunction, isGeneratorFunction } from "node:util/types";
-import type { RunSignal } from "./index.js";
+import type { RunSignal } from "./options.js";
 import type {
   AgentCallOptions, AgentResult, CallMetadata, CmdCallOptions, GitSpec, MergeOptions, PlanSpec,
   RunContext as PipelineRunContext, Worktree, WorktreeCreateOptions,
