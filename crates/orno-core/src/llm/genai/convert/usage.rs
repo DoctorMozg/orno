@@ -1,10 +1,173 @@
 //! Usage and cache-telemetry conversion from `genai` and raw wire bodies.
 
 use genai::adapter::AdapterKind;
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::llm::Usage;
 use crate::vocab::ReportedUsage;
+
+/// Ollama reports usage as top-level fields of its final `done` line.
+pub(in crate::llm::genai) const OLLAMA_USAGE_KEYS: [&str; 3] = [
+    "prompt_eval_count",
+    "eval_count",
+    "prompt_eval_cached_count",
+];
+
+/// Adapter-decoded wire usage accumulated from one response body or a sequence of
+/// streaming frames. Cache fields distinguish absent (`None`) from invalid
+/// (`Some(Err(()))`), because Anthropic's input total sums uncached and cache counts.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(in crate::llm::genai) struct WireUsage {
+    input: Option<u32>,
+    output: Option<u32>,
+    total: Option<u32>,
+    cache_read: Option<Result<u32, ()>>,
+    cache_write: Option<Result<u32, ()>>,
+}
+
+impl WireUsage {
+    /// Decode one complete raw response body, treating explicit `null` cache keys as unreadable.
+    pub(in crate::llm::genai) fn from_body(adapter: AdapterKind, body: &Value) -> Self {
+        let mut parsed = Self::default();
+        parsed.merge_fields(
+            adapter,
+            body.get("usage").and_then(Value::as_object),
+            body,
+            false,
+        );
+        parsed
+    }
+
+    /// Merge one streaming frame, ignoring `null` fields that gateways emit for uncounted metrics.
+    pub(in crate::llm::genai) fn record_frame(
+        &mut self,
+        adapter: AdapterKind,
+        usage: Option<&Map<String, Value>>,
+        frame: &Value,
+    ) -> bool {
+        if !supports_wire_usage(adapter) {
+            return false;
+        }
+        self.merge_fields(adapter, usage, frame, true);
+        usage.is_some_and(|fields| fields.values().any(|value| !value.is_null()))
+            || OLLAMA_USAGE_KEYS
+                .iter()
+                .any(|key| frame.get(key).is_some_and(|value| !value.is_null()))
+    }
+
+    fn merge_fields(
+        &mut self,
+        adapter: AdapterKind,
+        usage: Option<&Map<String, Value>>,
+        root: &Value,
+        skip_nulls: bool,
+    ) {
+        if !supports_wire_usage(adapter) {
+            return;
+        }
+        let count = |value: &Value| value.as_u64().and_then(|n| u32::try_from(n).ok()).ok_or(());
+        let wire = |key: &str| {
+            usage
+                .and_then(|map| map.get(key))
+                .filter(|value| !skip_nulls || !value.is_null())
+        };
+        let top = |key: &str| {
+            root.get(key)
+                .filter(|value| !skip_nulls || !value.is_null())
+        };
+        if let Some(total) = wire("total_tokens") {
+            self.total = count(total).ok();
+        }
+        let (input, output) = match adapter {
+            AdapterKind::OpenAI => {
+                if let Some(details) = wire("prompt_tokens_details") {
+                    self.cache_read = details.get("cached_tokens").map(count);
+                    self.cache_write = details
+                        .get("cache_creation_tokens")
+                        .or_else(|| details.get("cache_write_tokens"))
+                        .map(count);
+                }
+                (wire("prompt_tokens"), wire("completion_tokens"))
+            },
+            AdapterKind::Anthropic => {
+                if let Some(read) = wire("cache_read_input_tokens") {
+                    self.cache_read = Some(count(read));
+                }
+                if let Some(write) = wire("cache_creation_input_tokens") {
+                    self.cache_write = Some(count(write));
+                }
+                (wire("input_tokens"), wire("output_tokens"))
+            },
+            AdapterKind::Ollama => {
+                if let Some(read) = top("prompt_eval_cached_count") {
+                    self.cache_read = Some(count(read));
+                }
+                (top("prompt_eval_count"), top("eval_count"))
+            },
+            _ => return,
+        };
+        if let Some(input) = input {
+            self.input = count(input).ok();
+        }
+        if let Some(output) = output {
+            self.output = count(output).ok();
+        }
+    }
+
+    pub(in crate::llm::genai) fn into_reported(
+        self,
+        adapter: AdapterKind,
+    ) -> Option<ReportedUsage> {
+        if !supports_wire_usage(adapter) {
+            return None;
+        }
+        let cache_read_tokens = self.cache_read.and_then(Result::ok);
+        let cache_write_tokens = self.cache_write.and_then(Result::ok);
+        // Missing cache components contribute zero to Anthropic's total. An invalid
+        // component leaves the total unknown to avoid undercounting.
+        let input_tokens = if adapter == AdapterKind::Anthropic {
+            self.input.and_then(|uncached| {
+                let read = self.cache_read.unwrap_or(Ok(0)).ok()?;
+                let write = self.cache_write.unwrap_or(Ok(0)).ok()?;
+                uncached.checked_add(read)?.checked_add(write)
+            })
+        } else {
+            self.input
+        };
+        let reported = ReportedUsage {
+            input_tokens,
+            output_tokens: self.output,
+            cache_read_tokens,
+            cache_write_tokens,
+        };
+        (reported != ReportedUsage::default()).then_some(reported)
+    }
+
+    pub(in crate::llm::genai) fn into_usage(self, adapter: AdapterKind) -> Option<Usage> {
+        let reported = self.into_reported(adapter)?;
+        let input_tokens = reported.input_tokens.unwrap_or(0);
+        let output_tokens = reported.output_tokens.unwrap_or(0);
+        let positive = |n: Option<u32>| n.filter(|&n| n > 0);
+        Some(Usage {
+            input_tokens,
+            output_tokens,
+            total_tokens: self
+                .total
+                .unwrap_or(0)
+                .max(input_tokens.saturating_add(output_tokens)),
+            cache_read_tokens: positive(reported.cache_read_tokens),
+            cache_write_tokens: positive(reported.cache_write_tokens),
+            cache_write_1h_tokens: None,
+        })
+    }
+}
+
+fn supports_wire_usage(adapter: AdapterKind) -> bool {
+    matches!(
+        adapter,
+        AdapterKind::OpenAI | AdapterKind::Anthropic | AdapterKind::Ollama
+    )
+}
 
 /// Usage reported by a provider uses `Option<i32>` fields (genai
 /// normalizes zero → None for cross-provider consistency). orno's
@@ -59,53 +222,7 @@ pub(in crate::llm::genai) fn convert_reported_usage(
     adapter: AdapterKind,
     body: &Value,
 ) -> Option<ReportedUsage> {
-    fn count(value: &Value) -> Option<u32> {
-        u32::try_from(value.as_u64()?).ok()
-    }
-
-    let wire = &body["usage"];
-    let usage = match adapter {
-        AdapterKind::OpenAI => {
-            let details = &wire["prompt_tokens_details"];
-            // The OpenAI dialect already includes any cached tokens in the prompt count.
-            ReportedUsage {
-                input_tokens: count(&wire["prompt_tokens"]),
-                output_tokens: count(&wire["completion_tokens"]),
-                cache_read_tokens: count(&details["cached_tokens"]),
-                cache_write_tokens: details
-                    .get("cache_creation_tokens")
-                    .or_else(|| details.get("cache_write_tokens"))
-                    .and_then(count),
-            }
-        },
-        AdapterKind::Anthropic => {
-            let read = wire.get("cache_read_input_tokens");
-            let write = wire.get("cache_creation_input_tokens");
-            let cache_read_tokens = read.and_then(count);
-            let cache_write_tokens = write.and_then(count);
-            // Missing cache components contribute zero to Anthropic's total. An
-            // invalid component leaves the total unknown to avoid undercounting.
-            let input_tokens = count(&wire["input_tokens"]).and_then(|uncached| {
-                let read = read.map_or(Some(0), |_| cache_read_tokens)?;
-                let write = write.map_or(Some(0), |_| cache_write_tokens)?;
-                uncached.checked_add(read)?.checked_add(write)
-            });
-            ReportedUsage {
-                input_tokens,
-                output_tokens: count(&wire["output_tokens"]),
-                cache_read_tokens,
-                cache_write_tokens,
-            }
-        },
-        AdapterKind::Ollama => ReportedUsage {
-            input_tokens: count(&body["prompt_eval_count"]),
-            output_tokens: count(&body["eval_count"]),
-            cache_read_tokens: count(&body["prompt_eval_cached_count"]),
-            cache_write_tokens: None,
-        },
-        _ => return None,
-    };
-    (usage != ReportedUsage::default()).then_some(usage)
+    WireUsage::from_body(adapter, body).into_reported(adapter)
 }
 
 /// Usage a stream has reported so far, read like `convert_reported_usage`
@@ -114,21 +231,5 @@ pub(in crate::llm::genai) fn convert_usage_snapshot(
     adapter: AdapterKind,
     body: &Value,
 ) -> Option<Usage> {
-    let reported = convert_reported_usage(adapter, body)?;
-    let input = reported.input_tokens.unwrap_or(0);
-    let output = reported.output_tokens.unwrap_or(0);
-    let upstream = body
-        .pointer("/usage/total_tokens")
-        .and_then(Value::as_u64)
-        .and_then(|total| u32::try_from(total).ok())
-        .unwrap_or(0);
-    let positive = |n: Option<u32>| n.filter(|n| *n > 0);
-    Some(Usage {
-        input_tokens: input,
-        output_tokens: output,
-        total_tokens: upstream.max(input.saturating_add(output)),
-        cache_read_tokens: positive(reported.cache_read_tokens),
-        cache_write_tokens: positive(reported.cache_write_tokens),
-        cache_write_1h_tokens: None,
-    })
+    WireUsage::from_body(adapter, body).into_usage(adapter)
 }

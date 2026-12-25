@@ -156,7 +156,8 @@ fn reasoning_goes_to(
         None => true,
         Some(ReasoningFormat::Anthropic) => protocol == Some(ProviderProtocol::Anthropic),
         Some(ReasoningFormat::Details) => {
-            let accepts_details = target_provider == "openrouter"
+            let accepts_details = ProviderDescriptor::builtin(target_provider)
+                .is_some_and(ProviderDescriptor::accepts_reasoning_details)
                 || (custom_endpoint && protocol == Some(ProviderProtocol::OpenAi));
             accepts_details
                 && (raw.is_empty() || raw.iter().any(|block| block.provider == target_provider))

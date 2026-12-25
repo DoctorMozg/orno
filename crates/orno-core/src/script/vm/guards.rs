@@ -1,10 +1,10 @@
 //! VM heap headroom, saved JS failures, and error classification.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
-use rquickjs::{Context, Ctx, Exception, JobError, Object, Persistent, Runtime, Value};
+use rquickjs::{Context, Ctx, Exception, Function, JobError, Object, Persistent, Runtime, Value};
 
 use crate::error::ScriptError;
 
@@ -92,12 +92,65 @@ impl SavedFailure {
     }
 }
 
+/// Paired prelude hooks that construct and recognize module-rejection exceptions.
+pub(super) struct RejectionHooks {
+    make: MakeRejectionSlot,
+    take: MakeRejectionSlot,
+}
+
+impl RejectionHooks {
+    pub(super) fn new() -> Self {
+        Self {
+            make: Rc::new(RefCell::new(None)),
+            take: Rc::new(RefCell::new(None)),
+        }
+    }
+
+    pub(super) fn make_slot(&self) -> MakeRejectionSlot {
+        Rc::clone(&self.make)
+    }
+
+    pub(super) fn install<'js>(&self, ctx: &Ctx<'js>, make: Function<'js>, take: Function<'js>) {
+        *self.make.borrow_mut() = Some(Persistent::save(ctx, make));
+        *self.take.borrow_mut() = Some(Persistent::save(ctx, take));
+    }
+
+    pub(super) fn clear(&self) {
+        *self.make.borrow_mut() = None;
+        *self.take.borrow_mut() = None;
+    }
+
+    fn take_matching<'js>(&self, ctx: &Ctx<'js>, value: &Value<'js>) -> Option<Rejection> {
+        let take_rejection = self.take.borrow().clone()?;
+        let Ok(take_fn) = take_rejection.restore(ctx) else {
+            return None;
+        };
+        let rej_obj = match take_fn.call::<_, Option<Object<'_>>>((value.clone(),)) {
+            Ok(Some(obj)) => obj,
+            Ok(None) => return None,
+            Err(_) => {
+                if ctx.has_exception() {
+                    drop(ctx.catch());
+                }
+                return None;
+            },
+        };
+        let importer = rej_obj.get::<_, String>("importer").ok()?;
+        let specifier = rej_obj.get::<_, String>("specifier").ok()?;
+        let reason = rej_obj.get::<_, String>("reason").ok()?;
+        Some(Rejection {
+            importer,
+            specifier,
+            reason,
+        })
+    }
+}
+
 /// What the error classifier needs to explain a failure.
 pub(super) struct Guards {
     pub(super) watchdog: Rc<Watchdog>,
     pub(super) runtime: Runtime,
-    pub(super) make_rejection: MakeRejectionSlot,
-    pub(super) take_rejection: MakeRejectionSlot,
+    pub(super) rejections: RejectionHooks,
     pub(super) limits: ScriptLimits,
     pub(super) allocation_failed: Cell<bool>,
 }
@@ -105,12 +158,28 @@ pub(super) struct Guards {
 #[derive(Clone, Copy)]
 pub(super) enum Phase {
     Load,
-    Plan,
+    /// Carries the plan call's wall-clock limit for the error message.
+    Plan(Duration),
     /// Carries the run's wall-clock limit for the error message.
     Run(Duration),
 }
 
 impl Guards {
+    /// Explain an active cancellation or deadline expiry, keeping `Cancelled` ahead of `Timeout`.
+    pub(super) fn interruption(&self, phase: Phase) -> Option<ScriptError> {
+        if self.watchdog.cancelled() {
+            Some(ScriptError::Cancelled)
+        } else if self.watchdog.expired() {
+            Some(self.timeout_error(phase))
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn interrupted(&self) -> bool {
+        self.watchdog.cancelled() || self.watchdog.expired()
+    }
+
     pub(super) fn memory_error(&self) -> ScriptError {
         ScriptError::MemoryLimit {
             limit_bytes: self.limits.memory_bytes,
@@ -137,28 +206,7 @@ impl Guards {
         value: &Value<'js>,
     ) -> Option<Rejection> {
         let _suspend = self.watchdog.suspend();
-        let take_rejection = self.take_rejection.borrow().clone()?;
-        let Ok(take_fn) = take_rejection.restore(ctx) else {
-            return None;
-        };
-        let rej_obj = match take_fn.call::<_, Option<Object<'_>>>((value.clone(),)) {
-            Ok(Some(obj)) => obj,
-            Ok(None) => return None,
-            Err(_) => {
-                if ctx.has_exception() {
-                    drop(ctx.catch());
-                }
-                return None;
-            },
-        };
-        let importer = rej_obj.get::<_, String>("importer").ok()?;
-        let specifier = rej_obj.get::<_, String>("specifier").ok()?;
-        let reason = rej_obj.get::<_, String>("reason").ok()?;
-        Some(Rejection {
-            importer,
-            specifier,
-            reason,
-        })
+        self.rejections.take_matching(ctx, value)
     }
 
     pub(super) fn timeout_error(&self, phase: Phase) -> ScriptError {
@@ -167,9 +215,9 @@ impl Guards {
                 phase: "module load",
                 limit: self.limits.load_deadline,
             },
-            Phase::Plan => ScriptError::Timeout {
+            Phase::Plan(limit) => ScriptError::Timeout {
                 phase: "plan()",
-                limit: self.limits.plan_deadline,
+                limit,
             },
             Phase::Run(limit) => ScriptError::Timeout {
                 phase: "run()",
@@ -193,11 +241,8 @@ impl Guards {
         } else {
             None
         };
-        if self.watchdog.cancelled() {
-            return ScriptError::Cancelled;
-        }
-        if self.watchdog.expired() {
-            return self.timeout_error(phase);
+        if let Some(err) = self.interruption(phase) {
+            return err;
         }
         if let Some(Rejection {
             importer,
@@ -227,13 +272,7 @@ impl Guards {
                 stack: String::new(),
             }
         };
-        if self.watchdog.cancelled() {
-            return ScriptError::Cancelled;
-        }
-        if self.watchdog.expired() {
-            return self.timeout_error(phase);
-        }
-        err
+        self.interruption(phase).unwrap_or(err)
     }
 
     pub(super) fn classify(
@@ -242,13 +281,9 @@ impl Guards {
         failure: SavedFailure,
         phase: Phase,
     ) -> ScriptError {
-        if self.watchdog.cancelled() {
+        if let Some(err) = self.interruption(phase) {
             failure.discard(context);
-            return ScriptError::Cancelled;
-        }
-        if self.watchdog.expired() {
-            failure.discard(context);
-            return self.timeout_error(phase);
+            return err;
         }
         let (value, is_exception) = match failure {
             SavedFailure::Error(rquickjs::Error::Allocation) => {

@@ -129,6 +129,7 @@ fn run_plan(
     if realm.guards.watchdog.cancelled() {
         return (Err(ScriptError::Cancelled), true);
     }
+    let phase = Phase::Plan(limit);
     realm.guards.watchdog.arm(limit);
     let turn = realm
         .context()
@@ -136,37 +137,19 @@ fn run_plan(
             Ok(Ok(spec)) => {
                 if let Err(job) = ctx.drain_jobs() {
                     PlanTurn::Failure(SavedFailure::from_job(&ctx, &job))
-                } else if realm.guards.watchdog.cancelled() {
-                    PlanTurn::Invalid(ScriptError::Cancelled)
-                } else if realm.guards.watchdog.timed_out() || realm.guards.watchdog.expired() {
-                    PlanTurn::Invalid(ScriptError::Timeout {
-                        phase: "plan()",
-                        limit,
-                    })
+                } else if let Some(err) = realm.guards.interruption(phase) {
+                    PlanTurn::Invalid(err)
                 } else {
                     PlanTurn::Ok(spec)
                 }
             },
-            Ok(Err(err)) => {
-                if realm.guards.watchdog.cancelled() {
-                    PlanTurn::Invalid(ScriptError::Cancelled)
-                } else if realm.guards.watchdog.expired() {
-                    PlanTurn::Invalid(ScriptError::Timeout {
-                        phase: "plan()",
-                        limit,
-                    })
-                } else {
-                    PlanTurn::Invalid(err)
-                }
-            },
+            Ok(Err(err)) => PlanTurn::Invalid(realm.guards.interruption(phase).unwrap_or(err)),
             Err(e) => PlanTurn::Failure(SavedFailure::from_error(&ctx, e)),
         });
     let result = match turn {
         PlanTurn::Ok(spec) => Ok(spec),
         PlanTurn::Invalid(err) => Err(err),
-        PlanTurn::Failure(failure) => {
-            Err(realm.guards.classify(realm.context(), failure, Phase::Plan))
-        },
+        PlanTurn::Failure(failure) => Err(realm.guards.classify(realm.context(), failure, phase)),
     };
     realm.guards.watchdog.disarm();
     let clean = match &result {

@@ -244,3 +244,41 @@ fn an_unreadable_total_falls_back_to_the_parts(#[case] keep_body: bool) {
 
     assert_eq!((readable, unreadable), (Some(90), Some(7)));
 }
+
+#[test]
+fn anthropic_null_cache_field_blocks_single_body_sum_while_streams_ignore_null_deltas() {
+    let single = json!({
+        "usage": {
+            "input_tokens": 20,
+            "output_tokens": 7,
+            "cache_read_input_tokens": null
+        }
+    });
+    assert_eq!(
+        convert_reported_usage(AdapterKind::Anthropic, &single)
+            .as_ref()
+            .map(reported_counts),
+        Some((None, Some(7), None, None))
+    );
+
+    let frames = UsageFrames::new(false);
+    frames.record(
+        AdapterKind::Anthropic,
+        &json!({"message": {"usage": {"input_tokens": 20, "cache_read_input_tokens": 30}}}),
+    );
+    frames.record(
+        AdapterKind::Anthropic,
+        &json!({"usage": {"output_tokens": 7, "cache_read_input_tokens": null}}),
+    );
+    let usage = frames
+        .take_snapshot(AdapterKind::Anthropic)
+        .expect("stream snapshot");
+    assert_eq!(
+        (
+            usage.input_tokens,
+            usage.output_tokens,
+            usage.cache_read_tokens
+        ),
+        (50, 7, Some(30))
+    );
+}
