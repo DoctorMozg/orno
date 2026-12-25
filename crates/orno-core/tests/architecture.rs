@@ -297,7 +297,11 @@ fn split_off_tests(text: &str) -> (Vec<String>, Vec<String>) {
                 }
                 index = item + 1;
                 if inline {
-                    index += module_end(&lines[index..]);
+                    index += lines[index..]
+                        .iter()
+                        .position(|line| *line == "}")
+                        .expect("closed test module")
+                        + 1;
                 }
                 continue;
             }
@@ -306,36 +310,6 @@ fn split_off_tests(text: &str) -> (Vec<String>, Vec<String>) {
         index += 1;
     }
     (kept, test_modules)
-}
-
-/// How many of `lines`, which start inside an inline module, belong to it.
-fn module_end(lines: &[&str]) -> usize {
-    // A script in a raw string can also hold a brace at column zero.
-    let mut raw_string_end: Option<String> = None;
-    for (index, line) in lines.iter().enumerate() {
-        if let Some(end) = &raw_string_end {
-            if line.contains(end.as_str()) {
-                raw_string_end = None;
-            }
-        } else if *line == "}" {
-            return index + 1;
-        } else {
-            raw_string_end = open_raw_string(line);
-        }
-    }
-    panic!("a test module is never closed");
-}
-
-/// The delimiter that ends the raw string `line` leaves open.
-fn open_raw_string(line: &str) -> Option<String> {
-    let (before, rest) = line.rsplit_once("r#")?;
-    if before.ends_with(|c: char| c.is_alphanumeric() || c == '_') {
-        return None;
-    }
-    let hashes = rest.len() - rest.trim_start_matches('#').len();
-    let body = rest[hashes..].strip_prefix('"')?;
-    let end = format!("\"#{}", "#".repeat(hashes));
-    (!body.contains(&end)).then_some(end)
 }
 
 /// The module a line declares, whatever its visibility, and whether its body follows.
