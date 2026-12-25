@@ -1121,7 +1121,9 @@ mod bootstrap_isolation {
     use crate::script::modules::{JailLoader, ORNO_SPECIFIER};
     use crate::script::run_tests::with_recovery_deadline;
     use crate::script::{RunParams, ScriptEvent};
-    use crate::util::trace_capture::{TRACE_CAPTURE_LOCK, capture_drain, install_global_capture};
+    use crate::test_support::trace_capture::{
+        TRACE_CAPTURE_LOCK, capture_drain, install_global_capture,
+    };
 
     #[derive(Clone)]
     struct CaptureWriter(Arc<Mutex<Vec<u8>>>);

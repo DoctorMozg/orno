@@ -1,4 +1,3 @@
-use super::helpers::{EchoTool, request};
 use crate::agent::{
     Agent,
     loop_agent::{LoopAgent, LoopAgentConfig},
@@ -6,6 +5,7 @@ use crate::agent::{
 use crate::error::AgentError;
 use crate::events::{InMemorySink, Redactor};
 use crate::llm::{DummyTransport, dummy::ScriptedTransport};
+use crate::test_support::agent::{EchoTool, request};
 use crate::tool::ToolEffect;
 use std::sync::Arc;
 
@@ -86,15 +86,15 @@ mod wrap_up {
     use rstest::rstest;
     use serde_json::json;
 
-    use super::super::helpers::{
-        EchoTool, RecordingScriptedTransport, agent_with_tools, request, text_response,
-        tool_calls_response,
-    };
     use crate::agent::Agent;
     use crate::error::AgentError;
     use crate::events::InMemorySink;
     use crate::llm::{LlmResponse, OrnoChatMessage};
     use crate::pipeline::OnIterationLimit;
+    use crate::test_support::agent::{
+        EchoTool, RecordingScriptedTransport, agent_with_tools, request, text_response,
+        tool_calls_response,
+    };
     use crate::tool::ToolEffect;
 
     fn tool_turn(id: &str) -> LlmResponse {

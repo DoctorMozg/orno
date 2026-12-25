@@ -8,10 +8,6 @@ use async_trait::async_trait;
 use rstest::rstest;
 use serde_json::{Value, json};
 
-use super::helpers::{
-    EchoTool, RecordingScriptedTransport, agent_with_tools, request, text_response,
-    tool_calls_response,
-};
 use crate::agent::loop_agent::policy::{
     MAX_TOOL_IMAGE_BYTES, MAX_TOOL_IMAGES, MAX_TOOL_IMAGES_TOTAL_BYTES,
 };
@@ -22,6 +18,10 @@ use crate::llm::{ImagePart, OrnoChatMessage, OrnoChatToolCall};
 use crate::middleware::ResolvedMiddleware;
 use crate::middleware::privacy::{
     BlockReason, Disposition, PiiSettings, PrivacyAction, Recognizer,
+};
+use crate::test_support::agent::{
+    EchoTool, RecordingScriptedTransport, agent_with_tools, request, text_response,
+    tool_calls_response,
 };
 use crate::tool::{ToolEffect, ToolHandler, ToolInvocation, ToolOutput};
 

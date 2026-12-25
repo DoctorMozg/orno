@@ -9,11 +9,6 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 
-use super::helpers::{
-    CapturingTransport, LongOutputTool, QueuedOutputTool, RecordingScriptedTransport,
-    SYNTHETIC_EMAIL, email_rule, literal_pii, regex_rule, request, resolved_pii,
-    tool_calls_response,
-};
 use crate::agent::loop_agent::{LoopAgent, LoopAgentConfig};
 use crate::agent::{Agent, AgentRequest, LlmCallKind};
 use crate::error::{AgentError, LlmError};
@@ -26,6 +21,11 @@ use crate::middleware::{
     MiddlewareStage, ResolvedMiddleware, StageOutcome, StageRequest, StageResponse,
 };
 use crate::pipeline::OnHistoryOverflow;
+use crate::test_support::agent::{
+    CapturingTransport, LongOutputTool, QueuedOutputTool, RecordingScriptedTransport,
+    SYNTHETIC_EMAIL, email_rule, literal_pii, regex_rule, request, resolved_pii,
+    tool_calls_response,
+};
 
 const CAP: usize = 1000;
 const TURN_BYTES: u64 = 618;
@@ -1221,9 +1221,9 @@ async fn repair_u11_historical_output_uses_its_tool_identity(
     #[case] verbatim: bool,
     #[values(false, true)] summarize: bool,
 ) {
-    use super::helpers::{EchoTool, agent_with_tools};
     use crate::llm::OrnoChatToolCall;
     use crate::middleware::compress::CompressionSettings;
+    use crate::test_support::agent::{EchoTool, agent_with_tools};
     use crate::tool::{ReadHandler, ToolEffect, ToolHandler};
 
     let log = "INFO checked local fixture worker availability\n".repeat(14);
@@ -1299,9 +1299,9 @@ async fn repair_u11_historical_output_uses_its_tool_identity(
 // End U11 grouped repair 1 test region
 
 mod repair2_compression {
-    use super::super::helpers::{agent_with_tools, tool_calls_response};
     use super::*;
     use crate::middleware::compress::CompressionSettings;
+    use crate::test_support::agent::{agent_with_tools, tool_calls_response};
     use crate::tool::ToolHandler;
     use serde_json::json;
 

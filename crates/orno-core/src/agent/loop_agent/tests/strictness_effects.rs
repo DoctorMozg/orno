@@ -1,4 +1,3 @@
-use super::helpers::{EchoTool, FixedResolver, agent_with_tools, request};
 use crate::agent::Agent;
 use crate::agent::loop_agent::LoopAgent;
 use crate::events::{Event, InMemorySink};
@@ -6,6 +5,7 @@ use crate::llm::dummy::ScriptedTransport;
 use crate::pipeline::Root;
 #[cfg(all(feature = "mcp", unix))]
 use crate::pipeline::schema::DeclaredEffect;
+use crate::test_support::agent::{EchoTool, FixedResolver, agent_with_tools, request};
 use crate::tool::{ToolEffect, ToolHandler, WebFetchHandler};
 use rstest::rstest;
 use std::sync::Arc;
@@ -68,10 +68,10 @@ async fn context_writes_denied_feeds_back_as_tool_result_and_loop_continues() {
 
 #[tokio::test]
 async fn an_omitted_set_state_call_still_honors_the_effect_gate() {
-    use super::helpers::RecordingScriptedTransport;
     use crate::events::Redactor;
     use crate::llm::OrnoChatMessage;
     use crate::middleware::{ResolvedMiddleware, budget::ContextBudgetSettings};
+    use crate::test_support::agent::RecordingScriptedTransport;
     use crate::tool::SetStateHandler;
 
     let mut denials = Vec::new();
@@ -129,10 +129,10 @@ async fn an_omitted_set_state_call_still_honors_the_effect_gate() {
 #[cfg(unix)]
 #[tokio::test]
 async fn projected_bash_keeps_the_ordinary_effect_gate() {
-    use super::helpers::RecordingScriptedTransport;
     use crate::middleware::{
         ResolvedMiddleware, budget::ContextBudgetSettings, command::CommandFilterSettings,
     };
+    use crate::test_support::agent::RecordingScriptedTransport;
     use crate::tool::BashHandler;
 
     const CHILD_MODE: &str = "ORNO_TEST_PROJECTED_BASH_EFFECT_CHILD";
@@ -235,10 +235,10 @@ async fn run_bash_effect_fixture(child_mode: &str) {
 #[cfg(all(feature = "mcp", unix))]
 #[tokio::test]
 async fn active_privacy_keeps_the_mcp_network_effect_gate() {
-    use super::helpers::RecordingScriptedTransport;
     use crate::events::Redactor;
     use crate::mcp::McpClient;
     use crate::middleware::MiddlewareConfig;
+    use crate::test_support::agent::RecordingScriptedTransport;
     use crate::tool::{McpToolHandler, McpToolHandlerConfig};
     use serde_json::json;
 
@@ -400,16 +400,18 @@ async fn run_mcp_fixture_agent(
     final_text: &str,
 ) -> (
     Result<crate::agent::AgentOutput, crate::error::AgentError>,
-    Arc<super::helpers::RecordingScriptedTransport>,
+    Arc<crate::test_support::agent::RecordingScriptedTransport>,
 ) {
-    let transport = Arc::new(super::helpers::RecordingScriptedTransport::new(vec![
-        ScriptedTransport::tool_call_response(
-            "fixture-mcp",
-            "mcp_gate_echo",
-            serde_json::json!({"message":"hi"}),
-        ),
-        ScriptedTransport::text_response(final_text),
-    ]));
+    let transport = Arc::new(crate::test_support::agent::RecordingScriptedTransport::new(
+        vec![
+            ScriptedTransport::tool_call_response(
+                "fixture-mcp",
+                "mcp_gate_echo",
+                serde_json::json!({"message":"hi"}),
+            ),
+            ScriptedTransport::text_response(final_text),
+        ],
+    ));
     let agent = agent_with_tools(transport.clone(), sink, vec![handler]);
     let mut req = request();
     req.allowed_tools = vec!["mcp.gate.echo".into()];
@@ -423,7 +425,9 @@ async fn run_mcp_fixture_agent(
 
 /// The `ToolResult` the model saw for the fixture call on its second turn.
 #[cfg(all(feature = "mcp", unix))]
-fn mcp_fixture_feedback(transport: &super::helpers::RecordingScriptedTransport) -> String {
+fn mcp_fixture_feedback(
+    transport: &crate::test_support::agent::RecordingScriptedTransport,
+) -> String {
     use crate::llm::OrnoChatMessage;
 
     transport.messages_seen()[1]
@@ -615,7 +619,7 @@ async fn mcp_default_effect_server_is_denied_without_effect_grants() {
 
 #[cfg(all(feature = "mcp", unix))]
 fn assert_mcp_effect_feedback(
-    transport: &super::helpers::RecordingScriptedTransport,
+    transport: &crate::test_support::agent::RecordingScriptedTransport,
     sink: &InMemorySink,
     invoked: &std::path::Path,
     allow_network: bool,
@@ -667,7 +671,7 @@ fn assert_mcp_effect_feedback(
 
 #[cfg(unix)]
 fn assert_cargo_effect_feedback(
-    transport: &super::helpers::RecordingScriptedTransport,
+    transport: &crate::test_support::agent::RecordingScriptedTransport,
     sink: &InMemorySink,
     expected_denial: Option<&str>,
 ) {
@@ -769,7 +773,7 @@ async fn tool_denied_emits_declared_name_for_dotted_subagent() {
     // cannot find the matching `ToolDenied` and the feed-back string back to
     // the model uses a name that does not appear anywhere in the
     // operator-authored config.
-    use super::helpers::DottedMutationTool;
+    use crate::test_support::agent::DottedMutationTool;
 
     let sink = Arc::new(InMemorySink::new());
     let dotted = Arc::new(DottedMutationTool);
@@ -1431,14 +1435,14 @@ mod u11_custom_descriptors {
     use rstest::rstest;
     use serde_json::{Value, json};
 
-    use super::super::helpers::{
-        RecordingScriptedTransport, agent_with_tools, request, text_response, tool_calls_response,
-    };
     use crate::agent::Agent;
     use crate::error::{AgentError, ToolError};
     use crate::events::{Event, InMemorySink, ToolDenialCode};
     use crate::llm::OrnoChatMessage;
     use crate::pipeline::{PipelineSpec, Root, ValidationOptions};
+    use crate::test_support::agent::{
+        RecordingScriptedTransport, agent_with_tools, request, text_response, tool_calls_response,
+    };
     use crate::tool::{ToolEffect, ToolEffects, ToolHandler, ToolInvocation};
 
     struct Probe {
@@ -1729,7 +1733,7 @@ mod u11_custom_descriptors {
         Arc<InMemorySink>,
         Arc<RecordingScriptedTransport>,
     ) {
-        use super::super::helpers::FixedResolver;
+        use crate::test_support::agent::FixedResolver;
 
         req.allowed_tools = vec![handler.name().to_owned()];
         let wire = crate::agent::loop_agent::wire_name(handler.name());
@@ -1783,8 +1787,8 @@ mod u11_custom_descriptors {
         #[case] field: Field,
         #[case] protection: Protection,
     ) {
-        use super::super::helpers::{SYNTHETIC_EMAIL, email_rule, resolved_pii};
         use crate::middleware::privacy::{BlockReason, Disposition};
+        use crate::test_support::agent::{SYNTHETIC_EMAIL, email_rule, resolved_pii};
 
         let handler = Arc::new(ArgumentProbe {
             pointers: matches!(protection, Protection::Pointer),
@@ -1967,7 +1971,7 @@ mod u11_custom_descriptors {
         #[case] structured: bool,
         #[case] cap: usize,
     ) {
-        use super::super::helpers::{SYNTHETIC_EMAIL, email_rule, resolved_pii};
+        use crate::test_support::agent::{SYNTHETIC_EMAIL, email_rule, resolved_pii};
 
         let document = json!({"label":"x".repeat(160),"owner":SYNTHETIC_EMAIL});
         let (run, requests) = dispatch_reply(
@@ -2053,8 +2057,8 @@ mod u11_custom_descriptors {
 
     #[tokio::test]
     async fn verbatim_feedback_is_redacted_before_reaching_the_provider() {
-        use super::super::helpers::{SYNTHETIC_EMAIL, email_rule, resolved_pii};
         use crate::middleware::{ResolvedMiddleware, compress::CompressionSettings};
+        use crate::test_support::agent::{SYNTHETIC_EMAIL, email_rule, resolved_pii};
 
         let mut entries = vec![SYNTHETIC_EMAIL];
         entries.extend(["scheduler checked worker availability"; 14]);
@@ -2102,10 +2106,10 @@ mod u11_custom_descriptors {
 async fn repair2_wildcard_discovery_rejects_a_duplicate_live_registration() {
     use std::collections::BTreeMap;
 
-    use super::helpers::{RecordingScriptedTransport, text_response};
     use super::subagent::child_agent_config;
     use crate::error::AgentError;
     use crate::pipeline::{PipelineSpec, ValidationOptions, expand_agent_wildcards};
+    use crate::test_support::agent::{RecordingScriptedTransport, text_response};
     use serde_json::json;
 
     let name = "mcp.gate.echo";

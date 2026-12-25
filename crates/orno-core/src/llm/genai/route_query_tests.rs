@@ -7,9 +7,9 @@ use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use super::test_support::{FAST, SONNET, SONNET_PROBE, answer, request_to, transport_for};
-use crate::llm::stream::tests::RecordingObserver;
 use crate::llm::{Effort, EndpointOverride, LlmRequest, LlmTransport};
 use crate::pipeline::RetryPolicy;
+use crate::test_support::observer::RecordingObserver;
 
 const QUERY: &str = "api-version=2024-06-01";
 

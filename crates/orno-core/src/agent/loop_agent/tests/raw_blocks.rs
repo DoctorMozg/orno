@@ -7,18 +7,18 @@ use async_trait::async_trait;
 use rstest::rstest;
 use serde_json::{Value, json};
 
-use super::helpers::{
-    EchoTool, RecordingScriptedTransport, agent_with_tools, request, text_response,
-    tool_calls_response,
-};
 use crate::agent::loop_agent::LoopAgent;
 use crate::agent::{Agent, AgentRequest, AssistantTurn, HookAbort, HookContext, LoopHooks};
 use crate::error::AgentError;
 use crate::events::InMemorySink;
-use crate::llm::stream::tests::RecordingObserver;
 use crate::llm::{LlmResponse, OrnoChatMessage, RawBlock};
 use crate::middleware::ResolvedMiddleware;
 use crate::middleware::privacy::{FieldRule, PiiSettings, PrivacyAction, Recognizer};
+use crate::test_support::agent::{
+    EchoTool, RecordingScriptedTransport, agent_with_tools, request, text_response,
+    tool_calls_response,
+};
+use crate::test_support::observer::RecordingObserver;
 use crate::tool::{ToolEffect, ToolHandler};
 
 const PROVIDER: &str = "anthropic";

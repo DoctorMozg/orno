@@ -12,8 +12,6 @@
 //! buffer (the overflow is drained to `/dev/null`). This is the only
 //! built-in defense against a node that prints unbounded output.
 
-#[cfg(all(test, unix))]
-use std::path::Path;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -403,4 +401,4 @@ impl ShellExecutor {
 }
 
 #[cfg(test)]
-pub(crate) mod tests;
+mod tests;

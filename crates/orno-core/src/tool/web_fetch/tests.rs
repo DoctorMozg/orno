@@ -164,7 +164,9 @@ async fn timeout_secs_bounds_are_accepted(#[case] timeout_secs: u64) {
 )]
 #[tokio::test(flavor = "current_thread")]
 async fn denied_redirect_log_omits_userinfo_and_query() {
-    use crate::util::trace_capture::{TRACE_CAPTURE_LOCK, capture_drain, install_global_capture};
+    use crate::test_support::trace_capture::{
+        TRACE_CAPTURE_LOCK, capture_drain, install_global_capture,
+    };
     let _capture_lock = TRACE_CAPTURE_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -414,8 +416,8 @@ async fn review_regression_redirect_protects_secrets_with_pii_off(#[case] query:
 }
 
 fn privacy_redirect_request(pattern: &str) -> crate::agent::AgentRequest {
-    use crate::agent::loop_agent::tests::helpers;
     use crate::middleware::MiddlewareConfig;
+    use crate::test_support::agent;
 
     let policy = serde_json::from_value(json!({
         "max_iterations":2,"max_total_tokens":1000,"max_tool_calls":1,
@@ -430,7 +432,7 @@ fn privacy_redirect_request(pattern: &str) -> crate::agent::AgentRequest {
         }]}
     }))
     .unwrap();
-    let mut req = helpers::request();
+    let mut req = agent::request();
     req.agent_name = "redirect_fixture".into();
     req.initial_prompt = Arc::from("Read the synthetic redirect");
     req.model = Arc::from("gpt-5-mini");
@@ -901,10 +903,10 @@ impl HostResolver for SyntheticAnswers {
 #[case::allows_next_to_documentation(&["3fff:1000::"], false)]
 #[tokio::test]
 async fn u14_policy_classifies_stub_answers(#[case] ips: &[&str], #[case] blocked: bool) {
-    use crate::agent::loop_agent::tests::helpers;
     use crate::agent::{Agent, LoopAgent, LoopAgentConfig};
     use crate::events::{Event, InMemorySink, Redactor};
     use crate::llm::ScriptedTransport;
+    use crate::test_support::agent;
     use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
 
     let server = MockServer::start().await;
@@ -930,7 +932,7 @@ async fn u14_policy_classifies_stub_answers(#[case] ips: &[&str], #[case] blocke
         delay: Duration::ZERO,
         completed: Default::default(),
     }));
-    let mut request = helpers::request();
+    let mut request = agent::request();
     request.policy.max_iterations = 2;
     request.policy.max_tool_calls = 1;
     request.policy.allow_network = true;
@@ -1278,10 +1280,10 @@ async fn u14_repair_agent_policy_dns_uses_the_fetch_deadline(
     #[case] reason_code: Option<ToolDenialCode>,
     #[case] positional: bool,
 ) {
-    use crate::agent::loop_agent::tests::helpers;
     use crate::agent::{Agent, LoopAgent, LoopAgentConfig};
     use crate::events::{Event, InMemorySink, Redactor};
     use crate::llm::ScriptedTransport;
+    use crate::test_support::agent;
     use std::sync::atomic::Ordering;
 
     let (policy_ms, connect_ms) = dns_delays;
@@ -1324,7 +1326,7 @@ async fn u14_repair_agent_policy_dns_uses_the_fetch_deadline(
         tools: vec![Arc::new(handler)],
     })
     .with_resolver(policy_dns.clone());
-    let mut req = helpers::request();
+    let mut req = agent::request();
     req.policy.allow_network = true;
     req.policy.max_iterations = 2;
     req.policy.max_tool_calls = 1;

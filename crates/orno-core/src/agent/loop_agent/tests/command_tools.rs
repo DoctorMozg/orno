@@ -10,10 +10,6 @@ use rstest::rstest;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-use super::helpers::{
-    RecordingScriptedTransport, agent_with_tools, policy, request, text_response,
-    tool_calls_response,
-};
 use super::subagent::child_agent_config;
 use crate::agent::loop_agent::{LoopAgent, LoopAgentConfig};
 use crate::agent::{Agent, AgentRequest};
@@ -32,6 +28,10 @@ use crate::sandbox::probe_test::with_action;
 #[cfg(unix)]
 use crate::sandbox::probe_test::{Probe, with_heartbeat};
 use crate::sandbox::{Bwrap, SandboxBackend};
+use crate::test_support::agent::{
+    RecordingScriptedTransport, agent_with_tools, policy, request, text_response,
+    tool_calls_response,
+};
 #[cfg(unix)]
 use crate::tool::{BashHandler, SubagentHandler};
 use crate::tool::{
@@ -2122,7 +2122,9 @@ async fn sandboxed_bash_uses_a_tmpdir_default_and_honors_explicit_overrides(
 )]
 #[tokio::test(flavor = "current_thread")]
 async fn unsandboxed_bash_does_not_quote_a_secret_root_in_its_denial_or_warning() {
-    use crate::util::trace_capture::{TRACE_CAPTURE_LOCK, capture_drain, install_global_capture};
+    use crate::test_support::trace_capture::{
+        TRACE_CAPTURE_LOCK, capture_drain, install_global_capture,
+    };
 
     const SECRET: &str = "test-bash-private-readonly-root";
     let (_root, root) = worktree();

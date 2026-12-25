@@ -11,10 +11,6 @@ use rstest::rstest;
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 
-use super::helpers::{
-    EchoTool, RecordingScriptedTransport, agent_with_tools, request, text_response,
-    tool_calls_response,
-};
 use super::subagent::{agent_with_subagents, child_agent_config};
 use crate::agent::{
     Agent, AgentRun, CancelHandle, HookAbort, HookContext, INTERRUPTED_TOOL_RESULT, LoopHooks,
@@ -26,6 +22,10 @@ use crate::llm::{
     LlmRequest, LlmResponse, LlmTransport, OrnoChatMessage, OrnoChatToolCall, PreparedCompletion,
 };
 use crate::middleware::privacy::{PiiSettings, PrivacyAction, Recognizer};
+use crate::test_support::agent::{
+    EchoTool, RecordingScriptedTransport, agent_with_tools, request, text_response,
+    tool_calls_response,
+};
 use crate::tool::{ToolEffect, ToolHandler, ToolInvocation};
 
 /// Generous bound so a loop that ignores cancellation fails instead of hanging.

@@ -3226,7 +3226,7 @@ async fn run_finished_usage_omits_cache_counts_when_pii_is_active(
 #[cfg(unix)]
 #[tokio::test(start_paused = true)]
 async fn runner_preserves_shell_timeout_reply_and_terminal_failure() {
-    use crate::node::shell::tests::{SHELL_DEADLINE_FIXTURE, run_past_shell_deadline};
+    use crate::test_support::shell_deadline::{SHELL_DEADLINE_FIXTURE, run_past_shell_deadline};
 
     let dir = TempDir::new().expect("timeout fixture");
     let limit = Duration::from_secs(1);
@@ -3667,12 +3667,10 @@ mod u11_nested_cutoff {
     use async_trait::async_trait;
     use tokio::sync::Notify;
 
-    use crate::agent::loop_agent::tests::helpers::{
-        assert_paired_agent_replies, failed_descendant_lifecycle,
-    };
     use crate::agent::{Agent, AgentRequest, AgentRun};
     use crate::error::ToolError;
     use crate::llm::OrnoChatToolCall;
+    use crate::test_support::agent::{assert_paired_agent_replies, failed_descendant_lifecycle};
     use crate::tool::{CallbackHub, CallbackToolHandler};
 
     use super::*;

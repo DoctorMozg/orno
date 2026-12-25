@@ -23,7 +23,7 @@ fn output(cache_read_tokens: u64, cache_write_tokens: u64) -> AgentOutput {
 
 #[test]
 fn agent_request_retry_policy_leaves_the_wire_unchanged() {
-    let mut req = crate::agent::loop_agent::tests::helpers::request();
+    let mut req = crate::test_support::agent::request();
     let before = serde_json::to_value(&req).expect("serializes");
 
     req.retry = crate::pipeline::RetryPolicy {

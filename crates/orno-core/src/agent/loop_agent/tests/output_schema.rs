@@ -3,16 +3,16 @@ use std::sync::{Arc, Weak};
 use rstest::rstest;
 use serde_json::{Value, json};
 
-use super::helpers::{
-    EchoTool, RecordingScriptedTransport, agent_with_tools, request, text_response,
-    tool_calls_response,
-};
 use crate::agent::loop_agent::{LoopAgent, LoopAgentConfig};
 use crate::agent::{Agent, AgentOutput, AgentRequest};
 use crate::error::{AgentError, LlmError};
 use crate::events::{BudgetKind, Event, EventSink, InMemorySink, Redactor, ToolDenialCode};
 use crate::llm::{LlmResponse, LlmTransport, OrnoChatMessage, Usage};
 use crate::pipeline::AgentConfig;
+use crate::test_support::agent::{
+    EchoTool, RecordingScriptedTransport, agent_with_tools, request, text_response,
+    tool_calls_response,
+};
 use crate::tool::{SubagentHandler, ToolEffect, ToolHandler};
 
 fn schema() -> Value {

@@ -1,10 +1,10 @@
 use super::*;
-use crate::agent::loop_agent::tests::helpers;
 use crate::agent::{Agent, AgentRequest, LoopAgent};
 use crate::events::{Event, InMemorySink};
 use crate::llm::{ScriptedTransport, Usage};
 use crate::middleware::cache::ReportedUsage;
 use crate::pipeline::Price;
+use crate::test_support::agent;
 use rstest::rstest;
 use serde_json::{Value, json};
 use std::io::{self, Write};
@@ -190,7 +190,7 @@ fn budget_request(tool_call: bool, total: u32, price: f64) -> AgentRequest {
     if tool_call {
         policy.max_tool_calls = 1;
     }
-    let mut req = helpers::request();
+    let mut req = agent::request();
     req.agent_name = "cache_usage".into();
     req.initial_prompt = "hi".into();
     req.policy = policy;

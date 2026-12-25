@@ -617,4 +617,4 @@ pub(crate) fn check_tool_alias<'a>(
 }
 
 #[cfg(test)]
-pub(crate) mod tests;
+mod tests;

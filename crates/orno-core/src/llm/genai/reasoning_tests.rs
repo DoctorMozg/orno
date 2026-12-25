@@ -535,12 +535,12 @@ impl crate::middleware::MiddlewareStage for AppendWireMarker {
 
 #[tokio::test]
 async fn appended_stage_text_follows_unchanged_signed_seeded_thinking() {
-    use crate::agent::loop_agent::tests::helpers;
     use crate::agent::{Agent, LoopAgent};
+    use crate::test_support::agent;
 
     let server = server_answering(plain("anthropic")).await;
     let (transport, template) = transport_and_request(&server, "anthropic", MODEL);
-    let mut req = helpers::request();
+    let mut req = agent::request();
     req.provider = template.provider;
     req.model = template.model;
     req.endpoint = template.endpoint;
@@ -790,7 +790,7 @@ async fn anthropic_reply_via(streamed: bool, content: &Value, stop_reason: &str)
         transport
             .stream(
                 req,
-                &crate::llm::stream::tests::RecordingObserver::default(),
+                &crate::test_support::observer::RecordingObserver::default(),
             )
             .await
     } else {

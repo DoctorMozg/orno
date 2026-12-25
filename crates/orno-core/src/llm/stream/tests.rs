@@ -4,40 +4,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use async_trait::async_trait;
 use serde_json::json;
 
-use super::{StreamDelta, StreamObserver};
 use crate::error::LlmError;
 use crate::llm::{LlmRequest, LlmResponse, LlmTransport, OrnoChatToolCall, ReasoningPart, Usage};
-
-// Recording observer with reasoning kept apart begins.
-/// Keeps the text of every delta it sees, in arrival order, reasoning apart from reply text.
-#[derive(Default)]
-pub(crate) struct RecordingObserver {
-    texts: Mutex<Vec<String>>,
-    reasoning: Mutex<Vec<String>>,
-}
-
-impl RecordingObserver {
-    pub(crate) fn texts(&self) -> Vec<String> {
-        self.texts.lock().unwrap().clone()
-    }
-
-    /// Reasoning deltas, in arrival order.
-    pub(crate) fn reasoning(&self) -> Vec<String> {
-        self.reasoning.lock().unwrap().clone()
-    }
-}
-
-impl StreamObserver for RecordingObserver {
-    fn on_delta(&self, delta: &StreamDelta) {
-        match delta {
-            StreamDelta::Text { text } => self.texts.lock().unwrap().push(text.clone()),
-            StreamDelta::Reasoning { text } => {
-                self.reasoning.lock().unwrap().push(text.clone());
-            },
-        }
-    }
-}
-// Recording observer with reasoning kept apart ends.
+use crate::test_support::observer::RecordingObserver;
 
 /// A transport that only knows `complete`, so `stream` is the trait default.
 struct CompleteOnly {

@@ -77,7 +77,9 @@ fn ollama_endpoint_normalizes(#[case] host: Option<&str>, #[case] expected: &str
 
 #[test]
 fn remote_ollama_warning_omits_the_unchecked_destination() {
-    use crate::util::trace_capture::{TRACE_CAPTURE_LOCK, capture_drain, install_global_capture};
+    use crate::test_support::trace_capture::{
+        TRACE_CAPTURE_LOCK, capture_drain, install_global_capture,
+    };
     let _capture_lock = TRACE_CAPTURE_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);

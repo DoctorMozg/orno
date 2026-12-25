@@ -11,10 +11,6 @@ use serde_json::{Value, json};
 use tokio::sync::{Notify, oneshot};
 use tokio::task::JoinHandle;
 
-use super::helpers::{
-    DottedEchoTool, LongOutputTool, RecordingScriptedTransport, agent_with_tools, request,
-    text_response, tool_calls_response,
-};
 use super::subagent::child_agent_config;
 use crate::agent::loop_agent::LoopAgent;
 use crate::agent::output_schema::final_turn_notice;
@@ -26,8 +22,14 @@ use crate::error::{AgentError, ToolError};
 use crate::events::{Event, EventSink, InMemorySink};
 use crate::llm::{LlmResponse, LlmTransport, OrnoChatMessage, OrnoChatToolCall, ReasoningPart};
 use crate::pipeline::{AgentConfig, OnHistoryOverflow};
+use crate::test_support::agent::{
+    DottedEchoTool, LongOutputTool, RecordingScriptedTransport, agent_with_tools, request,
+    text_response, tool_calls_response,
+};
+use crate::test_support::trace_capture::{
+    TRACE_CAPTURE_LOCK, capture_drain, install_global_capture,
+};
 use crate::tool::{SubagentHandler, ToolEffect, ToolHandler, ToolInvocation};
-use crate::util::trace_capture::{TRACE_CAPTURE_LOCK, capture_drain, install_global_capture};
 
 // U11 grouped repair 1 test region
 use u11_llm_hook_precedence::{Settlement, Slot};
