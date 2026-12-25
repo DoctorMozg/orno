@@ -5,6 +5,7 @@ use crate::llm::{ScriptedTransport, Usage};
 use crate::middleware::cache::ReportedUsage;
 use crate::pipeline::Price;
 use crate::test_support::agent;
+use crate::test_support::scoped_dispatch::scoped_dispatch;
 use crate::test_support::trace_capture::BufferWriter;
 use rstest::rstest;
 use serde_json::{Value, json};
@@ -426,7 +427,7 @@ async fn provider_bodies_stay_out_of_trace_diagnostics_and_success_errors() {
 
         (success, openai_errors_with_body_canaries().await)
     }
-    .with_subscriber(subscriber)
+    .with_subscriber(scoped_dispatch(subscriber))
     .await;
 
     assert_eq!(success.content, "hello");

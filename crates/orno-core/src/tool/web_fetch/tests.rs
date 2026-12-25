@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_support::scoped_dispatch::scoped_dispatch;
 use crate::tool::net_guard::HostResolver;
 use rstest::rstest;
 use serde_json::json;
@@ -487,7 +488,7 @@ async fn fetch_through_agent(
             .await
             .result
     }
-    .with_subscriber(subscriber)
+    .with_subscriber(scoped_dispatch(subscriber))
     .await;
     trace.rewind().unwrap();
     let mut logs = String::new();
@@ -1170,7 +1171,7 @@ async fn u14_short_deadline_applies_to_dns_with_safe_diagnostics(
     );
     let fetch = handler
         .invoke(inv, json!({"url": url, "timeout_secs": request_secs}))
-        .with_subscriber(subscriber);
+        .with_subscriber(scoped_dispatch(subscriber));
     let ((), result) = tokio::time::timeout(Duration::from_secs(2), async {
         tokio::join!(resolver.entered.notified(), fetch)
     })

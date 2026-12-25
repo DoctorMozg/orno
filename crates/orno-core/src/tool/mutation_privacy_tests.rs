@@ -1,3 +1,4 @@
+use crate::test_support::scoped_dispatch::scoped_dispatch;
 use std::fs;
 use std::io::{Read as _, Seek as _};
 #[cfg(target_os = "linux")]
@@ -83,7 +84,7 @@ async fn invoke_with_trace(
         tracing::trace!("mutation fixture active");
         handler.invoke(inv, args).await
     }
-    .with_subscriber(subscriber)
+    .with_subscriber(scoped_dispatch(subscriber))
     .await;
     trace.rewind().unwrap();
     let mut logs = String::new();

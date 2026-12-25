@@ -7,6 +7,8 @@ use std::io::Write;
 use std::sync::{Arc, Mutex, OnceLock};
 use tracing_subscriber::fmt::MakeWriter;
 
+use super::scoped_dispatch::scoped_dispatch;
+
 pub(crate) static TRACE_CAPTURE_LOCK: Mutex<()> = Mutex::new(());
 static TRACE_BUFFER: OnceLock<Arc<Mutex<Vec<u8>>>> = OnceLock::new();
 static TRACE_INIT: OnceLock<()> = OnceLock::new();
@@ -52,7 +54,7 @@ pub(crate) fn install_global_capture() -> Arc<Mutex<Vec<u8>>> {
         // subscriber across every test thread without per-thread
         // races. It can only be called once per process, hence the
         // `OnceLock`.
-        tracing::subscriber::set_global_default(subscriber)
+        tracing::dispatcher::set_global_default(scoped_dispatch(subscriber))
             .expect("global tracing subscriber installed exactly once");
     });
     buf.lock().expect("buffer mutex").clear();

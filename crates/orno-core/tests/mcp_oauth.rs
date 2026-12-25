@@ -3,6 +3,9 @@
 //! endpoint run on loopback.
 #![cfg(feature = "mcp-auth")]
 
+#[path = "../src/test_support/scoped_dispatch.rs"]
+mod scoped_dispatch;
+
 use std::collections::BTreeMap;
 use std::error::Error as _;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -23,6 +26,8 @@ use tokio::task::JoinHandle;
 use tracing::instrument::WithSubscriber as _;
 use wiremock::matchers::{body_partial_json, method, path};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+use scoped_dispatch::scoped_dispatch;
 
 const WAIT: Duration = Duration::from_secs(5);
 
@@ -414,7 +419,7 @@ fn capture_traces(level: tracing::Level) -> (tempfile::NamedTempFile, tracing::D
         .with_max_level(level)
         .with_writer(Mutex::new(trace.reopen().expect("trace writer")))
         .finish();
-    (trace, tracing::Dispatch::new(subscriber))
+    (trace, scoped_dispatch(subscriber))
 }
 
 async fn find_trace_line(
@@ -858,7 +863,7 @@ async fn startup_timeout_joins_in_flight_renewal_before_returning() {
         .await;
     let (entered, waiting) = oneshot::channel();
     let (release, released) = std::sync::mpsc::channel();
-    let dispatch = tracing::Dispatch::new(
+    let dispatch = scoped_dispatch(
         tracing_subscriber::fmt()
             .with_max_level(tracing::Level::DEBUG)
             .with_writer(RenewalGate {

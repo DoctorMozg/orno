@@ -1989,7 +1989,9 @@ async fn bash_protects_sandbox_mounts_and_errors_with_a_secret_only_redactor(#[c
             .invoke(inv, json!({ "command": "touch marker" }))
             .await
     }
-    .with_subscriber(subscriber)
+    .with_subscriber(crate::test_support::scoped_dispatch::scoped_dispatch(
+        subscriber,
+    ))
     .await;
 
     if exists {
