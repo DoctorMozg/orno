@@ -96,7 +96,7 @@ const OVERSIZED_FILES: &[(&str, usize)] = &[
     ("orno-core/src/tool/bash.rs", 767),
     ("orno-core/src/tool/callback.rs", 608),
     ("orno-core/src/tool/command.rs", 456),
-    ("orno-core/src/tool/fs_util.rs", 672),
+    ("orno-core/src/tool/fs_util.rs", 564),
     ("orno-core/src/tool/mcp_handler.rs", 935),
     ("orno-core/src/tool/mod.rs", 657),
     ("orno-core/src/tool/path_guard.rs", 454),
