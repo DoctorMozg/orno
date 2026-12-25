@@ -1,5 +1,6 @@
 //! Run-scoped discovery, tool assembly and cleanup for configured MCP servers.
 
+mod connector;
 mod shutdown;
 
 use std::collections::BTreeMap;
@@ -13,11 +14,11 @@ use tracing::instrument;
 
 use crate::error::{McpAuthFailure, McpError, McpStartupTimeout};
 use crate::events::{Event, EventSink, Redactor};
-use crate::mcp::{McpClient, McpTool, RmcpClient};
+use crate::mcp::McpClient;
 use crate::pipeline::{McpServerConfig, PipelineSpec, expand_agent_wildcards};
 use crate::tool::{McpToolHandler, McpToolHandlerConfig, ToolEffect, ToolHandler};
 
-type DiscoveredServer = (Arc<dyn McpClient>, Vec<McpTool>);
+use connector::{ConnectRequest, DiscoveredServer, McpConnector, RmcpConnector};
 
 pub(crate) const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
@@ -120,7 +121,16 @@ impl McpSessionPool {
     pub(crate) async fn start_with_cancel_watch(
         spec: &mut PipelineSpec,
         config: McpSessionConfig,
+        cancel_rx: watch::Receiver<McpStartupCancel>,
+    ) -> Result<Self, McpSessionStartError> {
+        Self::start_with_connector(spec, config, cancel_rx, &RmcpConnector).await
+    }
+
+    async fn start_with_connector(
+        spec: &mut PipelineSpec,
+        config: McpSessionConfig,
         mut cancel_rx: watch::Receiver<McpStartupCancel>,
+        connector: &dyn McpConnector,
     ) -> Result<Self, McpSessionStartError> {
         let startup_deadline = config.started_at + Duration::from_secs(spec.budget.timeout_secs);
         let mut pool = Self {
@@ -131,7 +141,9 @@ impl McpSessionPool {
         let result = tokio::select! {
             biased;
             deadline = wait_startup_cancel(&mut cancel_rx) => Err(StartAbort::Cancelled(deadline)),
-            result = pool.initialize(spec, startup_deadline) => result.map_err(StartAbort::Error),
+            result = pool.initialize(spec, startup_deadline, connector) => {
+                result.map_err(StartAbort::Error)
+            },
         };
         match result {
             Ok(names) => {
@@ -187,6 +199,7 @@ impl McpSessionPool {
         &mut self,
         spec: &PipelineSpec,
         deadline: Instant,
+        connector: &dyn McpConnector,
     ) -> Result<BTreeMap<String, Vec<String>>, McpSessionStartError> {
         let referenced = spec.referenced_mcp_servers();
         let mut names = BTreeMap::new();
@@ -199,7 +212,7 @@ impl McpSessionPool {
             let result = tokio::select! {
                 biased;
                 () = tokio::time::sleep_until(deadline) => Err(deadline_error()),
-                result = self.initialize_server(spec, server, cfg, deadline) => result,
+                result = self.initialize_server(spec, (server, cfg), deadline, connector) => result,
             };
             let tool_names = result
                 .and_then(|names| {
@@ -218,11 +231,13 @@ impl McpSessionPool {
     async fn initialize_server(
         &mut self,
         spec: &PipelineSpec,
-        server: &str,
-        cfg: &McpServerConfig,
+        (server, cfg): (&str, &McpServerConfig),
         deadline: Instant,
+        connector: &dyn McpConnector,
     ) -> Result<Vec<String>, McpError> {
-        let (client, tools) = self.connect(spec, server, cfg, deadline).await?;
+        let (client, tools) = self
+            .connect(spec, (server, cfg), deadline, connector)
+            .await?;
         // Own the connected client before publishing anything that can await.
         self.clients.push(Arc::clone(&client));
         self.config
@@ -260,9 +275,9 @@ impl McpSessionPool {
     async fn connect(
         &self,
         spec: &PipelineSpec,
-        server: &str,
-        cfg: &McpServerConfig,
+        (server, cfg): (&str, &McpServerConfig),
         deadline: Instant,
+        connector: &dyn McpConnector,
     ) -> Result<DiscoveredServer, McpError> {
         let transport = match cfg {
             McpServerConfig::Stdio(_) => "stdio",
@@ -280,24 +295,15 @@ impl McpSessionPool {
         if Instant::now() >= deadline {
             return Err(run_deadline_error(server, spec.budget.timeout_secs));
         }
-        let defaults = spec.mcp_defaults.as_ref();
-        let client = match cfg {
-            McpServerConfig::Stdio(cfg) => RmcpClient::new_stdio(server.to_owned(), cfg, defaults)?
-                .with_stderr_policy(Arc::clone(&self.config.redactor), self.config.metadata_only),
-            McpServerConfig::Http(cfg) => RmcpClient::new_http(server.to_owned(), cfg, defaults)?
-                .with_redactor(Arc::clone(&self.config.redactor)),
-        };
-
-        let client = Arc::new(
-            client
-                .with_run_deadline(deadline.into_std())
-                .with_metadata_only_tracing(self.config.metadata_only),
-        );
-        if Instant::now() >= deadline {
-            return Err(run_deadline_error(server, spec.budget.timeout_secs));
-        }
-        let tools = client.initialize().await?;
-        Ok((client, tools))
+        connector
+            .connect(ConnectRequest {
+                spec,
+                config: &self.config,
+                server,
+                cfg,
+                deadline,
+            })
+            .await
     }
 
     fn start_error(&self, server: &str, error: &McpError) -> McpSessionStartError {
@@ -386,5 +392,7 @@ fn run_deadline_error(server: &str, limit_secs: u64) -> McpError {
     }
 }
 
+#[cfg(test)]
+mod connector_tests;
 #[cfg(all(test, unix))]
 mod tests;
