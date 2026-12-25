@@ -2069,3 +2069,6 @@ fn readable_reasoning(part: &Value) -> Option<Value> {
         _ => Some(part.clone()),
     }
 }
+
+#[cfg(test)]
+mod tests;

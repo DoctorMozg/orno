@@ -1011,6 +1011,9 @@ fn header_error(path: &str, reason: impl Into<String>) -> TapeError {
 }
 
 #[cfg(test)]
+mod verdict_tests;
+
+#[cfg(test)]
 mod tape_tests {
     use serde_json::json;
 
