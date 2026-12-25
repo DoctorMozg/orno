@@ -1,5 +1,6 @@
 use super::*;
 use crate::middleware::cache::CacheTtl;
+use crate::vocab::Usage;
 use rstest::rstest;
 
 const CACHED: Price = Price {
