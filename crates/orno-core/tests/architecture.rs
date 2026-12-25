@@ -289,10 +289,10 @@ fn split_off_tests(text: &str) -> (Vec<String>, Vec<String>) {
             let item = (index + 1..lines.len())
                 .find(|&next| !lines[next].starts_with("#["))
                 .unwrap_or(index);
-            if let Some(name) = declared_module(lines[item]) {
+            if let Some((name, inline)) = declared_module(lines[item]) {
                 test_modules.push(name.to_owned());
                 index = item + 1;
-                if lines[item].contains('{') {
+                if inline {
                     index += lines[index..]
                         .iter()
                         .position(|line| *line == "}")
@@ -308,14 +308,15 @@ fn split_off_tests(text: &str) -> (Vec<String>, Vec<String>) {
     (kept, test_modules)
 }
 
-/// The module name when the line starts with `mod name`, whatever its visibility.
-fn declared_module(line: &str) -> Option<&str> {
+/// The module a line declares, whatever its visibility, and whether its body follows.
+fn declared_module(line: &str) -> Option<(&str, bool)> {
     let item = match line.strip_prefix("pub") {
         Some(rest) => rest.split_once("mod ")?.1,
         None => line.strip_prefix("mod ")?,
     };
     let end = item.find(|c: char| !c.is_alphanumeric() && c != '_')?;
-    Some(&item[..end])
+    let (name, rest) = item.split_at(end);
+    Some((name, rest.trim_start().starts_with('{')))
 }
 
 /// Modules with their body in this file. In `lib.rs` they would escape the layer check.
@@ -323,8 +324,8 @@ fn inline_modules(source: &Source) -> Vec<&str> {
     source
         .lines
         .iter()
-        .filter(|line| line.contains('{'))
         .filter_map(|line| declared_module(line))
+        .filter_map(|(name, inline)| inline.then_some(name))
         .collect()
 }
 
