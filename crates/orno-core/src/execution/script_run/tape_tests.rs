@@ -39,15 +39,12 @@ use super::*;
 use crate::error::{LlmError, NodeError, TapeError};
 use crate::events::InMemorySink;
 use crate::execution::TapeIoHooks;
-use crate::llm::{OrnoChatMessage, OrnoChatToolCall};
 use crate::node::{
     NodeExecutor, NodeRequest, NodeResponse, ShellExecutor, ShellNodeRequest, ShellOutput,
     WorktreeExecutor,
 };
 use crate::pipeline::Root;
 use crate::test_support::sink::HoldingSink;
-#[cfg(unix)]
-use crate::util::tape::{REPLAY_LOAD_PROBE, ReplayLoadCheckpoint, ReplayLoadProbe};
 
 /// Three agent calls, each fed the previous answer.
 const LOOP: &str = "let t = \"draft\";\n\

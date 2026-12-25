@@ -13,7 +13,6 @@ use crate::error::{ScriptError, TapeError, TimelineFault};
 use crate::events::Event;
 use crate::execution::sdk_protocol::{PreStartRefusal, RefusalKind};
 use crate::execution::{ManagedHooks, RecordedCall, RunBindings, RunBuilder};
-use crate::node::CallControls;
 
 const SETTLE: Duration = Duration::from_secs(10);
 

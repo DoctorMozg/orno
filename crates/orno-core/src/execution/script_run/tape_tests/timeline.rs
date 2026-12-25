@@ -1,4 +1,4 @@
-//! Classification of the recorded order of calls cut off after the script.
+//! Validation and replay of cutoffs recorded after the script.
 
 use super::*;
 

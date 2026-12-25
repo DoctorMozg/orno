@@ -1,6 +1,7 @@
 //! Recordings and replies keep secrets and personal data out.
 
 use super::*;
+use crate::llm::{OrnoChatMessage, OrnoChatToolCall};
 
 fn assert_privacy_rejection(entry: &Value, rejected: &Value) {
     assert_eq!(rejected["name"], "OrnoError");

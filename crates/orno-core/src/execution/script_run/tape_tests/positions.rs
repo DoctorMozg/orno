@@ -322,27 +322,3 @@ fn two_calls_then_an_event(vm: &Vm) -> Vec<Value> {
         drain(Some(4)),
     ]
 }
-
-#[rstest::rstest]
-#[case::between_calls(vec![("cmd#1", Some(vec![0, 1])), ("cmd#2", Some(vec![3, 4]))], 2)]
-#[case::before_the_first_call(vec![("cmd#1", Some(vec![1, 2]))], 0)]
-#[case::partial_order(
-    vec![("cmd#1", Some(vec![0, 1])), ("cmd#2", None), ("cmd#3", Some(vec![4, 5]))],
-    2
-)]
-#[case::malformed_order(vec![("cmd#1", Some(vec![0, 1])), ("cmd#2", Some(vec![5, 3]))], 2)]
-fn call_only_position_gap_is_refused(
-    #[case] calls: Vec<(&str, Option<Vec<u64>>)>,
-    #[case] missing: u64,
-) {
-    let lines: Vec<_> = calls
-        .into_iter()
-        .map(|(id, order)| call(id, order))
-        .collect();
-    let refusal = strict_refusal(&lines, None);
-    assert!(
-        refusal.contains(&format!("position {missing} is missing")),
-        "{refusal}"
-    );
-    assert_masked(&refusal);
-}

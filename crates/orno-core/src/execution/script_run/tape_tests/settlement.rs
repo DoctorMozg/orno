@@ -103,7 +103,6 @@ async fn assert_admitted_settlement_finishes_once(
     assert!(driver.failed.is_empty());
 }
 
-// U5d settlement accessor probe begin
 #[test]
 fn directly_rejected_settlement_exposes_an_eventless_reply() {
     let (sender, mut candidates) = tokio::sync::mpsc::unbounded_channel();
@@ -129,6 +128,39 @@ fn directly_rejected_settlement_exposes_an_eventless_reply() {
             .is_none()
     );
     request.assert_reply(&rejected.into_reply(), true);
+    assert!(matches!(
+        candidates.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)
+    ));
+}
+
+#[test]
+fn u20_pre_admission_rejection_yields_one_eventless_candidate_with_wide_id() {
+    let id = u64::from(u32::MAX) + 1;
+    let external_id = serde_json::from_value(json!(id)).expect("Rust external ID supports u64");
+    let (settlements, mut candidates) = tokio::sync::mpsc::unbounded_channel();
+    let request = AdmissionRequest::command(71, 1, "echo#1").request();
+    let call = HostCall::external_with_settlement(external_id, request, settlements)
+        .expect("external command");
+    call.reject(&json!({"kind":"duplicate_node_id", "node_id":"echo#1"}));
+    let rejected = candidates
+        .try_recv()
+        .expect("eventless rejection candidate");
+    assert!(!rejected.has_terminal_event());
+    assert!(
+        rejected
+            .terminal_event(SettlementDisposition::Original)
+            .is_none()
+    );
+    assert!(
+        rejected
+            .terminal_event(SettlementDisposition::PrivacyBlocked)
+            .is_none()
+    );
+    let reply = rejected.into_reply();
+    assert_eq!(json!(reply.id), id);
+    assert!(!reply.ok);
+    assert_eq!(reply.value["kind"], "duplicate_node_id");
     assert!(matches!(
         candidates.try_recv(),
         Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)

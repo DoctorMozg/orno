@@ -1,6 +1,7 @@
 //! Drain events and controls that are already cancelled.
 
 use super::*;
+use crate::node::CallControls;
 
 #[tokio::test]
 async fn strict_replay_ignores_pre_cancelled_controls_and_preserves_recorded_drain() {

@@ -326,8 +326,6 @@ async fn configured_replay_preserves_interleaved_events_settlements_and_spend() 
     assert_orderless_replay(&replay_script, entries, &orderless, settled).await;
 }
 
-// U5d settlement accessor probe end
-
 #[tokio::test]
 async fn unconfigured_tape_preserves_promise_race_and_all_publication() {
     let repo = WorktreeFixture::new();

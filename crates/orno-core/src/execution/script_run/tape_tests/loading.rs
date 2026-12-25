@@ -1,6 +1,8 @@
 //! What a recording must look like to load, and how it is read.
 
 use super::*;
+#[cfg(unix)]
+use crate::util::tape::{REPLAY_LOAD_PROBE, ReplayLoadCheckpoint, ReplayLoadProbe};
 
 fn write(dir: &Path, text: &str) -> PathBuf {
     let path = dir.join("r.ndjson");
