@@ -5388,6 +5388,11 @@ pub(in crate::commands::run) mod tests {
         })
         .await
         .expect("settlement must reach FIFO admission before the run deadline");
+        // The timeout polls the probe first, so a late probe can still succeed.
+        assert!(
+            super::Instant::now() < deadline,
+            "settlement reached FIFO admission after the run deadline"
+        );
         tokio::time::sleep_until(deadline).await;
         assert!(super::Instant::now() >= deadline);
         resume.send(()).expect("resume FIFO admission");

@@ -801,7 +801,11 @@ pub(in crate::commands::run) mod tests {
     use super::*;
 
     pub(in crate::commands::run) fn queue_is_locked(out: &SdkOut) -> bool {
-        out.0.lines.try_lock().is_err()
+        match out.0.lines.try_lock() {
+            Ok(_) => false,
+            Err(std::sync::TryLockError::WouldBlock) => true,
+            Err(error) => panic!("SDK queue lock: {error}"),
+        }
     }
 
     pub(in crate::commands::run) fn hold_available_event_permits(
@@ -1018,6 +1022,40 @@ pub(in crate::commands::run) mod tests {
             .recv_timeout(Duration::from_secs(5))
             .expect("first event is flushing");
         (out, buffer, resume)
+    }
+
+    /// A check made before the lock could go stale while the commit waits for its turn.
+    #[tokio::test]
+    async fn settlement_is_arbitrated_under_the_queue_lock() {
+        let frame =
+            |line: &[u8]| StdoutFrame::new(line.to_vec(), super::super::sdk::FrameGate::None);
+        // The writer is parked in its flush, so nobody else can hold the lock.
+        let (out, _buffer, resume) = pause_writer_at_event_flush(1024, frame(b"first\n")).await;
+        let admission = SettlementAdmission {
+            permit: out.reserve_event().await.expect("reserve node event"),
+            frames: SettlementFrames {
+                event: frame(b"event\n"),
+                tail: None,
+                reply: None,
+            },
+        };
+        assert!(!queue_is_locked(&out));
+
+        let mut locked = None;
+        let (admitted, _) = out
+            .enqueue_settlement_with_hook(
+                admission,
+                |_push| {
+                    locked = Some(queue_is_locked(&out));
+                    Ok(false)
+                },
+                || {},
+            )
+            .expect("arbitrated settlement");
+
+        assert_eq!(locked, Some(true));
+        assert!(!admitted);
+        resume.send(()).expect("resume the writer");
     }
 
     #[test]
