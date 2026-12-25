@@ -1769,11 +1769,14 @@ fn run_sigterm_exits_143_and_emits_run_finished() {
         Some(143),
         "expected exit 143 on SIGTERM, got {exit_status:?}: head=\n{head}\nstdout=\n{stdout}",
     );
-    assert!(
-        stdout.contains(r#""type":"run_finished""#)
-            && stdout.contains(r#""ok":false"#)
-            && stdout.contains("<interrupted>"),
-        "expected run_finished+ok:false+<interrupted>: {stdout}",
+    let last = stdout.lines().last().expect("events after the signal");
+    let end: Value = serde_json::from_str(last).expect("event envelope");
+    assert_eq!(end["event"]["type"], "run_finished", "{end}");
+    assert_eq!(end["event"]["ok"], false, "{end}");
+    assert_eq!(
+        end["event"]["failed_nodes"],
+        json!(["nap#1", "<interrupted>"]),
+        "{end}"
     );
 }
 

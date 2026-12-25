@@ -4989,14 +4989,15 @@ fn blocked_mcp_result_never_reaches_attributable_excerpts() {
         assert_eq!(sent["tool"], "echo");
         protected.require_privacy_failure();
         assert_eq!(protected.requests.len(), 1);
-        let completed = protected.events("mcp_tool_call_completed");
-        assert!(completed.len() <= 1);
-        if let Some(event) = completed.first() {
-            assert_eq!(event["call_id"], "mcp-call");
-            assert_eq!(event["server"], "fake");
-            assert_eq!(event["tool"], "echo");
-            assert!(event["output_excerpt"].as_str().is_none_or(str::is_empty));
-        }
+        let [completed]: [&Value; 1] = protected
+            .events("mcp_tool_call_completed")
+            .try_into()
+            .unwrap();
+        assert_eq!(completed["call_id"], "mcp-call");
+        assert_eq!(completed["server"], "fake");
+        assert_eq!(completed["tool"], "echo");
+        assert_eq!(completed["ok"], false);
+        assert_eq!(completed["output_excerpt"], "");
         protected.excludes(&[fragment, &canary, &"x".repeat(83)]);
     }
 }

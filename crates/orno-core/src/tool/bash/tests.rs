@@ -28,13 +28,12 @@ async fn captures_stderr_output() {
     let out = handler
         .invoke(
             ToolInvocation::for_test("call-1"),
-            json!({ "command": "echo err 1>&2" }),
+            json!({ "command": "echo oops 1>&2" }),
         )
         .await
         .expect("stderr redirect should succeed");
 
-    assert!(out.contains("exit_code: 0"), "unexpected output: {out}");
-    assert!(out.contains("err"), "stderr should contain 'err': {out}");
+    assert_eq!(out, "exit_code: 0\nstdout:\n\nstderr:\noops\n");
 }
 
 #[tokio::test]

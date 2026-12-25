@@ -831,16 +831,14 @@ async fn protected_read_scans_across_page_boundaries(
         .await
         .expect("the complete fixture can be protected before paging");
     let replacement = if pii { "[REDACTED:REGEX]" } else { "***" };
-    let (sanitized, omitted, continuation) = if continued {
+    let (sanitized, continuation) = if continued {
         (
             " with ordinary text".to_owned(),
-            "[protected line omitted]",
             "[showing lines 3-3; the file continues, read on with offset=4]",
         )
     } else {
         (
             format!("before\npublic:{replacement}"),
-            "before\n[protected line omitted]",
             "[showing lines 1-2; the file continues, read on with offset=3]",
         )
     };
@@ -848,7 +846,7 @@ async fn protected_read_scans_across_page_boundaries(
         .rsplit_once('\n')
         .expect("a page and a continuation marker");
     assert_eq!(marker, continuation);
-    assert!(body == sanitized || body == omitted, "got {page:?}");
+    assert_eq!(body, sanitized);
     if let Some(cap) = output_cap {
         assert!(page.len() <= cap, "got {page:?}");
     }
@@ -950,10 +948,7 @@ async fn u12_protected_read_combines_line_and_contiguous_recognizers() {
     );
     let contiguous_page = u12_protected_read_page(inv.clone(), 3, 1).await.unwrap();
     let (body, marker) = contiguous_page.rsplit_once('\n').unwrap();
-    assert!(matches!(
-        body,
-        "[REDACTED:REGEX]" | "[protected line omitted]"
-    ));
+    assert_eq!(body, "[REDACTED:REGEX]");
     assert_eq!(
         marker,
         "[showing lines 3-3; the file continues, read on with offset=4]"
@@ -1065,10 +1060,7 @@ async fn u12_protected_read_keeps_separately_paged_and_joined_source_lines() {
             .await
             .unwrap();
         let (body, _) = affected.rsplit_once('\n').unwrap();
-        assert!(matches!(
-            body,
-            "[REDACTED:REGEX]" | "[protected line omitted]"
-        ));
+        assert_eq!(body, "[REDACTED:REGEX]", "{offset}");
     }
 }
 
@@ -1127,10 +1119,7 @@ async fn u12_protected_read_retains_controls_around_overlapping_policies() {
     assert_eq!(after, "east gate\n");
     let overlap = u12_protected_read_page(inv, 2, 1).await.unwrap();
     let (body, marker) = overlap.rsplit_once('\n').unwrap();
-    assert!(matches!(
-        body,
-        "[REDACTED:REGEX]" | "***" | "[protected line omitted]"
-    ));
+    assert_eq!(body, "[REDACTED:REGEX]");
     assert_eq!(
         marker,
         "[showing lines 2-2; the file continues, read on with offset=3]"
