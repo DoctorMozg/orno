@@ -16,10 +16,10 @@ use serde_json::{Value, json};
 
 use crate::agent::loop_agent::turns::check_seeded_history;
 use crate::agent::loop_agent::{LoopAgent, LoopAgentConfig};
-use crate::agent::output_schema::missing_respond_feedback;
 use crate::agent::{Agent, AgentRequest, INTERRUPTED_TOOL_RESULT, RESPOND_ACCEPTED_RESULT};
 use crate::error::{AgentError, LlmError};
 use crate::events::{BudgetKind, Event, InMemorySink, Redactor};
+use crate::llm::output_schema::missing_respond_feedback;
 use crate::llm::{LlmResponse, LlmTransport, OrnoChatMessage, OrnoChatToolCall, ReasoningPart};
 use crate::middleware::budget::{ContextBudgetError, ContextBudgetSettings, wire_input_bytes};
 use crate::middleware::privacy::{PiiSettings, PrivacyAction, Recognizer};

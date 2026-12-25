@@ -27,15 +27,7 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 use tracing::{debug, instrument, warn};
 
-#[cfg(feature = "script")]
-use super::CutOffCause;
-#[cfg(not(feature = "script"))]
-use super::callback::CutOffCause;
-use super::fs_util::run_blocking;
-use super::{CallbackFailure, ToolEffect, ToolEffects, ToolHandler, ToolInvocation, ToolOutput};
-use crate::agent::{
-    Agent, AgentOutput, AgentPublications, AgentRequest, CancelSignal, finish_delegation,
-};
+use super::{Agent, AgentOutput, AgentPublications, AgentRequest, CancelSignal, finish_delegation};
 use crate::error::{AgentError, ToolError};
 use crate::events::redactor::Keep;
 use crate::events::{Event, EventSink, truncate_excerpt};
@@ -44,6 +36,11 @@ use crate::middleware::ResolvedMiddleware;
 use crate::middleware::privacy::{self, BlockReason, Boundary, Decision, Disposition, Payload};
 use crate::pipeline::{AgentConfig, AgentPolicy, RetryPolicy, Root, RootMode};
 use crate::sandbox::overlaps_ro_root;
+use crate::tool::callback::CutOffCause;
+use crate::tool::fs_util::run_blocking;
+use crate::tool::{
+    CallbackFailure, ToolEffect, ToolEffects, ToolHandler, ToolInvocation, ToolOutput,
+};
 use crate::util::render_error_chain;
 
 const SUBAGENT_DIAGNOSTIC_BYTES: usize = 2048;

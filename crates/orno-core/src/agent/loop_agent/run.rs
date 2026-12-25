@@ -9,10 +9,6 @@ use async_trait::async_trait;
 use serde_json::{Map, Value};
 use tracing::{debug, info, instrument, warn};
 
-use crate::agent::output_schema::{
-    OutputContract, OutputSchema, RESPOND_TOOL, Verdict, final_turn_notice, invalid_args_feedback,
-    missing_respond_feedback, reserved_turn_feedback,
-};
 use crate::agent::{
     Agent, AgentOutput, AgentPublications, AgentRequest, AgentRun, BudgetScope,
     RESPOND_ACCEPTED_RESULT, finish_delegation,
@@ -22,6 +18,10 @@ use crate::error::{AgentError, LlmError, ToolError};
 use crate::events::failure::NOT_LISTED_REASON;
 use crate::events::redactor::Keep;
 use crate::events::{BudgetKind, Event, LlmFailure, ToolDenialCode};
+use crate::llm::output_schema::{
+    OutputContract, OutputSchema, RESPOND_TOOL, Verdict, final_turn_notice, invalid_args_feedback,
+    missing_respond_feedback, reserved_turn_feedback,
+};
 use crate::llm::{
     DestinationPolicy, EffortResolution, LlmRequest, LlmResponse, OrnoChatMessage, OrnoChatTool,
     OrnoChatToolCall, PreparedCompletion, StreamDelta, StreamObserver, Usage,

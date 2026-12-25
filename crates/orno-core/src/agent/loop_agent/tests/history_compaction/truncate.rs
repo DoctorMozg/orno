@@ -162,7 +162,7 @@ async fn correction_turn_reasoning_counts_toward_the_history_cap() {
         .result
         .expect("the Respond call must finish the run");
 
-    let feedback = crate::agent::output_schema::missing_respond_feedback().len() as u64;
+    let feedback = crate::llm::output_schema::missing_respond_feedback().len() as u64;
     let correction_bytes = 1 + CORRECTION_REASONING_LEN as u64;
     assert_eq!(
         compactions(&sink),

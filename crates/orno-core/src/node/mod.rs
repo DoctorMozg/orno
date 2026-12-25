@@ -5,6 +5,7 @@
 //! the same trait.
 
 pub(crate) mod agent;
+pub(crate) mod command_tool;
 mod merge;
 pub mod registry;
 pub(crate) mod shell;

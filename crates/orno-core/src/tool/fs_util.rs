@@ -54,7 +54,7 @@ fn is_symlink_refusal(raw: i32) -> bool {
 
 /// Run blocking filesystem work on the blocking pool so a slow disk or
 /// pipe cannot stall a runtime worker.
-pub(super) async fn run_blocking<T, F>(name: &'static str, f: F) -> Result<T, ToolError>
+pub(crate) async fn run_blocking<T, F>(name: &'static str, f: F) -> Result<T, ToolError>
 where
     T: Send + 'static,
     F: FnOnce() -> Result<T, ToolError> + Send + 'static,

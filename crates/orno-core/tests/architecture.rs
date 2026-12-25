@@ -29,12 +29,7 @@ const LAYERS: [&str; 16] = [
 ];
 
 /// Imports that point up the layers: importer, imported module, number of files that do it.
-const UPWARD_IMPORTS: &[(&str, &str, usize)] = &[
-    ("mcp", "tool", 1),
-    ("pipeline", "tool", 1),
-    ("tool", "agent", 1),
-    ("tool", "node", 1),
-];
+const UPWARD_IMPORTS: &[(&str, &str, usize)] = &[("pipeline", "tool", 1)];
 
 const MAX_PRODUCTION_LINES: usize = 400;
 
@@ -49,9 +44,11 @@ const OVERSIZED_FILES: &[(&str, usize)] = &[
     ("orno-core/src/agent/loop_agent/run.rs", 1_798),
     ("orno-core/src/agent/loop_agent/turns.rs", 417),
     ("orno-core/src/agent/mod.rs", 446),
+    ("orno-core/src/agent/subagent.rs", 756),
     ("orno-core/src/events/event.rs", 444),
     ("orno-core/src/events/redactor.rs", 1_476),
     ("orno-core/src/execution/deferred_mcp.rs", 555),
+    ("orno-core/src/execution/mcp_pool.rs", 596),
     ("orno-core/src/execution/run_builder.rs", 1_168),
     ("orno-core/src/execution/script_run/call.rs", 1_987),
     ("orno-core/src/execution/script_run/mod.rs", 3_563),
@@ -65,33 +62,31 @@ const OVERSIZED_FILES: &[(&str, usize)] = &[
     ("orno-core/src/llm/mod.rs", 485),
     ("orno-core/src/mcp/rmcp_client.rs", 1_200),
     ("orno-core/src/mcp/rmcp_client/oauth.rs", 636),
-    ("orno-core/src/mcp/session_pool.rs", 596),
     ("orno-core/src/middleware/budget.rs", 515),
     ("orno-core/src/middleware/command/diagnostics.rs", 456),
     ("orno-core/src/middleware/command/test.rs", 563),
     ("orno-core/src/privacy/mod.rs", 1_016),
+    ("orno-core/src/node/command_tool.rs", 413),
     ("orno-core/src/node/merge.rs", 905),
     ("orno-core/src/node/shell.rs", 401),
     ("orno-core/src/node/worktree.rs", 659),
-    ("orno-core/src/pipeline/checks.rs", 1_158),
+    ("orno-core/src/pipeline/checks.rs", 1_157),
     ("orno-core/src/pipeline/mask.rs", 1_065),
     ("orno-core/src/pipeline/schema.rs", 807),
     ("orno-core/src/pipeline/spec.rs", 1_005),
-    ("orno-core/src/sandbox/mod.rs", 620),
+    ("orno-core/src/sandbox/mod.rs", 616),
     ("orno-core/src/script/jail.rs", 768),
     ("orno-core/src/script/mod.rs", 505),
     ("orno-core/src/script/run.rs", 859),
     ("orno-core/src/script/vm.rs", 1_639),
     ("orno-core/src/tool/bash.rs", 767),
     ("orno-core/src/tool/callback.rs", 608),
-    ("orno-core/src/tool/command.rs", 453),
     ("orno-core/src/tool/fs_util.rs", 564),
     ("orno-core/src/tool/mcp_handler.rs", 487),
-    ("orno-core/src/tool/mod.rs", 547),
+    ("orno-core/src/tool/mod.rs", 543),
     ("orno-core/src/tool/path_guard.rs", 454),
     ("orno-core/src/tool/read.rs", 706),
     ("orno-core/src/tool/search_util.rs", 500),
-    ("orno-core/src/tool/subagent.rs", 759),
     ("orno-core/src/tool/web_fetch.rs", 523),
     ("orno-core/src/util/child_guard.rs", 481),
 ];

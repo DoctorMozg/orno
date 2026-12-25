@@ -16,13 +16,13 @@ use crate::agent::CancelSignal;
 use crate::agent::loop_agent::LoopHooks;
 use crate::error::{AgentError, NodeError};
 use crate::llm::LlmTransport;
-use crate::mcp::{
-    McpSessionConfig, McpSessionPool, McpSessionStartError, McpStartupCancel, SHUTDOWN_GRACE,
-};
 use crate::node::{AgentExecutor, NodeExecutor, NodeRequest, NodeResponse};
 use crate::pipeline::PipelineSpec;
 use crate::tool::ToolHandler;
 
+use super::mcp_pool::{
+    McpSessionConfig, McpSessionPool, McpSessionStartError, McpStartupCancel, SHUTDOWN_GRACE,
+};
 use super::run_builder::{BuildLoopAgentArgs, build_agent_executor};
 
 /// Validated inputs held until the first live agent call triggers MCP startup.

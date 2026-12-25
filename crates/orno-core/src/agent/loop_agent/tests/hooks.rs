@@ -17,13 +17,13 @@ use tokio::task::JoinHandle;
 
 use super::subagent::child_agent_config;
 use crate::agent::loop_agent::LoopAgent;
-use crate::agent::output_schema::final_turn_notice;
 use crate::agent::{
     Agent, AgentRequest, AgentRun, AssistantTurn, CancelHandle, HookAbort, HookContext,
     INTERRUPTED_TOOL_RESULT, LlmCallKind, LoopHooks, RESPOND_ACCEPTED_RESULT, cancel_pair,
 };
 use crate::error::{AgentError, ToolError};
 use crate::events::{Event, EventSink, InMemorySink};
+use crate::llm::output_schema::final_turn_notice;
 use crate::llm::{LlmResponse, LlmTransport, OrnoChatMessage, OrnoChatToolCall, ReasoningPart};
 use crate::pipeline::{AgentConfig, OnHistoryOverflow};
 use crate::test_support::agent::{COUNTED, CountingTool, turns};
