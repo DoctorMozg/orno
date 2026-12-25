@@ -1,13 +1,11 @@
 //! Subagent compose-down, transitive root checks, and command-tool root overlap checks.
 
 use std::collections::{BTreeSet, VecDeque};
-use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::pipeline::schema::{AgentConfig, Root, RootMode};
-use crate::sandbox::{canonical_or_absolute, command_root_violations};
+use crate::sandbox::command_root_violations;
 use crate::tool::ToolEffects;
-use crate::util::git;
 
 use super::agents::{Declared, GeneratedTool};
 use super::shell::overlapping_ro_root;
@@ -154,11 +152,11 @@ pub(super) fn validate_command_roots(
     if commands.peek().is_none() {
         return;
     }
-    let locate = |path: &Path| canonical_or_absolute(path, path.canonicalize());
+    let workspace = declared.workspace;
     let ro_roots: Vec<_> = roots
         .iter()
         .filter(|root| root.mode() == RootMode::Ro)
-        .map(|root| (root.path(), locate(root.path())))
+        .map(|root| (root.path(), workspace.locate(root.path())))
         .collect();
     if ro_roots.is_empty() {
         return;
@@ -167,12 +165,12 @@ pub(super) fn validate_command_roots(
         .first()
         .is_some_and(|root| root.mode() == RootMode::Ro);
     let retained_roots = &ro_roots[usize::from(primary_is_read_only)..];
-    let cwd = std::env::current_dir().ok().map(|path| locate(&path));
+    let cwd = workspace.cwd();
     let protects_workspaces = retained_roots.iter().any(|(_, resolved)| {
         resolved == Path::new(std::path::MAIN_SEPARATOR_STR)
-            || declared
-                .managed_workspace_root(cwd.as_deref())
-                .is_some_and(|workspace| workspace.starts_with(resolved))
+            || workspace
+                .managed_worktree_root()
+                .is_some_and(|worktrees| worktrees.starts_with(resolved))
     });
     let can_relocate_to_workspace = declared.options.can_relocate_to_workspace(declared.spec);
     for (tool, command) in commands {
@@ -181,15 +179,11 @@ pub(super) fn validate_command_roots(
                 .rw
                 .iter()
                 .filter_map(|mount| {
-                    let resolved = declared
-                        .options
-                        .workspace_paths
-                        .as_ref()
-                        .map_or_else(|| locate(mount), |paths| locate(&paths.base.join(mount)));
+                    let resolved = workspace.locate_mount(mount);
                     // Runtime rebases only mounts under the process directory.
                     let may_escape_overlap = can_relocate_to_workspace
                         && !protects_workspaces
-                        && cwd.as_ref().is_some_and(|cwd| resolved.starts_with(cwd));
+                        && cwd.is_some_and(|cwd| resolved.starts_with(cwd));
                     (!may_escape_overlap).then_some((mount.as_path(), resolved))
                 })
                 .collect::<Vec<_>>()
@@ -198,17 +192,6 @@ pub(super) fn validate_command_roots(
             command_root_violations(&ro_roots, mounts.as_deref())
                 .map(|violation| format!("{at}: {}", violation.reason(tool))),
         );
-    }
-}
-
-/// Infers placement only for a canonical standard checkout confirmed by Git discovery.
-pub(super) fn managed_worktree_root(repo: &Path) -> Option<PathBuf> {
-    let git_dir = git::standard_dir(repo)?;
-    let worktrees = git_dir.join("orno-worktrees");
-    match worktrees.symlink_metadata() {
-        Ok(metadata) if metadata.is_dir() => Some(worktrees),
-        Err(error) if error.kind() == ErrorKind::NotFound => Some(worktrees),
-        _ => None,
     }
 }
 

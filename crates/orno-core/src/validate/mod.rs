@@ -8,6 +8,7 @@ mod delegation;
 mod mcp;
 mod shell;
 mod spec;
+mod workspace;
 
 use std::collections::BTreeMap;
 
