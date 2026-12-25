@@ -282,9 +282,7 @@ fn assert_source_commit_guard_unavailable(result: Result<NodeResponse, NodeError
     use crate::error::MergeError;
 
     let error = result.expect_err("dirty source requires the prepared hook");
-    let NodeError::Execution { source, .. } = error else {
-        panic!("expected a merge execution error: {error:?}");
-    };
+    let NodeError::Execution { source, .. } = error;
     let error = source
         .downcast_ref::<MergeError>()
         .expect("typed merge error");

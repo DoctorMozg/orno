@@ -106,9 +106,7 @@ async fn a_sandboxed_request_without_bwrap_fails_instead_of_running_open() {
         .await
         .expect_err("must not run unconfined");
 
-    let NodeError::Execution { source, .. } = err else {
-        panic!("expected Execution, got {err:?}");
-    };
+    let NodeError::Execution { source, .. } = err;
     assert!(
         matches!(
             source.downcast_ref::<SandboxError>(),

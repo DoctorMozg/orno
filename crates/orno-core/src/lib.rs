@@ -14,42 +14,17 @@ pub mod agent;
 pub(crate) mod control;
 pub mod error;
 pub mod events;
-#[cfg_attr(
-    feature = "script",
-    expect(
-        irrefutable_let_patterns,
-        reason = "unowned script_run callers still match removed NodeError::NotImplemented"
-    )
-)]
 pub mod execution;
 pub mod llm;
 pub mod mcp;
 pub mod middleware;
-#[cfg_attr(
-    test,
-    expect(
-        unreachable_patterns,
-        reason = "unowned node tests still match removed NodeError::NotImplemented"
-    )
-)]
 pub mod node;
 pub mod pipeline;
-#[cfg_attr(
-    all(test, feature = "sandbox", target_os = "linux"),
-    expect(
-        irrefutable_let_patterns,
-        reason = "unowned sandbox tests still match removed NodeError::NotImplemented"
-    )
-)]
 pub mod sandbox;
 #[cfg(feature = "script")]
 pub mod script;
 #[cfg(test)]
 mod test_support;
-#[expect(
-    unreachable_patterns,
-    reason = "unowned tool::command still matches removed NodeError::NotImplemented"
-)]
 pub mod tool;
 #[cfg_attr(
     not(feature = "script"),

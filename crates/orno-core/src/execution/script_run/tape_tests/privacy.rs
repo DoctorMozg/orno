@@ -474,9 +474,7 @@ impl NodeExecutor for ShellSpawnFixture {
             .run_shell(run_id, id, request)
             .await
             .expect_err("fixture command does not exist");
-        let NodeError::Execution { source, .. } = &error else {
-            panic!("expected a shell spawn error: {error:?}");
-        };
+        let NodeError::Execution { source, .. } = &error;
         assert!(
             source
                 .downcast_ref::<std::io::Error>()

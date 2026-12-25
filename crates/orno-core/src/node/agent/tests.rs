@@ -513,16 +513,12 @@ async fn invalid_policy_error_surfaces_as_execution_with_source() {
         .execute("run_test", "n", agent_node_request())
         .await
         .expect_err("InvalidPolicy must propagate as Execution");
-    match err {
-        NodeError::Execution { id, source } => {
-            assert_eq!(id, "n");
-            assert!(
-                source.to_string().contains("invalid agent policy"),
-                "expected AgentError display in source chain, got {source}",
-            );
-        },
-        other => panic!("expected Execution, got {other:?}"),
-    }
+    let NodeError::Execution { id, source } = err;
+    assert_eq!(id, "n");
+    assert!(
+        source.to_string().contains("invalid agent policy"),
+        "expected AgentError display in source chain, got {source}",
+    );
 }
 
 #[tokio::test]
@@ -544,8 +540,6 @@ async fn non_agent_request_rejected() {
         .execute("run_test", "n", req)
         .await
         .expect_err("shell request must be rejected by AgentExecutor");
-    match err {
-        NodeError::Execution { id, .. } => assert_eq!(id, "n"),
-        other => panic!("expected Execution, got {other:?}"),
-    }
+    let NodeError::Execution { id, .. } = err;
+    assert_eq!(id, "n");
 }

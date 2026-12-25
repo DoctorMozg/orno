@@ -1452,9 +1452,7 @@ pub(super) fn custom_input_hash_of(payload: &Value) -> blake3::Hash {
 }
 
 fn callback_cutoff(err: &mut NodeError) -> Option<&mut CutOffCause> {
-    let NodeError::Execution { source, .. } = err else {
-        return None;
-    };
+    let NodeError::Execution { source, .. } = err;
     let AgentError::Tool {
         source: ToolError::Invocation { source, .. },
         ..
