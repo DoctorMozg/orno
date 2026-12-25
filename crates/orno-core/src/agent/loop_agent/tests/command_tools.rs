@@ -72,6 +72,7 @@ fn commands_of(entries: &[(&str, Value)]) -> BTreeMap<String, CommandSpec> {
 }
 
 /// The process cwd, which a sandboxed child starts in and so must be mounted.
+#[cfg(unix)]
 fn here() -> PathBuf {
     std::env::current_dir()
         .and_then(|dir| dir.canonicalize())
@@ -88,6 +89,7 @@ fn tmp() -> TempDir {
 }
 
 /// `vendor`, `vendor/x` and `src` under one canonical temp dir.
+#[cfg(unix)]
 fn tree() -> (TempDir, PathBuf) {
     let dir = tmp();
     let base = dir.path().canonicalize().expect("canonical tempdir");

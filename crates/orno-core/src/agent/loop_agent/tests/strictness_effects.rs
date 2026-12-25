@@ -922,20 +922,18 @@ async fn domain_blocked_feeds_back_and_emits_tool_denied_event() {
     );
 
     let events = sink.snapshot();
-    let tool_denied = events
-        .iter()
-        .find(|e| matches!(e.event, Event::ToolDenied { .. }))
-        .expect("ToolDenied must fire for a blocked domain");
-    if let Event::ToolDenied { reason, .. } = &tool_denied.event {
-        assert!(
-            reason.contains("evil.com"),
-            "reason should name the domain: {reason:?}",
-        );
-        assert!(
-            reason.contains("blocked_domains"),
-            "reason should name the gate: {reason:?}",
-        );
-    }
+    let reasons = denial_reasons(&sink);
+    let [reason] = reasons.as_slice() else {
+        panic!("exactly one ToolDenied must fire: {reasons:?}");
+    };
+    assert!(
+        reason.contains("evil.com"),
+        "reason should name the domain: {reason:?}",
+    );
+    assert!(
+        reason.contains("blocked_domains"),
+        "reason should name the gate: {reason:?}",
+    );
 
     let recorded = events
         .iter()

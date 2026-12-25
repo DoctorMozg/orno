@@ -5534,8 +5534,8 @@ fn a_missing_timeline_position_is_refused_at_load() {
     echo.queued(2),
 ])]
 #[case::position_shared_by_two_calls(|echo: &EchoTimeline| vec![
-    echo.settled(1, Some([0, 2])),
-    echo.cut_off(2, Some([1, 2])),
+    echo.settled(1, Some([0, 1])),
+    echo.cut_off(2, Some([0, 2])),
     echo.queued(4),
 ])]
 #[case::lines_disagree_with_finish_positions(|echo: &EchoTimeline| vec![
@@ -5653,7 +5653,8 @@ enum HostStop {
     Cancelled,
 }
 
-/// Replays two overlapping cut-off calls for a host that sends only the first, then stops.
+/// Replays two overlapping cut-off calls for a host that sends only the first, then stops
+/// once that call has started. Needs a paused clock.
 async fn replay_with_a_missing_call(stop: HostStop) -> ScriptRunOutcome {
     let dir = tmp();
     let echo = EchoTimeline::new();
@@ -5665,51 +5666,46 @@ async fn replay_with_a_missing_call(stop: HostStop) -> ScriptRunOutcome {
             echo.queued(4),
         ],
     );
-    let expired = stop == HostStop::RunDeadline;
-    let timeout_secs = if expired { 1 } else { 30 };
-    let (runner, mut inputs) = AdmissionReplay::default().runner(
-        &path,
-        &[("max_cmd_calls", 10), ("timeout_secs", timeout_secs)],
-    );
-    if expired {
-        inputs.started_at = Instant::now() - Duration::from_secs(2);
-    }
+    let replay = AdmissionReplay::default();
+    let (runner, inputs) = replay.runner(&path, &[("max_cmd_calls", 10), ("timeout_secs", 30)]);
     let (events, incoming) = tokio::sync::mpsc::unbounded_channel();
     let (reply_to, _replies) = tokio::sync::mpsc::unbounded_channel();
-    events
-        .send(ScriptEvent::Call(EchoTimeline::call(1, reply_to)))
-        .unwrap();
     let (cancel_handle, cancel_signal) = crate::agent::cancel_pair();
-    // Every other stop leaves the host connected, as a live one would be.
-    let mut connected = Some(events);
-    match stop {
-        HostStop::Disconnects => connected = None,
-        HostStop::RunDeadline => {},
-        HostStop::ReportsTimeout => {
-            let timeout = ScriptError::Timeout {
-                phase: "run()",
-                limit: Duration::from_secs(1),
-            };
-            let events = connected.as_ref().unwrap();
-            events.send(ScriptEvent::Finished(Err(timeout))).unwrap();
-        },
-        HostStop::Completes => {
-            let events = connected.as_ref().unwrap();
-            events.send(ScriptEvent::Finished(Ok(None))).unwrap();
-        },
-        HostStop::Cancelled => cancel_handle.cancel(),
-    }
-    let outcome = tokio::time::timeout(
-        Duration::from_secs(3),
-        runner.run_standalone(
-            inputs,
-            |_| Ok(ScriptRun::external(incoming)),
-            Some(&cancel_signal),
-        ),
-    )
-    .await
-    .expect("replay finishes");
-    drop(connected);
+    let host =
+        async {
+            events
+                .send(ScriptEvent::Call(EchoTimeline::call(1, reply_to)))
+                .unwrap();
+            while !replay.sink.snapshot().iter().any(
+                |e| matches!(&e.event, Event::NodeStarted { node_id, .. } if node_id == "echo#1"),
+            ) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            match stop {
+                HostStop::Disconnects => return None,
+                HostStop::RunDeadline => {},
+                HostStop::ReportsTimeout => {
+                    let timeout = ScriptError::Timeout {
+                        phase: "run()",
+                        limit: Duration::from_secs(1),
+                    };
+                    events.send(ScriptEvent::Finished(Err(timeout))).unwrap();
+                },
+                HostStop::Completes => events.send(ScriptEvent::Finished(Ok(None))).unwrap(),
+                HostStop::Cancelled => cancel_handle.cancel(),
+            }
+            Some(events)
+        };
+    let run = runner.run_standalone(
+        inputs,
+        |_| Ok(ScriptRun::external(incoming)),
+        Some(&cancel_signal),
+    );
+    // Only the deadline case may take the whole 30 s budget.
+    let limit = Duration::from_secs(if stop == HostStop::RunDeadline { 40 } else { 3 });
+    let (_connected, outcome) = tokio::time::timeout(limit, async { tokio::join!(host, run) })
+        .await
+        .expect("replay finishes");
     outcome
 }
 
@@ -5724,7 +5720,7 @@ async fn replay_with_a_missing_call(stop: HostStop) -> ScriptRunOutcome {
     HostStop::Completes,
     "run() finished before consuming the recorded calls"
 )]
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_host_that_stops_before_the_recorded_cutoffs_misses(
     #[case] stop: HostStop,
     #[case] expected: &str,
@@ -5738,7 +5734,7 @@ async fn a_host_that_stops_before_the_recorded_cutoffs_misses(
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn cancelling_before_the_recorded_cutoffs_is_an_interruption_not_a_miss() {
     let outcome = replay_with_a_missing_call(HostStop::Cancelled).await;
 
@@ -9594,47 +9590,50 @@ mod external_tapes {
         assert!(!path.exists());
     }
 
-    #[tokio::test]
-    async fn refused_header_cleans_up_on_append_or_sync_failure() {
-        let dir = tmp();
-        let refusal = PreStartRefusal {
+    fn missing_key_refusal() -> PreStartRefusal {
+        PreStartRefusal {
             kind: RefusalKind::PreflightFailed,
             message: "missing key".to_owned(),
-        };
-        let p_append = dir.path().join("refused-append.ndjson");
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::append(TapeIoHooks {
+        before_append: Some(Arc::new(|| Err(std::io::Error::other("append fault")))),
+        ..TapeIoHooks::default()
+    })]
+    #[case::sync(TapeIoHooks {
+        before_sync: Some(Arc::new(|| Err(std::io::Error::other("sync fault")))),
+        ..TapeIoHooks::default()
+    })]
+    #[tokio::test]
+    async fn refused_header_is_removed_after_a_write_failure(#[case] hooks: TapeIoHooks) {
+        let dir = tmp();
+        let path = dir.path().join("refused.ndjson");
+
         let err = TapeRecorder::write_refused_header_with_hooks(
-            &p_append,
-            ext_header(Some(refusal.clone())),
-            TapeIoHooks {
-                before_append: Some(Arc::new(|| Err(std::io::Error::other("append fault")))),
-                ..TapeIoHooks::default()
-            },
+            &path,
+            ext_header(Some(missing_key_refusal())),
+            hooks,
         )
         .await
-        .expect_err("refused header append fault");
-        assert!(matches!(err, TapeError::Io { .. }), "{err:?}");
-        assert!(!p_append.exists());
+        .expect_err("the write fault surfaces");
 
-        let p_sync = dir.path().join("refused-sync.ndjson");
-        let err = TapeRecorder::write_refused_header_with_hooks(
-            &p_sync,
-            ext_header(Some(refusal.clone())),
-            TapeIoHooks {
-                before_sync: Some(Arc::new(|| Err(std::io::Error::other("sync fault")))),
-                ..TapeIoHooks::default()
-            },
-        )
-        .await
-        .expect_err("refused header sync fault");
         assert!(matches!(err, TapeError::Io { .. }), "{err:?}");
-        assert!(!p_sync.exists());
+        assert!(!path.exists());
+    }
 
-        let p_ok = dir.path().join("refused-ok.ndjson");
-        TapeRecorder::write_refused_header(&p_ok, ext_header(Some(refusal.clone())))
+    #[tokio::test]
+    async fn refused_header_keeps_its_refusal() {
+        let dir = tmp();
+        let path = dir.path().join("refused.ndjson");
+
+        TapeRecorder::write_refused_header(&path, ext_header(Some(missing_key_refusal())))
             .await
             .expect("valid refused header writes");
-        let loaded = ReplayTape::load(&p_ok, OnMiss::Fail).expect("refused tape loads");
-        assert_eq!(loaded.header().refused, Some(refusal));
+
+        let loaded = ReplayTape::load(&path, OnMiss::Fail).expect("refused tape loads");
+        assert_eq!(loaded.header().refused, Some(missing_key_refusal()));
     }
 
     #[tokio::test]
