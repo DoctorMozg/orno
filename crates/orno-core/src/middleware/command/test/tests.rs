@@ -1,4 +1,4 @@
-use super::*;
+use super::{go::project_go, js::project_js_report, pytest::project_pytest, *};
 use rstest::rstest;
 use serde_json::json;
 
