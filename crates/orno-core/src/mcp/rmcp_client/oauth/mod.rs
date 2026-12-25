@@ -14,6 +14,7 @@ use rmcp::transport::auth::ClientCredentialsConfig;
 use tokio::sync::oneshot;
 use tracing::instrument::WithSubscriber as _;
 
+use super::super::{McpTool, McpToolReply};
 use super::config::expose;
 use crate::error::{McpAuthFailure, McpError};
 use crate::events::Redactor;
@@ -21,7 +22,8 @@ use crate::pipeline::schema::{JwtAlgorithm, McpAuthConfig};
 
 use driver::Driver;
 pub(super) use http_client::AuthorizedHttpClient;
-pub(super) use protect::{protect_failure, protect_reply, protect_tools};
+pub(super) use protect::protect_failure;
+use protect::{protect_reply, protect_tools};
 
 /// The rmcp config for an `oauth_*` auth block, or `None` for other kinds.
 ///
@@ -73,15 +75,106 @@ fn signing_algorithm(algorithm: JwtAlgorithm) -> JwtSigningAlgorithm {
     }
 }
 
-pub(super) struct RenewalTask {
+/// Holds the optional background `OAuth` token-renewal task and redaction policy.
+pub(super) struct OauthGuard(Option<RenewalTask>);
+
+/// Per-call `OAuth` redaction handle and history lease captured under the state lock.
+pub(super) struct OauthCallGuard(Option<(Arc<Redactor>, Arc<()>)>);
+
+/// Keeps historical `OAuth` tokens registered with the redactor while held.
+pub(super) struct OauthHistoryLease {
+    _lease: Option<Arc<()>>,
+}
+
+impl OauthHistoryLease {
+    pub(super) fn none() -> Self {
+        Self { _lease: None }
+    }
+
+    pub(super) fn new(lease: Arc<()>) -> Self {
+        Self {
+            _lease: Some(lease),
+        }
+    }
+}
+
+impl OauthGuard {
+    pub(super) fn none() -> Self {
+        Self(None)
+    }
+
+    pub(super) fn call_guard(&self) -> OauthCallGuard {
+        OauthCallGuard(self.0.as_ref().map(|renewal| {
+            (
+                Arc::clone(&renewal.redactor),
+                renewal.redactor.protect_oauth_history(),
+            )
+        }))
+    }
+
+    pub(super) fn protect_failure(&self, error: McpError) -> McpError {
+        if let Some(renewal) = &self.0 {
+            protect_failure(error, &renewal.redactor)
+        } else {
+            error
+        }
+    }
+
+    pub(super) fn protect_tools(
+        &self,
+        tools: Vec<McpTool>,
+        server: &str,
+    ) -> Result<Vec<McpTool>, McpError> {
+        if let Some(renewal) = &self.0 {
+            protect_tools(tools, server, &renewal.redactor)
+        } else {
+            Ok(tools)
+        }
+    }
+
+    pub(super) async fn stop(&mut self) {
+        if let Some(renewal) = &mut self.0 {
+            renewal.stop().await;
+        }
+    }
+
+    pub(super) async fn stop_protecting_history(&mut self) -> OauthHistoryLease {
+        let Some(renewal) = &mut self.0 else {
+            return OauthHistoryLease::none();
+        };
+        let history = renewal.redactor.protect_oauth_history();
+        renewal.stop().await;
+        OauthHistoryLease::new(history)
+    }
+}
+
+impl OauthCallGuard {
+    pub(super) fn protect_failure(&self, error: McpError) -> McpError {
+        if let Some((redactor, _)) = &self.0 {
+            protect_failure(error, redactor)
+        } else {
+            error
+        }
+    }
+
+    pub(super) fn protect_reply(&self, reply: McpToolReply) -> McpToolReply {
+        if let Some((redactor, _)) = &self.0 {
+            protect_reply(reply, redactor)
+        } else {
+            reply
+        }
+    }
+}
+
+struct RenewalTask {
     cancel: Option<oneshot::Sender<()>>,
     done: oneshot::Receiver<()>,
     thread: Option<std::thread::JoinHandle<()>>,
-    pub(super) redactor: Arc<Redactor>,
+    redactor: Arc<Redactor>,
 }
 
 impl RenewalTask {
-    pub(super) async fn stop(&mut self) {
+    async fn stop(&mut self) {
         self.cancel.take();
         let _ = (&mut self.done).await;
         self.join();
@@ -111,7 +204,7 @@ pub(super) async fn authorize(
     url: &str,
     config: ClientCredentialsConfig,
     redactor: Arc<Redactor>,
-    renewal: &mut Option<RenewalTask>,
+    oauth: &mut OauthGuard,
 ) -> Result<AuthorizedHttpClient, McpError> {
     let fail = |failure: McpAuthFailure| McpError::HandshakeFailed {
         server: server.to_string(),
@@ -148,7 +241,7 @@ pub(super) async fn authorize(
                 "could not start the OAuth driver",
             ))
         })?;
-    *renewal = Some(RenewalTask {
+    oauth.0 = Some(RenewalTask {
         cancel: Some(cancel),
         done,
         thread: Some(thread),

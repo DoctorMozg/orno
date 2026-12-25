@@ -13,8 +13,9 @@ use rmcp::transport::{StreamableHttpClientTransport, Transport};
 use crate::error::McpError;
 
 use super::config::HttpConfig;
+use super::oauth::OauthGuard;
 #[cfg(feature = "mcp-auth")]
-use super::oauth::{self, RenewalTask};
+use super::oauth::{self, OauthHistoryLease};
 use super::start::Started;
 
 /// Open a streamable-HTTP MCP session against `cfg.url` and complete the
@@ -24,8 +25,10 @@ use super::start::Started;
 pub(super) async fn connect_http_client(
     server_name: &str,
     cfg: &HttpConfig,
-    #[cfg(feature = "mcp-auth")] renewal: &mut Option<RenewalTask>,
+    oauth: &mut OauthGuard,
 ) -> Result<Started, McpError> {
+    #[cfg(not(feature = "mcp-auth"))]
+    let _ = oauth;
     let mut transport_cfg = StreamableHttpClientTransportConfig::with_uri(cfg.url.as_str());
 
     if let Some(token) = &cfg.bearer {
@@ -45,7 +48,7 @@ pub(super) async fn connect_http_client(
             &cfg.url,
             credentials.clone(),
             Arc::clone(&redactor),
-            renewal,
+            oauth,
         )
         .await?;
         // Before the first transport request, only live leases need to stay registered.
@@ -55,7 +58,7 @@ pub(super) async fn connect_http_client(
             .await
             .map_err(|error| oauth::protect_failure(error, &redactor))?;
         let mut started = Started::new(service, None);
-        started.oauth_history = Some(history);
+        started.oauth_history = OauthHistoryLease::new(history);
         return Ok(started);
     }
     let service = serve_transport(server_name, build_http_transport(transport_cfg)).await?;

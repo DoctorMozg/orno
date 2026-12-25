@@ -21,24 +21,24 @@ mod config;
 mod http;
 #[cfg(feature = "mcp-auth")]
 mod oauth;
+#[cfg(not(feature = "mcp-auth"))]
+#[path = "oauth_off.rs"]
+mod oauth;
 mod process;
 mod start;
 
-#[cfg(feature = "mcp-auth")]
-use std::sync::Arc;
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use rmcp::model::CallToolRequestParams;
-use rmcp::service::{RoleClient, RunningService};
+use rmcp::service::{Peer, RoleClient, RunningService};
 use serde_json::Value;
 use tokio::sync::Mutex as AsyncMutex;
 use tracing::instrument;
 use tracing::instrument::WithSubscriber as _;
 
-#[cfg(feature = "mcp-auth")]
-use self::oauth::RenewalTask;
+use self::oauth::{OauthCallGuard, OauthGuard};
 use crate::error::{McpError, McpStartupTimeout};
 
 use super::{McpClient, McpProtocolError, McpTool, McpToolCallResult, McpToolReply};
@@ -67,9 +67,8 @@ enum State {
         service: Box<RunningService<RoleClient, ()>>,
         /// The stdio server's process; `None` for HTTP.
         process: Option<ServerProcess>,
-        /// Keeps an `OAuth` token fresh; `None` without `OAuth`.
-        #[cfg(feature = "mcp-auth")]
-        renewal: Option<RenewalTask>,
+        /// Keeps an `OAuth` token fresh and redacts token material when enabled.
+        oauth: OauthGuard,
     },
     Disconnected,
 }
@@ -109,6 +108,89 @@ impl RmcpClient {
             (limit, left) => limit.or(left),
         }
     }
+
+    fn connected_peer(&self, tool: &str) -> Result<(Peer<RoleClient>, OauthCallGuard), McpError> {
+        let state = self.lock_state();
+        let State::Connected { service, oauth, .. } = &*state else {
+            return Err(McpError::CallFailed {
+                server: self.server.clone(),
+                tool: tool.to_string(),
+                source: Box::new(std::io::Error::other(
+                    "client is not connected — call initialize() first",
+                )),
+            });
+        };
+        Ok((service.peer().clone(), oauth.call_guard()))
+    }
+
+    fn call_params(&self, tool: &str, args: Value) -> Result<CallToolRequestParams, McpError> {
+        let param = CallToolRequestParams::new(tool.to_owned());
+        match args {
+            Value::Object(obj) => Ok(param.with_arguments(obj)),
+            Value::Null => Ok(param),
+            other => Err(McpError::CallFailed {
+                server: self.server.clone(),
+                tool: tool.to_string(),
+                source: Box::new(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "tool arguments must be a JSON object, got {}",
+                        json_kind(&other)
+                    ),
+                )),
+            }),
+        }
+    }
+
+    async fn bounded_call(
+        &self,
+        peer: &Peer<RoleClient>,
+        tool: &str,
+        param: CallToolRequestParams,
+        oauth: &OauthCallGuard,
+    ) -> Result<McpToolReply, McpError> {
+        // A zero-length timeout still lets a fast round trip finish, so a call
+        // with no time left must not be sent at all.
+        let limit = self.effective_call_timeout();
+        if limit.is_some_and(|limit| limit.is_zero()) {
+            tracing::debug!("run deadline already passed; tool call not sent");
+            return Err(McpError::CallTimedOut {
+                server: self.server.clone(),
+                tool: tool.to_string(),
+                after_secs: 0,
+            });
+        }
+
+        // Dropping the in-flight call on timeout makes rmcp send
+        // `notifications/cancelled` to the server.
+        let call = peer.call_tool(param);
+        let result = match limit {
+            Some(limit) => {
+                tokio::time::timeout(limit, call)
+                    .await
+                    .map_err(|_| McpError::CallTimedOut {
+                        server: self.server.clone(),
+                        tool: tool.to_string(),
+                        after_secs: whole_secs_rounded_up(limit),
+                    })?
+            },
+            None => call.await,
+        }
+        .map_err(|e| {
+            oauth.protect_failure(McpError::CallFailed {
+                server: self.server.clone(),
+                tool: tool.to_string(),
+                source: Box::new(e),
+            })
+        })?;
+
+        let reply = McpToolReply {
+            ok: !result.is_error.unwrap_or(false),
+            text_blocks: result.content.into_iter().map(content_text).collect(),
+            structured_content: result.structured_content,
+        };
+        Ok(oauth.protect_reply(reply))
+    }
 }
 
 #[async_trait]
@@ -141,14 +223,8 @@ impl McpClient for RmcpClient {
             },
         }
 
-        #[cfg(feature = "mcp-auth")]
-        let mut renewal = None;
-        let start = start_server(
-            &self.server,
-            &self.config,
-            #[cfg(feature = "mcp-auth")]
-            &mut renewal,
-        );
+        let mut oauth = OauthGuard::none();
+        let start = start_server(&self.server, &self.config, &mut oauth);
         let start = async {
             if self.metadata_only_tracing {
                 // rmcp's spawned tasks still use the host's global subscriber.
@@ -172,14 +248,10 @@ impl McpClient for RmcpClient {
                 }),
             None => start.await,
         };
-        #[cfg(feature = "mcp-auth")]
-        if started.is_err()
-            && let Some(renewal) = &mut renewal
-        {
-            renewal.stop().await;
+        if started.is_err() {
+            oauth.stop().await;
         }
         let started = started?;
-        #[cfg(feature = "mcp-auth")]
         let _history = started.oauth_history;
 
         let mcp_tools = started.tools;
@@ -188,8 +260,7 @@ impl McpClient for RmcpClient {
             tools: mcp_tools.clone(),
             service: Box::new(started.service),
             process: started.process,
-            #[cfg(feature = "mcp-auth")]
-            renewal,
+            oauth,
         };
         Ok(mcp_tools)
     }
@@ -205,112 +276,9 @@ impl McpClient for RmcpClient {
         tool: &str,
         args: Value,
     ) -> Result<McpToolReply, McpError> {
-        #[cfg(feature = "mcp-auth")]
-        let oauth;
-        let peer = {
-            let state = self.lock_state();
-            let State::Connected {
-                service,
-                #[cfg(feature = "mcp-auth")]
-                renewal,
-                ..
-            } = &*state
-            else {
-                return Err(McpError::CallFailed {
-                    server: self.server.clone(),
-                    tool: tool.to_string(),
-                    source: Box::new(std::io::Error::other(
-                        "client is not connected — call initialize() first",
-                    )),
-                });
-            };
-            #[cfg(feature = "mcp-auth")]
-            {
-                oauth = renewal.as_ref().map(|renewal| {
-                    (
-                        Arc::clone(&renewal.redactor),
-                        renewal.redactor.protect_oauth_history(),
-                    )
-                });
-            }
-            service.peer().clone()
-        };
-
-        let mut param = CallToolRequestParams::new(tool.to_owned());
-        match args {
-            Value::Object(obj) => param = param.with_arguments(obj),
-            Value::Null => {},
-            other => {
-                return Err(McpError::CallFailed {
-                    server: self.server.clone(),
-                    tool: tool.to_string(),
-                    source: Box::new(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        format!(
-                            "tool arguments must be a JSON object, got {}",
-                            json_kind(&other)
-                        ),
-                    )),
-                });
-            },
-        }
-
-        // A zero-length timeout still lets a fast round trip finish, so a call
-        // with no time left must not be sent at all.
-        let limit = self.effective_call_timeout();
-        if limit.is_some_and(|limit| limit.is_zero()) {
-            tracing::debug!("run deadline already passed; tool call not sent");
-            return Err(McpError::CallTimedOut {
-                server: self.server.clone(),
-                tool: tool.to_string(),
-                after_secs: 0,
-            });
-        }
-
-        // Dropping the in-flight call on timeout makes rmcp send
-        // `notifications/cancelled` to the server.
-        #[cfg(feature = "mcp-auth")]
-        let oauth_redactor = oauth.as_ref().map(|(redactor, _)| redactor.as_ref());
-        let call = peer.call_tool(param);
-        let result = match limit {
-            Some(limit) => {
-                tokio::time::timeout(limit, call)
-                    .await
-                    .map_err(|_| McpError::CallTimedOut {
-                        server: self.server.clone(),
-                        tool: tool.to_string(),
-                        after_secs: whole_secs_rounded_up(limit),
-                    })?
-            },
-            None => call.await,
-        }
-        .map_err(|e| {
-            let error = McpError::CallFailed {
-                server: self.server.clone(),
-                tool: tool.to_string(),
-                source: Box::new(e),
-            };
-            #[cfg(feature = "mcp-auth")]
-            let error = if let Some(redactor) = oauth_redactor {
-                oauth::protect_failure(error, redactor)
-            } else {
-                error
-            };
-            error
-        })?;
-
-        let reply = McpToolReply {
-            ok: !result.is_error.unwrap_or(false),
-            text_blocks: result.content.into_iter().map(content_text).collect(),
-            structured_content: result.structured_content,
-        };
-        #[cfg(feature = "mcp-auth")]
-        let reply = if let Some(redactor) = oauth_redactor {
-            oauth::protect_reply(reply, redactor)
-        } else {
-            reply
-        };
-        Ok(reply)
+        let (peer, oauth) = self.connected_peer(tool)?;
+        let param = self.call_params(tool, args)?;
+        self.bounded_call(&peer, tool, param, &oauth).await
     }
 
     #[instrument(skip(self), fields(mcp.server = %self.server))]
@@ -322,21 +290,13 @@ impl McpClient for RmcpClient {
         let State::Connected {
             service,
             process,
-            #[cfg(feature = "mcp-auth")]
-            mut renewal,
+            mut oauth,
             ..
         } = std::mem::replace(&mut *self.lock_state(), State::Disconnected)
         else {
             return Ok(());
         };
-        #[cfg(feature = "mcp-auth")]
-        let _history = if let Some(renewal) = &mut renewal {
-            let history = renewal.redactor.protect_oauth_history();
-            renewal.stop().await;
-            Some(history)
-        } else {
-            None
-        };
+        let _history = oauth.stop_protecting_history().await;
 
         // cancel() consumes the service; a JoinError means the task
         // panicked. Treat as a crash but don't propagate — shutdown

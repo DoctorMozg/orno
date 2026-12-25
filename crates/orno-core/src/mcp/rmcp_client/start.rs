@@ -1,7 +1,5 @@
 //! MCP server startup dispatch, handshake completion, and tool listing.
 
-#[cfg(feature = "mcp-auth")]
-use std::sync::Arc;
 use std::sync::PoisonError;
 
 use rmcp::ServiceExt as _;
@@ -9,22 +7,18 @@ use rmcp::service::{RoleClient, RunningService};
 use serde_json::Value;
 
 use crate::error::McpError;
-#[cfg(feature = "mcp-auth")]
-use crate::events::Redactor;
 
 use super::super::McpTool;
 use super::config::Config;
 use super::http::connect_http_client;
-#[cfg(feature = "mcp-auth")]
-use super::oauth::{self, RenewalTask};
+use super::oauth::{OauthGuard, OauthHistoryLease};
 use super::process::{ServerProcess, spawn_stdio_client};
 
 /// A connected server: its service, and what keeps it alive.
 pub(super) struct Started {
     pub(super) service: RunningService<RoleClient, ()>,
     pub(super) process: Option<ServerProcess>,
-    #[cfg(feature = "mcp-auth")]
-    pub(super) oauth_history: Option<Arc<()>>,
+    pub(super) oauth_history: OauthHistoryLease,
     pub(super) tools: Vec<McpTool>,
 }
 
@@ -37,34 +31,22 @@ impl Started {
         Self {
             service,
             process,
-            #[cfg(feature = "mcp-auth")]
-            oauth_history: None,
+            oauth_history: OauthHistoryLease::none(),
             tools: Vec::new(),
         }
     }
 
-    async fn list_tools(
-        &mut self,
-        server_name: &str,
-        #[cfg(feature = "mcp-auth")] redactor: Option<&Redactor>,
-    ) -> Result<(), McpError> {
+    async fn list_tools(&mut self, server_name: &str, oauth: &OauthGuard) -> Result<(), McpError> {
         let tools: Vec<McpTool> = self
             .service
             .peer()
             .list_all_tools()
             .await
             .map_err(|e| {
-                let error = McpError::HandshakeFailed {
+                oauth.protect_failure(McpError::HandshakeFailed {
                     server: server_name.to_string(),
                     source: Box::new(e),
-                };
-                #[cfg(feature = "mcp-auth")]
-                let error = if let Some(redactor) = redactor {
-                    oauth::protect_failure(error, redactor)
-                } else {
-                    error
-                };
-                error
+                })
             })?
             .into_iter()
             .map(|tool| McpTool {
@@ -73,13 +55,7 @@ impl Started {
                 schema: Value::Object((*tool.input_schema).clone()),
             })
             .collect();
-        #[cfg(feature = "mcp-auth")]
-        let tools = if let Some(redactor) = redactor {
-            oauth::protect_tools(tools, server_name, redactor)?
-        } else {
-            tools
-        };
-        self.tools = tools;
+        self.tools = oauth.protect_tools(tools, server_name)?;
         Ok(())
     }
 }
@@ -89,22 +65,14 @@ impl Started {
 pub(super) async fn start_server(
     server_name: &str,
     config: &Config,
-    #[cfg(feature = "mcp-auth")] renewal: &mut Option<RenewalTask>,
+    oauth: &mut OauthGuard,
 ) -> Result<Started, McpError> {
     let mut started = match config {
         Config::Stdio(stdio) => {
             let (service, process) = spawn_stdio_client(server_name, stdio).await?;
             Started::new(service, Some(process))
         },
-        Config::Http(http) => {
-            connect_http_client(
-                server_name,
-                http,
-                #[cfg(feature = "mcp-auth")]
-                renewal,
-            )
-            .await?
-        },
+        Config::Http(http) => connect_http_client(server_name, http, oauth).await?,
         Config::Pipes(pipes) => {
             let pipes = pipes
                 .lock()
@@ -130,12 +98,6 @@ pub(super) async fn start_server(
             Started::new(service, None)
         },
     };
-    started
-        .list_tools(
-            server_name,
-            #[cfg(feature = "mcp-auth")]
-            renewal.as_ref().map(|task| task.redactor.as_ref()),
-        )
-        .await?;
+    started.list_tools(server_name, oauth).await?;
     Ok(started)
 }

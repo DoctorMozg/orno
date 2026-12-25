@@ -59,6 +59,8 @@ rustix = { workspace = true }
 
 [dev-dependencies]
 rstest = { workspace = true }
+# Virtual clock (`#[tokio::test(start_paused = true)]`) used in unit and integration tests.
+tokio = { workspace = true, features = ["test-util"] }
 # Event-stream snapshots of whole script runs.
 insta = { workspace = true }
 # Used in tests to capture and assert on `tracing::warn!` output from
