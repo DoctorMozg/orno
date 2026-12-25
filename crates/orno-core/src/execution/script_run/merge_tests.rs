@@ -618,8 +618,12 @@ async fn a_missing_git_identity_rejects_the_merge_before_anything_is_committed(
 
     let result = output(&done);
     let message = result["message"].as_str().expect("text");
-    assert!(message.contains("empty ident name"), "{message}");
+    assert!(
+        message.contains("git has no identity to commit with"),
+        "{message}"
+    );
     assert_eq!(result["pending"], "?? fa.txt");
+    assert_eq!(staging_dirs(&fx), Vec::<PathBuf>::new());
     assert_eq!(fx.git(&["branch", "--list", "orno/integrate"]), "");
 }
 

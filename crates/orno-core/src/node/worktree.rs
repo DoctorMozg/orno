@@ -1100,7 +1100,7 @@ exec git "$@"
 
         let kept = exec.end_run("run_x", true).await;
 
-        assert_eq!(kept, [made.path.clone()]);
+        assert_eq!(kept, std::slice::from_ref(&made.path));
         assert!(Path::new(&made.path).join("a.txt").exists());
         let branch = test_repo::git(repo.path(), &["branch", "--list", "orno/run_x/t"]);
         assert!(!branch.is_empty(), "the branch went away");
