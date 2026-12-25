@@ -1801,10 +1801,27 @@ for raw in sys.stdin:
 time.sleep(60)
 "#;
 
+/// Waits until the file `orno` writes to contains `needle`; kills `orno` and panics after 10 s.
+#[cfg(unix)]
+fn wait_for_output(orno: &mut std::process::Child, path: &std::path::Path, needle: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let output = std::fs::read_to_string(path).expect("read orno output");
+        if output.contains(needle) {
+            return;
+        }
+        if std::time::Instant::now() >= deadline {
+            drop(orno.kill());
+            panic!("orno never wrote `{needle}`: {output}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn second_signal_skips_graceful_drain() {
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     let dir = tempfile::tempdir().expect("tempdir");
     let script = dir.path().join("stubborn.py");
@@ -1822,27 +1839,35 @@ fn second_signal_skips_graceful_drain() {
         ] } },
     });
     let (_script_dir, path) = write_script(&[], &spec, "await ctx.cmd.nap(); return 1;");
-    let (mut child, head, rest) =
-        spawn_until_event(&["run", &path], "node_started", Duration::from_secs(10));
+    let stdout_path = dir.path().join("stdout.ndjson");
+    let stderr_path = dir.path().join("stderr.ndjson");
+    let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin("orno"))
+        .args(["run", &path])
+        .env("ORNO_TEST_LLM_TRANSPORT", "dummy")
+        .env("RUST_LOG", "warn")
+        .stdout(std::fs::File::create(&stdout_path).expect("stdout file"))
+        .stderr(std::fs::File::create(&stderr_path).expect("stderr file"))
+        .spawn()
+        .expect("spawn orno");
     mcp_pid.wait_written(&mut child, Duration::from_secs(5));
     sleep_pid.wait_written(&mut child, Duration::from_secs(5));
 
-    let first_signal = Instant::now();
     send_signal(&child, "-INT");
-    std::thread::sleep(Duration::from_millis(300));
+    wait_for_output(&mut child, &stdout_path, "mcp_server_shutting_down");
     send_signal(&child, "-INT");
     let exit_status = wait_for_exit(&mut child, Duration::from_secs(15));
-    let elapsed = first_signal.elapsed();
-    let stdout = rest.join().expect("stdout reader thread");
+    let stdout = std::fs::read_to_string(&stdout_path).expect("read stdout");
+    let stderr = std::fs::read_to_string(&stderr_path).expect("read stderr");
 
     assert_eq!(
         exit_status.code(),
         Some(130),
-        "expected exit 130, got {exit_status:?}: head=\n{head}\nstdout=\n{stdout}",
+        "expected exit 130, got {exit_status:?}: {stdout}\n{stderr}",
     );
+    assert!(stderr.contains("second signal"), "{stderr}");
     assert!(
-        elapsed < Duration::from_secs(3),
-        "the second SIGINT must skip the MCP drain, but exit took {elapsed:?}",
+        !stdout.contains("mcp_server_exited"),
+        "the second SIGINT must skip the MCP drain: {stdout}"
     );
 }
 

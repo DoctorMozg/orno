@@ -969,32 +969,69 @@ fn a_secret_read_by_a_tool_is_redacted_in_the_transcript() {
 }
 
 #[test]
-fn fanned_out_commands_overlap_unless_max_parallel_is_one() {
+fn fanned_out_commands_overlap() {
+    let meeting = tempfile::tempdir().expect("tempdir");
+    let commands = format!(
+        "meet: {{ argv: {} }}",
+        serde_json::json!([
+            "sh",
+            "-c",
+            "touch \"$0/$1\"; until [ -e \"$0/$2\" ]; do sleep 0.01; done",
+            meeting.path()
+        ])
+    );
+    // Each command waits for the other's file, so they only finish when both are running.
     let (_dir, path) = script_file(
-        "nap: { argv: [\"sleep\", \"1\"] }",
+        &commands,
+        "const both = await Promise.all([ctx.cmd.meet([\"a\", \"b\"]), ctx.cmd.meet([\"b\", \"a\"])]);\n\
+         return both.every((step) => step.ok);",
+    );
+
+    let output = orno_with_dummy_transport()
+        .args(["run", path.to_str().expect("utf8 path")])
+        .assert()
+        .success();
+
+    assert_eq!(
+        last_event(&envelopes(&output.get_output().stdout))["output"],
+        true
+    );
+}
+
+#[test]
+fn max_parallel_one_runs_fanned_out_commands_one_by_one() {
+    // Long enough for the second command to start early if the limit were ignored.
+    let (_dir, path) = script_file(
+        "nap: { argv: [\"sleep\", \"0.3\"] }",
         "await Promise.all([ctx.cmd.nap(), ctx.cmd.nap()]); return 1;",
     );
-    let path = path.to_str().expect("utf8 path");
 
-    let started = std::time::Instant::now();
-    orno_with_dummy_transport()
-        .args(["run", path])
+    let output = orno_with_dummy_transport()
+        .args([
+            "run",
+            path.to_str().expect("utf8 path"),
+            "--max-parallel",
+            "1",
+        ])
         .assert()
         .success();
-    let parallel = started.elapsed();
 
-    let started = std::time::Instant::now();
-    orno_with_dummy_transport()
-        .args(["run", path, "--max-parallel", "1"])
-        .assert()
-        .success();
-    let serial = started.elapsed();
-
-    assert!(
-        parallel < std::time::Duration::from_millis(1900),
-        "{parallel:?}"
+    let stream = envelopes(&output.get_output().stdout);
+    let order: Vec<_> = stream
+        .iter()
+        .map(|envelope| &envelope["event"])
+        .filter(|event| event["node_kind"] == "cmd")
+        .map(|event| (event["type"].as_str(), event["node_id"].as_str()))
+        .collect();
+    assert_eq!(
+        order,
+        [
+            (Some("node_started"), Some("nap#1")),
+            (Some("node_finished"), Some("nap#1")),
+            (Some("node_started"), Some("nap#2")),
+            (Some("node_finished"), Some("nap#2")),
+        ]
     );
-    assert!(serial >= std::time::Duration::from_secs(2), "{serial:?}");
 }
 
 #[cfg(unix)]

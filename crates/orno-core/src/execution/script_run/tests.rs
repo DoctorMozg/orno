@@ -509,29 +509,27 @@ async fn promise_all_fans_out_with_ids_in_call_order() {
 
 #[tokio::test]
 async fn fan_out_runs_calls_at_the_same_time() {
+    let dir = tempfile::tempdir().expect("tempdir");
     let s = script(
         &spec_json(&json!({ "max_agent_calls": 4, "max_cmd_calls": 4, "timeout_secs": 30 })),
-        "const t = Date.now();\n\
-         await Promise.all([ctx.cmd.sleepy(), ctx.cmd.sleepy()]);\n\
-         return true;",
+        "const both = await Promise.all([ctx.cmd.meet([\"a\", \"b\"]), ctx.cmd.meet([\"b\", \"a\"])]);\n\
+         return both.map((step) => step.ok);",
     );
-    // A spec with a command that sleeps, patched in beside the shared one.
+    // Each call waits for the other's file, so they only finish when both are running.
     let mut spec = s.spec.clone();
     spec.commands.insert(
-        "sleepy".to_string(),
-        serde_json::from_value(json!({ "argv": ["sleep", "0.5"] })).expect("command"),
+        "meet".to_string(),
+        serde_json::from_value(json!({ "argv": [
+            "sh", "-c", "touch \"$0/$1\"; until [ -e \"$0/$2\" ]; do sleep 0.01; done", dir.path()
+        ] }))
+        .expect("command"),
     );
     let s = Script { spec, ..s };
 
-    let started = std::time::Instant::now();
     let done = run_script(&s, FakeTransport::echo(), 4).await;
 
     assert!(done.outcome.ok, "{:?}", done.outcome);
-    assert!(
-        started.elapsed() < Duration::from_millis(900),
-        "two 0.5s calls took {:?}",
-        started.elapsed()
-    );
+    assert_eq!(done.outcome.output, Some(json!([true, true])));
 }
 
 #[tokio::test]
