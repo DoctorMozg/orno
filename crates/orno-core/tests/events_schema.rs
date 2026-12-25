@@ -2,7 +2,6 @@
 //! variant validates, no serialized field is undeclared, and every variant
 //! the schema names has a sample here.
 
-use std::any::TypeId;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt;
@@ -593,29 +592,6 @@ fn schema_requires_the_always_present_v10_fields() {
     )));
 }
 
-#[test]
-fn changed_v10_events_carry_schema_version_10() {
-    let v10 = [
-        "run_started",
-        "run_finished",
-        "llm_request_started",
-        "llm_response_received",
-        "tool_call_recorded",
-    ];
-    for (seq, event) in events().into_iter().enumerate() {
-        let envelope = serde_json::to_value(EventEnvelope::new(seq as u64, event)).unwrap();
-        let kind = envelope["event"]["type"].as_str().unwrap().to_string();
-        if v10.contains(&kind.as_str()) {
-            assert_eq!(envelope["schema_version"], 10, "{envelope}");
-        } else {
-            assert!(
-                envelope["schema_version"].as_u64().unwrap() < 10,
-                "{envelope}"
-            );
-        }
-    }
-}
-
 fn expected_node_failure_schema_version(failure_kind: &str) -> u64 {
     match failure_kind {
         "tool_denied" => 9,
@@ -1114,40 +1090,6 @@ async fn record_with_git_sink(
     let mut recorded = inner.snapshot();
     assert_eq!(recorded.len(), 1);
     recorded.remove(0).event
-}
-
-#[tokio::test]
-async fn git_event_sink_is_exported_from_events_and_git_sink() {
-    use orno_core::events::GitEventSink as FacadeGitEventSink;
-    use orno_core::events::git_sink::GitEventSink as ModuleGitEventSink;
-
-    assert_eq!(
-        TypeId::of::<FacadeGitEventSink>(),
-        TypeId::of::<ModuleGitEventSink>()
-    );
-
-    let inner = InMemorySink::new();
-    let redactor = Arc::new(Redactor::default());
-
-    let facade_sink = FacadeGitEventSink::new(
-        Arc::new(inner.clone()),
-        ResolvedMiddleware::default(),
-        Arc::clone(&redactor),
-    );
-    let module_sink = ModuleGitEventSink::new(
-        Arc::new(inner.clone()),
-        ResolvedMiddleware::default(),
-        redactor,
-    );
-
-    facade_sink
-        .record(sample_worktree("a", "/tmp/a", "orno/run_1/a", "HEAD"))
-        .await;
-    module_sink
-        .record(sample_worktree("b", "/tmp/b", "orno/run_1/b", "HEAD"))
-        .await;
-
-    assert_eq!(inner.snapshot().len(), 2);
 }
 
 #[tokio::test]

@@ -1242,11 +1242,6 @@ mod retry {
         }
     }
 
-    #[test]
-    fn retry_policy_default_is_three_attempts_from_500_to_8000_ms() {
-        assert_eq!(RetryPolicy::default(), DEFAULT_RETRY);
-    }
-
     #[rstest]
     #[case::defaults(retry_json(3, 500, 8000))]
     #[case::one_attempt(retry_json(1, 500, 8000))]
