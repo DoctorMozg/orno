@@ -1087,40 +1087,13 @@ fn validate_command_roots(
 
 /// Infers placement only for a canonical standard checkout confirmed by Git discovery.
 fn managed_worktree_root(repo: &Path) -> Option<PathBuf> {
-    for dir in repo.ancestors() {
-        let git_dir = dir.join(".git");
-        match git_dir.symlink_metadata() {
-            Ok(metadata) if metadata.is_dir() => {
-                if git_common_dir(repo)? != git_dir {
-                    return None;
-                }
-                let worktrees = git_dir.join("orno-worktrees");
-                return match worktrees.symlink_metadata() {
-                    Ok(metadata) if metadata.is_dir() => Some(worktrees),
-                    Err(error) if error.kind() == ErrorKind::NotFound => Some(worktrees),
-                    _ => None,
-                };
-            },
-            // Linked, redirected and unreadable repositories have no static containment proof.
-            Err(error) if error.kind() == ErrorKind::NotFound => {},
-            _ => return None,
-        }
+    let git_dir = git::standard_dir(repo)?;
+    let worktrees = git_dir.join("orno-worktrees");
+    match worktrees.symlink_metadata() {
+        Ok(metadata) if metadata.is_dir() => Some(worktrees),
+        Err(error) if error.kind() == ErrorKind::NotFound => Some(worktrees),
+        _ => None,
     }
-    None
-}
-
-fn git_common_dir(repo: &Path) -> Option<PathBuf> {
-    // Match runtime discovery even when validation is called inside a Git hook.
-    let mut command = git::command();
-    command
-        .arg("-C")
-        .arg(repo)
-        .args(["rev-parse", "--git-common-dir"]);
-    let output = command.into_std().output().ok()?;
-    output.status.success().then_some(())?;
-    repo.join(String::from_utf8_lossy(&output.stdout).trim())
-        .canonicalize()
-        .ok()
 }
 
 /// Holds every descendant to each rooted ancestor's roots, not just its direct parent's,

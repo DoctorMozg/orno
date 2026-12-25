@@ -2,6 +2,10 @@
 //! never a shell, with the scrubbed environment and process-group
 //! supervision commands get.
 
+#[cfg(unix)]
+use std::ffi::OsStr;
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use tokio::process::Command;
@@ -67,6 +71,45 @@ pub(crate) fn command() -> Command {
     let mut cmd = Command::new("git");
     child_env::scrub_in_place(&mut cmd);
     cmd
+}
+
+/// Confirmed `.git` directory of a canonical standard checkout containing `repo`,
+/// or `None` for linked worktrees, bare repositories, redirected git dirs, or non-repos.
+pub(crate) fn standard_dir(repo: &Path) -> Option<PathBuf> {
+    let repo = repo.canonicalize().ok()?;
+    let common = rev_parse_path(&repo, "--git-common-dir")?;
+    if !common.symlink_metadata().ok()?.is_dir()
+        || !repo.ancestors().any(|dir| dir.join(".git") == common)
+    {
+        return None;
+    }
+    let git_dir = rev_parse_path(&repo, "--git-dir")?;
+    let bare = rev_parse_raw(&repo, "--is-bare-repository")?;
+    (git_dir == common && bare == b"false").then_some(common)
+}
+
+fn rev_parse_raw(repo: &Path, flag: &str) -> Option<Vec<u8>> {
+    // Query one flag at a time and strip only Git's trailing line terminator so
+    // checkouts with trailing whitespace, newlines, or non-UTF-8 bytes survive.
+    let mut cmd = command();
+    cmd.arg("-C").arg(repo).args(["rev-parse", flag]);
+    let output = cmd.into_std().output().ok()?;
+    output.status.success().then_some(())?;
+    let bytes = output
+        .stdout
+        .strip_suffix(b"\r\n")
+        .or_else(|| output.stdout.strip_suffix(b"\n"))
+        .unwrap_or(&output.stdout);
+    Some(bytes.to_vec())
+}
+
+fn rev_parse_path(repo: &Path, flag: &str) -> Option<PathBuf> {
+    let bytes = rev_parse_raw(repo, flag)?;
+    #[cfg(unix)]
+    let path = Path::new(OsStr::from_bytes(&bytes));
+    #[cfg(not(unix))]
+    let path = Path::new(std::str::from_utf8(&bytes).ok()?);
+    repo.join(path).canonicalize().ok()
 }
 
 /// Run git at `at` to completion.
