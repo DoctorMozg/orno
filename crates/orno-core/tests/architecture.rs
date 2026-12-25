@@ -45,7 +45,6 @@ const OVERSIZED_FILES: &[(&str, usize)] = &[
     ("orno-core/src/agent/mod.rs", 446),
     ("orno-core/src/agent/subagent.rs", 756),
     ("orno-core/src/events/event.rs", 444),
-    ("orno-core/src/events/redactor.rs", 1_476),
     ("orno-core/src/execution/deferred_mcp.rs", 555),
     ("orno-core/src/execution/mcp_pool.rs", 596),
     ("orno-core/src/execution/run_builder.rs", 1_168),
