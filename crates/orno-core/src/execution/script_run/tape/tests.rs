@@ -1,4 +1,6 @@
-use super::*;
+use std::path::{Path, PathBuf};
+
+use super::script_ref::relative_to;
 
 #[test]
 fn script_path_is_written_from_the_recording_directory() {

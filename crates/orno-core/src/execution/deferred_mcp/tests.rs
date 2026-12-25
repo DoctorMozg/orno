@@ -1,12 +1,14 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use async_trait::async_trait;
 use serde_json::Value;
 use tokio::sync::Notify;
 
 use super::*;
 use crate::error::McpError;
 use crate::events::{Event, EventSink, Redactor};
+use crate::execution::mcp_pool::SHUTDOWN_GRACE;
 use crate::mcp::{McpClient, McpTool, McpToolCallResult};
 
 #[derive(Debug)]

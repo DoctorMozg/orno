@@ -38,14 +38,8 @@ const OVERSIZED_FILES: &[(&str, usize)] = &[
     ("orno-cli/src/commands/run/sdk.rs", 2_543),
     ("orno-cli/src/commands/run/sdk_out.rs", 791),
     ("orno-core/src/events/event.rs", 444),
-    ("orno-core/src/execution/deferred_mcp.rs", 555),
-    ("orno-core/src/execution/mcp_pool.rs", 596),
-    ("orno-core/src/execution/run_builder.rs", 1_168),
     ("orno-core/src/execution/script_run/call.rs", 1_987),
     ("orno-core/src/execution/script_run/mod.rs", 3_563),
-    ("orno-core/src/execution/script_run/tape/mod.rs", 410),
-    ("orno-core/src/execution/script_run/tape/recorder.rs", 489),
-    ("orno-core/src/execution/script_run/tape/replay.rs", 1_011),
 ];
 
 #[test]

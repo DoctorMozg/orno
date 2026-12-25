@@ -1,6 +1,6 @@
 use serde_json::json;
 
-use super::super::{CallLine, CallResult, ScriptRef};
+use super::super::{CallEntry, CallLine, CallResult, ScriptRef, TAPE_FORMAT_VERSION};
 use super::*;
 
 fn load_tape(on_miss: OnMiss, replyless_first: bool) -> ReplayTape {

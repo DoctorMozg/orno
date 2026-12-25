@@ -4,11 +4,14 @@ use std::sync::Mutex;
 use crate::error::LlmError;
 use crate::events::InMemorySink;
 use crate::llm::{LlmRequest, LlmResponse, OrnoChatMessage, OrnoChatToolCall};
-use crate::node::{AgentNodeRequest, NodeRequest};
+use crate::node::{AgentNodeRequest, NodeRequest, ShellExecutor};
 use crate::pipeline::RetryPolicy;
 use async_trait::async_trait;
 use serde_json::{Value, json};
 
+use super::assembly::{
+    BuildLoopAgentArgs, ToolAssembly, assemble_builtin_tools, build_agent_executor,
+};
 use super::*;
 
 const PLAN_RETRY: RetryPolicy = RetryPolicy {
