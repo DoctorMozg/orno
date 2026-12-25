@@ -37,8 +37,6 @@ use orno_core::tool::{CallbackCall, CallbackHub, CallbackReply};
 use serde::{Deserialize, Serialize};
 use serde_json::{Number, Value};
 use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot};
-#[cfg(test)]
-use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout_at};
 
 use super::sdk_hooks::SdkHooks;
@@ -142,10 +140,7 @@ pub(super) struct Session {
     structured_replies: HashMap<String, Arc<StructuredReply>>,
     diag: Arc<DiagnosticPolicy>,
     offline_replay: bool,
-    #[cfg(test)]
-    immediate_observers: HashMap<u64, oneshot::Sender<()>>,
-    #[cfg(all(test, unix))]
-    fixture_candidate: Option<mpsc::UnboundedSender<ExternalSettlement>>,
+    replies: ReplyChannels,
 }
 
 impl std::fmt::Debug for Session {
@@ -239,10 +234,7 @@ impl Session {
             structured_replies: HashMap::new(),
             diag: Arc::new(DiagnosticPolicy::default()),
             offline_replay: false,
-            #[cfg(test)]
-            immediate_observers: HashMap::new(),
-            #[cfg(all(test, unix))]
-            fixture_candidate: None,
+            replies: ReplyChannels::default(),
         };
         let ready = EngineFrame::Ready {
             run_id: &session.run_id,
@@ -315,64 +307,6 @@ impl Session {
         self.structured_replies.get(name).map(Arc::clone)
     }
 
-    #[cfg(test)]
-    pub(super) fn observe_immediate_reply(&mut self, id: u64, tx: oneshot::Sender<()>) {
-        self.immediate_observers.insert(id, tx);
-    }
-
-    #[cfg(test)]
-    fn build_immediate_channel(
-        &mut self,
-    ) -> (
-        mpsc::UnboundedSender<ExternalReply>,
-        mpsc::UnboundedReceiver<ExternalReply>,
-    ) {
-        let mut observers = std::mem::take(&mut self.immediate_observers);
-        let (immediate_tx, immediate_rx) = mpsc::unbounded_channel();
-        if observers.is_empty() {
-            return (immediate_tx, immediate_rx);
-        }
-        let (observed_tx, mut observed_rx) = mpsc::unbounded_channel::<ExternalReply>();
-        tokio::spawn(async move {
-            while let Some(reply) = observed_rx.recv().await {
-                let id = reply.id.get();
-                if immediate_tx.send(reply).is_err() {
-                    break;
-                }
-                if let Some(tx) = observers.remove(&id) {
-                    let _ = tx.send(());
-                }
-            }
-        });
-        (observed_tx, immediate_rx)
-    }
-
-    #[cfg(test)]
-    fn start(self, tasks: &mut JoinSet<()>, redactor: Arc<Redactor>) -> Result<ScriptRun> {
-        let sink = event_sink(self.out.clone());
-        self.start_with_sink(tasks, redactor, sink)
-    }
-
-    #[cfg(test)]
-    pub(super) fn start_with_sink(
-        self,
-        tasks: &mut JoinSet<()>,
-        redactor: Arc<Redactor>,
-        sink: Arc<SdkEventSink>,
-    ) -> Result<ScriptRun> {
-        let started = StdoutFrame::json(&EngineFrame::Started, FrameGate::None)?;
-        if let Err(error) = self.out.enqueue_line(started)
-            && !self.out.is_broken()
-        {
-            return Err(error).context("queuing the SDK started frame");
-        }
-        let (events, receiver) = mpsc::unbounded_channel();
-        tasks.spawn(async move {
-            self.run_bridge_task(events, redactor, sink, None).await;
-        });
-        Ok(ScriptRun::external(receiver))
-    }
-
     pub(super) fn start_managed(
         self,
         redactor: Arc<Redactor>,
@@ -386,7 +320,7 @@ impl Session {
         let (events, receiver) = mpsc::unbounded_channel();
         let (cutoff_tx, cutoff_rx) = oneshot::channel();
         let task = tokio::spawn(async move {
-            self.run_bridge_task(events, redactor, sink, Some(cutoff_rx))
+            self.run_bridge_task(events, redactor, sink, cutoff_rx)
                 .await;
         });
         let handle = BridgeHandle {
@@ -402,32 +336,27 @@ impl Session {
         events: mpsc::UnboundedSender<ScriptEvent>,
         redactor: Arc<Redactor>,
         sink: Arc<SdkEventSink>,
-        cutoff: Option<oneshot::Receiver<()>>,
+        cutoff: oneshot::Receiver<()>,
     ) {
-        let (candidates_tx, mut candidates_rx) = mpsc::unbounded_channel();
-        #[cfg(all(test, unix))]
-        let candidates_tx = self.fixture_candidate.take().unwrap_or(candidates_tx);
-        #[cfg(test)]
-        let (immediate_tx, mut immediate_rx) = self.build_immediate_channel();
-        #[cfg(not(test))]
-        let (immediate_tx, mut immediate_rx) = mpsc::unbounded_channel();
+        let ReplyChannels {
+            sender,
+            mut candidates,
+            mut immediate,
+        } = std::mem::take(&mut self.replies);
         let channels = BridgeChannels {
             events,
-            sender: ReplySender::Dual {
-                candidates: candidates_tx,
-                immediate: immediate_tx,
-            },
+            sender,
             redactor: Arc::clone(&redactor),
         };
         let mut ctx = BridgeContext {
             session: &mut self,
             redactor: redactor.as_ref(),
-            cutoff,
+            cutoff: Some(cutoff),
         };
-        let mut replies = ReplyReceiver::Dual {
+        let mut replies = ReplyReceiver {
             sink: &sink,
-            candidates: &mut candidates_rx,
-            immediate: &mut immediate_rx,
+            candidates: &mut candidates,
+            immediate: &mut immediate,
         };
         run_bridge(&mut ctx, &channels, &mut replies).await;
     }
@@ -497,71 +426,58 @@ fn read_requests(incoming: &mpsc::Sender<Result<Incoming>>) -> bool {
     terminal
 }
 
-enum ReplySender {
-    Dual {
-        candidates: mpsc::UnboundedSender<ExternalSettlement>,
-        immediate: mpsc::UnboundedSender<ExternalReply>,
-    },
-    #[cfg(test)]
-    Settlement(mpsc::UnboundedSender<ExternalSettlement>),
-    #[cfg(test)]
-    Legacy(mpsc::UnboundedSender<ExternalReply>),
+/// The paths a finished call's reply can take back to the bridge.
+struct ReplyChannels {
+    sender: ReplySender,
+    candidates: mpsc::UnboundedReceiver<ExternalSettlement>,
+    immediate: mpsc::UnboundedReceiver<ExternalReply>,
+}
+
+impl Default for ReplyChannels {
+    fn default() -> Self {
+        let (candidates_tx, candidates) = mpsc::unbounded_channel();
+        let (immediate_tx, immediate) = mpsc::unbounded_channel();
+        Self {
+            sender: ReplySender {
+                candidates: candidates_tx,
+                immediate: immediate_tx,
+            },
+            candidates,
+            immediate,
+        }
+    }
+}
+
+struct ReplySender {
+    candidates: mpsc::UnboundedSender<ExternalSettlement>,
+    immediate: mpsc::UnboundedSender<ExternalReply>,
 }
 
 impl ReplySender {
     fn for_call(&self, id: NonZeroU64) -> Self {
         #[cfg(not(feature = "test-transport"))]
         let _ = id;
-        match self {
-            Self::Dual {
-                candidates,
-                immediate,
-            } => {
-                let candidates = candidates.clone();
-                #[cfg(feature = "test-transport")]
-                let candidates = test_reply_gate(id, candidates);
-                Self::Dual {
-                    candidates,
-                    immediate: immediate.clone(),
-                }
-            },
-            #[cfg(test)]
-            Self::Settlement(sender) => {
-                let sender = sender.clone();
-                #[cfg(feature = "test-transport")]
-                let sender = test_reply_gate(id, sender);
-                Self::Settlement(sender)
-            },
-            #[cfg(test)]
-            Self::Legacy(sender) => Self::Legacy(sender.clone()),
+        let candidates = self.candidates.clone();
+        #[cfg(feature = "test-transport")]
+        let candidates = test_reply_gate(id, candidates);
+        Self {
+            candidates,
+            immediate: self.immediate.clone(),
         }
     }
 
     fn host_call(self, id: NonZeroU64, request: CallRequest) -> Result<HostCall, ScriptError> {
-        match self {
-            Self::Dual {
-                candidates,
-                immediate,
-            } => Ok(HostCall::external_with_settlement(id, request, candidates)?
-                .with_immediate_replies(immediate)),
-            #[cfg(test)]
-            Self::Settlement(candidates) => {
-                HostCall::external_with_settlement(id, request, candidates)
-            },
-            #[cfg(test)]
-            Self::Legacy(replies) => HostCall::external(id, request, replies),
-        }
+        Ok(
+            HostCall::external_with_settlement(id, request, self.candidates)?
+                .with_immediate_replies(self.immediate),
+        )
     }
 }
 
-enum ReplyReceiver<'a> {
-    Dual {
-        sink: &'a SdkEventSink,
-        candidates: &'a mut mpsc::UnboundedReceiver<ExternalSettlement>,
-        immediate: &'a mut mpsc::UnboundedReceiver<ExternalReply>,
-    },
-    #[cfg(test)]
-    Legacy(&'a mut mpsc::UnboundedReceiver<ExternalReply>),
+struct ReplyReceiver<'a> {
+    sink: &'a SdkEventSink,
+    candidates: &'a mut mpsc::UnboundedReceiver<ExternalSettlement>,
+    immediate: &'a mut mpsc::UnboundedReceiver<ExternalReply>,
 }
 
 enum BridgeReply {
@@ -569,77 +485,35 @@ enum BridgeReply {
     Immediate(ExternalReply),
 }
 
-impl<'a> ReplyReceiver<'a> {
-    fn sink(&self) -> Option<&'a SdkEventSink> {
-        match self {
-            Self::Dual { sink, .. } => Some(sink),
-            #[cfg(test)]
-            Self::Legacy(_) => None,
-        }
-    }
-
+impl ReplyReceiver<'_> {
     async fn recv(&mut self) -> Option<BridgeReply> {
-        match self {
-            Self::Dual {
-                candidates,
-                immediate,
-                ..
-            } => tokio::select! {
-                biased;
-                Some(reply) = immediate.recv() => Some(BridgeReply::Immediate(reply)),
-                Some(candidate) = candidates.recv() => Some(BridgeReply::Settlement(candidate)),
-                else => None,
-            },
-            #[cfg(test)]
-            Self::Legacy(replies) => replies.recv().await.map(BridgeReply::Immediate),
+        tokio::select! {
+            biased;
+            Some(reply) = self.immediate.recv() => Some(BridgeReply::Immediate(reply)),
+            Some(candidate) = self.candidates.recv() => Some(BridgeReply::Settlement(candidate)),
+            else => None,
         }
     }
 
     fn try_recv(&mut self) -> Option<BridgeReply> {
-        match self {
-            Self::Dual {
-                candidates,
-                immediate,
-                ..
-            } => immediate
-                .try_recv()
-                .ok()
-                .map(BridgeReply::Immediate)
-                .or_else(|| candidates.try_recv().ok().map(BridgeReply::Settlement)),
-            #[cfg(test)]
-            Self::Legacy(replies) => replies.try_recv().ok().map(BridgeReply::Immediate),
-        }
+        self.immediate
+            .try_recv()
+            .ok()
+            .map(BridgeReply::Immediate)
+            .or_else(|| self.candidates.try_recv().ok().map(BridgeReply::Settlement))
     }
 
     fn try_recv_immediate(&mut self) -> Option<ExternalReply> {
-        match self {
-            Self::Dual { immediate, .. } => immediate.try_recv().ok(),
-            #[cfg(test)]
-            Self::Legacy(replies) => replies.try_recv().ok(),
-        }
+        self.immediate.try_recv().ok()
     }
 
     fn len(&self) -> usize {
-        match self {
-            Self::Dual {
-                candidates,
-                immediate,
-                ..
-            } => immediate.len() + candidates.len(),
-            #[cfg(test)]
-            Self::Legacy(replies) => replies.len(),
-        }
+        self.immediate.len() + self.candidates.len()
     }
 
     fn retire_candidates(&mut self) {
-        match self {
-            Self::Dual { candidates, .. } => {
-                candidates.close();
-                while candidates.try_recv().is_ok() {}
-            },
-            #[cfg(test)]
-            Self::Legacy(_) => {},
-        }
+        self.candidates.close();
+        while self.candidates.try_recv().is_ok() {}
     }
 }
 
@@ -677,37 +551,6 @@ async fn await_cutoff(cutoff: &mut Option<oneshot::Receiver<()>>) {
             *cutoff = None;
         },
         None => std::future::pending::<()>().await,
-    }
-}
-
-#[cfg(test)]
-async fn bridge(
-    session: &mut Session,
-    events: &mpsc::UnboundedSender<ScriptEvent>,
-    redactor: &Arc<Redactor>,
-) -> Result<Option<Value>, ScriptError> {
-    let (sender, mut replies) = mpsc::unbounded_channel();
-    let channels = BridgeChannels {
-        events: events.clone(),
-        sender: ReplySender::Legacy(sender),
-        redactor: Arc::clone(redactor),
-    };
-    let mut ctx = BridgeContext {
-        session,
-        redactor: redactor.as_ref(),
-        cutoff: None,
-    };
-    let mut in_flight = InFlight::default();
-    match drive_bridge(
-        &mut ctx,
-        &channels,
-        &mut ReplyReceiver::Legacy(&mut replies),
-        &mut in_flight,
-    )
-    .await
-    {
-        BridgeExit::Finished(result) => result,
-        BridgeExit::Cutoff => Err(ScriptError::Cancelled),
     }
 }
 
@@ -878,7 +721,7 @@ async fn next_request(
         }
         let writing = in_flight.writing.is_some();
         let settling = in_flight.settling.is_some();
-        let sink = replies.sink();
+        let sink = replies.sink;
         tokio::select! {
             biased;
             () = ctx.session.out.broken() => return Err(stdout_stopped()),
@@ -1447,27 +1290,6 @@ impl InFlight {
 
     /// Stops callback dispatch and gives cancelled calls time to reply before failing
     /// callbacks whose frames have already been written.
-    #[cfg(test)]
-    async fn settle(
-        &mut self,
-        session: &mut Session,
-        replies: &mut mpsc::UnboundedReceiver<ExternalReply>,
-        redactor: &Redactor,
-    ) -> Result<(), ScriptError> {
-        let mut ctx = BridgeContext {
-            session,
-            redactor,
-            cutoff: None,
-        };
-        match self
-            .settle_replies(&mut ctx, &mut ReplyReceiver::Legacy(replies))
-            .await
-        {
-            SettleExit::Done(result) => result,
-            SettleExit::Cutoff => Ok(()),
-        }
-    }
-
     async fn settle_replies(
         &mut self,
         ctx: &mut BridgeContext<'_>,
@@ -1540,13 +1362,13 @@ impl InFlight {
         redactor: &Redactor,
     ) -> Result<(), ScriptError> {
         let queued = replies.len();
-        self.flush_reply(replies.sink(), redactor).await?;
+        self.flush_reply(replies.sink, redactor).await?;
         for _ in 0..queued {
             let Some(reply) = replies.try_recv() else {
                 break;
             };
             self.receive_reply(out, redactor, reply)?;
-            if !self.flush_reply(replies.sink(), redactor).await? {
+            if !self.flush_reply(replies.sink, redactor).await? {
                 return Ok(());
             }
         }
@@ -1554,7 +1376,7 @@ impl InFlight {
             && let Some(reply) = replies.recv().await
         {
             self.receive_reply(out, redactor, reply)?;
-            if !self.flush_reply(replies.sink(), redactor).await? {
+            if !self.flush_reply(replies.sink, redactor).await? {
                 break;
             }
         }
@@ -1563,7 +1385,7 @@ impl InFlight {
 
     async fn flush_reply(
         &mut self,
-        sink: Option<&SdkEventSink>,
+        sink: &SdkEventSink,
         redactor: &Redactor,
     ) -> Result<bool, ScriptError> {
         if self.settling.is_some() {
@@ -2112,11 +1934,6 @@ async fn wait_for_flush(
         .context("writing an SDK run response")
 }
 
-#[cfg(test)]
-fn event_sink(out: SdkOut) -> Arc<SdkEventSink> {
-    SdkEventSink::new(out, None)
-}
-
 pub(super) struct SdkEventSink {
     out: SdkOut,
     redactor: Option<Arc<Redactor>>,
@@ -2137,10 +1954,7 @@ struct SettlementSlot<'a> {
     permit: OwnedSemaphorePermit,
 }
 
-async fn reserve_settlement(
-    sink: Option<&SdkEventSink>,
-) -> Result<SettlementSlot<'_>, ScriptError> {
-    let sink = sink.expect("a settlement has a shared event sink");
+async fn reserve_settlement(sink: &SdkEventSink) -> Result<SettlementSlot<'_>, ScriptError> {
     let seq = sink.seq.lock().await;
     let permit = sink
         .out
@@ -2755,12 +2569,11 @@ pub(in crate::commands::run) mod tests {
     use serde_json::{Value, json};
     use tokio::sync::mpsc::{self, UnboundedReceiver};
     use tokio::sync::oneshot;
-    use tokio::task::JoinSet;
 
     use super::{
         AgentCall, CANCEL_SETTLE_GRACE, DiagnosticPolicy, FrameGate, HostKind, InFlight, Incoming,
-        PendingCall, ReplyPhase, ReplyWindow, STDOUT_STOPPED, SdkOut, Session, StdoutFrame, bridge,
-        callback_frame, wait_for_flush,
+        PendingCall, ReplyChannels, ReplyPhase, ReplyWindow, STDOUT_STOPPED, SdkOut, Session,
+        StdoutFrame, callback_frame, wait_for_flush,
     };
     use crate::commands::run::sdk_hooks::SdkHooks;
 
@@ -2779,7 +2592,11 @@ pub(in crate::commands::run) mod tests {
     ) {
         let (frames, incoming) = mpsc::channel(1);
         let (connection, disconnected) = oneshot::channel();
-        let (fixture_candidate, held) = mpsc::unbounded_channel();
+        let (candidates, held) = mpsc::unbounded_channel();
+        let mut replies = ReplyChannels::default();
+        if hold_candidate {
+            replies.sender.candidates = candidates;
+        }
         let call = serde_json::from_value(json!({
             "type": "call", "id": 41, "kind": "cmd", "name": "failed", "payload": {}
         }))
@@ -2801,8 +2618,7 @@ pub(in crate::commands::run) mod tests {
                 structured_replies: HashMap::new(),
                 diag: Arc::new(DiagnosticPolicy::default()),
                 offline_replay: false,
-                immediate_observers: HashMap::new(),
-                fixture_candidate: hold_candidate.then_some(fixture_candidate),
+                replies,
             },
             connection,
             held,
@@ -3047,7 +2863,7 @@ pub(in crate::commands::run) mod tests {
 
         let captured = CapturedFrames::default();
         let out = SdkOut::new(captured.clone(), 4096).expect("start writer");
-        let sink = super::event_sink(out.clone());
+        let sink = event_sink(out.clone());
         let redactor = Arc::new(Redactor::default());
         let (runner, inputs) = settlement_runner(sink.clone(), redactor.clone());
         let (events, incoming) = mpsc::unbounded_channel();
@@ -3231,11 +3047,78 @@ pub(in crate::commands::run) mod tests {
             structured_replies: HashMap::new(),
             diag: Arc::new(DiagnosticPolicy::default()),
             offline_replay: false,
-            immediate_observers: HashMap::new(),
-            #[cfg(unix)]
-            fixture_candidate: None,
+            replies: ReplyChannels::default(),
         };
         (session, frames)
+    }
+
+    fn event_sink(out: SdkOut) -> Arc<super::SdkEventSink> {
+        super::SdkEventSink::new(out, None)
+    }
+
+    fn start_bridge(
+        session: Session,
+        redactor: &Arc<Redactor>,
+    ) -> (super::ScriptRun, super::BridgeHandle) {
+        let sink = event_sink(session.out.clone());
+        session
+            .start_managed(Arc::clone(redactor), sink)
+            .expect("start the SDK bridge")
+    }
+
+    async fn next_call(script: &mut super::ScriptRun) -> super::HostCall {
+        match tokio::time::timeout(STEP_BOUND, script.next()).await {
+            Ok(Some(ScriptEvent::Call(call))) => call,
+            other => panic!("the call never reached the runner: {other:?}"),
+        }
+    }
+
+    /// The bridge's result, once its task has also stopped.
+    async fn bridge_result(
+        mut script: super::ScriptRun,
+        handle: super::BridgeHandle,
+    ) -> Result<Option<Value>, ScriptError> {
+        let event = tokio::time::timeout(STEP_BOUND, script.next())
+            .await
+            .expect("the bridge ends");
+        let Some(ScriptEvent::Finished(result)) = event else {
+            panic!("expected the bridge's result, got {event:?}");
+        };
+        handle.drain().await;
+        result
+    }
+
+    /// Gives the bridge task its turn and checks it neither ended nor sent another call.
+    async fn assert_bridge_idle(script: &mut super::ScriptRun) {
+        tokio::task::yield_now().await;
+        let mut next = std::pin::pin!(script.next());
+        let polled = poll_once(&mut next).await;
+        assert!(polled.is_pending(), "{polled:?}");
+    }
+
+    /// Runs settlement alone, with `replies` as the calls' direct answers.
+    async fn settle(
+        in_flight: &mut InFlight,
+        session: &mut Session,
+        replies: &mut UnboundedReceiver<ExternalReply>,
+        redactor: &Redactor,
+    ) -> Result<(), ScriptError> {
+        let sink = event_sink(session.out.clone());
+        let (_candidates, mut candidates) = mpsc::unbounded_channel();
+        let mut ctx = super::BridgeContext {
+            session,
+            redactor,
+            cutoff: None,
+        };
+        let mut replies = super::ReplyReceiver {
+            sink: &sink,
+            candidates: &mut candidates,
+            immediate: replies,
+        };
+        match in_flight.settle_replies(&mut ctx, &mut replies).await {
+            super::SettleExit::Done(result) => result,
+            super::SettleExit::Cutoff => panic!("settlement was cut off without a cutoff"),
+        }
     }
 
     fn register_agent(in_flight: &mut InFlight, node_id: &str) {
@@ -3321,7 +3204,12 @@ pub(in crate::commands::run) mod tests {
             flushed,
         }));
         let redactor = Redactor::default();
-        let mut settle = std::pin::pin!(in_flight.settle(&mut session, &mut replies, &redactor));
+        let mut settle = std::pin::pin!(settle(
+            &mut in_flight,
+            &mut session,
+            &mut replies,
+            &redactor
+        ));
         assert!(
             settle
                 .as_mut()
@@ -3370,21 +3258,14 @@ pub(in crate::commands::run) mod tests {
         let (hub, calls) = CallbackHub::new();
         let handler = lookup(&hub);
         let bash_env = BashEnv::default();
-        let (mut session, frames) = session(&hub, calls);
-        let (events, mut script) = mpsc::unbounded_channel();
-        let redactor = Arc::new(Redactor::default());
-        let bridge = bridge(&mut session, &events, &redactor);
-        tokio::pin!(bridge);
+        let (session, frames) = session(&hub, calls);
+        let (mut script, handle) = start_bridge(session, &Arc::new(Redactor::default()));
         frames
             .send(frame(json!({"type": "call", "id": 1, "kind": "agent",
                 "name": "drafter", "payload": {"prompt": "draft"}})))
             .await
             .expect("the bridge reads frames");
-        let Some(ScriptEvent::Call(cancelled)) =
-            beside(bridge.as_mut(), "the bridge", script.recv()).await
-        else {
-            panic!("call 1 never reached the runner");
-        };
+        let cancelled = next_call(&mut script).await;
         frames
             .send(frame(json!({"type": "cancel", "id": 1})))
             .await
@@ -3398,13 +3279,14 @@ pub(in crate::commands::run) mod tests {
             .expect("the bridge reads frames");
         let terminal_sent = Instant::now();
 
-        assert_run_ended(&beside(bridge.as_mut(), "the bridge", &mut sibling).await);
-        let late = handler.invoke(invocation(&bash_env), json!({"q": "grace"}));
-        assert_run_ended(&beside(bridge.as_mut(), "the bridge", late).await);
+        {
+            let mut ended = std::pin::pin!(script.next());
+            assert_run_ended(&beside(ended.as_mut(), "the bridge", &mut sibling).await);
+            let late = handler.invoke(invocation(&bash_env), json!({"q": "grace"}));
+            assert_run_ended(&beside(ended.as_mut(), "the bridge", late).await);
+        }
         cancelled.reject(&json!({"kind": "cancelled", "reason": "cancelled by the embedder"}));
-        let ended = tokio::time::timeout(STEP_BOUND, bridge)
-            .await
-            .expect("the bridge ends once the cancelled call replied");
+        let ended = bridge_result(script, handle).await;
         assert!(
             terminal_sent.elapsed() < CANCEL_SETTLE_GRACE,
             "the {CANCEL_SETTLE_GRACE:?} grace, not the cancelled reply, ended settlement"
@@ -3558,24 +3440,16 @@ pub(in crate::commands::run) mod tests {
         let bash_env = BashEnv::default();
         let (pending, mut invocation) = queued_call(&handler, &bash_env, &mut calls).await;
         let (mut session, frames) = session(&hub, calls);
-        let (events, mut script) = mpsc::unbounded_channel();
         session.out = SdkOut::stdout().expect("SDK stdout");
         let out = session.out.clone();
-        let redactor = Arc::new(Redactor::default());
-        // Isolate bridge priority from Tokio's cooperative polling budget.
-        let bridge = tokio::task::unconstrained(bridge(&mut session, &events, &redactor));
-        tokio::pin!(bridge);
+        let (mut script, handle) = start_bridge(session, &Arc::new(Redactor::default()));
         frames
             .try_send(frame(json!({"type": "call", "id": 1, "kind": "agent",
                 "name": "helper", "payload": {"prompt": "draft"}})))
             .expect("submit the cancellable agent");
-        let Some(ScriptEvent::Call(agent)) =
-            beside(bridge.as_mut(), "the bridge", script.recv()).await
-        else {
-            panic!("agent call never reached the runner");
-        };
+        let agent = next_call(&mut script).await;
 
-        enqueue_reply_backlog(bridge.as_mut(), &frames, &mut script, &out).await;
+        enqueue_reply_backlog(&frames, &mut script, &out).await;
         frames
             .try_send(frame(json!({"type": "cancel", "id": 1})))
             .expect("submit the cancel during reply traffic");
@@ -3588,7 +3462,10 @@ pub(in crate::commands::run) mod tests {
                 .poll(&mut Context::from_waker(&waker))
                 .is_pending()
         );
-        beside(bridge.as_mut(), "the bridge", retired.0.notified()).await;
+        {
+            let ended = std::pin::pin!(script.next());
+            beside(ended, "the bridge", retired.0.notified()).await;
+        }
         let result = tokio::time::timeout(STEP_BOUND, invocation)
             .await
             .expect("retirement wakes the callback waiter");
@@ -3604,21 +3481,17 @@ pub(in crate::commands::run) mod tests {
         frames
             .try_send(frame(json!({"type": "finish", "output": "done"})))
             .expect("submit finish");
-        let result = tokio::time::timeout(STEP_BOUND, bridge)
+        let result = bridge_result(script, handle)
             .await
-            .expect("finish progresses after reply traffic")
             .expect("successful finish");
         assert_eq!(result, Some(json!("done")));
     }
 
-    async fn enqueue_reply_backlog<H>(
-        mut bridge: Pin<&mut H>,
+    async fn enqueue_reply_backlog(
         frames: &mpsc::Sender<anyhow::Result<Incoming>>,
-        script: &mut UnboundedReceiver<ScriptEvent>,
+        script: &mut super::ScriptRun,
         out: &SdkOut,
-    ) where
-        H: Future<Output: std::fmt::Debug>,
-    {
+    ) {
         let mut commands = Vec::new();
         for burst in 0..8 {
             for index in 0..8 {
@@ -3629,12 +3502,7 @@ pub(in crate::commands::run) mod tests {
                     .expect("fill the inbound queue");
             }
             for _ in 0..8 {
-                let Some(ScriptEvent::Call(command)) =
-                    beside(bridge.as_mut(), "the bridge", script.recv()).await
-                else {
-                    panic!("command call never reached the runner");
-                };
-                commands.push(command);
+                commands.push(next_call(script).await);
             }
         }
         // Establish reply traffic before racing the remaining backlog with the inbound cancel.
@@ -3643,7 +3511,7 @@ pub(in crate::commands::run) mod tests {
             .next()
             .expect("first command")
             .resolve(&json!({"ok":true,"stdout":"done","stderr":""}));
-        assert!(poll_once(&mut bridge).await.is_pending());
+        assert_bridge_idle(script).await;
         tokio::time::timeout(
             STEP_BOUND,
             wait_for_flush(
@@ -3674,7 +3542,7 @@ pub(in crate::commands::run) mod tests {
 
         {
             let redactor = Redactor::default();
-            let settle = in_flight.settle(&mut session, &mut replies, &redactor);
+            let settle = settle(&mut in_flight, &mut session, &mut replies, &redactor);
             tokio::pin!(settle);
             assert_run_ended(&beside(settle.as_mut(), "settlement", &mut sibling).await);
             let late = handler.invoke(invocation(&bash_env), json!({"q": "grace"}));
@@ -3730,7 +3598,12 @@ pub(in crate::commands::run) mod tests {
         let (reply_tx, mut replies) = mpsc::unbounded_channel();
 
         let redactor = Redactor::default();
-        let mut settle = Box::pin(in_flight.settle(&mut session, &mut replies, &redactor));
+        let mut settle = Box::pin(settle(
+            &mut in_flight,
+            &mut session,
+            &mut replies,
+            &redactor,
+        ));
         for round in 0..3 {
             assert!(
                 poll_once(&mut settle).await.is_pending(),
@@ -3793,7 +3666,7 @@ pub(in crate::commands::run) mod tests {
         tokio::pin!(holder);
         {
             let redactor = Redactor::default();
-            let settle = in_flight.settle(&mut session, &mut replies, &redactor);
+            let settle = settle(&mut in_flight, &mut session, &mut replies, &redactor);
             tokio::pin!(settle);
             let settled = beside(settle.as_mut(), "settlement", async {
                 tokio::time::sleep(CANCEL_SETTLE_GRACE / 2).await;
@@ -3857,8 +3730,7 @@ pub(in crate::commands::run) mod tests {
                 .expect("buffer the large reply before settlement");
         }
         let started = Instant::now();
-        in_flight
-            .settle(&mut session, &mut replies, &redactor)
+        settle(&mut in_flight, &mut session, &mut replies, &redactor)
             .await
             .expect("settlement succeeded");
         let elapsed = started.elapsed();
@@ -4113,11 +3985,23 @@ pub(in crate::commands::run) mod tests {
             structured_replies: HashMap::new(),
             diag: Arc::new(DiagnosticPolicy::default()),
             offline_replay: false,
-            immediate_observers: HashMap::new(),
-            #[cfg(unix)]
-            fixture_candidate: None,
+            replies: ReplyChannels::default(),
         };
         (session, requests)
+    }
+
+    const STARTED_LINE: &[u8] = b"{\"type\":\"started\"}\n";
+
+    async fn flush_started(out: &SdkOut) {
+        let receipt = out
+            .enqueue_frame(StdoutFrame::new(Vec::new(), FrameGate::None))
+            .expect("queue the writer barrier");
+        assert!(
+            tokio::time::timeout(STEP_BOUND, wait_for_flush(receipt))
+                .await
+                .expect("flush the started frame")
+                .expect("stdout is open")
+        );
     }
 
     #[tokio::test]
@@ -4127,7 +4011,10 @@ pub(in crate::commands::run) mod tests {
         struct FailingWriter(Arc<AtomicUsize>);
 
         impl Write for FailingWriter {
-            fn write(&mut self, _bytes: &[u8]) -> io::Result<usize> {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if bytes == STARTED_LINE {
+                    return Ok(bytes.len());
+                }
                 self.0.fetch_add(1, Ordering::Relaxed);
                 Err(io::Error::from(io::ErrorKind::BrokenPipe))
             }
@@ -4139,17 +4026,13 @@ pub(in crate::commands::run) mod tests {
 
         let writes = Arc::new(AtomicUsize::new(0));
         let out = SdkOut::new(FailingWriter(Arc::clone(&writes)), 1024).expect("start writer");
-        let (mut session, requests) = session_with_output(out.clone());
-        let (events, _received_events) = mpsc::unbounded_channel();
-        let redactor = Arc::new(Redactor::default());
-        let mut bridge = std::pin::pin!(bridge(&mut session, &events, &redactor));
-        let first_poll = std::future::poll_fn(|cx| Poll::Ready(bridge.as_mut().poll(cx))).await;
-        assert!(first_poll.is_pending(), "{first_poll:?}");
+        let (session, requests) = session_with_output(out.clone());
+        let (mut script, handle) = start_bridge(session, &Arc::new(Redactor::default()));
+        flush_started(&out).await;
+        assert_bridge_idle(&mut script).await;
 
         out.enqueue(br#"{"type":"event"}"#.to_vec());
-        let result = tokio::time::timeout(Duration::from_secs(5), bridge)
-            .await
-            .expect("stdout failure must wake the idle bridge");
+        let result = bridge_result(script, handle).await;
         drop(requests);
 
         assert!(matches!(result, Err(ScriptError::Engine(message)) if message == STDOUT_STOPPED));
@@ -4288,20 +4171,21 @@ pub(in crate::commands::run) mod tests {
         ] {
             requests.try_send(request).expect("queue SDK request");
         }
-        drop(requests);
 
-        let (events, mut received) = mpsc::unbounded_channel();
-        let redactor = Arc::new(Redactor::default());
-        let result = tokio::time::timeout(STEP_BOUND, bridge(&mut session, &events, &redactor))
-            .await
-            .expect("bridge consumes every request before EOF");
-        assert!(matches!(result, Err(ScriptError::Cancelled)), "{result:?}");
-        let ScriptEvent::Call(call) = received.try_recv().expect("bridge admitted the call") else {
-            panic!("expected the agent call");
-        };
+        let (mut script, handle) = start_bridge(session, &Arc::new(Redactor::default()));
+        let call = next_call(&mut script).await;
         assert_eq!(call.node_id(), SDK_HOOK_CONTEXT.node_id);
+        // The sibling's answer comes last, so the late one has been read by now.
+        let answered = tokio::time::timeout(STEP_BOUND, sibling)
+            .await
+            .expect("the bridge reads every hook answer");
+        assert_eq!(answered, Ok(()));
         assert_eq!(poll_once(&mut held).await, Poll::Pending);
-        assert_eq!(poll_once(&mut sibling).await, Poll::Ready(Ok(())));
+
+        drop(requests);
+        let result = bridge_result(script, handle).await;
+        assert!(matches!(result, Err(ScriptError::Cancelled)), "{result:?}");
+        assert_eq!(poll_once(&mut held).await, Poll::Pending);
     }
 
     #[tokio::test]
@@ -4313,16 +4197,18 @@ pub(in crate::commands::run) mod tests {
         let mut waiter = hub.before_llm_call(&SDK_HOOK_CONTEXT, LlmCallKind::Turn);
         assert_eq!(poll_once(&mut waiter).await, Poll::Pending);
 
-        let mut tasks = JoinSet::new();
-        let _run = session
-            .start(&mut tasks, Arc::new(Redactor::default()))
-            .expect("start the SDK bridge");
+        let (mut script, _handle) = start_bridge(session, &Arc::new(Redactor::default()));
         drop(requests);
-        tokio::time::timeout(STEP_BOUND, tasks.join_next())
+        let ended = tokio::time::timeout(STEP_BOUND, script.next())
             .await
-            .expect("the bridge exits after EOF")
-            .expect("bridge task")
-            .expect("bridge task exits normally");
+            .expect("the bridge ends after EOF");
+        assert!(
+            matches!(
+                ended,
+                Some(ScriptEvent::Finished(Err(ScriptError::Cancelled)))
+            ),
+            "{ended:?}"
+        );
 
         assert_eq!(
             poll_once(&mut waiter).await,
@@ -4531,7 +4417,7 @@ pub(in crate::commands::run) mod tests {
     async fn sdk_settlement_preserves_captured_timeout_output() {
         let captured = CapturedFrames::default();
         let out = SdkOut::new(captured.clone(), 4096).expect("start writer");
-        let sink = super::event_sink(out.clone());
+        let sink = event_sink(out.clone());
         let redactor = Arc::new(Redactor::default());
         let (runner, inputs) = settlement_repair_runner(
             sink.clone(),
@@ -4651,7 +4537,7 @@ pub(in crate::commands::run) mod tests {
     #[tokio::test]
     async fn sdk_settlement_redacts_failed_command_diagnostics_at_admission() {
         let (out, captured, first_flush, resume) = PausedSettlementWriter::start();
-        let sink = super::event_sink(out.clone());
+        let sink = event_sink(out.clone());
         let redactor = Arc::new(Redactor::default());
         let (runner, inputs) = settlement_repair_runner(
             sink.clone(),
@@ -4761,7 +4647,7 @@ pub(in crate::commands::run) mod tests {
     async fn duplicate_sequence_flushes_only_a_redacted_reply_and_retires_the_sdk_call() {
         let (out, captured, duplicate_flush, release_duplicate) =
             PausedSettlementWriter::start_holding(Some(42));
-        let sink = super::event_sink(out.clone());
+        let sink = event_sink(out.clone());
         let redactor = Arc::new(Redactor::default());
         let (runner, inputs) = settlement_repair_runner(
             sink.clone(),
@@ -4850,7 +4736,7 @@ pub(in crate::commands::run) mod tests {
         duplicate_flush: oneshot::Receiver<()>,
     ) {
         {
-            let mut flush = std::pin::pin!(in_flight.flush_reply(Some(sink), redactor));
+            let mut flush = std::pin::pin!(in_flight.flush_reply(sink, redactor));
             beside(flush.as_mut(), "duplicate reply flush", duplicate_flush)
                 .await
                 .expect("duplicate reply flush is held");
@@ -4871,7 +4757,7 @@ pub(in crate::commands::run) mod tests {
         redactor: &Redactor,
         release_duplicate: std::sync::mpsc::Sender<()>,
     ) {
-        let mut flush = std::pin::pin!(in_flight.flush_reply(Some(sink), redactor));
+        let mut flush = std::pin::pin!(in_flight.flush_reply(sink, redactor));
         assert!(poll_once(&mut flush).await.is_pending());
         release_duplicate.send(()).expect("release duplicate flush");
         assert!(
@@ -4944,7 +4830,7 @@ pub(in crate::commands::run) mod tests {
     }
 
     async fn settlement_slot(sink: &super::SdkEventSink) -> super::SettlementSlot<'_> {
-        tokio::time::timeout(STEP_BOUND, super::reserve_settlement(Some(sink)))
+        tokio::time::timeout(STEP_BOUND, super::reserve_settlement(sink))
             .await
             .expect("settlement gets a slot")
             .expect("reserve event capacity")
@@ -4995,7 +4881,7 @@ pub(in crate::commands::run) mod tests {
         let captured = CapturedFrames::default();
         let out = SdkOut::new(captured.clone(), 4096).expect("start writer");
         let sink = Arc::new(HoldRunnerFinish {
-            sink: super::event_sink(out.clone()),
+            sink: event_sink(out.clone()),
             entered: tokio::sync::Notify::new(),
             release: tokio::sync::Notify::new(),
             published: tokio::sync::Notify::new(),
@@ -5177,7 +5063,7 @@ pub(in crate::commands::run) mod tests {
 
     async fn assert_settlement_budget(kind: BudgetKind, boundary: BudgetBoundary) {
         let (out, captured, first_flush, resume) = PausedSettlementWriter::start();
-        let sink = super::event_sink(out.clone());
+        let sink = event_sink(out.clone());
         let redactor = Arc::new(Redactor::default());
         let charge = Arc::new(SettlementCharge::new(kind));
         let wall_clock = kind == BudgetKind::WallClock;
@@ -5589,7 +5475,7 @@ pub(in crate::commands::run) mod tests {
         weighted: u64,
     ) {
         let (out, captured, first_flush, resume) = PausedSettlementWriter::start();
-        let sink = super::event_sink(out.clone());
+        let sink = event_sink(out.clone());
         let redactor = Arc::new(Redactor::default());
         let sibling = Arc::new(WeightedSibling {
             transport: Arc::new(CacheHitTransport {
@@ -5697,7 +5583,7 @@ pub(in crate::commands::run) mod tests {
 
     async fn assert_settlement_registration(stream: bool, after_admission: bool) {
         let (out, captured, first_flush, resume) = PausedSettlementWriter::start();
-        let sink = super::event_sink(out.clone());
+        let sink = event_sink(out.clone());
         let redactor = Arc::new(Redactor::default());
         // Hold the whole model delta until the terminal batch, even before the late registration.
         redactor.register("separate-longer-opaque-seed-for-the-stream-fixture");
@@ -5794,7 +5680,7 @@ pub(in crate::commands::run) mod tests {
         if !after_admission {
             redactor.register(LATE_SETTLEMENT_TOKEN);
         }
-        let slot = super::reserve_settlement(Some(sink))
+        let slot = super::reserve_settlement(sink)
             .await
             .expect("reserve event capacity");
         in_flight
@@ -6158,7 +6044,6 @@ pub(in crate::commands::run) mod tests {
             &reply_fixture_plan(schema, defaults, agent_policy),
             RunnerConfig::default().max_output_bytes,
         );
-        let (events, mut runner_events) = mpsc::unbounded_channel();
         let redactor = Arc::new(Redactor::default());
         let request = serde_json::from_value(json!({
             "type": "call", "id": 41, "kind": "agent", "name": "helper",
@@ -6167,13 +6052,8 @@ pub(in crate::commands::run) mod tests {
         .expect("agent call");
         requests.try_send(Ok(request)).expect("queue call");
 
-        let mut run = std::pin::pin!(bridge(&mut session, &events, &redactor));
-        let poll = std::future::poll_fn(|cx| Poll::Ready(run.as_mut().poll(cx))).await;
-        assert!(poll.is_pending(), "{poll:?}");
-        let ScriptEvent::Call(call) = runner_events.try_recv().expect("runner received call")
-        else {
-            panic!("expected an agent call");
-        };
+        let (mut script, handle) = start_bridge(session, &redactor);
+        let call = next_call(&mut script).await;
         let boundary = Boundary::Structured {
             protected: &["/usage", "/finish_reason"],
             is_valid: &|value| value.get("text").is_some() && value.get("state").is_some(),
@@ -6184,12 +6064,12 @@ pub(in crate::commands::run) mod tests {
             redactor.register(token);
         }
 
-        let poll = std::future::poll_fn(|cx| Poll::Ready(run.as_mut().poll(cx))).await;
-        assert!(poll.is_pending(), "{poll:?}");
+        assert_bridge_idle(&mut script).await;
         requests
             .try_send(Ok(Incoming::Finish { output: None }))
             .expect("queue finish");
-        assert!(run.await.expect("bridge finished").is_none());
+        let output = bridge_result(script, handle).await;
+        assert!(output.expect("bridge finished").is_none());
         assert_eq!(out.shutdown(), super::super::sdk_out::Drain::Clean);
 
         let bytes = captured.0.lock().unwrap();
@@ -6198,7 +6078,10 @@ pub(in crate::commands::run) mod tests {
             !late_tokens.iter().any(|token| wire.contains(token)),
             "stale protected field reached stdout"
         );
-        let reply: Value = serde_json::from_str(wire).expect("single reply");
+        let reply = wire
+            .strip_prefix(std::str::from_utf8(STARTED_LINE).unwrap())
+            .expect("the started frame comes first");
+        let reply: Value = serde_json::from_str(reply).expect("single reply");
         assert_eq!(reply["type"], "reply");
         reply
     }
@@ -6458,15 +6341,10 @@ pub(in crate::commands::run) mod tests {
         }))
         .expect("agent call");
         let (session, _requests) = session_with_output(out.clone());
-        let (replies, _receiver) = mpsc::unbounded_channel();
-        let (_, pending) = super::prepare_call(
-            call,
-            &mut HashMap::new(),
-            super::ReplySender::Legacy(replies),
-            &session,
-            redactor,
-        )
-        .expect("prepare agent call");
+        let replies = ReplyChannels::default().sender;
+        let (_, pending) =
+            super::prepare_call(call, &mut HashMap::new(), replies, &session, redactor)
+                .expect("prepare agent call");
         pending
     }
 
@@ -6477,25 +6355,31 @@ pub(in crate::commands::run) mod tests {
         assert!(session.out.is_broken());
         let (_replies, mut replies) = mpsc::unbounded_channel();
 
-        let result = InFlight::default()
-            .settle(&mut session, &mut replies, &Redactor::default())
-            .await;
+        let result = settle(
+            &mut InFlight::default(),
+            &mut session,
+            &mut replies,
+            &Redactor::default(),
+        )
+        .await;
 
         assert!(matches!(result, Err(ScriptError::Engine(message)) if message == STDOUT_STOPPED));
     }
 
     #[tokio::test]
     async fn a_finish_queued_after_stdout_breaks_leaves_the_runner_failed() {
-        let (session, requests) = session_with_queue_cap(1);
-        session.out.enqueue(b"too wide".to_vec());
-        assert!(session.out.is_broken());
+        let (session, requests) = session_with_queue_cap(STARTED_LINE.len());
+        let (out, run_id) = (session.out.clone(), session.run_id.clone());
+        let (script, _handle) = start_bridge(session, &Arc::new(Redactor::default()));
+        out.enqueue(vec![b'x'; STARTED_LINE.len()]);
+        assert!(out.is_broken());
         requests
             .try_send(Ok(Incoming::Finish { output: None }))
             .expect("queue finish");
 
         let plan = json!({"budget": {"max_agent_calls": 1, "timeout_secs": 5}});
         let inputs = ScriptRunInputs {
-            run_id: session.run_id.clone(),
+            run_id,
             spec: Arc::new(serde_json::from_value(plan.clone()).expect("run plan")),
             env: BTreeMap::new(),
             clock_ms: 0.0,
@@ -6509,11 +6393,6 @@ pub(in crate::commands::run) mod tests {
             Arc::new(Redactor::default()),
             RunnerConfig::default(),
         );
-        let mut tasks = JoinSet::new();
-        let script = session
-            .start(&mut tasks, Arc::new(Redactor::default()))
-            .expect("start session");
-
         let outcome = runner.run_with(inputs, |_| Ok(script)).await;
 
         let expected = ScriptError::Engine(STDOUT_STOPPED.to_string()).to_string();
@@ -6536,8 +6415,8 @@ pub(in crate::commands::run) mod tests {
                 stack: String::new(),
             },
         ] {
-            let (mut session, requests) = session_with_queue_cap(1);
-            let (events, mut runner_events) = mpsc::unbounded_channel();
+            // Room for the started frame, but not for the reply.
+            let (session, requests) = session_with_queue_cap(STARTED_LINE.len());
             let call = serde_json::from_value(json!({
                 "type": "call", "id": 1, "kind": "agent", "name": "helper",
                 "payload": {"prompt": "who is ada?"},
@@ -6551,22 +6430,15 @@ pub(in crate::commands::run) mod tests {
                 .try_send(Ok(terminal))
                 .expect("queue terminal request");
 
-            let redactor = Arc::new(Redactor::default());
-            let run = bridge(&mut session, &events, &redactor);
-            tokio::pin!(run);
+            let out = session.out.clone();
+            let (mut script, handle) = start_bridge(session, &Arc::new(Redactor::default()));
+            let call = next_call(&mut script).await;
             // Enter settle before replying, so only the reply can trip the latch.
-            let first_poll = std::future::poll_fn(|cx| Poll::Ready(run.as_mut().poll(cx))).await;
-            assert!(
-                first_poll.is_pending(),
-                "terminal request returned before the cancelled reply"
-            );
-            let ScriptEvent::Call(call) = runner_events.try_recv().expect("runner received call")
-            else {
-                panic!("expected an agent call");
-            };
+            assert_bridge_idle(&mut script).await;
+            assert!(!out.is_broken(), "stdout broke before the cancelled reply");
             call.reject(&json!({"kind": "cancelled"}));
 
-            let result = run.await;
+            let result = bridge_result(script, handle).await;
 
             assert!(
                 matches!(&result, Err(ScriptError::Engine(message)) if message == STDOUT_STOPPED),
@@ -7076,7 +6948,10 @@ pub(in crate::commands::run) mod tests {
         let (host_call, pending) = super::prepare_call(
             call,
             &mut seq_map,
-            super::ReplySender::Settlement(settlement),
+            super::ReplySender {
+                candidates: settlement,
+                immediate: mpsc::unbounded_channel().0,
+            },
             &session,
             redactor,
         )
@@ -7350,6 +7225,24 @@ pub(in crate::commands::run) mod tests {
         (spec, inputs)
     }
 
+    /// Reports when the reply to `id` has entered the session's immediate channel.
+    fn observe_immediate_reply(session: &mut Session, id: NonZeroU64, seen: oneshot::Sender<()>) {
+        let (observed, mut replies) = mpsc::unbounded_channel::<ExternalReply>();
+        let immediate = std::mem::replace(&mut session.replies.sender.immediate, observed);
+        tokio::spawn(async move {
+            let mut seen = Some(seen);
+            while let Some(reply) = replies.recv().await {
+                let observed = reply.id == id;
+                if immediate.send(reply).is_err() {
+                    break;
+                }
+                if observed && let Some(seen) = seen.take() {
+                    let _ = seen.send(());
+                }
+            }
+        });
+    }
+
     async fn assert_stalled_reply_1_drains_reply_2_on_cutoff(
         tape_path: &std::path::Path,
         plan_value: &Value,
@@ -7366,7 +7259,7 @@ pub(in crate::commands::run) mod tests {
         session.set_structured_replies(&spec, RunnerConfig::default().max_output_bytes);
         // Fires right after reply 2's ExternalReply is pushed into `immediate`.
         let (spy2_queued_tx, spy2_queued) = oneshot::channel();
-        session.observe_immediate_reply(2, spy2_queued_tx);
+        observe_immediate_reply(&mut session, fixture_id(2), spy2_queued_tx);
         let (drained_tx, mut drained_rx) = oneshot::channel();
         let runner = ScriptRunner::new(
             sink.clone(),
@@ -8062,8 +7955,6 @@ pub(in crate::commands::run) mod tests {
         session.callbacks = Arc::clone(&hub);
         session.callback_calls = calls;
         session.set_offline_replay();
-        let (events, mut runner_events) = mpsc::unbounded_channel();
-        let redactor = Arc::new(Redactor::default());
 
         requests
             .try_send(frame_from_value(json!({
@@ -8071,17 +7962,13 @@ pub(in crate::commands::run) mod tests {
                 "payload": {"prompt": "hello"}
             })))
             .expect("send call");
-        let mut run = std::pin::pin!(bridge(&mut session, &events, &redactor));
-        assert!(poll_once(&mut run).await.is_pending());
-        assert!(matches!(
-            runner_events.try_recv().expect("forwarded call"),
-            ScriptEvent::Call(_)
-        ));
+        let (mut script, handle) = start_bridge(session, &Arc::new(Redactor::default()));
+        let _call = next_call(&mut script).await;
 
         requests
             .try_send(Ok(Incoming::Cancel { id: fixture_id(1) }))
             .expect("send cancel");
-        assert!(poll_once(&mut run).await.is_pending());
+        assert_bridge_idle(&mut script).await;
         assert!(
             hub.is_pending(cb_call.id),
             "offline replay cancel must not cancel in-flight callbacks"
@@ -8091,7 +7978,9 @@ pub(in crate::commands::run) mod tests {
         requests
             .try_send(Ok(Incoming::Finish { output: None }))
             .expect("send finish");
-        let result = run.await.expect("bridge ends cleanly");
+        let result = bridge_result(script, handle)
+            .await
+            .expect("bridge ends cleanly");
         assert!(result.is_none());
         assert!(
             finish_at.elapsed() < CANCEL_SETTLE_GRACE,
