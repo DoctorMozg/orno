@@ -81,7 +81,7 @@ fn missing_id_closes_resume_even_when_another_call_has_the_same_hash() {
 #[test]
 fn interrupted_fallback_can_inspect_an_unsettled_entry_before_using_it() {
     let mut tape = load_tape(OnMiss::Fail, true);
-    tape.interruption = Some((InterruptStage::DuringScript, true));
+    tape.recording.interruption = Some((InterruptStage::DuringScript, true));
 
     let entry = tape.matching_entry("cmd#5", "H", None, false).unwrap();
     assert_eq!(entry.node_id, "cmd#1");

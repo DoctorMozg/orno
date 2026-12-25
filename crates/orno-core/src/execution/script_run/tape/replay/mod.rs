@@ -3,24 +3,29 @@
 
 mod loader;
 mod matching;
+mod mode;
+mod recording;
 mod timeline_scan;
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::path::Path;
-use std::sync::OnceLock;
 
 use tracing::instrument;
 
 use crate::error::TapeError;
 use crate::events::{BudgetKind, Event, RunFailure};
-use crate::script::HostCall;
 #[cfg(all(test, unix))]
 use crate::util::tape::REPLAY_LOAD_PROBE;
 use crate::util::tape::{TapeReadError, TapeReader};
 
 use super::order::Publication;
-use super::{CallLine, InterruptStage, QueuedCall, TapeHeader, TapeHost, TapeLine, TapePhase};
+use super::{
+    CallEntry, CallLine, InterruptStage, QueuedCall, TapeHeader, TapeHost, TapeLine, TapePhase,
+};
 use loader::{LoadedEntries, header_error, load_entries, read_header};
+use matching::{CallProbe, MatchContext, ReplayMatcher};
+use mode::{AfterScriptQueueMode, ReplayMode};
+use recording::{Recording, RecordingParts};
 
 /// What to do with a call the recording cannot answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,56 +48,16 @@ pub(crate) enum Decision {
     Miss(String),
 }
 
-/// A loaded recording that answers calls by node id and request hash.
+/// A loaded recording that answers host calls by node id and request hash.
 ///
-/// A call takes the entry with its node id when the request hash agrees,
-/// and otherwise the earliest unused entry with the same hash. Ids count
-/// calls in start order. On a tape without active publication ordering, sibling
-/// completion can differ from the recording. Equal hashes mean equal requests,
-/// so either recorded answer is valid. Strict replay with complete
-/// ordering data matches requests against the recorded start positions.
-/// An unsettled entry publishes its terminal event in strict replay of an
-/// interruption. It is a miss on resume, where a hit must supply an answer.
-/// The driver asks in JS call order. The first call no entry answers is the
-/// miss. With `OnMiss::GoLive` the tape is
-/// then closed: that call and every call started after it run live, even
-/// one whose key would still match. A later call may read what the live
-/// one changed, such as a test command run after a rewritten fix, so its
-/// recorded answer cannot be trusted. Calls already replayed stay replayed.
-/// Under `Promise.all` the order is the order the calls were made in, so a
-/// killed run's finished siblings that follow an unfinished call re-run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AfterScriptQueueMode {
-    None,
-    Ordered,
-    LegacySingleReply,
-    InsufficientTimeline,
-}
-
+/// Matches exact node ids first and falls back to equal-hash calls when
+/// ordering allows; on `OnMiss::GoLive`, a never-recorded id or miss closes
+/// replay so later calls run live against the changed state.
 #[derive(Debug, Clone)]
 pub struct ReplayTape {
-    /// The file as given to [`Self::load`], for error messages.
-    path: String,
-    header: TapeHeader,
-    /// Keyed by node id, with each entry's line order for tie-breaking.
-    calls: HashMap<String, (usize, CallLine)>,
-    /// Built on the first full-hash fallback from the remaining replayable calls.
-    fallback: OnceLock<HashMap<String, VecDeque<String>>>,
-    /// Resume only: recorded ids consumed by a call under another id, so still recorded.
-    displaced: HashSet<String>,
-    /// Unpositioned events before and after the run, in file order.
-    run_events: Vec<(TapePhase, Event)>,
-    /// Shutdown events recorded after every call publication, in position order.
-    trailing: Vec<Event>,
-    interruption: Option<(InterruptStage, bool)>,
-    startup_failure: Option<RunFailure>,
-    budget_breach: Option<BudgetKind>,
-    has_terminal_call_cutoff: bool,
-    queued: VecDeque<QueuedCall>,
-    after_script_queue_mode: AfterScriptQueueMode,
-    publications: VecDeque<Publication>,
-    on_miss: OnMiss,
-    closed: bool,
+    recording: Recording,
+    matcher: ReplayMatcher,
+    mode: ReplayMode,
 }
 
 impl ReplayTape {
@@ -108,16 +73,10 @@ impl ReplayTape {
 
     /// Load a recording. A torn last line, left by a killed run, is dropped.
     ///
-    /// The file is opened once and its header checked before any other line
-    /// is decoded.
-    ///
     /// Strict replay (`OnMiss::Fail`) checks that calls and shutdown events
     /// cover one publication order; resume drops recorded run events.
     ///
-    /// Errors: `TapeError::Io` for an unreadable or malformed file,
-    /// `Header` when the first line is not a current header,
-    /// `DuplicateCall` when two entries share a node id,
-    /// `Timeline` when strict replay cannot order the recorded positions.
+    /// Errors: `TapeError::Io`, `Header`, `CorruptBody`, `DuplicateCall`, or `Timeline`.
     pub fn load(path: &Path, on_miss: OnMiss) -> Result<Self, TapeError> {
         let shown = path.display().to_string();
         let io = |source| TapeError::Io {
@@ -157,22 +116,18 @@ impl ReplayTape {
             "recording loaded"
         );
         Ok(Self {
-            path: shown,
-            header,
-            calls,
-            fallback: OnceLock::new(),
-            displaced: HashSet::new(),
-            run_events,
-            trailing,
-            interruption,
-            startup_failure,
-            budget_breach,
-            has_terminal_call_cutoff,
-            queued,
-            after_script_queue_mode,
-            publications,
-            on_miss,
-            closed: false,
+            recording: Recording::new(RecordingParts {
+                path: shown,
+                header,
+                run_events,
+                trailing,
+                interruption,
+                startup_failure,
+                budget_breach,
+                has_terminal_call_cutoff,
+            }),
+            matcher: ReplayMatcher::new(calls, queued, publications),
+            mode: ReplayMode::from_loaded(on_miss, after_script_queue_mode),
         })
     }
 
@@ -212,10 +167,17 @@ impl ReplayTape {
         })
     }
 
+    fn match_context(&self) -> MatchContext<'_> {
+        MatchContext {
+            recording: &self.recording,
+            mode: self.mode,
+        }
+    }
+
     /// The recorded entry digest, environment, and deterministic run inputs.
     #[must_use]
     pub fn header(&self) -> &TapeHeader {
-        &self.header
+        self.recording.header()
     }
 
     /// Whether a `target` host running a plan with `workflow` may play this recording.
@@ -227,111 +189,90 @@ impl ReplayTape {
         target: TapeHost,
         workflow: Option<&str>,
     ) -> Result<(), TapeError> {
-        let reason = match (self.header.workflow.as_deref(), workflow) {
-            (Some(recorded), Some(plan)) if recorded != plan => {
-                "the recording's workflow differs from the plan's"
-            },
-            (Some(_), None) => "workflow identity must match: only the recording names a workflow",
-            (None, Some(_)) => "workflow identity must match: only the plan names a workflow",
-            (None, None) if self.header.host != target => {
-                "cross-host playback needs the same plan workflow on both sides"
-            },
-            _ => return Ok(()),
-        };
-        Err(TapeError::Identity {
-            path: self.path.clone(),
-            reason,
-        })
+        self.recording.check_playback(target, workflow)
     }
 
     /// The recorded run-level events of `phase`, in order. For
     /// [`TapePhase::Drain`] only the events after every call publication;
     /// earlier ones publish with the call publication they preceded.
     pub fn run_events(&self, phase: TapePhase) -> impl Iterator<Item = &Event> {
-        let trailing = (phase == TapePhase::Drain).then_some(self.trailing.iter());
-        self.run_events
-            .iter()
-            .filter(move |(p, _)| *p == phase)
-            .map(|(_, event)| event)
-            .chain(trailing.into_iter().flatten())
+        self.recording.run_events(phase)
     }
 
     /// The recorded boundary of a graceful interruption, if present.
     #[must_use]
     pub fn interrupt_stage(&self) -> Option<InterruptStage> {
-        self.interruption.map(|(stage, _)| stage)
+        self.recording.interrupt_stage()
     }
 
     /// Whether the interrupted recording captured `RunStarted`.
     #[must_use]
     pub fn interrupted_run_started(&self) -> Option<bool> {
-        self.interruption.map(|(_, started)| started)
+        self.recording.interrupted_run_started()
     }
 
     /// The recorded pre-script startup failure, if present in strict replay.
     #[must_use]
     pub fn startup_failure(&self) -> Option<&RunFailure> {
-        self.startup_failure.as_ref()
+        self.recording.startup_failure()
     }
 
     /// The recorded run-level budget breach, if present in strict replay.
     #[must_use]
     pub fn budget_breach(&self) -> Option<BudgetKind> {
-        self.budget_breach
+        self.recording.budget_breach()
     }
 
     pub(in crate::execution::script_run) fn is_wall_clock_breach(&self) -> bool {
-        self.is_offline() && self.budget_breach == Some(BudgetKind::WallClock)
+        self.is_offline() && self.budget_breach() == Some(BudgetKind::WallClock)
     }
 
     /// Entries no call has used yet.
     #[must_use]
     pub fn unused(&self) -> usize {
-        self.calls.len()
+        self.matcher.unused()
     }
 
     pub(crate) fn is_offline(&self) -> bool {
-        matches!(self.on_miss, OnMiss::Fail)
+        self.mode.is_offline()
     }
 
     pub(in crate::execution::script_run) fn is_during_script_interruption(&self) -> bool {
         self.is_offline() && self.interrupt_stage() == Some(InterruptStage::DuringScript)
     }
 
-    fn is_after_script_interruption(&self) -> bool {
-        self.is_offline() && self.interrupt_stage() == Some(InterruptStage::AfterScript)
-    }
-
     pub(in crate::execution::script_run) fn reached_after_script_queue(&self) -> bool {
-        self.is_after_script_interruption() && self.calls.is_empty()
+        self.is_offline()
+            && self.interrupt_stage() == Some(InterruptStage::AfterScript)
+            && self.matcher.is_empty()
     }
 
     pub(in crate::execution::script_run) fn next_queued_call(&self) -> Option<&QueuedCall> {
-        self.queued.front()
+        self.matcher.next_queued_call()
     }
 
     pub(in crate::execution::script_run) fn queued_at(&self, index: usize) -> Option<&QueuedCall> {
-        self.queued.get(index)
+        self.matcher.queued_at(index)
     }
 
     pub(in crate::execution::script_run) fn pop_queued_call(&mut self) {
-        drop(self.queued.pop_front());
+        self.matcher.pop_queued_call();
     }
 
     pub(in crate::execution::script_run) fn has_after_script_queue(&self) -> bool {
-        self.after_script_queue_mode != AfterScriptQueueMode::None
+        self.mode.has_after_script_queue()
     }
 
     pub(in crate::execution::script_run) fn has_insufficient_after_script_timeline(&self) -> bool {
-        self.after_script_queue_mode == AfterScriptQueueMode::InsufficientTimeline
+        self.mode.has_insufficient_after_script_timeline()
     }
 
     pub(in crate::execution::script_run) fn is_legacy_single_reply_queue(&self) -> bool {
-        self.after_script_queue_mode == AfterScriptQueueMode::LegacySingleReply
+        self.mode.is_legacy_single_reply_queue()
     }
 
     pub(in crate::execution::script_run) fn has_ordinary_call(&self, node_id: &str) -> bool {
-        self.calls.contains_key(node_id) && self.identity_refusal_hash(node_id).is_none()
+        self.matcher.has_ordinary_call(node_id, self.is_offline())
     }
 
     pub(in crate::execution::script_run) fn exact_ordinary_matches(
@@ -340,45 +281,96 @@ impl ReplayTape {
         hash: &str,
         custom: bool,
     ) -> bool {
-        if !self.has_ordinary_call(node_id) {
-            return false;
-        }
-        let recorded = self.calls[node_id].1.entry.request_hash.as_str();
-        let recorded = if custom {
-            Self::custom_raw_hash(recorded)
-        } else {
-            recorded
-        };
-        recorded == hash
+        self.matcher
+            .exact_ordinary_matches(node_id, hash, custom, self.is_offline())
     }
 
     pub(in crate::execution::script_run) fn line_order(&self, node_id: &str) -> Option<usize> {
-        self.calls.get(node_id).map(|(order, _)| *order)
+        self.matcher.line_order(node_id)
     }
 
     /// Whether live resume still has a prefix to match.
     pub(crate) fn resumes_calls(&self) -> bool {
-        !self.is_offline() && !self.closed
+        !self.is_offline() && !self.matcher.is_closed()
     }
 
     /// Read the hash of a recorded identity refusal for offline replay.
     pub(crate) fn identity_refusal_hash(&self, node_id: &str) -> Option<&str> {
-        if !self.is_offline() {
-            return None;
-        }
-        node_id
-            .strip_prefix(HostCall::IDENTITY_REFUSAL_PREFIX)?
-            .parse::<u64>()
-            .ok()?;
-        let (_, line) = self.calls.get(node_id)?;
-        line.entry
-            .events
-            .is_empty()
-            .then_some(line.entry.request_hash.as_str())
+        self.matcher
+            .identity_refusal_hash(node_id, self.is_offline())
     }
 
     pub(crate) fn take_publications(&mut self) -> VecDeque<Publication> {
-        std::mem::take(&mut self.publications)
+        self.matcher.take_publications()
+    }
+
+    /// Decide how to answer the call `node_id` with request `hash`.
+    pub(crate) fn decide(
+        &mut self,
+        node_id: &str,
+        hash: &str,
+        ordered_node: Option<&str>,
+    ) -> Decision {
+        let ctx = MatchContext {
+            recording: &self.recording,
+            mode: self.mode,
+        };
+        self.matcher.decide_matching(
+            ctx,
+            CallProbe {
+                node_id,
+                ordered_node,
+                hash: Some(hash),
+                custom_raw: false,
+            },
+        )
+    }
+
+    /// Strict replay uses the historical raw key, while resume needs admitted input evidence.
+    pub(crate) fn decide_custom(
+        &mut self,
+        node_id: &str,
+        raw_hash: &str,
+        admitted_key: Option<&str>,
+        ordered_node: Option<&str>,
+    ) -> Decision {
+        let ctx = MatchContext {
+            recording: &self.recording,
+            mode: self.mode,
+        };
+        let (hash, custom_raw) = if self.mode.is_offline() {
+            (Some(raw_hash), true)
+        } else {
+            (admitted_key, false)
+        };
+        self.matcher.decide_matching(
+            ctx,
+            CallProbe {
+                node_id,
+                ordered_node,
+                hash,
+                custom_raw,
+            },
+        )
+    }
+
+    /// Match the request without consuming its eventual start position.
+    pub(in crate::execution::script_run) fn matching_entry(
+        &self,
+        node_id: &str,
+        hash: &str,
+        ordered_node: Option<&str>,
+        custom: bool,
+    ) -> Result<&CallEntry, &'static str> {
+        self.matcher.matching_entry(
+            self.match_context(),
+            CallProbe {
+                node_id,
+                ordered_node,
+                hash: Some(hash),
+                custom_raw: custom,
+            },
+        )
     }
 }
 
@@ -386,4 +378,4 @@ impl ReplayTape {
 mod verdict_tests;
 
 #[cfg(test)]
-mod tape_tests;
+mod replay_tests;

@@ -1,8 +1,8 @@
 //! Tape capture at the event sink and ordered writes on a dedicated I/O thread.
 
+mod state;
 mod writer;
 
-use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 
@@ -11,13 +11,15 @@ use tokio::sync::oneshot;
 use tracing::instrument;
 
 use crate::error::TapeError;
-use crate::events::{BudgetKind, CallMetadata, Event, EventSink, NodeFailure, RunFailure};
+use crate::events::{BudgetKind, Event, EventSink, RunFailure};
 use crate::util::tape::TapeIoHooks;
 
 use super::{
-    CallEntry, CallLine, CallResult, CallUsage, InterruptStage, RecordedCall, RunEventLine,
-    TAPE_FORMAT_VERSION, TapeHeader, TapeLine, TapePhase, TerminalRecord,
+    CallEntry, CallLine, InterruptStage, RecordedCall, RunEventLine, TAPE_FORMAT_VERSION,
+    TapeHeader, TapeLine, TapePhase, TerminalRecord,
 };
+pub(crate) use state::FinishedCall;
+use state::{PendingOutput, State};
 use writer::{WriteRequest, spawn_writer, tape_io, write_refused_header_file, writer_stopped};
 
 /// Sink decorator or external recorder that captures a run's events for its tape.
@@ -30,61 +32,12 @@ pub struct TapeRecorder {
     publication: tokio::sync::Mutex<()>,
 }
 
-enum PendingOutput {
-    Call(String),
-    DrainEvent(Box<RunEventLine>),
-}
-
-struct State {
-    phase: TapePhase,
-    run_started: bool,
-    pending: HashMap<String, CapturedCall>,
-    pending_output: VecDeque<PendingOutput>,
-    completed: HashMap<String, CallLine>,
-    recorded_nodes: HashSet<String>,
-    next_position: u64,
-    halted: bool,
-    finalized: bool,
-}
-
-#[derive(Default)]
-struct CapturedCall {
-    events: Vec<Event>,
-    positions: Vec<u64>,
-    finished: bool,
-}
-
-impl State {
-    fn capture_call(&mut self, node_id: &str, event: Option<&Event>, finished: bool) {
-        let call = self.pending.entry(node_id.to_string()).or_default();
-        call.positions.push(self.next_position);
-        self.next_position += 1;
-        call.events.extend(event.cloned());
-        if finished {
-            call.finished = true;
-            self.pending_output
-                .push_back(PendingOutput::Call(node_id.to_string()));
-        }
-    }
-}
-
 impl std::fmt::Debug for TapeRecorder {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TapeRecorder")
             .field("path", &self.path)
             .finish_non_exhaustive()
     }
-}
-
-/// What a finished call hands the recorder.
-pub(crate) struct FinishedCall {
-    pub(crate) node_id: String,
-    pub(crate) metadata: CallMetadata,
-    pub(crate) request_hash: String,
-    pub(crate) failure: Option<NodeFailure>,
-    pub(crate) result: CallResult,
-    pub(crate) usage: CallUsage,
-    pub(crate) terminal_succeeded: bool,
 }
 
 impl TapeRecorder {
@@ -171,17 +124,7 @@ impl TapeRecorder {
             path: path.to_path_buf(),
             writer,
             publication: tokio::sync::Mutex::new(()),
-            state: Mutex::new(State {
-                phase: TapePhase::Before,
-                run_started: false,
-                pending: HashMap::new(),
-                pending_output: VecDeque::new(),
-                completed: HashMap::new(),
-                recorded_nodes: HashSet::new(),
-                next_position: 0,
-                halted: false,
-                finalized: false,
-            }),
+            state: Mutex::new(State::new()),
         });
         let _ = ack_tx.send(());
         Ok(recorder)
@@ -294,6 +237,17 @@ impl TapeRecorder {
         state.halted = true;
         state.finalized = true;
         if !state.pending_output.is_empty() || !state.pending.is_empty() {
+            let pending_output = state.pending_output.len();
+            let pending_calls = state.pending.len();
+            drop(state);
+            if terminal.interruption.is_some() || terminal.budget_breach.is_some() {
+                tracing::warn!(
+                    target: "orno_core::execution::script_run::tape::recorder",
+                    pending_output,
+                    pending_calls,
+                    "skipping terminal tape marker while captured calls remain unsettled"
+                );
+            }
             return;
         }
         if let Some(stage) = terminal.interruption {
