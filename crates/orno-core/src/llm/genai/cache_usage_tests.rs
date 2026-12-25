@@ -1,7 +1,7 @@
 use super::*;
 use crate::agent::{Agent, AgentRequest, LoopAgent};
 use crate::events::{Event, InMemorySink};
-use crate::llm::{ScriptedTransport, Usage};
+use crate::llm::{EndpointOverride, ScriptedTransport, Usage};
 use crate::middleware::cache::ReportedUsage;
 use crate::pipeline::Price;
 use crate::test_support::agent;

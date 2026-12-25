@@ -31,7 +31,7 @@ use crate::llm::{
 use crate::middleware::cache::{PromptCacheSettings, ReportedUsage};
 use crate::test_support::observer::RecordingObserver;
 
-use super::{MAX_STREAMED_BLOCK_BYTES, NativeBlocks};
+use super::blocks::{MAX_STREAMED_BLOCK_BYTES, NativeBlocks};
 
 const MODEL: &str = "claude-sonnet-4-6";
 

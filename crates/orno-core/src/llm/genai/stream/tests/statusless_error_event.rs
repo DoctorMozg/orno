@@ -1,6 +1,6 @@
 //! Error events that carry no status.
 
-use super::super::MAX_REJECTED_EXCERPT_BYTES;
+use super::super::errors::MAX_REJECTED_EXCERPT_BYTES;
 use super::retry_policy::{FAST, requests};
 use super::*;
 use crate::llm::genai::test_support::LOOPBACK_KEY;

@@ -3,11 +3,10 @@
 use genai::ModelIden;
 use genai::adapter::AdapterKind;
 
-use super::super::{
-    UsageFrames, error_event_status, is_transient, is_transient_status, map_stream_error,
-};
+use super::super::errors::{error_event_status, is_transient, map_stream_error};
+use super::super::usage::UsageFrames;
 use super::*;
-use crate::llm::genai::convert::convert_reported_usage;
+use crate::llm::genai::convert::{convert_reported_usage, is_transient_status};
 
 fn anthropic_event(error_type: &str) -> Value {
     json!({"type": "error", "error": {"type": error_type, "message": "Overloaded"}})

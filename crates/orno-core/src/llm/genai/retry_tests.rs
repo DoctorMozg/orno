@@ -2,6 +2,7 @@ use super::test_support::{FAST, is_rate_limited, is_unavailable, spend_limit, tr
 use super::*;
 use crate::agent::{Agent, LoopAgent};
 use crate::events::InMemorySink;
+use crate::llm::EndpointOverride;
 use crate::pipeline::RetryPolicy;
 use crate::test_support::agent;
 use rstest::rstest;

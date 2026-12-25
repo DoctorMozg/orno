@@ -1,6 +1,7 @@
 //! Reasoning sent back with the calls it belongs to.
 
 use super::*;
+use genai::chat::ChatResponse;
 
 fn anthropic_call() -> Value {
     json!({
