@@ -6969,32 +6969,19 @@ enum StructuredRegistration {
 #[case::register_before_cap(StructuredRegistration::BeforeCap)]
 #[tokio::test]
 async fn strict_fifo_structured_request_uses_current_matcher(#[case] when: StructuredRegistration) {
-    use tokio::process::Command;
+    use crate::test_support::rerun;
 
-    const CHILD: &str = "ORNO_STRICT_FIFO_STRUCTURED_CHILD";
-    if matches!(when, StructuredRegistration::DuringPreparation)
-        && std::env::var_os(CHILD).is_none()
-    {
-        let mut child = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "execution::script_run::tape_tests::strict_fifo_structured_request_uses_current_matcher::case_2_register_during_preparation",
-                "--nocapture",
-            ])
-            .env(CHILD, "1")
+    // A deadlock blocks the test thread, so only another process can put a limit on it.
+    if matches!(when, StructuredRegistration::DuringPreparation) && !rerun::is_rerun() {
+        let test = rerun::current_test!() + "::case_2_register_during_preparation";
+        let child = tokio::process::Command::from(rerun::command(&test))
             .kill_on_drop(true)
-            .spawn()
-            .expect("start owned structured replay fixture");
-        let Ok(status) = tokio::time::timeout(Duration::from_secs(6), child.wait()).await else {
-            child.start_kill().unwrap();
-            tokio::time::timeout(Duration::from_secs(2), child.wait())
-                .await
-                .expect("reap blocked replay fixture")
-                .unwrap();
-            panic!("structured replay blocked registration and exceeded the child deadline");
-        };
-        let status = status.unwrap();
-        assert!(status.success(), "owned structured replay fixture failed");
+            .output();
+        let out = tokio::time::timeout(Duration::from_secs(6), child)
+            .await
+            .expect("structured replay blocked registration")
+            .expect("start structured replay fixture");
+        rerun::assert_passed(&test, &out);
         return;
     }
     run_strict_structured_fixture(when).await;

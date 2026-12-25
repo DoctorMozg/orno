@@ -7994,10 +7994,11 @@ pub(in crate::commands::run) mod tests {
         let stderr = stderr_rx
             .recv_timeout(STEP_BOUND)
             .expect("bounded stderr read");
+        let stdout = String::from_utf8_lossy(&stdout);
+        // libtest also succeeds when the name matches no test at all.
         assert!(
-            status.success(),
-            "case {case} failed:\n{}\n{}",
-            String::from_utf8_lossy(&stdout),
+            status.success() && stdout.contains("test result: ok. 1 passed;"),
+            "case {case} failed:\n{stdout}\n{}",
             String::from_utf8_lossy(&stderr)
         );
     }
