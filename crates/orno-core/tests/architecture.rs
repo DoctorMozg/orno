@@ -224,6 +224,11 @@ fn unit_tests_live_outside_the_source_file() {
 #[case::bracket_in_string("#[cfg(test)]\n#[doc = \"[\"]\nmod tests {", &["tests"])]
 #[case::broken_gate("#[cfg(all(\n    test,\n    any(unix, windows)\n))]\nmod tests {", &["tests"])]
 #[case::broken_platform_gate("#[cfg(test)]\n#[cfg(not(all(\n    unix\n)))]\nmod tests;", &["tests"])]
+#[case::comment_in_gate("#[cfg(any(\n    unix, // ),test,(\n    windows,\n))]\nmod platform;", &[])]
+#[case::open_bracket_in_doc("#[cfg(test)]\n#[doc = \"a [\nb\"]\nmod tests {", &["tests"])]
+#[case::closed_bracket_in_doc("#[cfg(test)]\n#[doc = \"a ]\nb\"]\nmod tests {", &["tests"])]
+#[case::block_comment_between("#[cfg(test)]\n/* mod a;\n*/\nmod tests {", &["tests"])]
+#[case::gate_in_raw_string("const A: &str = r#\"\n#[cfg(test)]\nmod a {}\n\"#;", &[])]
 #[case::only_allows_test("#[cfg(any(unix, test))]\nmod support {", &[])]
 #[case::without_test("#[cfg(not(test))]\nmod support {", &[])]
 #[case::gated_item_before_module("#[cfg(test)]\npub const HELP: &str = \"mod a;\";\nmod a;", &[])]
@@ -242,6 +247,25 @@ fn test_modules_are_recognized(#[case] text: &str, #[case] expected: &[&str]) {
 fn code_after_an_empty_test_module_still_counts() {
     let text = "#[cfg(test)]\nmod tests {}\nfn kept() {\n}";
     assert_eq!(production_lines(text), ["fn kept() {", "}"]);
+}
+
+#[test]
+fn a_brace_in_a_test_string_does_not_end_the_module() {
+    let text = "#[cfg(test)]\nmod tests {\n    const A: &str = r\"\n}\n\";\n}\nfn kept() {}";
+    assert_eq!(production_lines(text), ["fn kept() {}"]);
+}
+
+#[rstest]
+#[case::line_comment("a // b\nc", "a     \nc")]
+#[case::nested_block_comment("a /* /* b */ c */ d", "a                 d")]
+#[case::escaped_quote(r#"a("\"b") c"#, "a(     ) c")]
+#[case::raw_string("a(r#\"b\" c\"#) d", "a(         ) d")]
+#[case::raw_identifier("r#mod a", "r#mod a")]
+#[case::quote_character("a('\"') b", "a(   ) b")]
+#[case::escaped_character(r"a('\'') b", "a(    ) b")]
+#[case::lifetime("fn a<'b>(c: &'b str)", "fn a<'b>(c: &'b str)")]
+fn comments_and_literals_are_blanked(#[case] text: &str, #[case] expected: &str) {
+    assert_eq!(code_only(text), expected);
 }
 
 struct Source {
@@ -341,7 +365,9 @@ fn child_directory(file: &Path) -> PathBuf {
 ///
 /// rustfmt closes a top-level inline module with a brace at column zero.
 fn production_lines(text: &str) -> Vec<String> {
-    let lines: Vec<_> = text.lines().collect();
+    let code = code_only(text);
+    let lines: Vec<_> = code.lines().map(str::trim_end).collect();
+    let original: Vec<_> = text.lines().collect();
     let mut kept = Vec::new();
     let mut index = 0;
     while index < lines.len() {
@@ -363,10 +389,102 @@ fn production_lines(text: &str) -> Vec<String> {
                 continue;
             }
         }
-        kept.push(lines[index].to_owned());
+        kept.push(original[index].to_owned());
         index += 1;
     }
     kept
+}
+
+/// `text` with comments and literals blanked, so their contents never read as code.
+fn code_only(text: &str) -> String {
+    let mut code = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(next) = rest.chars().next() {
+        let after_word = code.ends_with(|c: char| c.is_alphanumeric() || c == '_');
+        let hidden = comment_or_literal_len(rest, after_word);
+        if hidden == 0 {
+            code.push(next);
+            rest = &rest[next.len_utf8()..];
+        } else {
+            let blank = |c| if c == '\n' { '\n' } else { ' ' };
+            code.extend(rest[..hidden].chars().map(blank));
+            rest = &rest[hidden..];
+        }
+    }
+    code
+}
+
+/// Length of the comment or literal `text` starts with, or 0.
+fn comment_or_literal_len(text: &str, after_word: bool) -> usize {
+    if text.starts_with("//") {
+        text.find('\n').unwrap_or(text.len())
+    } else if text.starts_with("/*") {
+        block_comment_len(text)
+    } else if text.starts_with('"') {
+        quoted_len(text, '"')
+    } else if let Some(body) = text.strip_prefix('\'') {
+        // Without a closing quote this is a lifetime.
+        if body.starts_with('\\') || body.chars().nth(1) == Some('\'') {
+            quoted_len(text, '\'')
+        } else {
+            0
+        }
+    } else if after_word {
+        0
+    } else {
+        raw_string_len(text)
+    }
+}
+
+fn block_comment_len(text: &str) -> usize {
+    let mut depth = 0;
+    let mut at = 0;
+    while at < text.len() {
+        if text[at..].starts_with("/*") {
+            depth += 1;
+            at += 2;
+        } else if text[at..].starts_with("*/") {
+            depth -= 1;
+            at += 2;
+            if depth == 0 {
+                return at;
+            }
+        } else {
+            at += text[at..].chars().next().map_or(1, char::len_utf8);
+        }
+    }
+    text.len()
+}
+
+fn quoted_len(text: &str, quote: char) -> usize {
+    let mut escaped = false;
+    for (at, symbol) in text.char_indices().skip(1) {
+        if escaped {
+            escaped = false;
+        } else if symbol == '\\' {
+            escaped = true;
+        } else if symbol == quote {
+            return at + 1;
+        }
+    }
+    text.len()
+}
+
+fn raw_string_len(text: &str) -> usize {
+    let Some(body) = ["r", "br", "cr"]
+        .iter()
+        .find_map(|prefix| text.strip_prefix(prefix))
+    else {
+        return 0;
+    };
+    let quoted = body.trim_start_matches('#');
+    let Some(content) = quoted.strip_prefix('"') else {
+        return 0;
+    };
+    let close = format!("\"{}", "#".repeat(body.len() - quoted.len()));
+    content.find(&close).map_or(text.len(), |end| {
+        text.len() - content.len() + end + close.len()
+    })
 }
 
 /// A `#[cfg(test)]` module declared at any depth of a file.
@@ -377,7 +495,8 @@ struct TestModule {
 }
 
 fn test_modules(text: &str) -> Vec<TestModule> {
-    let lines: Vec<_> = text.lines().collect();
+    let code = code_only(text);
+    let lines: Vec<_> = code.lines().collect();
     let mut enclosing: Vec<(usize, &str)> = Vec::new();
     let mut modules = Vec::new();
     let mut index = 0;
@@ -442,10 +561,6 @@ fn is_test_gate(lines: &[&str], index: usize) -> bool {
 
 /// Index of the last line of the attribute that starts at `start`.
 fn attribute_end(lines: &[&str], start: usize) -> usize {
-    // A string in a one-line attribute may hold an unpaired bracket.
-    if lines[start].ends_with(']') {
-        return start;
-    }
     let mut open = 0;
     for (index, line) in lines.iter().enumerate().skip(start) {
         open += line.matches('[').count();
@@ -464,7 +579,7 @@ fn gated_item(lines: &[&str], gate: usize) -> usize {
         let line = lines[index].trim_start();
         if line.starts_with("#[") {
             index = attribute_end(lines, index) + 1;
-        } else if line.starts_with("//") {
+        } else if line.is_empty() {
             index += 1;
         } else {
             return index;
@@ -497,15 +612,7 @@ fn inline_modules(source: &Source) -> Vec<&str> {
 
 /// Other top-level modules this file names, except in a `pub use` that keeps an old path alive.
 fn imported_modules(source: &Source) -> BTreeSet<String> {
-    let code = source
-        .lines
-        .iter()
-        .map(|line| match line.find("//") {
-            Some(at) if !line[..at].ends_with(':') => &line[..at],
-            _ => line.as_str(),
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
+    let code = code_only(&source.lines.join("\n"));
     let code = without_reexports(&code);
     let depth = source.module_path().len();
     let mut modules = BTreeSet::new();
