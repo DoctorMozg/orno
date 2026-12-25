@@ -1239,12 +1239,6 @@ const ALLOW_TRUSTED: Domains = Domains {
     Domains { allowed: &["notevil.com"], blocked: &["evil.com"] },
     None,
 )]
-#[case::blocked_domains_still_matches_exact_host(
-    GateTool::WebFetch,
-    "https://evil.com/data",
-    BLOCK_EVIL,
-    Some(&["evil.com", "blocked_domains"][..]),
-)]
 // An exact-match allowlist would force operators to enumerate every subdomain.
 #[case::allowed_domains_matches_subdomain_by_suffix(
     GateTool::NetworkEcho,

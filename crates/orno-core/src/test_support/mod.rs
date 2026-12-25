@@ -2,6 +2,8 @@
 
 pub(crate) mod agent;
 pub(crate) mod observer;
+#[cfg(all(unix, feature = "mcp"))]
+pub(crate) mod python;
 pub(crate) mod rerun;
 #[cfg(unix)]
 pub(crate) mod shell_deadline;

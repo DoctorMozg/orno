@@ -2,6 +2,7 @@ use serde_json::{Value, json};
 
 use super::*;
 use crate::events::InMemorySink;
+use crate::test_support::python::python_available;
 use crate::test_support::sink::HoldingSink;
 
 const SERVER: &str = r#"
@@ -35,18 +36,6 @@ for line in sys.stdin:
 if mode == "resist":
     time.sleep(60)
 "#;
-
-fn python_available() -> bool {
-    let found = std::process::Command::new("python3")
-        .arg("--version")
-        .output()
-        .is_ok_and(|output| output.status.success());
-    assert!(
-        found || std::env::var_os("CI").is_none(),
-        "python3 is required in CI"
-    );
-    found
-}
 
 fn server(mode: &str) -> Value {
     json!({

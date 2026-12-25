@@ -24,10 +24,13 @@ use crate::middleware::privacy::{
 use crate::node::ShellExecutor;
 use crate::pipeline::{AgentConfig, AgentPolicy, CommandSpec, Root};
 #[cfg(all(feature = "sandbox", target_os = "linux"))]
+use crate::sandbox::Bwrap;
+#[cfg(all(unix, feature = "sandbox"))]
+use crate::sandbox::SandboxBackend;
+#[cfg(all(feature = "sandbox", target_os = "linux"))]
 use crate::sandbox::probe_test::with_action;
 #[cfg(unix)]
 use crate::sandbox::probe_test::{Probe, with_heartbeat};
-use crate::sandbox::{Bwrap, SandboxBackend};
 use crate::test_support::agent::{
     RecordingScriptedTransport, agent_with_tools, policy, request, text_response,
     tool_calls_response,
@@ -75,38 +78,9 @@ fn here() -> PathBuf {
         .expect("current dir")
 }
 
-/// `None` (with a note on stderr) when bubblewrap is missing or cannot sandbox here, so the caller skips.
-#[expect(
-    clippy::print_stderr,
-    reason = "a skipped sandbox test must say so in the test output"
-)]
-fn bwrap_or_skip(test: &str) -> Option<Arc<dyn SandboxBackend>> {
-    let bwrap = match Bwrap::locate() {
-        Ok(bwrap) => bwrap,
-        Err(err) => {
-            eprintln!("skipping {test}: bubblewrap unavailable ({err})");
-            return None;
-        },
-    };
-    // On PATH is not enough: hosts without unprivileged user namespaces refuse every sandbox.
-    let probe = std::process::Command::new(bwrap.program())
-        .args(["--unshare-all", "--ro-bind", "/", "/", "true"])
-        .output();
-    match probe {
-        Ok(out) if out.status.success() => Some(Arc::new(bwrap)),
-        Ok(out) => {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            eprintln!(
-                "skipping {test}: bubblewrap cannot sandbox here ({})",
-                stderr.trim()
-            );
-            None
-        },
-        Err(err) => {
-            eprintln!("skipping {test}: bubblewrap does not start ({err})");
-            None
-        },
-    }
+#[cfg(all(feature = "sandbox", target_os = "linux"))]
+fn bwrap() -> Arc<dyn SandboxBackend> {
+    Arc::new(Bwrap::locate().expect("bubblewrap is required to run the sandbox tests"))
 }
 
 fn tmp() -> TempDir {
@@ -591,16 +565,28 @@ async fn killed_by_signal_is_recoverable_and_names_the_signal() {
 }
 
 #[cfg(unix)]
+#[rstest]
+#[case::no_caller_deadline(None)]
+#[case::later_caller_deadline(Some(Duration::from_mins(1)))]
 #[tokio::test]
-async fn command_timeout_is_a_recoverable_timeout() {
+async fn command_timeout_is_a_recoverable_timeout(#[case] caller_left: Option<Duration>) {
     let h = handler(
         "slow",
         json!({ "argv": ["sleep", "10"], "timeout_secs": 1, "tool": tool_block("mutations", false) }),
     );
     let started = Instant::now();
 
-    let (kind, _) = expect_recoverable(h.invoke(ToolInvocation::for_test("c1"), json!({})).await);
+    let got = h
+        .invoke(
+            ToolInvocation {
+                deadline: caller_left.map(|left| started + left),
+                ..ToolInvocation::for_test("c1")
+            },
+            json!({}),
+        )
+        .await;
 
+    let (kind, _) = expect_recoverable(got);
     assert_eq!(kind, RecoverableKind::Timeout);
     assert!(
         started.elapsed() < Duration::from_secs(5),
@@ -703,34 +689,6 @@ async fn command_tool_expires_before_launch_if_sandbox_preparation_crosses_the_d
     assert_eq!(
         message,
         "not started: the calling agent's deadline has passed"
-    );
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn command_timeout_still_applies_under_a_later_caller_deadline() {
-    let h = handler(
-        "slow",
-        json!({ "argv": ["sleep", "10"], "timeout_secs": 1, "tool": tool_block("mutations", false) }),
-    );
-    let started = Instant::now();
-
-    let got = h
-        .invoke(
-            ToolInvocation {
-                deadline: Some(started + Duration::from_mins(1)),
-                ..ToolInvocation::for_test("c1")
-            },
-            json!({}),
-        )
-        .await;
-
-    let (kind, _) = expect_recoverable(got);
-    assert_eq!(kind, RecoverableKind::Timeout);
-    assert!(
-        started.elapsed() < Duration::from_secs(5),
-        "took {:?}",
-        started.elapsed()
     );
 }
 
@@ -917,14 +875,12 @@ async fn sandbox_rw_symlinked_into_an_ro_root_is_denied() {
 }
 
 // Caller roots: rw `base`, ro `base/vendor`; neither command can write into `vendor`.
+#[cfg(all(feature = "sandbox", target_os = "linux"))]
 #[rstest]
 #[case::read_only_command(None)]
 #[case::rw_beside_the_ro_root(Some("src"))]
 #[tokio::test]
 async fn sandboxed_command_clear_of_ro_roots_runs(#[case] rw: Option<&str>) {
-    let Some(bwrap) = bwrap_or_skip("sandboxed_command_clear_of_ro_roots_runs") else {
-        return;
-    };
     let (_dir, base) = tree();
     let roots = vec![Root::rw(&base), Root::ro(base.join("vendor"))];
     let rw: Vec<PathBuf> = rw.map(|sub| base.join(sub)).into_iter().collect();
@@ -940,7 +896,7 @@ async fn sandboxed_command_clear_of_ro_roots_runs(#[case] rw: Option<&str>) {
             "sandbox": { "ro": [here()], "rw": rw, "network": false },
             "tool": tool_block(effect, false),
         }),
-        ShellExecutor::default().with_sandbox(Some(bwrap)),
+        ShellExecutor::default().with_sandbox(Some(bwrap())),
     );
 
     let out = h
@@ -981,11 +937,9 @@ async fn sandboxed_command_without_bwrap_is_denied_as_sandbox_unavailable() {
     assert!(!marker.exists(), "the command ran unconfined");
 }
 
+#[cfg(all(feature = "sandbox", target_os = "linux"))]
 #[tokio::test]
 async fn sandboxed_read_only_command_cannot_write_its_ro_path() {
-    let Some(bwrap) = bwrap_or_skip("sandboxed_read_only_command_cannot_write_its_ro_path") else {
-        return;
-    };
     let dir = tmp();
     let ro = dir.path().canonicalize().expect("canonical tempdir");
     let h = handler_with(
@@ -997,7 +951,7 @@ async fn sandboxed_read_only_command_cannot_write_its_ro_path() {
             "sandbox": { "ro": [ro, here()], "rw": [], "network": false },
             "tool": tool_block("read_only", false),
         }),
-        ShellExecutor::default().with_sandbox(Some(bwrap)),
+        ShellExecutor::default().with_sandbox(Some(bwrap())),
     );
 
     let (kind, message) =
@@ -1009,6 +963,7 @@ async fn sandboxed_read_only_command_cannot_write_its_ro_path() {
     assert!(!ro.join("x").exists(), "the sandbox let a write through");
 }
 
+#[cfg(all(feature = "sandbox", target_os = "linux"))]
 /// `git` with no user or system config, so the host's hooks and signing stay out.
 fn git(repo: &Path, args: &[&str]) {
     let status = std::process::Command::new("git")
@@ -1032,14 +987,10 @@ fn git(repo: &Path, args: &[&str]) {
     assert!(status.success(), "git {args:?} failed");
 }
 
+#[cfg(all(feature = "sandbox", target_os = "linux"))]
 #[tokio::test]
 async fn agent_reads_git_log_through_a_sandboxed_read_only_command_tool() {
     const SUBJECT: &str = "command-tools-subject-5d2e9a";
-    let Some(bwrap) =
-        bwrap_or_skip("agent_reads_git_log_through_a_sandboxed_read_only_command_tool")
-    else {
-        return;
-    };
     let dir = tmp();
     let repo = dir.path().canonicalize().expect("canonical repo");
     git(&repo, &["init", "-q"]);
@@ -1055,7 +1006,7 @@ async fn agent_reads_git_log_through_a_sandboxed_read_only_command_tool() {
             "sandbox": { "ro": [repo, here()], "rw": [], "network": false },
             "tool": { "description": "Recent commit subjects.", "effect": "read_only" },
         }),
-        &ShellExecutor::default().with_sandbox(Some(bwrap)),
+        &ShellExecutor::default().with_sandbox(Some(bwrap())),
         transport.clone(),
     );
 
@@ -1321,7 +1272,6 @@ async fn unbound_command_tool_still_runs_in_the_process_cwd() {
 #[cfg(all(feature = "sandbox", target_os = "linux"))]
 #[tokio::test]
 async fn workspace_bound_sandboxed_read_only_command_tool_cannot_write_the_worktree() {
-    let bwrap = Arc::new(Bwrap::locate().expect("bubblewrap required"));
     let (_wt, dir) = worktree();
     let sentinel = dir.join("sentinel");
     std::fs::write(&sentinel, "original").expect("sentinel");
@@ -1333,7 +1283,7 @@ async fn workspace_bound_sandboxed_read_only_command_tool_cannot_write_the_workt
             "sandbox": { "ro": [here()], "rw": [], "network": false },
             "tool": tool_block("read_only", false),
         }),
-        ShellExecutor::default().with_sandbox(Some(bwrap)),
+        ShellExecutor::default().with_sandbox(Some(bwrap())),
     );
 
     let out = h
@@ -1354,7 +1304,6 @@ async fn workspace_bound_sandboxed_read_only_command_tool_cannot_write_the_workt
 #[cfg(all(feature = "sandbox", target_os = "linux"))]
 #[tokio::test]
 async fn workspace_bound_sandboxed_mutations_command_tool_writes_the_worktree_not_the_main_dir() {
-    let bwrap = Arc::new(Bwrap::locate().expect("bubblewrap required"));
     let (_wt, dir) = worktree();
     let file = dir
         .file_name()
@@ -1369,7 +1318,7 @@ async fn workspace_bound_sandboxed_mutations_command_tool_writes_the_worktree_no
             "sandbox": { "ro": [], "rw": [here()], "network": false },
             "tool": tool_block("mutations", false),
         }),
-        ShellExecutor::default().with_sandbox(Some(bwrap)),
+        ShellExecutor::default().with_sandbox(Some(bwrap())),
     );
 
     let output = h
@@ -1438,7 +1387,6 @@ async fn workspace_bound_sandbox_rw_moved_over_an_ro_root_is_denied_without_runn
 #[cfg(all(feature = "sandbox", target_os = "linux"))]
 #[tokio::test]
 async fn workspace_bound_sandboxed_read_only_command_tool_runs_beside_an_ro_root() {
-    let bwrap = Arc::new(Bwrap::locate().expect("bubblewrap required"));
     let (_wt, dir) = worktree();
     std::fs::create_dir(dir.join("vendor")).expect("mkdir vendor");
     let roots = vec![Root::rw(&dir), Root::ro(dir.join("vendor"))];
@@ -1449,7 +1397,7 @@ async fn workspace_bound_sandboxed_read_only_command_tool_runs_beside_an_ro_root
             "sandbox": { "ro": [here()], "rw": [], "network": false },
             "tool": tool_block("read_only", false),
         }),
-        ShellExecutor::default().with_sandbox(Some(bwrap)),
+        ShellExecutor::default().with_sandbox(Some(bwrap())),
     );
 
     let out = h
@@ -1609,8 +1557,7 @@ async fn workspace_bound_agent_bash_cannot_change_a_read_only_sentinel() {
         )]),
         text_response("done"),
     ]));
-    let bwrap = Arc::new(Bwrap::locate().expect("bubblewrap required"));
-    let tools: Vec<Arc<dyn ToolHandler>> = vec![Arc::new(BashHandler::with_sandbox(Some(bwrap)))];
+    let tools: Vec<Arc<dyn ToolHandler>> = vec![Arc::new(BashHandler::with_sandbox(Some(bwrap())))];
     let agent = agent_with_tools(transport.clone(), Arc::new(InMemorySink::new()), tools);
     let mut config = child_agent_config();
     config.allowed_tools = vec!["Bash".into()];
@@ -2028,7 +1975,6 @@ async fn bash_protects_sandbox_mounts_and_errors_with_a_secret_only_redactor(#[c
         redactor: Some(&redactor),
         ..ToolInvocation::for_test("c1")
     };
-    let bwrap = Arc::new(Bwrap::locate().expect("bubblewrap required"));
     let mut trace = tempfile::tempfile().expect("trace file");
     let subscriber = tracing_subscriber::fmt()
         .with_max_level(tracing::Level::TRACE)
@@ -2037,7 +1983,7 @@ async fn bash_protects_sandbox_mounts_and_errors_with_a_secret_only_redactor(#[c
 
     let result = async {
         tracing::trace!("capturing sandbox diagnostics");
-        BashHandler::with_sandbox(Some(bwrap))
+        BashHandler::with_sandbox(Some(bwrap()))
             .invoke(inv, json!({ "command": "touch marker" }))
             .await
     }
@@ -2102,9 +2048,8 @@ async fn sandboxed_bash_uses_a_tmpdir_default_and_honors_explicit_overrides(
         bash_env: &bash_env,
         ..ToolInvocation::for_test("c1")
     };
-    let bwrap = Arc::new(Bwrap::locate().expect("bubblewrap required"));
 
-    let result = BashHandler::with_sandbox(Some(bwrap))
+    let result = BashHandler::with_sandbox(Some(bwrap()))
         .invoke(
             inv,
             json!({ "command": "printf 'tmpdir=<%s>' \"$TMPDIR\"" }),

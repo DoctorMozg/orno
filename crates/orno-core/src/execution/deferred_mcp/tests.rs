@@ -491,11 +491,7 @@ async fn start_handshake_cancel_run(
 #[tokio::test]
 async fn managed_run_cancel_at_final_handshake_makes_zero_llm_requests_and_drains_before_terminal()
 {
-    if std::process::Command::new("python3")
-        .arg("--version")
-        .output()
-        .is_err()
-    {
+    if !crate::test_support::python::python_available() {
         return;
     }
     let dir = tempfile::tempdir().expect("tempdir");
