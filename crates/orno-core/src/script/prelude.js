@@ -8,14 +8,17 @@
   const apply = Reflect.apply;
   const reflectDefineProperty = Reflect.defineProperty;
   const reflectGet = Reflect.get;
+  const construct = Reflect.construct;
   const builtinString = String;
   const uncurryThis = (fn) => Function.call.bind(fn);
   const isWellFormed = uncurryThis(String.prototype.isWellFormed);
   const toWellFormed = uncurryThis(String.prototype.toWellFormed);
   const numberToString = uncurryThis(Number.prototype.toString);
+  const dateToString = uncurryThis(Date.prototype.toString);
   const stringPadStart = uncurryThis(String.prototype.padStart);
   const {
     create,
+    defineProperties,
     entries: objectEntries,
     freeze: objectFreeze,
     getOwnPropertyDescriptor,
@@ -201,17 +204,33 @@
   let runState = 0;
   const currentClockMs = () => (inRun ? runClockMs : planClockMs);
 
-  class FrozenDate extends Date {
-    constructor(...args) {
-      if (args.length === 0) super(currentClockMs());
-      else if (args.length === 1) super(args[0]);
-      else super(...args);
-    }
-    static now() {
-      return currentClockMs();
-    }
-  }
+  // Wrap a plain target with a Proxy instead of subclassing Date: a subclass
+  // leaves RealDate reachable as its prototype, and a plain constructor would
+  // read newTarget.prototype twice before delegating to Reflect.construct.
+  const RealDate = Date;
+  const dateTarget = function Date() {};
+  const now = () => currentClockMs();
+  const method = (value) => ({ value, writable: true, configurable: true });
+  defineProperties(dateTarget, {
+    length: { value: RealDate.length },
+    prototype: { value: RealDate.prototype, writable: false },
+    now: method(now),
+    parse: method(RealDate.parse),
+    UTC: method(RealDate.UTC),
+  });
+  const dateHandler = create(null);
+  dateHandler.apply = () => dateToString(new RealDate(currentClockMs()));
+  dateHandler.construct = (_target, args, newTarget) =>
+    construct(RealDate, args.length === 0 ? [currentClockMs()] : args, newTarget);
+  const FrozenDate = new BuiltinProxy(dateTarget, dateHandler);
+  reflectDefineProperty(RealDate.prototype, "constructor", { value: FrozenDate });
   globalThis.Date = FrozenDate;
+  globalThis.performance = {
+    now: () => 0,
+    get timeOrigin() {
+      return currentClockMs();
+    },
+  };
 
   // mulberry32: tiny, seedable, and the same sequence on every platform.
   const rand = () => {

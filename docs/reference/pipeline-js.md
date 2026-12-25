@@ -773,7 +773,8 @@ Script behavior depends on its declared inputs, local modules and data files, an
 | Aspect          | Behavior                                                                                         |
 | --------------- | ------------------------------------------------------------------------------------------------ |
 | Missing globals | No `fetch`, `setTimeout`, `setInterval`, `process`, `require` or filesystem. Use `ctx.cmd` for I/O. |
-| `Date`          | `Date.now()` and `new Date()` return a fixed instant: the epoch in `plan()`, the run's start time in `run()`. Dates built from arguments work normally. |
+| `Date`          | `Date.now()`, `Date()` and `new Date()` return a fixed instant: the epoch in `plan()`, the run's start time in `run()`. Dates built from arguments work normally. Local-time methods (including `Date()` and `getHours()`) still use the host's time zone; use UTC methods (`toISOString()`, `getUTC*()`) for cross-timezone replay determinism. |
+| `performance`   | Reads the same fixed instant: `performance.timeOrigin` is the fixed timestamp and `performance.now()` is always 0, so it can't measure elapsed time. |
 | `Math.random`   | A seeded generator: a constant in `plan()`, derived from the run id in `run()`.                  |
 | `console.*`     | `log`, `info`, `warn`, `error`, `debug` go to the stderr tracing stream with a `js.level` field. Never stdout. |
 | Heap            | 64 MiB. Exceeding it ends the run with `memory_limit`. In `plan()` it is a load error.           |
