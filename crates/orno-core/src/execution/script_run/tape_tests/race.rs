@@ -1,5 +1,6 @@
 //! Recordings of `Promise.race`, where the loser may still be running.
 
+use super::super::tape::Decision;
 use super::*;
 
 #[derive(Clone, Copy, PartialEq, Eq)]

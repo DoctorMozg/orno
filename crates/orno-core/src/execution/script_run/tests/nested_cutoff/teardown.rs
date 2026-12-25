@@ -1,6 +1,11 @@
 //! Callbacks drained after the run is sealed.
 
+use std::future::poll_fn;
+use std::pin::pin;
+use std::task::Poll;
+
 use super::*;
+use crate::agent::AgentPublications;
 
 #[derive(Default)]
 struct PostSealTerminalSink {

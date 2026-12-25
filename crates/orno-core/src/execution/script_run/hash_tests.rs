@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use super::tests::{budget, fixture_id, spec_json};
 use super::*;
 use crate::events::InMemorySink;
-use crate::script::CallRequest;
+use crate::script::{CallRequest, HostKind};
 use crate::util::canonical_json;
 
 const TAG: &str = "untrusted-0123456789abcdef";

@@ -1,6 +1,7 @@
 //! The external recorder: headers, faults and out-of-order calls.
 
 use super::*;
+use crate::events::ORNO_VERSION;
 
 fn recorded_cmd(node_id: &str, value: Value) -> RecordedCall {
     RecordedCall {
