@@ -71,7 +71,7 @@ async fn strict_fifo_masks_unproved_identity_at_empty_cap_probe() {
             &driver.env,
             &unproved,
             &admission,
-            driver.pending.by_id.len(),
+            driver.admissions.pending.by_id.len(),
         )
         .expect_err("empty cap probe must be a miss");
     assert_eq!(admission_events(&sink), original);

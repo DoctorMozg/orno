@@ -22,10 +22,9 @@ impl Driver<'_> {
             self.wall_clock_at.get_or_insert_with(Instant::now);
         }
         let reason = end.reason();
-        self.settlements.gate.close();
+        self.settlements.close_gate();
         self.drain_settlements(end).await;
-        if let Some(undispatched) = self.undispatched.take() {
-            let (running, failure) = *undispatched;
+        if let Some((running, failure)) = self.running.take_undispatched() {
             self.finish_unsettled(
                 &running,
                 TerminalOutcome {
@@ -38,22 +37,15 @@ impl Driver<'_> {
             .await;
         }
         self.cancel_replay(&reason, end).await;
-        self.agent_cutoff.send_replace(Some(reason.clone()));
-        for task in self
-            .running
-            .values()
-            .filter_map(|running| running.abort_on_cutoff.as_ref())
-        {
-            task.abort();
-        }
-        self.queued_cancels.shutdown().await;
-        if !self.tasks.is_empty() || !self.pending_publications.is_empty() {
+        self.running.notify_cutoff(reason.clone());
+        self.admissions.shutdown_cancels().await;
+        if self.running.has_in_flight_tasks() {
             self.diverge(Divergence::Synthesized);
         }
-        while let Some(joined) = self.tasks.join_next_with_id().await {
+        while let Some(joined) = self.running.tasks.join_next_with_id().await {
             self.finish_task_at_cutoff(joined, end).await;
         }
-        while let Some(joined) = self.pending_publications.join_next_with_id().await {
+        while let Some(joined) = self.running.pending_publications.join_next_with_id().await {
             self.finish_task_at_cutoff(joined, end).await;
         }
         if matches!(end, End::Interrupted(_)) && !self.is_offline_replay() {
@@ -62,8 +54,11 @@ impl Driver<'_> {
     }
 
     async fn finish_queued_at_cutoff(&mut self, reason: &str) {
-        while let Some((_, pending)) = self.pending.by_id.pop_first() {
-            let Some(pending) = self.refresh_pending_call(pending) else {
+        while let Some(pending) = self.admissions.pop_first() {
+            let Some(pending) = self
+                .admissions
+                .refresh(&self.env, pending, &mut self.limits)
+            else {
                 continue;
             };
             let Ok(start) = self.prepare_admitted_call(&pending.call, pending.admission, None)
@@ -71,7 +66,8 @@ impl Driver<'_> {
                 continue;
             };
             if start.identity_blocked {
-                self.retain_refused_worktree(&pending.call, Some(&NodeFailure::PrivacyBlocked));
+                self.settlements
+                    .retain_refused_worktree(&pending.call, Some(&NodeFailure::PrivacyBlocked));
             }
             self.start_node(&start.running).await;
             let failure = if start.identity_blocked {
@@ -109,10 +105,10 @@ impl Driver<'_> {
 
     async fn drain_settlements(&mut self, end: &End) {
         while let Ok(notice) = self.settlements.notices.try_recv() {
-            self.account_settlement(&notice);
+            self.settlements.account(&notice);
         }
         while let Some((&key, _)) = self.settlements.pending.first_key_value() {
-            self.account_settlement(&SettlementNotice {
+            self.settlements.account(&SettlementNotice {
                 key,
                 disposition: None,
             });
@@ -134,7 +130,7 @@ impl Driver<'_> {
             Ok((id, _)) => *id,
             Err(error) => error.id(),
         };
-        let Some(mut running) = self.running.remove(&id) else {
+        let Some(mut running) = self.running.remove(id) else {
             return;
         };
         let aborted;
@@ -147,7 +143,8 @@ impl Driver<'_> {
             },
             Ok((_, ref mut completed)) => {
                 std::mem::take(&mut completed.publications).settle().await;
-                self.retain_refused_worktree(&completed.call, completed.output.failure.as_ref());
+                self.settlements
+                    .retain_refused_worktree(&completed.call, completed.output.failure.as_ref());
                 completed.output.failure.as_ref()
             },
             Err(error) if running.custom_timing.is_some() && error.is_panic() => {

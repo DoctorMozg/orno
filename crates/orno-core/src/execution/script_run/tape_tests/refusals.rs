@@ -40,6 +40,7 @@ async fn queued_identity_uses_the_current_matcher(
     if start_normally {
         assert!(driver.start_ready().await.is_none());
         let joined = driver
+            .running
             .tasks
             .join_next_with_id()
             .await
@@ -49,7 +50,7 @@ async fn queued_identity_uses_the_current_matcher(
     } else {
         let end = End::Interrupted(InterruptStage::DuringScript);
         driver.cancel_in_flight(&end).await;
-        assert_eq!(driver.failed, [expected_id]);
+        assert_eq!(driver.settlements.failed, [expected_id]);
         assert!(replies.try_recv().is_err());
     }
     recorder.finish().await.expect("recording");
@@ -297,7 +298,7 @@ async fn refusal_at_the_call_limit(
     }
     let (runner, inputs) = replay.runner(&path, &[("max_cmd_calls", 10), ("max_agent_calls", 1)]);
     let mut driver = Driver::new(&runner, &inputs);
-    driver.agent_calls = 1;
+    driver.limits.agent_calls = 1;
     assert!(driver.admit(ordinary_call(reply_to.clone())).is_none());
     assert!(driver.start_ready().await.is_none());
 

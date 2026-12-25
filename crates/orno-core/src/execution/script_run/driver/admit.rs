@@ -41,7 +41,7 @@ impl Driver<'_> {
         } else {
             let redactor = Arc::clone(&self.env.redactor);
             redactor.with_snapshot(|secrets| {
-                let rejected = self.reconcile_pending_admissions(secrets);
+                let rejected = self.admissions.reconcile(secrets, &mut self.limits);
                 let incoming = self.admit_incoming(&call, Some(secrets));
                 (rejected, incoming)
             })
@@ -58,7 +58,7 @@ impl Driver<'_> {
                         &self.env,
                         &call,
                         &admission,
-                        self.pending.by_id.len(),
+                        self.admissions.len(),
                     ) {
                         Ok(()) => End::Breach(kind),
                         Err(miss) => End::ReplayMiss(miss),
@@ -72,7 +72,8 @@ impl Driver<'_> {
             },
             IncomingAdmission::End(end) => return Some(end),
         };
-        self.enqueue_admitted_call(call, admission);
+        let watch_cancel = self.env.recorder.is_none() && self.replay.is_none();
+        self.admissions.enqueue(call, admission, watch_cancel);
         None
     }
 
@@ -92,8 +93,8 @@ impl Driver<'_> {
                 })
             },
             |ordinary_hash, secrets| {
-                let rejected = self.reconcile_pending_admissions(secrets);
-                let claimed = self.admissions.claimed.get(&requested).copied();
+                let rejected = self.admissions.reconcile(secrets, &mut self.limits);
+                let claimed = self.admissions.claims.claimed.get(&requested).copied();
                 let incoming = self.admit_after_script_queue_incoming(
                     call,
                     &requested,
@@ -111,7 +112,7 @@ impl Driver<'_> {
         secrets: Option<&RedactionSnapshot<'_>>,
     ) -> IncomingAdmission {
         let requested = call.node_id();
-        let claimed = self.admissions.claimed.get(&requested).copied();
+        let claimed = self.admissions.claims.claimed.get(&requested).copied();
         let (recorded_refusal, ordered_refusal_matches) = self
             .replay
             .as_ref()
@@ -133,14 +134,17 @@ impl Driver<'_> {
             }
         }
         if ordered_refusal_matches == Some(false)
-            && !self.admissions.collides(&requested, &admission.node_id)
+            && !self
+                .admissions
+                .claims
+                .collides(&requested, &admission.node_id)
         {
             return IncomingAdmission::End(End::ReplayMiss(ReplayMiss {
                 node_id: call.identity_refusal_id(),
                 reason: ReplayTape::REQUEST_DIFFERS.to_owned(),
             }));
         }
-        if let Err(error) = self.admissions.claim(&requested, &admission.node_id) {
+        if let Err(error) = self.admissions.claims.claim(&requested, &admission.node_id) {
             return IncomingAdmission::Duplicate(error);
         }
         if self
@@ -153,7 +157,7 @@ impl Driver<'_> {
                 reason: ReplayTape::MISSING_CALL.to_owned(),
             }));
         }
-        if let Some(kind) = self.charge_call(call.kind) {
+        if let Some(kind) = self.limits.charge(call.kind) {
             return IncomingAdmission::OverBudget(admission, kind);
         }
         IncomingAdmission::Accepted(admission)
@@ -173,7 +177,7 @@ impl Driver<'_> {
             AfterScriptProbe {
                 requested,
                 claimed,
-                pending_len: self.pending.by_id.len(),
+                pending_len: self.admissions.len(),
                 secrets,
                 ordinary_hash,
             },
@@ -192,11 +196,14 @@ impl Driver<'_> {
             }
         }
         if let Some(miss) = early_miss
-            && !self.admissions.collides(requested, &admission.node_id)
+            && !self
+                .admissions
+                .claims
+                .collides(requested, &admission.node_id)
         {
             return IncomingAdmission::End(End::ReplayMiss(miss));
         }
-        if let Err(error) = self.admissions.claim(requested, &admission.node_id) {
+        if let Err(error) = self.admissions.claims.claim(requested, &admission.node_id) {
             return IncomingAdmission::Duplicate(error);
         }
         let replay = self.replay.as_ref().expect("after_script queue tape");
@@ -205,7 +212,7 @@ impl Driver<'_> {
                 replay.missing_queued_call(call, admission.identity_blocked),
             ));
         }
-        if let Some(kind) = self.charge_call(call.kind) {
+        if let Some(kind) = self.limits.charge(call.kind) {
             return IncomingAdmission::OverBudget(admission, kind);
         }
         IncomingAdmission::Accepted(admission)

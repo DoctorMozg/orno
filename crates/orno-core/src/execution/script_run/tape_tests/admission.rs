@@ -373,7 +373,7 @@ async fn coherent_admission_rejects_against_one_secret_view(#[case] registration
         redactor.clone(),
     );
     let mut driver = Driver::new(&runner, &inputs);
-    driver.max_agent_calls = 3;
+    driver.limits.max_agent_calls = 3;
     let first = AdmissionRequest::agent(71, PRIVATE_FIRST, 1, "privacy-refusal:71");
     let trigger = AdmissionRequest::agent(71, PRIVATE_SECOND, 2, "privacy-refusal:71");
     let stale = AdmissionRequest::agent(71, PRIVATE_SECOND, 1, "privacy-refusal:71");
@@ -395,7 +395,10 @@ async fn coherent_admission_rejects_against_one_secret_view(#[case] registration
         .expect("external settlement");
         assert!(driver.admit(call).is_none());
     }
-    assert_eq!(driver.agent_calls, 3, "the queued calls exhaust the quota");
+    assert_eq!(
+        driver.limits.agent_calls, 3,
+        "the queued calls exhaust the quota"
+    );
     redactor.register(&format!("{PRIVATE_SECOND}#2"));
     if matches!(registration, Registration::BeforeAdmission) {
         redactor.register(PRIVATE_SECOND);
@@ -416,7 +419,7 @@ async fn coherent_admission_rejects_against_one_secret_view(#[case] registration
         "a duplicate must release its quota before charging the incoming call"
     );
     assert_eventless_admission_duplicate(&mut candidates, trigger);
-    assert_eq!(driver.agent_calls, 2);
+    assert_eq!(driver.limits.agent_calls, 2);
     assert!(admission_events(&memory).is_empty());
 
     let admitted = matches!(registration, Registration::BeforeAdmission);
@@ -445,9 +448,9 @@ async fn coherent_admission_rejects_against_one_secret_view(#[case] registration
         assert!(driver.start_ready().await.is_none());
         assert_eventless_admission_duplicate(&mut candidates, stale);
         assert_eq!(admission_events(&memory), before);
-        assert_eq!(driver.agent_calls, 1);
+        assert_eq!(driver.limits.agent_calls, 1);
         assert!(driver.admit(call(incoming)).is_none());
-        assert_eq!(driver.agent_calls, 2);
+        assert_eq!(driver.limits.agent_calls, 2);
     }
     finish_admission_call(&mut driver).await;
     incoming.assert_reply(&replies.try_recv().expect("incoming refusal"), false);

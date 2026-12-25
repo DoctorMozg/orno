@@ -24,10 +24,13 @@ async fn duplicate_external_settlements_send_one_reply_without_notifying_the_gat
     };
     assert!(driver.admit(call(81)).is_none());
     assert!(driver.start_ready().await.is_none());
-    let complete = tokio::time::timeout(Duration::from_secs(8), driver.tasks.join_next_with_id())
-        .await
-        .expect("command completes")
-        .expect("command task");
+    let complete = tokio::time::timeout(
+        Duration::from_secs(8),
+        driver.running.tasks.join_next_with_id(),
+    )
+    .await
+    .expect("command completes")
+    .expect("command task");
     assert!(driver.complete(complete).await.is_none());
     let accepted = candidates.try_recv().expect("admitted candidate");
     AdmissionRequest::command(81, 1, "echo#1").assert_reply(accepted.reply(), false);
@@ -54,8 +57,8 @@ async fn duplicate_external_settlements_send_one_reply_without_notifying_the_gat
             Err(TryRecvError::Empty)
         ));
         assert!(matches!(candidates.try_recv(), Err(TryRecvError::Empty)));
-        assert_eq!(driver.cmd_calls, 1);
-        assert!(driver.pending.is_empty());
+        assert_eq!(driver.limits.cmd_calls, 1);
+        assert!(driver.admissions.pending.is_empty());
         assert_eq!(driver.settlements.pending.len(), 1);
     }
 
@@ -87,7 +90,7 @@ async fn assert_admitted_settlement_finishes_once(
         notice.disposition,
         Some(SettlementDisposition::Original)
     ));
-    driver.account_settlement(&notice);
+    driver.settlements.account(&notice);
     assert!(matches!(
         driver.settlements.notices.try_recv(),
         Err(TryRecvError::Empty)
@@ -101,7 +104,7 @@ async fn assert_admitted_settlement_finishes_once(
     assert_eq!(finished["type"], "node_finished");
     assert_eq!(finished["node_id"], "echo#1");
     assert_eq!(finished["ok"], true);
-    assert!(driver.failed.is_empty());
+    assert!(driver.settlements.failed.is_empty());
 }
 
 #[test]

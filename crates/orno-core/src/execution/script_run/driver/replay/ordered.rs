@@ -34,7 +34,7 @@ impl Driver<'_> {
                 // Leave the terminal cutoff pending until both the FIFO and VM finish are proved.
                 if replay.ordered_cutoff_pending()
                     || (matches!(next.action(), PublicationAction::Start)
-                        && self.pending.is_empty())
+                        && self.admissions.is_empty())
                 {
                     return None;
                 }
@@ -52,7 +52,7 @@ impl Driver<'_> {
     }
 
     async fn replay_ordered_start(&mut self, node_id: String) -> Option<End> {
-        let pending = self.pending.pop_front()?;
+        let pending = self.admissions.pop_front()?;
         let call = pending.call;
         let start = match self.prepare_call(&call, pending.admission, &node_id) {
             Ok(start) => start,
