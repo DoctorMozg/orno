@@ -754,13 +754,20 @@ mod sandbox {
     #[test]
     fn memory_blowup_is_a_typed_error() {
         let dir = TempDir::new().expect("tempdir");
-        let vm = load_in(
-            &dir,
+        write(
+            dir.path(),
+            "pipeline.js",
             &pipeline_js(
                 "const keep = []; for (;;) keep.push(\"x\".repeat(1 << 20) + keep.length);",
             ),
-        )
-        .expect("loads");
+        );
+        // Filling the heap takes most of a second on a busy machine, so the memory
+        // limit needs room to fire before the deadline does.
+        let limits = ScriptLimits {
+            plan_deadline: Duration::from_secs(30),
+            ..ScriptLimits::default()
+        };
+        let vm = ScriptVm::load(&dir.path().join("pipeline.js"), &limits).expect("loads");
         let err = vm.plan(env()).expect_err("must hit the memory limit");
         assert!(matches!(err, ScriptError::MemoryLimit { .. }), "{err:?}");
     }

@@ -43,6 +43,8 @@ pub mod pipeline;
 pub mod sandbox;
 #[cfg(feature = "script")]
 pub mod script;
+#[cfg(test)]
+mod test_support;
 #[expect(
     unreachable_patterns,
     reason = "unowned tool::command still matches removed NodeError::NotImplemented"

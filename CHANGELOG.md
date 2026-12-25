@@ -5,6 +5,12 @@ one line per change under Features, Improvements, Changes, Fixes and Breaking
 changes, with a link to its PR or commit.
 The project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Improvements
+
+- Git commands start without forking the host process on Unix, which took up to half a second in a large host. ([#98](https://github.com/DoctorMozg/orno/pull/98), [SGO-219](https://linear.app/sgonai/issue/SGO-219))
+
 ## 3.0.0 - 2026-12-24
 
 Upgrading from 2.x: [How to upgrade from 2.3 to 3.0](docs/how-to/upgrade-to-3.md).
