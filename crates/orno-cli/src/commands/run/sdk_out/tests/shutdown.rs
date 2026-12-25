@@ -126,12 +126,7 @@ fn a_line_enqueued_after_shutdown_is_dropped() {
 #[tokio::test(start_paused = true)]
 async fn a_repeated_shutdown_only_shortens_the_deadline() {
     let out = SdkOut::new(SharedBuf::default(), BIG_CAP).expect("start writer");
-    let latched = || {
-        let queue = out.0.lines.lock().unwrap().shutdown_deadline;
-        let state = *out.0.state.shutdown_deadline.borrow();
-        assert_eq!(queue, state.map(tokio::time::Instant::into_std));
-        state.expect("a latched deadline")
-    };
+    let latched = || (*out.0.state.shutdown_deadline.borrow()).expect("a latched deadline");
     let start = tokio::time::Instant::now();
 
     out.trigger_shutdown();

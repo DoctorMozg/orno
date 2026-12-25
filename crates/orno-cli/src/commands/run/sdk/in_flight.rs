@@ -66,7 +66,7 @@ pub(super) struct BridgeWrite {
 pub(super) struct ReplyWindow(Mutex<ReplyPhase>);
 
 #[derive(Default)]
-pub(super) enum ReplyPhase {
+enum ReplyPhase {
     #[default]
     Live,
     Grace(Instant),
@@ -74,8 +74,17 @@ pub(super) enum ReplyPhase {
 }
 
 impl ReplyWindow {
-    pub(super) fn lock(&self) -> MutexGuard<'_, ReplyPhase> {
+    fn lock(&self) -> MutexGuard<'_, ReplyPhase> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    #[cfg(test)]
+    pub(super) fn hold_lock(&self) -> impl Drop + '_ {
+        self.lock()
+    }
+
+    pub(super) fn begin_grace(&self, deadline: Instant) {
+        *self.lock() = ReplyPhase::Grace(deadline);
     }
 
     pub(super) fn retire_grace(&self) {

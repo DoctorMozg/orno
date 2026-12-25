@@ -32,6 +32,7 @@ use orno_core::execution::RunnerConfig;
 
 pub use js::{run_script, run_sdk};
 pub(crate) use js_tape::check_tape_env;
+pub(in crate::commands) use shared::replay_run_inputs;
 
 /// Parsed CLI flags for `orno sdk-run`.
 #[derive(Debug, Default)]

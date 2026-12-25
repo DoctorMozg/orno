@@ -60,7 +60,9 @@ impl SdkOut {
         while queue.writer_alive {
             let now = std::time::Instant::now();
             let mut effective = fallback_deadline;
-            if let Some(dl) = queue.shutdown_deadline {
+            if let Some(dl) =
+                (*self.0.state.shutdown_deadline.borrow()).map(tokio::time::Instant::into_std)
+            {
                 effective = effective.min(dl);
             }
             if effective <= now {

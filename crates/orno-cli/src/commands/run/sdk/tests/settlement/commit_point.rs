@@ -266,7 +266,9 @@ async fn assert_single_commit_point_captures_before_pop_and_survives_grace() {
         !String::from_utf8_lossy(&captured.0.lock().unwrap()).contains(r#""type":"reply""#),
         "call must be captured before writer pops reply"
     );
-    *in_flight.reply_window.lock() = ReplyPhase::Grace(tokio::time::Instant::now());
+    in_flight
+        .reply_window
+        .begin_grace(tokio::time::Instant::now());
     in_flight.reply_window.retire_grace();
     resume.send(()).expect("resume writer");
     wait_for_settlement_reply(&mut in_flight).await;

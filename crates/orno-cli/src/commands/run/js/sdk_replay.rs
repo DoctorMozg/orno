@@ -9,8 +9,8 @@ use orno_core::error::ScriptError;
 use orno_core::events::Redactor;
 use orno_core::execution::sdk_protocol::{RefusalKind, StartRequest};
 use orno_core::execution::{
-    ReplayHooks, ReplayTape, ScriptRunInputs, ScriptRunOutcome, ScriptRunner, ScriptTape,
-    TapeHeader, TapeHost, masked_secrets,
+    ReplayHooks, ReplayTape, ScriptRunInputs, ScriptRunOutcome, ScriptRunner, TapeHeader, TapeHost,
+    masked_secrets,
 };
 use orno_core::node::NodeRegistry;
 use orno_core::pipeline::{PipelineSpec, ValidationOptions};
@@ -18,7 +18,7 @@ use orno_core::script::ScriptRun;
 use serde_json::Value;
 
 use super::super::sdk_out::SdkOut;
-use super::super::shared::sdk_refusal;
+use super::super::shared::{replay_run_inputs, sdk_refusal};
 use super::super::{RunFlags, runner_config, sdk, secrets};
 use super::check_run_outcome;
 use super::tape::check_sdk_playback;
@@ -169,7 +169,7 @@ pub(super) async fn run_sdk_replay(
     let out = session.out.clone();
     out.set_deadline(started_at + Duration::from_secs(spec.budget.timeout_secs));
     let tape_had_startup_failure = tape.startup_failure().is_some();
-    let header = tape.header().clone();
+    let env = tape.header().env.clone();
     let sdk_sink = sdk::SdkEventSink::new(out.clone(), Some(Arc::clone(&redactor)));
     let runner = ScriptRunner::new(
         sdk_sink.clone(),
@@ -177,18 +177,7 @@ pub(super) async fn run_sdk_replay(
         Arc::clone(&redactor),
         runner_config(&flags),
     );
-    let inputs = ScriptRunInputs {
-        run_id: header.run_id,
-        spec: Arc::new(spec),
-        env: header.env,
-        clock_ms: header.clock_ms,
-        plan_value,
-        tape: ScriptTape {
-            recorder: None,
-            replay: Some(tape),
-        },
-        started_at,
-    };
+    let inputs = replay_run_inputs(tape, spec, env, plan_value, started_at);
     let (outcome, cancelled) = drive_sdk_replay(
         runner,
         inputs,

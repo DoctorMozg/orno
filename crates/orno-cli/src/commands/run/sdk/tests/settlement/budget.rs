@@ -246,7 +246,7 @@ fn hold_reply_window(window: Arc<ReplyWindow>) -> std::sync::mpsc::Sender<()> {
     let (resume, paused) = std::sync::mpsc::channel();
     let (locked, held) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let _phase = window.lock();
+        let _phase = window.hold_lock();
         locked.send(()).expect("test waits for the reply window");
         let _ = paused.recv();
     });

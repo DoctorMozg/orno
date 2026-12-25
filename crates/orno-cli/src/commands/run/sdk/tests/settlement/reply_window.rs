@@ -6,7 +6,7 @@ use super::*;
 async fn reply_window_retires_pre_admission_candidate_after_grace() {
     let window = Arc::new(ReplyWindow::default());
     assert!(window.is_open());
-    *window.lock() = ReplyPhase::Grace(tokio::time::Instant::now() + STEP_BOUND);
+    window.begin_grace(tokio::time::Instant::now() + STEP_BOUND);
     assert!(window.is_open());
     window.retire_grace();
     assert!(!window.is_open());
@@ -25,7 +25,9 @@ async fn reply_window_retires_pre_admission_candidate_after_grace() {
         .await
         .expect("candidate ready");
 
-    *in_flight.reply_window.lock() = ReplyPhase::Grace(tokio::time::Instant::now());
+    in_flight
+        .reply_window
+        .begin_grace(tokio::time::Instant::now());
     assert!(!in_flight.reply_window.is_open());
     let slot = settlement_slot(&sink).await;
     in_flight
@@ -50,7 +52,7 @@ async fn reply_window_retires_pre_admission_candidate_after_grace() {
 fn bridge_teardown_retires_a_reply_in_grace() {
     let bridge = InFlight::default();
     let window = Arc::clone(&bridge.reply_window);
-    *window.lock() = ReplyPhase::Grace(tokio::time::Instant::now() + STEP_BOUND);
+    window.begin_grace(tokio::time::Instant::now() + STEP_BOUND);
     assert!(window.is_open());
     drop(bridge);
     assert!(!window.is_open());

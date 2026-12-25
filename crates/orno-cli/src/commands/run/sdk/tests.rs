@@ -44,7 +44,7 @@ use tokio::sync::oneshot;
 
 use super::channels::{BridgeReply, ReplyChannels, ReplyReceiver, ReplySender};
 use super::deltas::{callback_frame, prepare_call};
-use super::in_flight::{AgentCall, BridgeWrite, InFlight, PendingCall, ReplyPhase, ReplyWindow};
+use super::in_flight::{AgentCall, BridgeWrite, InFlight, PendingCall, ReplyWindow};
 use super::session::DiagnosticPolicy;
 use super::settlement::{BridgeContext, SettleExit};
 use super::sink::{SettlementSlot, reserve_settlement};

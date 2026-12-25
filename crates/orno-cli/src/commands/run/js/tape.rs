@@ -1,7 +1,7 @@
 //! Tape admission, preflight failure scrubbing, and recorder opening for managed runs.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Result, ensure};
@@ -12,13 +12,13 @@ use orno_core::execution::{ReplayTape, TAPE_FORMAT_VERSION, TapeHeader, TapeHost
 use orno_core::middleware::ResolvedMiddleware;
 use orno_core::middleware::privacy::{self, Boundary, Disposition, Payload};
 use orno_core::pipeline::PipelineSpec;
+use orno_core::script::ScriptVm;
 
 use super::super::js_tape::{
     HeaderInputs, admit_workflow, check_tape_env, open_resume, start_recording, start_sdk_recording,
 };
 use super::super::shared::sdk_refusal;
 use super::super::{RunFlags, sdk};
-use super::{Runtime, SdkRuntime};
 use crate::commands::ShutdownRequest;
 
 pub(super) fn check_sdk_playback(
@@ -39,7 +39,7 @@ pub(super) struct AdmittedTape {
     pub(super) workflow: Option<String>,
 }
 
-async fn admit_file_tape(
+pub(super) async fn admit_file_tape(
     plan: &PipelineSpec,
     redactor: &Redactor,
     flags: &RunFlags,
@@ -75,18 +75,27 @@ async fn admit_file_tape(
     })
 }
 
-fn admit_sdk_tape(
-    sdk: &mut SdkRuntime,
+pub(super) struct SdkTapeRequest {
+    pub(super) resume: Option<ReplayTape>,
+    pub(super) host: Option<TapeHost>,
+    pub(super) has_record: bool,
+}
+
+pub(super) fn admit_sdk_tape(
+    req: SdkTapeRequest,
     plan: &PipelineSpec,
     env: &BTreeMap<String, String>,
     redactor: &Redactor,
 ) -> Result<AdmittedTape> {
-    let resume = sdk.resume.take();
+    let SdkTapeRequest {
+        resume,
+        host,
+        has_record,
+    } = req;
     if let Some(tape) = &resume {
-        let host = sdk.host.expect("SDK resume requires host");
+        let host = host.expect("SDK resume requires host");
         check_sdk_playback(tape, host, plan.workflow.as_deref())?;
     }
-    let has_record = sdk.record.is_some();
     let policy_digest = if has_record || resume.is_some() {
         TapeHeader::policy_digest(plan)
     } else {
@@ -121,31 +130,23 @@ fn admit_sdk_tape(
     })
 }
 
-pub(super) async fn admit_managed_tape(
-    runtime: &mut Runtime<'_>,
-    plan: &PipelineSpec,
-    env: &BTreeMap<String, String>,
-    redactor: &Redactor,
-    flags: &RunFlags,
-) -> Result<AdmittedTape> {
-    match runtime {
-        Runtime::File { .. } => admit_file_tape(plan, redactor, flags).await,
-        Runtime::Sdk(sdk) => admit_sdk_tape(sdk, plan, env, redactor),
-    }
-}
-
-pub(super) struct SdkPreflightFailure {
-    pub(super) raw_message: String,
-    pub(super) setup_redactor: Redactor,
+pub(super) struct PreflightMeta<'a> {
+    pub(super) redactor: &'a Redactor,
     pub(super) default_middleware: ResolvedMiddleware,
     pub(super) has_pii: bool,
-    pub(super) record: Option<PathBuf>,
-    pub(super) host: Option<TapeHost>,
     pub(super) workflow: Option<String>,
     pub(super) run_id: String,
     pub(super) clock_ms: f64,
     pub(super) env: BTreeMap<String, String>,
     pub(super) policy_digest: Option<String>,
+}
+
+pub(super) struct SdkPreflightFailure<'a> {
+    pub(super) raw_message: String,
+    pub(super) setup_redactor: Redactor,
+    pub(super) record: Option<PathBuf>,
+    pub(super) host: Option<TapeHost>,
+    pub(super) meta: PreflightMeta<'a>,
 }
 
 fn scrub_preflight_message(
@@ -186,25 +187,25 @@ fn scrub_preflight_message(
 }
 
 pub(super) async fn handle_sdk_preflight_failure(
-    failure: SdkPreflightFailure,
+    failure: SdkPreflightFailure<'_>,
     shutdown: &ShutdownRequest,
 ) -> anyhow::Error {
     let message = scrub_preflight_message(
         &failure.raw_message,
         &failure.setup_redactor,
-        &failure.default_middleware,
-        failure.has_pii,
+        &failure.meta.default_middleware,
+        failure.meta.has_pii,
     );
     if let Some(path) = failure.record {
         let header = TapeHeader {
             format_version: TAPE_FORMAT_VERSION,
             host: failure.host.expect("SDK recording requires host"),
-            workflow: failure.workflow,
+            workflow: failure.meta.workflow,
             script: None,
-            run_id: failure.run_id,
-            clock_ms: failure.clock_ms,
-            env: failure.env,
-            policy_digest: failure.policy_digest,
+            run_id: failure.meta.run_id,
+            clock_ms: failure.meta.clock_ms,
+            env: failure.meta.env,
+            policy_digest: failure.meta.policy_digest,
             refused: Some(PreStartRefusal {
                 kind: RefusalKind::PreflightFailed,
                 message: message.clone(),
@@ -227,71 +228,67 @@ pub(super) async fn handle_sdk_preflight_failure(
     sdk_refusal(RefusalKind::PreflightFailed, message)
 }
 
-pub(super) struct ManagedRecorderInputs<'a> {
+pub(super) struct RecorderRequest<'a> {
     pub(super) flags: &'a RunFlags,
     pub(super) run_id: &'a str,
     pub(super) clock_ms: f64,
     pub(super) env: &'a BTreeMap<String, String>,
     pub(super) policy_digest: Option<String>,
     pub(super) workflow: Option<String>,
-    pub(super) sink: &'a Arc<dyn EventSink>,
-    pub(super) sdk_sink: Option<&'a Arc<sdk::SdkEventSink>>,
 }
 
-pub(super) async fn open_managed_recorder(
-    runtime: &Runtime<'_>,
-    inputs: ManagedRecorderInputs<'_>,
+pub(super) async fn open_file_recorder(
+    path: &Path,
+    entry_blake3: &str,
+    vm: &ScriptVm,
+    sink: &Arc<dyn EventSink>,
+    req: RecorderRequest<'_>,
 ) -> Result<Option<Arc<TapeRecorder>>> {
-    match runtime {
-        Runtime::File {
-            path,
+    debug_assert_eq!(entry_blake3, vm.entry_blake3());
+    start_recording(
+        req.flags,
+        &HeaderInputs {
+            script: path,
             entry_blake3,
-            vm,
-        } => {
-            debug_assert_eq!(*entry_blake3, vm.entry_blake3());
-            start_recording(
-                inputs.flags,
-                &HeaderInputs {
-                    script: path,
-                    entry_blake3,
-                    run_id: inputs.run_id,
-                    clock_ms: inputs.clock_ms,
-                    env: inputs.env,
-                    policy_digest: inputs.policy_digest,
-                    workflow: inputs.workflow.as_deref(),
-                },
-                Arc::clone(inputs.sink),
-            )
-            .await
+            run_id: req.run_id,
+            clock_ms: req.clock_ms,
+            env: req.env,
+            policy_digest: req.policy_digest,
+            workflow: req.workflow.as_deref(),
         },
-        Runtime::Sdk(sdk) => match &sdk.record {
-            Some(path) => {
-                let header = TapeHeader {
-                    format_version: TAPE_FORMAT_VERSION,
-                    host: sdk.host.expect("SDK recording requires host"),
-                    workflow: inputs.workflow,
-                    script: None,
-                    run_id: inputs.run_id.to_owned(),
-                    clock_ms: inputs.clock_ms,
-                    env: inputs.env.clone(),
-                    policy_digest: inputs.policy_digest,
-                    refused: None,
-                };
-                let recorder = start_sdk_recording(path, header).await.map_err(|err| {
-                    tracing::debug!(
-                        target: "orno::commands::run::js",
-                        error = %format_args!("{err:#}"),
-                        "failed to create SDK recording"
-                    );
-                    sdk_refusal(RefusalKind::TapeIo, "failed to create recording file")
-                })?;
-                inputs
-                    .sdk_sink
-                    .expect("SDK runtime has an event sink")
-                    .attach_recorder(Arc::clone(&recorder));
-                Ok(Some(recorder))
-            },
-            None => Ok(None),
-        },
-    }
+        Arc::clone(sink),
+    )
+    .await
+}
+
+pub(super) async fn open_sdk_recorder(
+    record: Option<&Path>,
+    host: Option<TapeHost>,
+    sdk_sink: &Arc<sdk::SdkEventSink>,
+    req: RecorderRequest<'_>,
+) -> Result<Option<Arc<TapeRecorder>>> {
+    let Some(path) = record else {
+        return Ok(None);
+    };
+    let header = TapeHeader {
+        format_version: TAPE_FORMAT_VERSION,
+        host: host.expect("SDK recording requires host"),
+        workflow: req.workflow,
+        script: None,
+        run_id: req.run_id.to_owned(),
+        clock_ms: req.clock_ms,
+        env: req.env.clone(),
+        policy_digest: req.policy_digest,
+        refused: None,
+    };
+    let recorder = start_sdk_recording(path, header).await.map_err(|err| {
+        tracing::debug!(
+            target: "orno::commands::run::js",
+            error = %format_args!("{err:#}"),
+            "failed to create SDK recording"
+        );
+        sdk_refusal(RefusalKind::TapeIo, "failed to create recording file")
+    })?;
+    sdk_sink.attach_recorder(Arc::clone(&recorder));
+    Ok(Some(recorder))
 }
