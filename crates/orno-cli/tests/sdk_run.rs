@@ -3883,7 +3883,7 @@ fn expect_cutoff_log(
         observed if expected == CutoffLog::ReplyHeld => stop_worker(
             child,
             format_args!(
-                "worker did not hold reply 2: {observed:?}. Build the worker in debug mode or with test-transport"
+                "worker did not hold reply 2: {observed:?}. Build the worker with test-transport"
             ),
         ),
         observed => stop_worker(child, format_args!("expected {expected:?}: {observed:?}")),

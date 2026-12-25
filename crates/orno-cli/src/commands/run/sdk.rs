@@ -510,7 +510,7 @@ enum ReplySender {
 
 impl ReplySender {
     fn for_call(&self, id: NonZeroU64) -> Self {
-        #[cfg(not(any(debug_assertions, feature = "test-transport")))]
+        #[cfg(not(feature = "test-transport"))]
         let _ = id;
         match self {
             Self::Dual {
@@ -518,7 +518,7 @@ impl ReplySender {
                 immediate,
             } => {
                 let candidates = candidates.clone();
-                #[cfg(any(debug_assertions, feature = "test-transport"))]
+                #[cfg(feature = "test-transport")]
                 let candidates = test_reply_gate(id, candidates);
                 Self::Dual {
                     candidates,
@@ -528,7 +528,7 @@ impl ReplySender {
             #[cfg(test)]
             Self::Settlement(sender) => {
                 let sender = sender.clone();
-                #[cfg(any(debug_assertions, feature = "test-transport"))]
+                #[cfg(feature = "test-transport")]
                 let sender = test_reply_gate(id, sender);
                 Self::Settlement(sender)
             },
@@ -905,7 +905,7 @@ async fn next_request(
 }
 
 // Native regression hosts hold only the second call's real reply.
-#[cfg(any(debug_assertions, feature = "test-transport"))]
+#[cfg(feature = "test-transport")]
 fn test_reply_gate<T: Send + 'static>(
     id: NonZeroU64,
     replies: mpsc::UnboundedSender<T>,
@@ -5356,19 +5356,22 @@ pub(in crate::commands::run) mod tests {
         candidate: super::ExternalSettlement,
     ) {
         let deadline = sink.out.deadline().expect("shared run deadline");
-        let (entered, resume) = super::super::sdk_out::tests::pause_settlement_admission(&sink.out);
+        // Admission checks the deadline under the queue lock, so holding it parks the commit there.
+        let resume = super::super::sdk_out::tests::hold_queue(&sink.out);
+        let (entering, entered) = oneshot::channel();
         let sink = sink.clone();
         let redactor = redactor.clone();
         let commit = tokio::task::spawn_blocking(move || {
             tokio::runtime::Handle::current().block_on(async {
                 let slot = settlement_slot(&sink).await;
+                entering.send(()).expect("test waits for the commit");
                 in_flight.commit_reply(slot, &redactor, candidate)
             })
         });
         tokio::time::timeout(STEP_BOUND, entered)
             .await
             .expect("settlement reached FIFO admission")
-            .expect("admission checkpoint is live");
+            .expect("commit thread is live");
         assert!(
             super::Instant::now() < deadline,
             "settlement must reach FIFO admission before the run deadline"

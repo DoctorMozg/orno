@@ -37,7 +37,7 @@ use crate::tool::{CutOffCause, CutoffPublication};
 use crate::util::canonical_json;
 
 use super::tape::{CallEntry, CallResult, CallUsage, FinishedCall, TapeRecorder};
-use super::{Running, TerminalOutcome};
+use super::{DriverObserver, Running, TerminalOutcome};
 
 use super::super::{render_error_chain, typed_agent_failure};
 
@@ -216,6 +216,7 @@ pub(super) struct CallEnv {
     /// Unresolved declarations. Request hashes include the call's reachable specs.
     pub(super) plan_value: Value,
     pub(super) recorder: Option<Arc<TapeRecorder>>,
+    pub(super) observer: Arc<dyn DriverObserver>,
 }
 
 impl CallEnv {
@@ -1069,8 +1070,7 @@ impl CallEnv {
                 identity: Some(identity),
             })
         })();
-        #[cfg(test)]
-        super::tape_tests::observe_strict_preparation();
+        self.observer.input_prepared();
         Some(prepared)
     }
 

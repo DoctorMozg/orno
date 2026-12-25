@@ -59,8 +59,6 @@ struct Queue {
     lines: Arc<Mutex<OutQueue>>,
     condvar: Arc<Condvar>,
     shutdown: Mutex<Option<Drain>>,
-    #[cfg(test)]
-    settlement_checkpoint: Mutex<Option<tests::AdmissionCheckpoint>>,
 }
 
 impl Drop for Queue {
@@ -223,8 +221,6 @@ impl SdkOut {
             lines,
             condvar,
             shutdown: Mutex::new(None),
-            #[cfg(test)]
-            settlement_checkpoint: Mutex::new(None),
         })))
     }
 
@@ -527,10 +523,6 @@ impl SdkOut {
         arbitrate: impl FnOnce(&mut dyn FnMut() -> io::Result<()>) -> io::Result<bool>,
         on_admitted: impl FnOnce(),
     ) -> io::Result<bool> {
-        #[cfg(test)]
-        if matches!(&frames, QueuedFrames::Settlement(_)) {
-            tests::reach_admission_checkpoint(self);
-        }
         let queue = &*self.0;
         let state = &queue.state;
         let mut out_queue = queue.lines.lock().unwrap_or_else(PoisonError::into_inner);
@@ -808,31 +800,19 @@ pub(in crate::commands::run) mod tests {
 
     use super::*;
 
-    pub(super) type AdmissionCheckpoint = (oneshot::Sender<()>, mpsc::Receiver<()>);
-
-    pub(in crate::commands::run) fn pause_settlement_admission(
-        out: &SdkOut,
-    ) -> (oneshot::Receiver<()>, mpsc::Sender<()>) {
-        let (entered, wait) = oneshot::channel();
+    /// Holds the queue lock on its own thread until the sender resumes it.
+    pub(in crate::commands::run) fn hold_queue(out: &SdkOut) -> mpsc::Sender<()> {
         let (resume, paused) = mpsc::channel();
-        let previous = out
-            .0
-            .settlement_checkpoint
-            .lock()
-            .unwrap()
-            .replace((entered, paused));
-        assert!(previous.is_none(), "only one settlement checkpoint");
-        (wait, resume)
-    }
-
-    pub(super) fn reach_admission_checkpoint(out: &SdkOut) {
-        let checkpoint = out.0.settlement_checkpoint.lock().unwrap().take();
-        if let Some((entered, resume)) = checkpoint {
-            entered.send(()).expect("test is waiting for FIFO entry");
-            resume
-                .recv_timeout(Duration::from_secs(5))
-                .expect("resume admission");
-        }
+        let (locked, held) = mpsc::channel();
+        let lines = Arc::clone(&out.0.lines);
+        thread::spawn(move || {
+            let _queue = lines.lock().unwrap();
+            locked.send(()).expect("test waits for the lock");
+            // A failed test drops the sender, which also releases the lock.
+            let _ = paused.recv();
+        });
+        held.recv().expect("queue lock held");
+        resume
     }
 
     pub(in crate::commands::run) fn hold_available_event_permits(

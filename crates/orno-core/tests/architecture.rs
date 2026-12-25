@@ -52,7 +52,7 @@ const MAX_PRODUCTION_LINES: usize = 400;
 const OVERSIZED_FILES: &[(&str, usize)] = &[
     ("orno-cli/src/commands/run/js.rs", 1_283),
     ("orno-cli/src/commands/run/sdk.rs", 2_735),
-    ("orno-cli/src/commands/run/sdk_out.rs", 799),
+    ("orno-cli/src/commands/run/sdk_out.rs", 791),
     ("orno-core/src/agent/loop_agent/compaction.rs", 470),
     ("orno-core/src/agent/loop_agent/mod.rs", 617),
     ("orno-core/src/agent/loop_agent/policy.rs", 729),
@@ -65,7 +65,7 @@ const OVERSIZED_FILES: &[(&str, usize)] = &[
     ("orno-core/src/execution/deferred_mcp.rs", 555),
     ("orno-core/src/execution/run_builder.rs", 1_170),
     ("orno-core/src/execution/script_run/call.rs", 2_071),
-    ("orno-core/src/execution/script_run/mod.rs", 3_571),
+    ("orno-core/src/execution/script_run/mod.rs", 3_564),
     ("orno-core/src/execution/script_run/tape/mod.rs", 437),
     ("orno-core/src/execution/script_run/tape/recorder.rs", 489),
     ("orno-core/src/execution/script_run/tape/replay.rs", 1_011),
