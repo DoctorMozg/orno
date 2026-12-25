@@ -336,7 +336,7 @@ async fn search_tools_run_under_a_read_only_policy(
 #[case::duplicate_handlers(true, false)]
 #[case::reserved_respond(false, false)]
 #[tokio::test]
-async fn u11_tool_collisions_are_rejected_before_a_provider_request(
+async fn tool_collisions_are_rejected_before_a_provider_request(
     #[case] duplicate_handlers: bool,
     #[case] duplicate_list_entries: bool,
 ) {
@@ -378,7 +378,7 @@ async fn u11_tool_collisions_are_rejected_before_a_provider_request(
 }
 
 #[tokio::test]
-async fn u11_respond_name_is_available_without_an_output_schema() {
+async fn respond_name_is_available_without_an_output_schema() {
     use crate::llm::OrnoChatMessage;
     use crate::test_support::agent::{
         RecordingScriptedTransport, agent_with_tools, text_response, tool_calls_response,
@@ -411,13 +411,12 @@ async fn u11_respond_name_is_available_without_an_output_schema() {
     )));
 }
 
-// U11 grouped repair 1 test region
 #[rstest::rstest]
 #[case::delegate("subagent.child")]
 #[case::command("cmd.local")]
 #[case::callback("callback.local")]
 #[tokio::test]
-async fn repair_u11_generated_and_custom_registrations_collide(#[case] name: &'static str) {
+async fn generated_and_custom_registrations_collide(#[case] name: &'static str) {
     use super::subagent::{agent_with_subagents, child_agent_config};
     use crate::node::ShellExecutor;
     use crate::pipeline::{PipelineSpec, ValidationOptions};
@@ -503,7 +502,7 @@ async fn repair_u11_generated_and_custom_registrations_collide(#[case] name: &'s
 }
 
 #[tokio::test]
-async fn repair_u11_only_generated_delegation_has_graph_effects() {
+async fn only_generated_delegation_has_graph_effects() {
     use super::subagent::child_agent_config;
     use crate::llm::OrnoChatMessage;
     use crate::pipeline::{PipelineSpec, ValidationOptions};
@@ -562,4 +561,3 @@ async fn repair_u11_only_generated_delegation_has_graph_effects() {
         .expect_err("the generated subagent is subject to the depth rule");
     assert!(err.to_string().contains("max_subagent_depth"), "{err}");
 }
-// End U11 grouped repair 1 test region

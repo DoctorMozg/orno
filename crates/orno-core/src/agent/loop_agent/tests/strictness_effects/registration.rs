@@ -3,7 +3,7 @@
 use super::*;
 
 #[tokio::test]
-async fn repair2_wildcard_discovery_rejects_a_duplicate_live_registration() {
+async fn wildcard_discovery_rejects_a_duplicate_live_registration() {
     use std::collections::BTreeMap;
 
     use super::super::subagent::child_agent_config;

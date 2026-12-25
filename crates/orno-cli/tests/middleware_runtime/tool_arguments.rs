@@ -5,7 +5,7 @@ use super::*;
 #[test]
 #[cfg(unix)]
 fn privacy_blocks_a_matched_unknown_tool_name_before_dispatch() {
-    const UNKNOWN_NAME: &str = "unknown_u8_private_73106";
+    const UNKNOWN_NAME: &str = "unknown_private_tool_73106";
     for protect in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let upstream = Upstream::start();
@@ -407,7 +407,7 @@ fn assert_mcp_destination_domain_denied(result: &Run, received: &Path) {
 #[test]
 #[cfg(unix)]
 fn mcp_refuses_a_provider_call_id_matched_by_active_privacy() {
-    const CALL_ID: &str = "call_u8_private_68104";
+    const CALL_ID: &str = "call_private_68104";
     let args = json!({"message":"keep this message"});
     for protect in [false, true] {
         let dir = tempfile::tempdir().unwrap();
@@ -416,7 +416,7 @@ fn mcp_refuses_a_provider_call_id_matched_by_active_privacy() {
         if protect {
             plan["agents"]["a"]["middleware"]["pii"] = json!({"recognizers":[{
                 "id":"private_call_id","kind":"regex",
-                "pattern":"^call_u8_private_[0-9]+$","action":"redact"
+                "pattern":"^call_private_[0-9]+$","action":"redact"
             }]});
         }
         let result = run(

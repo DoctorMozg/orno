@@ -94,7 +94,7 @@ async fn assert_settlement_budget(kind: BudgetKind, boundary: BudgetBoundary) {
     let charge = Arc::new(SettlementCharge::new(kind));
     let wall_clock = kind == BudgetKind::WallClock;
     let timeout_secs = if wall_clock { 2 } else { 10 };
-    let (runner, inputs) = settlement_repair_runner(
+    let (runner, inputs) = budgeted_settlement_runner(
         sink.clone(),
         redactor.clone(),
         &json!({"max_agent_calls": 2, "timeout_secs": timeout_secs,

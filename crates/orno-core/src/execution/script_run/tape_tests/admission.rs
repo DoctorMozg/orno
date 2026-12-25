@@ -206,9 +206,7 @@ async fn ordered_admission_tape(path: &Path, calls: [AdmissionRequest; 2]) -> Sc
 #[case::distinct_requested_id(2)]
 #[case::reused_requested_id(1)]
 #[tokio::test]
-async fn review_repair_queued_duplicate_releases_quota_while_slot_is_held(
-    #[case] follow_up_seq: u32,
-) {
+async fn queued_duplicate_releases_quota_while_slot_is_held(#[case] follow_up_seq: u32) {
     use tokio::sync::mpsc;
 
     let dir = tmp();
@@ -516,7 +514,7 @@ async fn assert_queued_admission_tape(
 #[case::remapped_id_available(82)]
 #[case::remapped_id_already_claimed(81)]
 #[tokio::test]
-async fn review_repair_changed_ordered_refusal_is_a_strict_replay_miss(#[case] changed_id: u32) {
+async fn changed_ordered_refusal_is_a_strict_replay_miss(#[case] changed_id: u32) {
     use tokio::sync::mpsc;
 
     let dir = tmp();
@@ -596,7 +594,7 @@ async fn review_repair_changed_ordered_refusal_is_a_strict_replay_miss(#[case] c
     AdmissionRequest::agent(82, PRIVATE_FIRST, 1, "privacy-refusal:82")
 )]
 #[tokio::test]
-async fn review_repair_exact_requested_id_duplicate_preserves_unrelated_refusal(
+async fn exact_requested_id_duplicate_preserves_unrelated_refusal(
     #[case] first: AdmissionRequest,
     #[case] duplicate: AdmissionRequest,
 ) {

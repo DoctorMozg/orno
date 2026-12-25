@@ -102,12 +102,12 @@ async fn runner_preserves_shell_timeout_reply_and_terminal_failure() {
 }
 
 #[derive(Default)]
-struct U20ShellProbe {
+struct ShellProbe {
     calls: Mutex<Vec<crate::node::ShellNodeRequest>>,
 }
 
 #[async_trait::async_trait]
-impl NodeExecutor for U20ShellProbe {
+impl NodeExecutor for ShellProbe {
     async fn execute(
         &self,
         _: &str,
@@ -134,19 +134,19 @@ impl NodeExecutor for U20ShellProbe {
     }
 }
 
-fn u20_shell_plan() -> Value {
+fn shell_plan() -> Value {
     let mut plan = spec_json(&budget(1, 10));
     plan["commands"]["echo"]["env"] = json!({"ORNO_TEST_PAYLOAD":"configured"});
     plan["commands"]["echo"]["timeout_secs"] = json!(4);
     plan
 }
 
-async fn u20_external_reply(
+async fn external_reply(
     request: CallRequest,
     transport: Arc<FakeTransport>,
     setup: TapeSetup,
 ) -> ExternalReply {
-    let fixture = script(&u20_shell_plan(), "return null;");
+    let fixture = script(&shell_plan(), "return null;");
     let (run, inputs) = TestRun::new(&fixture, transport, RunnerConfig::default(), setup).await;
     let (events, incoming) = tokio::sync::mpsc::unbounded_channel();
     let (reply_to, mut replies) = tokio::sync::mpsc::unbounded_channel();
@@ -172,7 +172,7 @@ async fn u20_external_reply(
     .expect("callback settles")
 }
 
-fn u20_external_request(kind: HostKind, name: &str, payload: Value) -> CallRequest {
+fn external_request(kind: HostKind, name: &str, payload: Value) -> CallRequest {
     CallRequest {
         kind,
         name: name.into(),
@@ -193,13 +193,13 @@ fn u20_external_request(kind: HostKind, name: &str, payload: Value) -> CallReque
 #[case::args_wrong_kind(json!({"args": "argument"}), "args")]
 #[case::args_element_wrong_kind(json!({"args": ["argument", 5]}), "args")]
 #[tokio::test]
-async fn u20_external_shell_rejects_malformed_payload_before_dispatch(
+async fn external_shell_rejects_malformed_payload_before_dispatch(
     #[case] payload: Value,
     #[case] option: &str,
 ) {
-    let probe = Arc::new(U20ShellProbe::default());
-    let reply = u20_external_reply(
-        u20_external_request(HostKind::Cmd, "echo", payload),
+    let probe = Arc::new(ShellProbe::default());
+    let reply = external_reply(
+        external_request(HostKind::Cmd, "echo", payload),
         FakeTransport::echo(),
         TapeSetup {
             shell_executor: Some(probe.clone()),
@@ -221,15 +221,15 @@ async fn u20_external_shell_rejects_malformed_payload_before_dispatch(
 #[case::null(json!({"env":null, "args":null, "stdin":null}), "configured", 4, None)]
 #[case::override_values(json!({"env":{"ORNO_TEST_PAYLOAD":"override"}, "args":["arg"], "stdin":"in", "timeout_secs":2}), "override", 2, Some("in"))]
 #[tokio::test]
-async fn u20_external_shell_passes_default_or_explicit_options_to_the_executor(
+async fn external_shell_passes_default_or_explicit_options_to_the_executor(
     #[case] payload: Value,
     #[case] env: &str,
     #[case] timeout: u64,
     #[case] stdin: Option<&str>,
 ) {
-    let probe = Arc::new(U20ShellProbe::default());
-    let reply = u20_external_reply(
-        u20_external_request(HostKind::Cmd, "echo", payload),
+    let probe = Arc::new(ShellProbe::default());
+    let reply = external_reply(
+        external_request(HostKind::Cmd, "echo", payload),
         FakeTransport::echo(),
         TapeSetup {
             shell_executor: Some(probe.clone()),
@@ -263,12 +263,12 @@ async fn u20_external_shell_passes_default_or_explicit_options_to_the_executor(
 #[case::string(json!("2"))]
 #[case::null(json!(null))]
 #[tokio::test]
-async fn u20_external_run_rejects_invalid_timeout_before_dispatch(#[case] timeout: Value) {
+async fn external_run_rejects_invalid_timeout_before_dispatch(#[case] timeout: Value) {
     let transport = FakeTransport::echo();
-    let probe = Arc::new(U20ShellProbe::default());
+    let probe = Arc::new(ShellProbe::default());
     for (kind, name) in [(HostKind::Agent, "lens"), (HostKind::Cmd, "echo")] {
-        let reply = u20_external_reply(
-            u20_external_request(
+        let reply = external_reply(
+            external_request(
                 kind,
                 name,
                 json!({"prompt":"fixture", "timeout_secs":timeout}),
@@ -299,14 +299,14 @@ async fn u20_external_run_rejects_invalid_timeout_before_dispatch(#[case] timeou
 #[case::string("'2'")]
 #[case::null("null")]
 #[tokio::test]
-async fn u20_js_run_rejects_invalid_timeouts_on_both_call_kinds(#[case] value: &str) {
-    let fixture = script(&u20_shell_plan(), &format!(
+async fn js_run_rejects_invalid_timeouts_on_both_call_kinds(#[case] value: &str) {
+    let fixture = script(&shell_plan(), &format!(
         "const options = {{timeout_secs: {value}}};
          const results = await Promise.allSettled([Promise.resolve().then(() => ctx.agent.lens('fixture', options)), Promise.resolve().then(() => ctx.cmd.echo([], options))]);
          return results.map(result => result.status === 'rejected' ? result.reason.message : 'accepted');"
     ));
     let transport = FakeTransport::echo();
-    let probe = Arc::new(U20ShellProbe::default());
+    let probe = Arc::new(ShellProbe::default());
     let result = run_script_with(
         &fixture,
         transport.clone(),

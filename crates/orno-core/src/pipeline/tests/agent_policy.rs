@@ -68,7 +68,7 @@ fn parent_dir_in_roots_is_rejected(#[case] root: &str) {
 }
 
 #[test]
-fn u11_repeated_allowed_tool_is_rejected() {
+fn repeated_allowed_tool_is_rejected() {
     let plan = spec(json!({"a":agent(&["SetState", "SetState"])}), json!({}));
     let mut plan = plan;
     plan["agents"]["a"]["policy"]["allow_context_writes"] = json!(true);

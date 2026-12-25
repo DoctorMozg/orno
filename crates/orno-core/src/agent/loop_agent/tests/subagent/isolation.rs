@@ -171,7 +171,7 @@ async fn child_run_gets_its_own_parse_retry() {
 #[case::context_and_network(2)]
 #[case::all_three(3)]
 #[tokio::test]
-async fn u11_child_context_capability_is_independent_of_external_effects(#[case] caps: u8) {
+async fn child_context_capability_is_independent_of_external_effects(#[case] caps: u8) {
     for grant_context in [true, false] {
         let mut child = child_agent_config();
         child.policy.allow_context_writes = true;

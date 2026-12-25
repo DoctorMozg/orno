@@ -6,7 +6,7 @@ use super::*;
 #[case::agent(0)]
 #[case::child(1)]
 #[case::grandchild(2)]
-fn u11_command_mounts_respect_roots_at_each_depth(#[case] hops: usize) {
+fn command_mounts_respect_roots_at_each_depth(#[case] hops: usize) {
     let temp = tempfile::tempdir().expect("temporary roots");
     let ro = temp.path().join("vendor");
     let nested = ro.join("fixtures");
@@ -57,7 +57,7 @@ fn u11_command_mounts_respect_roots_at_each_depth(#[case] hops: usize) {
 #[rstest]
 #[case::direct(0)]
 #[case::transitive(2)]
-fn repair_u11_workspace_deferral_keeps_known_overlaps(#[case] hops: usize) {
+fn workspace_deferral_keeps_known_overlaps(#[case] hops: usize) {
     let temp = tempfile::tempdir().expect("roots outside the process workspace");
     let root = temp.path().join("read-only");
     std::fs::create_dir(&root).expect("read-only root");
@@ -102,7 +102,7 @@ fn repair_u11_workspace_deferral_keeps_known_overlaps(#[case] hops: usize) {
 #[rstest]
 #[case::direct(0)]
 #[case::transitive(2)]
-fn repair2_a_workspace_cannot_move_a_mount_out_of_the_filesystem_root(#[case] hops: usize) {
+fn a_workspace_cannot_move_a_mount_out_of_the_filesystem_root(#[case] hops: usize) {
     let cwd = std::env::current_dir().expect("a process workspace");
     let filesystem_root = cwd.ancestors().last().expect("the filesystem root");
     let writable = tempfile::tempdir().expect("a writable fixture");

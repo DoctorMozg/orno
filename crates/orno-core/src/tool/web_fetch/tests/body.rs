@@ -3,11 +3,11 @@
 use super::*;
 
 #[tokio::test]
-async fn u14_body_cap_keeps_the_exact_complete_utf8_prefix() {
+async fn body_cap_keeps_the_exact_complete_utf8_prefix() {
     let mut first_chunk = vec![b'a'; MAX_BODY_BYTES - 5];
     first_chunk.push(0xe2);
     let remainder = vec![0x82, 0xac, 0xf0, 0x9f, 0x98, 0x80];
-    let (url, _, _, task) = u14_body_fixture(
+    let (url, _, _, task) = body_fixture(
         vec![first_chunk, remainder],
         Duration::ZERO,
         Some(b"0\r\n\r\n"),
@@ -31,8 +31,8 @@ async fn u14_body_cap_keeps_the_exact_complete_utf8_prefix() {
 }
 
 #[tokio::test]
-async fn u14_body_uses_lossy_decoding_only_for_malformed_bytes() {
-    let (url, _, _, task) = u14_body_fixture(
+async fn body_uses_lossy_decoding_only_for_malformed_bytes() {
+    let (url, _, _, task) = body_fixture(
         vec![vec![b'a', 0xff, 0xe2], vec![0x82, 0xac, 0xf0]],
         Duration::ZERO,
         Some(b"0\r\n\r\n"),
@@ -57,7 +57,7 @@ async fn u14_body_uses_lossy_decoding_only_for_malformed_bytes() {
 #[case::incomplete_at_eof(&[b"\x9f".as_slice()], "�\n[truncated at 1 MiB]")]
 #[case::exact_cap_at_eof(&[], "�")]
 #[tokio::test]
-async fn u14_repair_body_cap_distinguishes_incomplete_and_malformed_scalars(
+async fn body_cap_distinguishes_incomplete_and_malformed_scalars(
     #[case] overflow: &[&[u8]],
     #[case] ending: &str,
 ) {
@@ -65,7 +65,7 @@ async fn u14_repair_body_cap_distinguishes_incomplete_and_malformed_scalars(
     prefix.extend_from_slice(b"\xff\xf0");
     let mut chunks = vec![prefix];
     chunks.extend(overflow.iter().map(|part| part.to_vec()));
-    let (url, _, _, task) = u14_body_fixture(chunks, Duration::ZERO, Some(b"0\r\n\r\n")).await;
+    let (url, _, _, task) = body_fixture(chunks, Duration::ZERO, Some(b"0\r\n\r\n")).await;
     let result = loopback_handler()
         .invoke(ToolInvocation::for_test("utf8-cap"), json!({"url": url}))
         .await
@@ -81,10 +81,10 @@ async fn u14_repair_body_cap_distinguishes_incomplete_and_malformed_scalars(
 }
 
 #[tokio::test]
-async fn u14_body_framing_error_after_cap_keeps_truncated_prefix() {
+async fn body_framing_error_after_cap_keeps_truncated_prefix() {
     let mut chunk = vec![b'a'; MAX_BODY_BYTES - 1];
     chunk.extend_from_slice(b"\xf0\x9f");
-    let (url, _, _, task) = u14_body_fixture(vec![chunk], Duration::ZERO, Some(b"")).await;
+    let (url, _, _, task) = body_fixture(vec![chunk], Duration::ZERO, Some(b"")).await;
     let result = loopback_handler()
         .invoke(
             ToolInvocation::for_test("interrupted-lookahead"),
@@ -106,9 +106,9 @@ async fn u14_body_framing_error_after_cap_keeps_truncated_prefix() {
 }
 
 #[tokio::test]
-async fn u14_body_framing_error_before_cap_fails_the_fetch() {
+async fn body_framing_error_before_cap_fails_the_fetch() {
     let (url, _, _, task) =
-        u14_body_fixture(vec![b"partial".to_vec()], Duration::ZERO, Some(b"")).await;
+        body_fixture(vec![b"partial".to_vec()], Duration::ZERO, Some(b"")).await;
     let result = loopback_handler()
         .invoke(
             ToolInvocation::for_test("interrupted-body"),

@@ -171,12 +171,11 @@ async fn guarded_dns_reports_empty_answer_as_plain_lookup_failure() {
     );
 }
 
-// U14 net guard regression tests begin
 #[rstest]
 #[case::blocked_first(&["127.0.0.1", "192.0.2.1", "1.1.1.1"])]
 #[case::blocked_last(&["1.1.1.1", "2606:4700:4700::1111", "127.0.0.1"])]
 #[tokio::test]
-async fn u14_guarded_dns_denies_any_blocked_answer(#[case] answers: &[&str]) {
+async fn guarded_dns_denies_any_blocked_answer(#[case] answers: &[&str]) {
     let answers = answers.iter().map(|ip| ip.parse().unwrap()).collect();
     let error = guarded_lookup_error(FixedResolver(Ok(answers)), "answers.test").await;
     assert_eq!(
@@ -189,7 +188,7 @@ async fn u14_guarded_dns_denies_any_blocked_answer(#[case] answers: &[&str]) {
 }
 
 #[tokio::test]
-async fn u14_guarded_dns_preserves_safe_answers_in_order() {
+async fn guarded_dns_preserves_safe_answers_in_order() {
     let ips: Vec<IpAddr> = ["2606:4700:4700::1111", "1.1.1.1"]
         .into_iter()
         .map(|ip| ip.parse().unwrap())
@@ -229,7 +228,7 @@ async fn u14_guarded_dns_preserves_safe_answers_in_order() {
 #[case::documentation_below("3ffe:ffff:ffff:ffff:ffff:ffff:ffff:ffff", false)]
 #[case::documentation_above("3fff:1000::", false)]
 #[tokio::test]
-async fn u14_guarded_dns_agrees_with_literal_boundaries(#[case] ip: &str, #[case] blocked: bool) {
+async fn guarded_dns_agrees_with_literal_boundaries(#[case] ip: &str, #[case] blocked: bool) {
     let url = reqwest::Url::parse(&format!("http://[{ip}]/")).unwrap();
     let ip: IpAddr = ip.parse().unwrap();
     assert_eq!(literal_ip(&url), Some(ip));
@@ -248,12 +247,11 @@ async fn u14_guarded_dns_agrees_with_literal_boundaries(#[case] ip: &str, #[case
     }
     assert_eq!(is_blocked_ip(ip), blocked, "{ip}");
 }
-// U14 literal resolver seam tests begin
 #[rstest]
 #[case::bare_ipv6("2001:db8::1", "2001:db8::1")]
 #[case::bracketed_ipv6("[2001:db8::1]", "2001:db8::1")]
 #[case::bare_ipv4("192.0.2.1", "192.0.2.1")]
-fn u14_system_resolver_parses_literals_before_lookup(#[case] host: &str, #[case] ip: &str) {
+fn system_resolver_parses_literals_before_lookup(#[case] host: &str, #[case] ip: &str) {
     let expected: IpAddr = ip.parse().unwrap();
     let result = SystemResolver::resolve_with(host, |_| {
         panic!("the hostname lookup must not receive an IP literal");
@@ -262,7 +260,7 @@ fn u14_system_resolver_parses_literals_before_lookup(#[case] host: &str, #[case]
 }
 
 #[test]
-fn u14_system_resolver_delegates_hostnames() {
+fn system_resolver_delegates_hostnames() {
     let expected = IpAddr::from([192, 0, 2, 1]);
     let result = SystemResolver::resolve_with("answers.test", |host| {
         assert_eq!(host, "answers.test");
@@ -270,5 +268,3 @@ fn u14_system_resolver_delegates_hostnames() {
     });
     assert_eq!(result.unwrap(), [expected]);
 }
-// U14 literal resolver seam tests end
-// U14 net guard regression tests end

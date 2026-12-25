@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 
 use super::*;
 
-const LOADER_CHILD: &str = "ORNO_TEST_B3_WORKSPACE_LOADER_CHILD";
+const LOADER_CHILD: &str = "ORNO_TEST_WORKSPACE_LOADER_CHILD";
 
 pub(in crate::commands) fn in_loader_child() -> bool {
     std::env::var_os(LOADER_CHILD).is_some()
@@ -69,17 +69,17 @@ pub(in crate::commands) fn overlap_plan(workspace: &Path, delegated: bool) -> Va
 }
 
 #[tokio::test]
-async fn b3_workspace_loader_file_rejects_fixed_overlap() {
+async fn workspace_loader_file_rejects_fixed_overlap() {
     check_file_loader(false, false).await;
 }
 
 #[tokio::test]
-async fn b3_workspace_loader_file_rejects_an_ancestors_overlap() {
+async fn workspace_loader_file_rejects_an_ancestors_overlap() {
     check_file_loader(true, false).await;
 }
 
 #[tokio::test]
-async fn b3_workspace_loader_file_accepts_declared_relocation() {
+async fn workspace_loader_file_accepts_declared_relocation() {
     check_file_loader(false, true).await;
 }
 
@@ -175,17 +175,17 @@ pub(in crate::commands) fn managed_overlap_plan(workspace: &Path, delegated: boo
 }
 
 #[tokio::test]
-async fn repair3_file_loader_rejects_direct_overlap_retained_by_managed_git() {
+async fn file_loader_rejects_direct_overlap_retained_by_managed_git() {
     check_managed_overlap(false).await;
 }
 
 #[tokio::test]
-async fn repair3_file_loader_rejects_delegated_overlap_retained_by_managed_git() {
+async fn file_loader_rejects_delegated_overlap_retained_by_managed_git() {
     check_managed_overlap(true).await;
 }
 
 #[tokio::test]
-async fn repair3_file_loader_accepts_disjoint_mount_beside_retained_git_root() {
+async fn file_loader_accepts_disjoint_mount_beside_retained_git_root() {
     const DELEGATED: &str = "ORNO_TEST_DISJOINT_MOUNT_DELEGATED";
 
     if !in_loader_child() {
@@ -235,7 +235,6 @@ async fn check_managed_overlap(delegated: bool) {
         "{error:#}"
     );
 }
-// Begin U11 repair 4 file loader regression
 pub(in crate::commands) fn invalid_inner_git_plan(workspace: &Path) -> Value {
     let mut plan = managed_overlap_plan(workspace, false);
     let inner = workspace.join("inner");
@@ -276,7 +275,7 @@ pub(in crate::commands) fn invalid_inner_git_plan(workspace: &Path) -> Value {
 }
 
 #[tokio::test]
-async fn repair4_file_loader_admits_relocation_with_invalid_inner_git_metadata() {
+async fn file_loader_admits_relocation_with_invalid_inner_git_metadata() {
     if !in_loader_child() {
         let dir = tempfile::tempdir().expect("create an isolated process workspace");
         managed_loader_child(dir.path()).assert().success();
@@ -289,5 +288,4 @@ async fn repair4_file_loader_admits_relocation_with_invalid_inner_git_metadata()
         .await
         .unwrap_or_else(|error| panic!("Git selects the enclosing repository: {error:#}"));
 }
-// End U11 repair 4 file loader regression
 // End file loader tests for managed Git roots

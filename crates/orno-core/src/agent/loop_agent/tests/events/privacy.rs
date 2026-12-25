@@ -306,7 +306,7 @@ async fn prompt_excerpt_redacts_known_secret_values() {
 async fn active_privacy_checks_configured_secrets_and_pii_on_original_prompt() {
     use crate::test_support::agent::RecordingScriptedTransport;
 
-    const SECRET: &str = "u8-secret-overlap";
+    const SECRET: &str = "secret-overlap-token";
     const DOMAIN: &str = "@overlap-private.example.test";
     let redactor = Arc::new(Redactor::new(&BTreeMap::from([(
         "FIXTURE_TOKEN".to_string(),

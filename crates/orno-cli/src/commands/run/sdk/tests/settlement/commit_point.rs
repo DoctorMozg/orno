@@ -309,11 +309,11 @@ async fn assert_late_redaction_matches_tape_for_resolved() {
     let out = SdkOut::new(captured.clone(), 4096).expect("start writer");
     let redactor = Arc::new(Redactor::default());
     let sink = SdkEventSink::new(out.clone(), Some(Arc::clone(&redactor)));
-    let (runner, mut inputs) = settlement_repair_runner(
+    let (runner, mut inputs) = budgeted_settlement_runner(
         sink.clone(),
         Arc::clone(&redactor),
         &json!({"max_agent_calls": 1, "timeout_secs": 10}),
-        Arc::new(SettlementRepairFixture),
+        Arc::new(SettlementShellFixture),
     );
     let header = external_tape_header("run_test", None, &inputs.spec);
     let recorder = orno_core::execution::TapeRecorder::create_external(&tape_path, header)
@@ -388,7 +388,7 @@ async fn record_rejected_and_resolved_pair(tape_path: &std::path::Path) -> (Valu
     let out = SdkOut::new(captured.clone(), 16 * 1024).expect("writer");
     let redactor = Arc::new(Redactor::default());
     let sink = SdkEventSink::new(out.clone(), Some(Arc::clone(&redactor)));
-    let (runner, mut inputs) = settlement_repair_runner(
+    let (runner, mut inputs) = budgeted_settlement_runner(
         sink.clone(),
         Arc::clone(&redactor),
         &json!({"max_agent_calls": 2, "timeout_secs": 10}),

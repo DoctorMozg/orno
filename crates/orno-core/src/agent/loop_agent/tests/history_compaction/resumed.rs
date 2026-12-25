@@ -15,7 +15,7 @@ use super::*;
 )]
 #[case::ordinary("EchoTool", None, Some("EchoTool"), false)]
 #[tokio::test]
-async fn repair_u11_historical_output_uses_its_tool_identity(
+async fn historical_output_uses_its_tool_identity(
     #[case] historical_name: &str,
     #[case] allowed: Option<&str>,
     #[case] additional_tool: Option<&'static str>,

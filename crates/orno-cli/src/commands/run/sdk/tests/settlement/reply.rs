@@ -52,7 +52,7 @@ async fn sdk_settlement_preserves_captured_timeout_output() {
     let out = SdkOut::new(captured.clone(), 4096).expect("start writer");
     let sink = event_sink(out.clone());
     let redactor = Arc::new(Redactor::default());
-    let (runner, inputs) = settlement_repair_runner(
+    let (runner, inputs) = budgeted_settlement_runner(
         sink.clone(),
         redactor.clone(),
         &json!({"max_agent_calls": 1, "timeout_secs": 10}),
@@ -142,11 +142,11 @@ async fn sdk_settlement_redacts_failed_command_diagnostics_at_admission() {
     let (out, captured, first_flush, resume) = PausedSettlementWriter::start();
     let sink = event_sink(out.clone());
     let redactor = Arc::new(Redactor::default());
-    let (runner, inputs) = settlement_repair_runner(
+    let (runner, inputs) = budgeted_settlement_runner(
         sink.clone(),
         redactor.clone(),
         &json!({"max_agent_calls": 1, "timeout_secs": 10}),
-        Arc::new(SettlementRepairFixture),
+        Arc::new(SettlementShellFixture),
     );
     out.set_deadline(inputs.started_at + Duration::from_secs(10));
     let (events, incoming) = mpsc::unbounded_channel();
@@ -220,11 +220,11 @@ async fn duplicate_sequence_flushes_only_a_redacted_reply_and_retires_the_sdk_ca
         PausedSettlementWriter::start_holding(Some(42));
     let sink = event_sink(out.clone());
     let redactor = Arc::new(Redactor::default());
-    let (runner, inputs) = settlement_repair_runner(
+    let (runner, inputs) = budgeted_settlement_runner(
         sink.clone(),
         redactor.clone(),
         &json!({"max_agent_calls": 1, "max_cmd_calls": 1, "timeout_secs": 10}),
-        Arc::new(SettlementRepairFixture),
+        Arc::new(SettlementShellFixture),
     );
     let (events, incoming) = mpsc::unbounded_channel();
     let (settlements, mut candidates) = mpsc::unbounded_channel();

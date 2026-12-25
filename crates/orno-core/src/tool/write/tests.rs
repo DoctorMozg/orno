@@ -570,7 +570,6 @@ async fn write_windows_file_mutations_commit_in_rw_and_preserve_ro_sentinel() {
 }
 // End file boundary regression tests
 
-// U12 nested grant tests begin.
 #[tokio::test]
 async fn write_creates_declared_nested_grant_on_first_call() {
     let workspace = TempDir::new().unwrap();
@@ -598,4 +597,3 @@ async fn write_creates_declared_nested_grant_on_first_call() {
         .expect("the existing nested grant covers the subsequent write");
     assert_eq!(std::fs::read_to_string(target).unwrap(), "second");
 }
-// U12 nested grant tests end.

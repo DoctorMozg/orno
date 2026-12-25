@@ -362,7 +362,7 @@ impl SandboxBackend for BoundMountsFixture {
 
 #[cfg(all(unix, feature = "sandbox"))]
 #[tokio::test]
-async fn repair_u11_static_command_validation_defers_a_workspace_rebase() {
+async fn static_command_validation_defers_a_workspace_rebase() {
     use crate::pipeline::PipelineSpec;
 
     let (_worktree, workspace) = worktree();

@@ -255,7 +255,7 @@ impl EventSink for FeedbackGate {
 }
 
 #[tokio::test]
-async fn repair2_completed_callback_feedback_follows_its_child_terminal_event() {
+async fn completed_callback_feedback_follows_its_child_terminal_event() {
     use crate::tool::{CallbackHub, CallbackToolHandler};
     use serde_json::json;
 

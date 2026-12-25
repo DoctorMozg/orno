@@ -59,7 +59,7 @@ impl HostResolver for SyntheticAnswers {
     }
 }
 
-async fn u14_body_fixture(
+async fn body_fixture(
     chunks: Vec<Vec<u8>>,
     body_delay: Duration,
     terminator: Option<&'static [u8]>,

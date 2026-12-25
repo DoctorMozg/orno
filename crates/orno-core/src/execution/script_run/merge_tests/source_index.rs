@@ -3,7 +3,7 @@
 use super::*;
 
 #[tokio::test]
-async fn u5b_source_refusal_preserves_the_real_split_index() {
+async fn source_refusal_preserves_the_real_split_index() {
     use crate::error::MergeError;
     use crate::events::InMemorySink;
     use crate::node::MergeBranch;
@@ -86,7 +86,7 @@ exec git "$@"
 #[case::install_failure(false)]
 #[case::cancelled(true)]
 #[tokio::test]
-async fn u5b_interrupted_source_index_install_recovers_on_retry(#[case] cancel: bool) {
+async fn interrupted_source_index_install_recovers_on_retry(#[case] cancel: bool) {
     let Some(probe) = std::env::var_os(GIT_PROBE_DIR) else {
         let thread = std::thread::current();
         run_git_probe(
