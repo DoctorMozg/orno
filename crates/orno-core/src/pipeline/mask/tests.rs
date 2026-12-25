@@ -1,3 +1,5 @@
+use super::super::schema::schema_reference_registry;
+use super::scope_index::schema_object_paths;
 use super::*;
 
 #[test]

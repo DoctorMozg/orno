@@ -156,7 +156,7 @@ Each price field of the agent's [`price`](pipeline-js.md#agents) falls back to
 `input_usd_per_mtok` when unset, so leave them out and writes cost the plain
 input rate, below what Anthropic charges. For Anthropic, set the writes to
 1.25 times and 2 times the input price
-(`crates/orno-core/src/pipeline/schema.rs`, `cost_usd_with_write_ttl`).
+(`crates/orno-core/src/pipeline/schema/price.rs`, `cost_usd_with_write_ttl`).
 Writes reported without a TTL split are priced at the agent's `prompt_cache`
 TTL, `5m` when unset. Enable `cache_telemetry`
 to also get the raw provider counts as `reported_usage`.
