@@ -74,7 +74,6 @@ const OVERSIZED_FILES: &[(&str, usize)] = &[
     ("orno-core/src/tool/read.rs", 706),
     ("orno-core/src/tool/search_util.rs", 500),
     ("orno-core/src/tool/web_fetch.rs", 523),
-    ("orno-core/src/validate/mod.rs", 1_147),
 ];
 
 #[test]

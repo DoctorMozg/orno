@@ -321,7 +321,7 @@ Set `output_schema` to a JSON Schema to get a validated answer in `AgentOutput.j
 
 ### What a direct embed does not check
 
-A pipeline runs the plan-time checks in `pipeline/checks.rs` before any call. A `LoopAgent` you build yourself never runs them, and the rules below have no run-time counterpart. Apply them yourself:
+A pipeline runs the plan-time checks in `validate/` before any call. A `LoopAgent` you build yourself never runs them, and the rules below have no run-time counterpart. Apply them yourself:
 
 - **Shell confinement.** With `Bash` allowed and no `unconfined_shell: true`, a pipeline refuses `allowed_domains` or `rw` roots unless a `sandbox` confines the shell. A direct embed refuses nothing, so the shell reaches any host and any path. A `sandbox` confines it only when both hold:
   - Next to `allowed_domains`, the sandbox has `network: false`. With `network: true` the shell shares the host network, and domain rules do not bind it.
