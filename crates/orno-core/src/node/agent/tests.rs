@@ -2,12 +2,12 @@ use super::*;
 use crate::agent::{Agent, AgentOutput, AgentRequest, AgentRun, CancelSignal, cancel_pair};
 use crate::error::AgentError;
 use crate::events::InMemorySink;
-use crate::llm::stream::tests::RecordingObserver;
 use crate::llm::{
     DummyTransport, Effort, EffortResolution, OrnoChatMessage, OrnoChatToolCall, Usage,
 };
 use crate::node::CallControls;
 use crate::pipeline::{AgentPolicy, OnHistoryOverflow};
+use crate::test_support::observer::RecordingObserver;
 
 /// Hand-rolled fake `Agent` for adapter tests. Returns a preset
 /// output or a preset error — enough to exercise the two adapter

@@ -6,9 +6,6 @@ use std::sync::Arc;
 use rstest::rstest;
 use serde_json::json;
 
-use super::helpers::{
-    EchoTool, RecordingScriptedTransport, agent_with_tools, request, text_response,
-};
 use crate::agent::loop_agent::LoopAgent;
 use crate::agent::loop_agent::history::History;
 use crate::agent::{Agent, AgentRequest};
@@ -18,6 +15,9 @@ use crate::llm::{ImagePart, LlmResponse, OrnoChatMessage, OrnoChatToolCall};
 use crate::middleware::ResolvedMiddleware;
 use crate::middleware::privacy::{Disposition, PiiSettings, PrivacyAction, Recognizer};
 use crate::pipeline::OnHistoryOverflow;
+use crate::test_support::agent::{
+    EchoTool, RecordingScriptedTransport, agent_with_tools, request, text_response,
+};
 use crate::tool::{ToolEffect, ToolHandler};
 
 const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";

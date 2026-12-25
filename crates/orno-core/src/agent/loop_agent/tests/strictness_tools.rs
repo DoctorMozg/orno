@@ -1,10 +1,10 @@
-use super::helpers::{DottedEchoTool, EchoTool, request};
 use crate::agent::Agent;
 use crate::agent::loop_agent::{LoopAgent, LoopAgentConfig};
 use crate::error::AgentError;
 use crate::events::{Event, InMemorySink, Redactor};
 use crate::llm::{DummyTransport, dummy::ScriptedTransport};
 use crate::pipeline::Root;
+use crate::test_support::agent::{DottedEchoTool, EchoTool, request};
 use crate::tool::ToolEffect;
 use std::sync::Arc;
 
@@ -340,7 +340,7 @@ async fn u11_tool_collisions_are_rejected_before_a_provider_request(
     #[case] duplicate_handlers: bool,
     #[case] duplicate_list_entries: bool,
 ) {
-    use super::helpers::{RecordingScriptedTransport, agent_with_tools, text_response};
+    use crate::test_support::agent::{RecordingScriptedTransport, agent_with_tools, text_response};
 
     let reserved = !duplicate_handlers && !duplicate_list_entries;
     let name = if reserved { "Respond" } else { "EchoTool" };
@@ -379,10 +379,10 @@ async fn u11_tool_collisions_are_rejected_before_a_provider_request(
 
 #[tokio::test]
 async fn u11_respond_name_is_available_without_an_output_schema() {
-    use super::helpers::{
+    use crate::llm::OrnoChatMessage;
+    use crate::test_support::agent::{
         RecordingScriptedTransport, agent_with_tools, text_response, tool_calls_response,
     };
-    use crate::llm::OrnoChatMessage;
     use serde_json::json;
 
     let transport = Arc::new(RecordingScriptedTransport::new(vec![
@@ -418,10 +418,10 @@ async fn u11_respond_name_is_available_without_an_output_schema() {
 #[case::callback("callback.local")]
 #[tokio::test]
 async fn repair_u11_generated_and_custom_registrations_collide(#[case] name: &'static str) {
-    use super::helpers::{RecordingScriptedTransport, agent_with_tools, text_response};
     use super::subagent::{agent_with_subagents, child_agent_config};
     use crate::node::ShellExecutor;
     use crate::pipeline::{PipelineSpec, ValidationOptions};
+    use crate::test_support::agent::{RecordingScriptedTransport, agent_with_tools, text_response};
     use crate::tool::{CallbackHub, CallbackToolHandler, CommandToolHandler, ToolHandler};
     use serde_json::json;
 
@@ -504,12 +504,12 @@ async fn repair_u11_generated_and_custom_registrations_collide(#[case] name: &'s
 
 #[tokio::test]
 async fn repair_u11_only_generated_delegation_has_graph_effects() {
-    use super::helpers::{
-        RecordingScriptedTransport, agent_with_tools, text_response, tool_calls_response,
-    };
     use super::subagent::child_agent_config;
     use crate::llm::OrnoChatMessage;
     use crate::pipeline::{PipelineSpec, ValidationOptions};
+    use crate::test_support::agent::{
+        RecordingScriptedTransport, agent_with_tools, text_response, tool_calls_response,
+    };
     use crate::tool::ToolHandler;
     use serde_json::json;
 

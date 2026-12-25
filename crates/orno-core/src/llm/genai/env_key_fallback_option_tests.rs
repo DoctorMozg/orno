@@ -1,6 +1,6 @@
 use super::*;
 use crate::llm::GenAiTransportOptions;
-use crate::llm::stream::tests::RecordingObserver;
+use crate::test_support::observer::RecordingObserver;
 use serde_json::json;
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};

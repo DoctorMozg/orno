@@ -8,8 +8,6 @@ pub(crate) mod json_bytes;
 #[cfg(unix)]
 pub(crate) mod process_group;
 pub mod tape;
-#[cfg(test)]
-pub(crate) mod trace_capture;
 
 pub use tape::TapeFile;
 #[cfg(test)]

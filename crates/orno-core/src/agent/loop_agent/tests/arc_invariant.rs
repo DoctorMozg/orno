@@ -1,7 +1,3 @@
-use super::helpers::{
-    CapturingTransport, EchoTool, QueuedOutputTool, SYNTHETIC_EMAIL, email_rule, literal_pii,
-    regex_rule, request, resolved_pii, text_response, tool_calls_response,
-};
 use crate::agent::loop_agent::{
     AssistantTurn, HookAbort, HookContext, LoopAgent, LoopAgentConfig, LoopHooks,
 };
@@ -19,6 +15,10 @@ use crate::middleware::privacy::{BlockReason, Disposition, PrivacyAction, Recogn
 use crate::middleware::{
     MiddlewareConfig, MiddlewareStage, ResolvedMiddleware, StageOutcome, StageRequest,
     StageResponse,
+};
+use crate::test_support::agent::{
+    CapturingTransport, EchoTool, QueuedOutputTool, SYNTHETIC_EMAIL, email_rule, literal_pii,
+    regex_rule, request, resolved_pii, text_response, tool_calls_response,
 };
 use crate::tool::ToolEffect;
 use async_trait::async_trait;
@@ -505,7 +505,7 @@ async fn reply_stages_cannot_change_provider_fields(#[case] edit: fn(&mut LlmRes
     let transport = Arc::new(CapturingTransport::new(vec![first, text_response("done")]));
     let sink = Arc::new(InMemorySink::new());
     let hooks = Arc::new(DispatchProbe::default());
-    let run = super::helpers::agent_with_tools(
+    let run = crate::test_support::agent::agent_with_tools(
         transport.clone(),
         sink.clone(),
         vec![Arc::new(EchoTool::new(ToolEffect::ReadOnly, "echoed"))],
@@ -571,7 +571,7 @@ async fn final_egress_precedes_the_dispatch_hook(#[case] action: PrivacyAction) 
         action,
         pattern: "synthetic-ref-4711".into(),
     }]);
-    let run = super::helpers::agent_with_tools(
+    let run = crate::test_support::agent::agent_with_tools(
         transport.clone(),
         sink.clone(),
         vec![Arc::new(EchoTool::new(ToolEffect::ReadOnly, "echoed"))],

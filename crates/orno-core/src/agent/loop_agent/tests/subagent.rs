@@ -1,8 +1,4 @@
 use super::cost_budget::{CACHE_PRICE, cache_hit, response_total_tokens};
-use super::helpers::{
-    AlwaysInvalid, DottedEchoTool, RecordingScriptedTransport, request, text_response,
-    tool_calls_response,
-};
 use crate::agent::loop_agent::{LoopAgent, LoopAgentConfig};
 use crate::agent::{Agent, INTERRUPTED_TOOL_RESULT};
 use crate::error::{AgentError, LlmError};
@@ -12,6 +8,10 @@ use crate::llm::{
     dummy::ScriptedTransport,
 };
 use crate::pipeline::{AgentConfig, AgentPolicy, OnHistoryOverflow, Root};
+use crate::test_support::agent::{
+    AlwaysInvalid, DottedEchoTool, RecordingScriptedTransport, request, text_response,
+    tool_calls_response,
+};
 use crate::tool::ToolHandler;
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
@@ -1490,7 +1490,7 @@ async fn u11_child_context_capability_is_independent_of_external_effects(#[case]
 // U11 grouped repair 1 test region
 /// Checks identity and nesting order as well as multiplicity.
 pub(super) fn assert_failed_descendants(events: &[crate::events::EventEnvelope], names: &[&str]) {
-    let observed = super::helpers::failed_descendant_lifecycle(events, "run_test", "n");
+    let observed = crate::test_support::agent::failed_descendant_lifecycle(events, "run_test", "n");
     let expected = names
         .iter()
         .enumerate()
@@ -1507,7 +1507,7 @@ pub(super) fn assert_failed_descendants(events: &[crate::events::EventEnvelope],
 }
 
 pub(super) fn assert_paired_replies(events: &[crate::events::EventEnvelope], calls: usize) {
-    super::helpers::assert_paired_agent_replies(events, "run_test", "n", calls);
+    crate::test_support::agent::assert_paired_agent_replies(events, "run_test", "n", calls);
 }
 // End U11 grouped repair 1 test region
 

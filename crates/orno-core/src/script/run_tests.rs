@@ -12,7 +12,9 @@ use super::{HostCall, HostKind, RunParams, ScriptEvent, ScriptLimits, ScriptRun,
 use crate::error::ScriptError;
 use crate::events::Redactor;
 use crate::pipeline::PipelineSpec;
-use crate::util::trace_capture::{TRACE_CAPTURE_LOCK, capture_drain, install_global_capture};
+use crate::test_support::trace_capture::{
+    TRACE_CAPTURE_LOCK, capture_drain, install_global_capture,
+};
 
 fn vm_for(run_body: &str) -> (TempDir, ScriptVm) {
     let dir = TempDir::new().expect("tempdir");

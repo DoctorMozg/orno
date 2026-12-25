@@ -11,15 +11,11 @@ use serde_json::{Value, json};
 use tokio::sync::Notify;
 
 use super::cost_budget::{CACHE_PRICE, cache_hit_usage, response_usages};
-use super::helpers::{
-    EchoTool, LongOutputTool, agent_with_tools, request, text_response, tool_calls_response,
-};
 use super::subagent::{agent_with_subagents, child_agent_config};
 use crate::agent::loop_agent::LoopAgent;
 use crate::agent::{Agent, AgentRequest, AgentRun, BudgetScope, cancel_pair};
 use crate::error::{AgentError, LlmError};
 use crate::events::{BudgetKind, Event, InMemorySink, LlmFailure};
-use crate::llm::stream::tests::RecordingObserver;
 use crate::llm::{
     DestinationPolicy, LlmRequest, LlmResponse, LlmTransport, OrnoChatMessage, PreparedCompletion,
     StreamDelta, StreamObserver, Usage, dummy::ScriptedTransport,
@@ -27,8 +23,14 @@ use crate::llm::{
 use crate::middleware::ResolvedMiddleware;
 use crate::middleware::privacy::{PiiSettings, PrivacyAction, Recognizer};
 use crate::pipeline::OnHistoryOverflow;
+use crate::test_support::agent::{
+    EchoTool, LongOutputTool, agent_with_tools, request, text_response, tool_calls_response,
+};
+use crate::test_support::observer::RecordingObserver;
+use crate::test_support::trace_capture::{
+    TRACE_CAPTURE_LOCK, capture_drain, install_global_capture,
+};
 use crate::tool::{ToolEffect, ToolHandler};
-use crate::util::trace_capture::{TRACE_CAPTURE_LOCK, capture_drain, install_global_capture};
 
 /// Generous bound so a loop that ignores cancellation fails instead of hanging.
 const DEADLINE: Duration = Duration::from_secs(10);

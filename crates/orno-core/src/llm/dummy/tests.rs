@@ -1,6 +1,6 @@
 use super::*;
-use crate::llm::stream::tests::RecordingObserver;
 use crate::llm::{OrnoChatMessage, RawBlock, ReasoningPart};
+use crate::test_support::observer::RecordingObserver;
 use rstest::rstest;
 use serde_json::json;
 

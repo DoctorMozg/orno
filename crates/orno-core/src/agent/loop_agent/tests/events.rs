@@ -1,4 +1,3 @@
-use super::helpers::{FailingTransport, request};
 use crate::agent::loop_agent::{DEFAULT_BODY_EXCERPT_BYTES, LoopAgent, LoopAgentConfig};
 use crate::agent::{Agent, AgentOutput, AgentRequest, BudgetScope};
 use crate::error::{AgentError, LlmError};
@@ -11,6 +10,7 @@ use crate::middleware::ResolvedMiddleware;
 use crate::middleware::cache::{CacheTtl, PromptCacheSettings};
 use crate::middleware::privacy::{PiiSettings, PrivacyAction, Recognizer};
 use crate::pipeline::Price;
+use crate::test_support::agent::{FailingTransport, request};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -544,8 +544,10 @@ const BLOCKED_SUMMARY_RAW: &str = "blocked-summary-reply@example.test";
 
 #[tokio::test]
 async fn blocked_paid_summary_is_charged_once_without_a_follow_up_send() {
-    use super::helpers::{LongOutputTool, RecordingScriptedTransport, agent_with_tools};
     use crate::pipeline::OnHistoryOverflow;
+    use crate::test_support::agent::{
+        LongOutputTool, RecordingScriptedTransport, agent_with_tools,
+    };
 
     for protect in [false, true] {
         let sink = Arc::new(InMemorySink::new());
@@ -607,7 +609,7 @@ async fn blocked_paid_summary_is_charged_once_without_a_follow_up_send() {
 fn assert_paid_summary_result(
     result: Result<AgentOutput, AgentError>,
     traces: &str,
-    transport: &super::helpers::RecordingScriptedTransport,
+    transport: &crate::test_support::agent::RecordingScriptedTransport,
     protect: bool,
 ) -> (u64, u64, f64) {
     let prompts = transport.prompts_seen();
@@ -897,7 +899,7 @@ async fn prompt_excerpt_redacts_known_secret_values() {
 
 #[tokio::test]
 async fn active_privacy_checks_configured_secrets_and_pii_on_original_prompt() {
-    use super::helpers::RecordingScriptedTransport;
+    use crate::test_support::agent::RecordingScriptedTransport;
 
     const SECRET: &str = "u8-secret-overlap";
     const DOMAIN: &str = "@overlap-private.example.test";

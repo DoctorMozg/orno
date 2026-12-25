@@ -1,9 +1,9 @@
 use super::test_support::{FAST, is_rate_limited, is_unavailable, spend_limit, transport_for};
 use super::*;
-use crate::agent::loop_agent::tests::helpers;
 use crate::agent::{Agent, LoopAgent};
 use crate::events::InMemorySink;
 use crate::pipeline::RetryPolicy;
+use crate::test_support::agent;
 use rstest::rstest;
 use serde_json::{Value, json};
 use std::time::Instant;
@@ -376,7 +376,7 @@ async fn sent_turn_body(max_output_tokens: Option<u32>, max_total_tokens: u64) -
         Arc::new(transport_for("openai")),
         Arc::new(InMemorySink::new()),
     );
-    let mut req = helpers::request();
+    let mut req = agent::request();
     req.model = Arc::from("gpt-4o");
     req.endpoint = endpoint(&server);
     req.policy.max_total_tokens = max_total_tokens;

@@ -12,12 +12,12 @@ use crate::llm::genai::test_support::{
     block_delta, block_start, block_stop, message_end, message_start, sse, text_block,
     thinking_block, tool_block,
 };
-use crate::llm::stream::tests::RecordingObserver;
 use crate::llm::{
     Effort, EndpointOverride, GenAiTransport, LlmRequest, LlmResponse, LlmTransport, OrnoChatTool,
     ReasoningPart, StreamDelta, StreamObserver, Usage,
 };
 use crate::middleware::cache::{PromptCacheSettings, ReportedUsage};
+use crate::test_support::observer::RecordingObserver;
 
 use super::{MAX_STREAMED_BLOCK_BYTES, NativeBlocks};
 

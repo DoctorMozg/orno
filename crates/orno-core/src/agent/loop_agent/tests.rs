@@ -3,7 +3,6 @@ mod cancel;
 mod command_tools;
 mod cost_budget;
 mod events;
-pub(crate) mod helpers;
 mod history_compaction;
 mod hooks;
 mod images;

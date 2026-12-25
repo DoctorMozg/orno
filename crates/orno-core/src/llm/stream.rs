@@ -42,4 +42,4 @@ pub trait StreamObserver: Send + Sync {
 }
 
 #[cfg(test)]
-pub(crate) mod tests;
+mod tests;

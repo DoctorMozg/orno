@@ -8,10 +8,6 @@ use async_trait::async_trait;
 use rstest::rstest;
 use serde_json::{Value, json};
 
-use super::helpers::{
-    EchoTool, FailingTransport, LongOutputTool, RecordingScriptedTransport, agent_with_tools,
-    request, text_response, tool_calls_response,
-};
 use crate::agent::loop_agent::turns::check_seeded_history;
 use crate::agent::loop_agent::{LoopAgent, LoopAgentConfig};
 use crate::agent::output_schema::missing_respond_feedback;
@@ -23,6 +19,10 @@ use crate::middleware::budget::{ContextBudgetError, ContextBudgetSettings, wire_
 use crate::middleware::privacy::{PiiSettings, PrivacyAction, Recognizer};
 use crate::middleware::{MiddlewareStage, ResolvedMiddleware, StageOutcome, StageRequest};
 use crate::pipeline::OnHistoryOverflow;
+use crate::test_support::agent::{
+    EchoTool, FailingTransport, LongOutputTool, RecordingScriptedTransport, agent_with_tools,
+    request, text_response, tool_calls_response,
+};
 use crate::tool::{ToolEffect, ToolHandler};
 
 const SUMMARY_PREFIX: &str = "[orno: summary of earlier turns";
@@ -1756,8 +1756,8 @@ fn content_request(provider: Provider) -> AgentRequest {
     req
 }
 
-fn observe(req: &mut AgentRequest) -> Arc<crate::llm::stream::tests::RecordingObserver> {
-    let observer = Arc::new(crate::llm::stream::tests::RecordingObserver::default());
+fn observe(req: &mut AgentRequest) -> Arc<crate::test_support::observer::RecordingObserver> {
+    let observer = Arc::new(crate::test_support::observer::RecordingObserver::default());
     let as_dyn: Arc<dyn crate::llm::StreamObserver> = observer.clone();
     req.stream = Some(as_dyn);
     observer
