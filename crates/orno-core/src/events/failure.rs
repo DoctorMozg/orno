@@ -376,7 +376,7 @@ impl LlmFailure {
                 body_excerpt: bound(body),
             },
             LlmError::Transport(source) => Self::Transport {
-                error: bound(&crate::execution::render_error_chain(source.as_ref())),
+                error: bound(&crate::util::render_error_chain(source.as_ref())),
             },
             LlmError::ConfigError(message) => Self::ConfigError {
                 message: bound(message),
@@ -388,7 +388,7 @@ impl LlmFailure {
             // Render the full chain so the cause is preserved even without a
             // typed variant yet.
             other => Self::Other {
-                message: bound(&crate::execution::render_error_chain(other)),
+                message: bound(&crate::util::render_error_chain(other)),
             },
         }
     }

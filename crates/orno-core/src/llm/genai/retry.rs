@@ -61,11 +61,7 @@ fn retry_delay(policy: &RetryPolicy, attempt: u32, retry_after: Option<Duration>
         .base_delay_ms
         .saturating_mul(doubling)
         .min(policy.max_delay_ms);
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "the low 64 random bits are the intended jitter source"
-    )]
-    let random = ulid::Ulid::generate().random() as u64;
+    let random = crate::util::ids::random_u64();
     Duration::from_millis(jittered_delay_ms(nominal, random))
 }
 

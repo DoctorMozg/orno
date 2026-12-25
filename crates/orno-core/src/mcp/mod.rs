@@ -24,6 +24,7 @@ pub use session_pool::{McpSessionConfig, McpSessionPool, McpSessionStartError};
 pub(crate) use session_pool::{McpStartupCancel, SHUTDOWN_GRACE};
 
 use crate::error::McpError;
+use crate::util::json_scan::{matches_structured_copy, scan_json_documents};
 
 /// A zero limit passed to an [`RmcpClient`] timeout setter. Zero is not a
 /// usable limit; pass `None` to switch that timeout off.
@@ -139,4 +140,39 @@ pub trait McpClient: Send + Sync + std::fmt::Debug {
 
     /// Close the session and release resources it owns. Idempotent.
     async fn shutdown(&self) -> Result<(), McpError>;
+}
+
+pub(crate) fn append_structured(content: &mut String, serialized: &str, has_text: bool) {
+    if has_text {
+        content.push('\n');
+    }
+    content.push_str(serialized);
+}
+
+pub(crate) fn flatten_reply(reply: McpToolReply) -> McpToolCallResult {
+    let mut content = reply.text_blocks.join("\n");
+    if let Some(value) = reply.structured_content
+        && !reply
+            .text_blocks
+            .iter()
+            .any(|block| contains_structured_copy(block, &value))
+        && !(reply.text_blocks.len() > 1 && contains_structured_copy(&content, &value))
+    {
+        append_structured(
+            &mut content,
+            &value.to_string(),
+            !reply.text_blocks.is_empty(),
+        );
+    }
+    McpToolCallResult {
+        ok: reply.ok,
+        content,
+    }
+}
+
+fn contains_structured_copy(text: &str, structured: &Value) -> bool {
+    scan_json_documents(text, false, |document| {
+        matches_structured_copy(&text[document.range], structured)
+    })
+    .unwrap_or(false)
 }

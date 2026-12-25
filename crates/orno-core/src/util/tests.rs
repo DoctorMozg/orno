@@ -56,3 +56,25 @@ fn empty_object_and_array_are_minimal() {
     assert_eq!(canonical_json(&json!({})), "{}");
     assert_eq!(canonical_json(&json!([])), "[]");
 }
+
+#[test]
+fn render_error_chain_walks_source_links() {
+    let err = crate::error::NodeError::Execution {
+        id: "digest".to_string(),
+        source: Box::new(crate::error::AgentError::BudgetExceeded {
+            kind: crate::events::BudgetKind::Tokens,
+        }),
+    };
+    let rendered = render_error_chain(&err);
+    assert!(rendered.contains("node `digest` failed"), "{rendered}");
+    assert!(rendered.contains("agent exceeded budget"), "{rendered}");
+    assert!(rendered.contains("Tokens"), "{rendered}");
+}
+
+#[test]
+fn render_error_chain_handles_terminal_error() {
+    let err = crate::error::AgentError::Cancelled;
+    let rendered = render_error_chain(&err);
+    assert!(rendered.contains("cancelled by the embedder"), "{rendered}");
+    assert!(!rendered.ends_with(": "), "{rendered}");
+}

@@ -4,7 +4,9 @@
 pub(crate) mod child_env;
 pub(crate) mod child_guard;
 pub(crate) mod git;
+pub(crate) mod ids;
 pub(crate) mod json_bytes;
+pub(crate) mod json_scan;
 #[cfg(unix)]
 pub(crate) mod process_group;
 pub mod tape;
@@ -12,6 +14,24 @@ pub mod tape;
 pub use tape::TapeFile;
 #[cfg(test)]
 pub(crate) use tape::read_tape;
+
+/// Default cap on diagnostic excerpts in failure logs and event-stream excerpt fields (2 KiB).
+pub(crate) const DEFAULT_MAX_OUTPUT_BYTES: usize = 2048;
+
+/// Render an error with its full `source()` chain. `thiserror`'s `Display`
+/// only emits the top-level variant, so a `NodeError::Execution` wrapping
+/// `AgentError::BudgetExceeded` would read as `node `digest` failed` and hide
+/// the budget breach the operator needs to see. Links are joined with `: `.
+pub(crate) fn render_error_chain(err: &(dyn std::error::Error + 'static)) -> String {
+    let mut out = err.to_string();
+    let mut current = err.source();
+    while let Some(src) = current {
+        out.push_str(": ");
+        out.push_str(&src.to_string());
+        current = src.source();
+    }
+    out
+}
 
 #[expect(
     clippy::trivially_copy_pass_by_ref,

@@ -289,7 +289,7 @@ impl DeferredMcpRuntime {
             },
             Err(error @ McpSessionStartError::Server { .. }) => {
                 let message = redactor
-                    .redact(&super::render_error_chain(&error))
+                    .redact(&crate::util::render_error_chain(&error))
                     .into_owned();
                 self.finish_init_err(DeferredMcpError::Server { message }, &done_tx);
             },

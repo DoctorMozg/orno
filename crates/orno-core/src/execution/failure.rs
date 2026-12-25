@@ -57,20 +57,5 @@ pub(crate) fn typed_agent_failure(
     }
 }
 
-/// Render an error with its full `source()` chain. `thiserror`'s `Display`
-/// only emits the top-level variant, so a `NodeError::Execution` wrapping
-/// `AgentError::BudgetExceeded` would read as `node `digest` failed` and hide
-/// the budget breach the operator needs to see. Links are joined with `: `.
-pub(crate) fn render_error_chain(err: &(dyn std::error::Error + 'static)) -> String {
-    let mut out = err.to_string();
-    let mut current = err.source();
-    while let Some(src) = current {
-        out.push_str(": ");
-        out.push_str(&src.to_string());
-        current = src.source();
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests;

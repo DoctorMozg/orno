@@ -481,7 +481,7 @@ impl McpClient for RmcpClient {
 
     async fn call_tool(&self, tool: &str, args: Value) -> Result<McpToolCallResult, McpError> {
         let reply = self.call_tool_with_content(tool, args).await?;
-        Ok(crate::tool::mcp_handler::flatten_reply(reply))
+        Ok(super::flatten_reply(reply))
     }
 
     #[instrument(name = "call_tool", skip(self, args), fields(mcp.server = %self.server, mcp.tool = %tool))]

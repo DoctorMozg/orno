@@ -693,7 +693,7 @@ async fn start_mcp(
         },
         Err(error @ McpSessionStartError::Server { .. }) => {
             let message = redactor
-                .redact(&super::render_error_chain(&error))
+                .redact(&crate::util::render_error_chain(&error))
                 .into_owned();
             let McpSessionStartError::Server { server, reason, .. } = error else {
                 unreachable!()
@@ -1030,7 +1030,7 @@ fn redact_sync_result(
 ) -> Result<(), RunRecordingError> {
     result.map_err(|error| RunRecordingError {
         message: redactor
-            .redact(&super::render_error_chain(&error))
+            .redact(&crate::util::render_error_chain(&error))
             .into_owned(),
     })
 }

@@ -50,6 +50,10 @@ fn plain_reply_deduplicates_a_document_split_across_blocks() {
 
 #[test]
 fn failed_value_and_syntax_checks_share_the_same_read_budget() {
+    use serde::de::IgnoredAny;
+
+    use crate::util::json_scan::scan_prefix;
+
     let incomplete = r#"{"label":"unfinished"#;
     let mut remaining = incomplete.len() + 2;
     assert!(
@@ -58,9 +62,9 @@ fn failed_value_and_syntax_checks_share_the_same_read_budget() {
             .is_none()
     );
     assert_eq!(remaining, 2);
-    let decision = scan_prefix::<IgnoredAny>(incomplete, &mut remaining).unwrap_err();
+    let error = scan_prefix::<IgnoredAny>(incomplete, &mut remaining).unwrap_err();
     assert_eq!(
-        decision.disposition,
+        scan_error_decision(error).disposition,
         Disposition::Blocked(BlockReason::Limit)
     );
     assert_eq!(remaining, 0);

@@ -15,12 +15,12 @@ use super::fs_util::run_blocking;
 use super::{ToolEffect, ToolHandler, ToolInvocation, deadline_expired};
 use crate::error::{NodeError, PipelineError, RecoverableKind, SandboxError, ToolError};
 use crate::events::{ToolDenialCode, truncate_tail};
-use crate::execution::RunnerConfig;
 use crate::node::{ShellExecutor, ShellNodeRequest, ShellOutput, move_sandbox_from_current_dir};
 use crate::pipeline::{CommandSpec, RootMode};
 #[cfg(test)]
 use crate::sandbox::probe_test::Probe;
 use crate::sandbox::{SandboxSpec, canonical_or_absolute, overlaps_ro_root, probe_fs};
+use crate::util::DEFAULT_MAX_OUTPUT_BYTES;
 
 /// A declared command as the agent tool `cmd.<name>`. Arguments the model
 /// supplies are appended to the fixed `argv`; no shell is interposed.
@@ -74,7 +74,7 @@ impl CommandToolHandler {
             timeout: spec.timeout_secs.map(Duration::from_secs),
             sandbox: spec.sandbox.clone(),
             shell,
-            stderr_tail_bytes: RunnerConfig::default().max_output_bytes,
+            stderr_tail_bytes: DEFAULT_MAX_OUTPUT_BYTES,
         }))
     }
 

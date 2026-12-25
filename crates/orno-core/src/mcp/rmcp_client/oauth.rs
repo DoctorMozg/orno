@@ -27,9 +27,9 @@ use super::{McpTool, McpToolReply, expose};
 use crate::error::{McpAuthFailure, McpError};
 use crate::events::Redactor;
 use crate::events::redactor::Keep;
-use crate::execution::render_error_chain;
 use crate::middleware::privacy::Boundary;
 use crate::pipeline::schema::{JwtAlgorithm, McpAuthConfig};
+use crate::util::render_error_chain;
 
 /// Used when the server omits `expires_in`; the token is then renewed anyway.
 const FALLBACK_LIFETIME: Duration = Duration::from_mins(15);

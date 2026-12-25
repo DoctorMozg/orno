@@ -34,12 +34,12 @@ use crate::pipeline::checks::mcp_tool_parts;
 use crate::pipeline::{CommandSpec, PipelineSpec};
 use crate::script::{HostCall, HostKind};
 use crate::tool::{CutOffCause, CutoffPublication};
-use crate::util::canonical_json;
+use crate::util::{canonical_json, render_error_chain};
 
 use super::tape::{CallEntry, CallResult, CallUsage, FinishedCall, TapeRecorder};
 use super::{DriverObserver, Running, TerminalOutcome};
 
-use super::super::{render_error_chain, typed_agent_failure};
+use super::super::typed_agent_failure;
 
 /// What the script and the stream each get from one finished call.
 pub(super) struct CallOutput {

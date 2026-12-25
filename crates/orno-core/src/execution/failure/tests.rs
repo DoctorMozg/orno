@@ -2,28 +2,6 @@ use super::*;
 use crate::events::BudgetKind;
 
 #[test]
-fn render_error_chain_walks_source_links() {
-    let err = NodeError::Execution {
-        id: "digest".to_string(),
-        source: Box::new(AgentError::BudgetExceeded {
-            kind: BudgetKind::Tokens,
-        }),
-    };
-    let rendered = render_error_chain(&err);
-    assert!(rendered.contains("node `digest` failed"), "{rendered}");
-    assert!(rendered.contains("agent exceeded budget"), "{rendered}");
-    assert!(rendered.contains("Tokens"), "{rendered}");
-}
-
-#[test]
-fn render_error_chain_handles_terminal_error() {
-    let err = AgentError::Cancelled;
-    let rendered = render_error_chain(&err);
-    assert!(rendered.contains("cancelled by the embedder"), "{rendered}");
-    assert!(!rendered.ends_with(": "), "{rendered}");
-}
-
-#[test]
 fn a_budget_breach_maps_to_its_typed_failure() {
     let err = NodeError::Execution {
         id: "n".to_string(),
