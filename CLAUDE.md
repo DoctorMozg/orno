@@ -127,7 +127,7 @@ Secrets are typed: `SecretString` (`pipeline/secret.rs`) is literal text or the 
 
 ### Schemas and generated types
 
-Regenerate `schemas/pipeline.schema.json` with `orno schema` when the spec changes and `schemas/events.schema.json` with `orno schema --events` when an event or one of its types changes. Add a sample for every new event variant in `crates/orno-core/tests/events_schema.rs`. CLI tests compare both checked-in schemas with command output. The Rust type tests check declarations for pipeline properties, tool-denial codes and each `NodeFailure` variant.
+Regenerate `schemas/pipeline.schema.json` with `orno schema` when the spec changes and `schemas/events.schema.json` with `orno schema --events` when an event or one of its types changes. Add a sample for every new event variant in `crates/orno-core/tests/events_schema/schema.rs`. CLI tests compare both checked-in schemas with command output. The Rust type tests check declarations for pipeline properties, tool-denial codes and each `NodeFailure` variant.
 
 The event type generator (`python3 scripts/generate_event_types.py`) reads the event schema and writes `python/src/orno/_events.py` and `npm/orno/src/events.ts`. The pipeline and failure generator (`python3 scripts/generate_pipeline_types.py`) reads the pipeline schema and the event schema's failure definitions and updates generated sections of `orno.d.ts` and `python/src/orno/_types.py`. CI runs both generators with `--check` to detect drift without rewriting the files. Keep runtime-only types in their hand-authored sections. The npm build projects `orno.d.ts` into the generated `pipeline-types.ts` it compiles with the SDK.
 

@@ -7,7 +7,7 @@
 //!   cargo test -p orno-core --test `mcp_real` -- --ignored
 //!
 //! They exercise `RmcpClient` against the actual MCP protocol
-//! rather than the inline Python fake in `mcp_fake.rs`.
+//! rather than the inline Python fake in `mcp_fake/main.rs`.
 #![cfg(feature = "mcp")]
 #![allow(clippy::print_stderr)] // skip-tracing in integration tests
 
