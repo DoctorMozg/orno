@@ -13,6 +13,7 @@ use std::fs;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, PoisonError};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use globset::GlobSet;
@@ -339,6 +340,11 @@ impl<'a> Source<'a> {
     }
 }
 
+/// Linux refuses to run a file open for writing, and a process another call is starting
+/// can hold a copy of the hook's write handle until it execs. No retry begins after this.
+const HOOK_START_LIMIT: Duration = Duration::from_millis(500);
+const HOOK_RETRY_DELAY: Duration = Duration::from_millis(25);
+
 struct SourceCommitGuard {
     dir: tempfile::TempDir,
 }
@@ -355,31 +361,8 @@ impl SourceCommitGuard {
                     err,
                 )
             })?;
-        let config = hook_config(dir.path())?;
-        let hook = dir.path().join("reference-transaction");
-        fs::write(&hook, SOURCE_COMMIT_HOOK)
-            .map_err(|err| index_io("write the source commit guard to", &hook, err))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-
-            fs::set_permissions(&hook, fs::Permissions::from_mode(0o700)).map_err(|err| {
-                index_io("make the source commit guard executable at", &hook, err)
-            })?;
-        }
-
-        git::checked(
-            dir.path(),
-            &["init", "--quiet", "--bare", "--template=", "probe"],
-        )
-        .await?;
-        let out = git::attempt(
-            &dir.path().join("probe"),
-            &["-c", &config, "update-ref", "-d", "refs/orno/guard-probe"],
-        )
-        .await?;
-        let marker = dir.path().join("probe-prepared");
-        if out.success || !path_exists(&marker)? {
+        install_hook(dir.path()).await?;
+        if !hook_stops_updates(dir.path()).await? {
             return Err(MergeError::SourceCommitGuardUnavailable {
                 name: source.name.to_string(),
             });
@@ -391,6 +374,74 @@ impl SourceCommitGuard {
         )
         .map_err(|err| index_io("write the expected source checkout to", &expected, err))?;
         Ok(Self { dir })
+    }
+}
+
+/// Put the hook in `dir`, next to an empty `probe` repository to try it on.
+async fn install_hook(dir: &Path) -> Result<(), WorktreeError> {
+    let hook = dir.join("reference-transaction");
+    fs::write(&hook, SOURCE_COMMIT_HOOK)
+        .map_err(|err| index_io("write the source commit guard to", &hook, err))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o700))
+            .map_err(|err| index_io("make the source commit guard executable at", &hook, err))?;
+    }
+
+    git::checked(dir, &["init", "--quiet", "--bare", "--template=", "probe"]).await?;
+    Ok(())
+}
+
+/// What trying the hook on an update of the `probe` repository showed.
+#[derive(Debug, PartialEq, Eq)]
+enum HookTrial {
+    /// The hook ran and refused the update.
+    Refused,
+    /// Git updated the repository without asking the hook.
+    Bypassed,
+    /// Git refused the update, but the hook left no mark.
+    NotStarted,
+}
+
+async fn try_hook(dir: &Path) -> Result<HookTrial, WorktreeError> {
+    let config = hook_config(dir)?;
+    let out = git::attempt(
+        &dir.join("probe"),
+        &["-c", &config, "update-ref", "-d", "refs/orno/guard-probe"],
+    )
+    .await?;
+    if out.success {
+        return Ok(HookTrial::Bypassed);
+    }
+    if path_exists(&dir.join("probe-prepared"))? {
+        return Ok(HookTrial::Refused);
+    }
+    debug!(git.stderr = %out.stderr.trim(), "git could not start the source commit guard");
+    Ok(HookTrial::NotStarted)
+}
+
+/// Whether git lets the hook in `dir` refuse an update.
+async fn hook_stops_updates(dir: &Path) -> Result<bool, WorktreeError> {
+    let trial = retry_until_started(|| try_hook(dir)).await?;
+    Ok(trial == HookTrial::Refused)
+}
+
+async fn retry_until_started<TTrial>(
+    mut trial: impl FnMut() -> TTrial,
+) -> Result<HookTrial, WorktreeError>
+where
+    TTrial: Future<Output = Result<HookTrial, WorktreeError>>,
+{
+    let deadline = Instant::now() + HOOK_START_LIMIT;
+    loop {
+        let outcome = trial().await?;
+        let out_of_time = Instant::now() + HOOK_RETRY_DELAY >= deadline;
+        if outcome != HookTrial::NotStarted || out_of_time {
+            return Ok(outcome);
+        }
+        tokio::time::sleep(HOOK_RETRY_DELAY).await;
     }
 }
 
@@ -852,3 +903,6 @@ impl NodeExecutor for MergeExecutor {
         })
     }
 }
+
+#[cfg(all(test, unix))]
+mod tests;
