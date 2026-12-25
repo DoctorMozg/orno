@@ -94,11 +94,7 @@ fn rejects_symlink_escape() {
     fs::write(&target, b"x").expect("seed file");
 
     let link = root.path().join("link.txt");
-    if std::os::unix::fs::symlink(&target, &link).is_err() {
-        // Skip on platforms where the test cannot create a symlink
-        // (Windows without dev-mode, restricted CI sandboxes).
-        return;
-    }
+    std::os::unix::fs::symlink(&target, &link).expect("create symlink");
 
     let err = resolve_in_root(root.path(), link.to_str().unwrap())
         .expect_err("symlink escape must be rejected");
