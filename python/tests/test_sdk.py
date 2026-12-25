@@ -33,6 +33,8 @@ from orno import (
 )
 from orno._context import create_run_context
 from orno._protocol import CallRequest, DeltaCallback, decode_frame, encode_frame
+from orno._run import _run_with_timeouts
+from orno._worker import WorkerTimeouts
 from orno.testing import FakeLlm, FakeToolCall, FakeUsage
 
 if TYPE_CHECKING:
@@ -654,7 +656,6 @@ def stalled_start_worker(
 ) -> Path:
     pid_file = tmp_path / "worker.pid"
     monkeypatch.setenv("ORNO_TEST_STALLED_START_PID", str(pid_file))
-    monkeypatch.setattr("orno._run._SHUTDOWN_TIMEOUT", 0.3)
     return pid_file
 
 
@@ -672,10 +673,11 @@ class TestStartFrame:
         async def scenario() -> None:
             with pytest.raises(OrnoError) as failure:
                 await asyncio.wait_for(
-                    run(
+                    _run_with_timeouts(
                         lambda _: command_plan("x" * (1024 * 1024)),
                         never_called,
                         timeout_secs=0.1,
+                        timeouts=WorkerTimeouts(shutdown=0.3),
                     ),
                     timeout=3,
                 )
@@ -1016,8 +1018,6 @@ def hung_worker(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     pid_file = tmp_path / "worker.pid"
     monkeypatch.setenv("ORNO_BINARY", str(script))
     monkeypatch.setenv("ORNO_TEST_PID_FILE", str(pid_file))
-    monkeypatch.setattr("orno._run._SHUTDOWN_TIMEOUT", 0.3)
-    monkeypatch.setattr("orno._run._TERMINATE_TIMEOUT", 0.3)
     return pid_file
 
 
@@ -1054,10 +1054,11 @@ class TestHungWorker:
         async def scenario() -> None:
             began = time.monotonic()
             with pytest.raises(OrnoError) as failure:
-                await run(
+                await _run_with_timeouts(
                     lambda _: {"budget": {"max_agent_calls": 1, "timeout_secs": 5}},
                     never_called,
                     timeout_secs=0.5,
+                    timeouts=WorkerTimeouts(shutdown=0.3, terminate=0.3),
                 )
             assert time.monotonic() - began < 5
             assert failure.value.kind == "worker_timeout"
@@ -1081,13 +1082,13 @@ class TestHungWorker:
         self, hung_worker: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setenv("ORNO_TEST_SILENT", "1")
-        monkeypatch.setattr("orno._run._HANDSHAKE_TIMEOUT", 0.5)
 
         async def scenario() -> None:
             with pytest.raises(OrnoError, match="SDK session") as failure:
-                await run(
+                await _run_with_timeouts(
                     lambda _: {"budget": {"max_agent_calls": 1, "timeout_secs": 5}},
                     never_called,
+                    timeouts=WorkerTimeouts(shutdown=0.3, terminate=0.3, handshake=0.5),
                 )
             assert failure.value.kind == "worker_timeout"
             details = dict(failure.value.details or {})
@@ -1105,15 +1106,14 @@ class TestHungWorker:
         asyncio.run(scenario())
 
     def test_cancelling_twice_during_close_kills_worker(
-        self, hung_worker: Path, monkeypatch: pytest.MonkeyPatch
+        self, hung_worker: Path
     ) -> None:
-        monkeypatch.setattr("orno._run._SHUTDOWN_TIMEOUT", 30)
-
         async def scenario() -> None:
             task = asyncio.create_task(
-                run(
+                _run_with_timeouts(
                     lambda _: {"budget": {"max_agent_calls": 1, "timeout_secs": 5}},
                     never_called,
+                    timeouts=WorkerTimeouts(shutdown=30, terminate=0.3),
                 )
             )
             while not hung_worker.exists():
@@ -1751,15 +1751,16 @@ print("worker final diagnostic", file=sys.stderr, flush=True)
 sys.exit(23)
 """
     )
-    monkeypatch.setattr("orno._run._SHUTDOWN_TIMEOUT", 0.2)
-    monkeypatch.setattr("orno._run._TERMINATE_TIMEOUT", 0.2)
-    monkeypatch.setattr("orno._run._KILL_TIMEOUT", 0.2)
 
     async def scenario() -> None:
         try:
             async with asyncio.timeout(3):
                 with pytest.raises(OrnoError, match="worker final diagnostic"):
-                    await run(lambda _: command_plan(), lambda _: "done")
+                    await _run_with_timeouts(
+                        lambda _: command_plan(),
+                        lambda _: "done",
+                        timeouts=WorkerTimeouts(shutdown=0.2, terminate=0.2, kill=0.2),
+                    )
             assert (worker / "child-ready").is_file()
             assert (worker / "terminated").exists() is not escaped
         finally:
