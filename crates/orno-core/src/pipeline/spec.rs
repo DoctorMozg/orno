@@ -8,7 +8,6 @@ use std::collections::{BTreeMap, BTreeSet};
 #[cfg(feature = "script")]
 use std::path::Path;
 use std::path::PathBuf;
-use std::sync::OnceLock;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -20,15 +19,13 @@ use crate::middleware::{MiddlewareConfig, ResolvedMiddleware};
 use crate::sandbox::{SandboxSite, SandboxSpec};
 use crate::vocab::ToolDescriptor;
 
-use super::checks;
 use super::git::GitSpec;
 use super::schema::{
     AgentConfig, DeclaredEffect, McpAuthConfig, McpDefaults, McpServerConfig, RetryPolicy,
 };
 use super::secret::{SecretString, credential_env_key, opaque_env_value};
 
-const HANDLE_KEY: &str = "$secret";
-const WORKFLOW_RULE: &str = "workflow must be 1-128 characters of A-Z a-z 0-9 . _ : / -";
+pub(crate) const HANDLE_KEY: &str = "$secret";
 
 /// A validated `plan()` result.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -237,16 +234,16 @@ pub struct ValidationOptions {
     providers: Vec<ProviderDescriptor>,
     tools: Vec<ToolDescriptor>,
     git_only_workspaces: bool,
-    masked_schema_errors: bool,
-    allow_undeclared_secrets: bool,
-    pub(super) workspace_paths: Option<WorkspacePaths>,
+    pub(crate) masked_schema_errors: bool,
+    pub(crate) allow_undeclared_secrets: bool,
+    pub(crate) workspace_paths: Option<WorkspacePaths>,
 }
 
 /// Repository and sandbox paths selected before runtime validation.
 #[derive(Debug, Clone)]
-pub(super) struct WorkspacePaths {
-    pub(super) base: PathBuf,
-    pub(super) managed_repo: Option<PathBuf>,
+pub(crate) struct WorkspacePaths {
+    pub(crate) base: PathBuf,
+    pub(crate) managed_repo: Option<PathBuf>,
 }
 
 impl ValidationOptions {
@@ -326,7 +323,7 @@ impl ValidationOptions {
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum SecretSite<'a> {
+pub(crate) enum SecretSite<'a> {
     Header,
     Auth,
     Env(&'a str),
@@ -387,53 +384,6 @@ macro_rules! visit_secret_sites {
 }
 
 impl PipelineSpec {
-    /// Build a spec from `plan()`'s JSON result, accepting only the built-in
-    /// providers; see [`Self::from_plan_value_with`].
-    ///
-    /// Errors: `PipelineError::Validation` listing every problem found.
-    pub fn from_plan_value(
-        value: Value,
-        declared_secrets: &[String],
-    ) -> Result<Self, PipelineError> {
-        Self::from_plan_value_with(value, declared_secrets, &ValidationOptions::default())
-    }
-
-    /// Build a spec from `plan()`'s JSON result.
-    ///
-    /// The shape is validated against the schema so errors carry the JSON
-    /// field path, then every secret handle is checked against
-    /// `declared_secrets`, then the semantic checks run under `options`.
-    ///
-    /// Errors: `PipelineError::Validation` listing every problem found.
-    pub fn from_plan_value_with(
-        mut value: Value,
-        declared_secrets: &[String],
-        options: &ValidationOptions,
-    ) -> Result<Self, PipelineError> {
-        // Normalize effort before the canonical schema checks its uppercase enum.
-        if let Some(agents) = value.get_mut("agents").and_then(Value::as_object_mut) {
-            for agent in agents.values_mut() {
-                if let Some(Value::String(level)) = agent.get_mut("effort") {
-                    level.make_ascii_uppercase();
-                }
-            }
-        }
-        checks::collect_errors(schema_violations(&value, options.masked_schema_errors))?;
-        let spec: Self = serde_json::from_value(value).map_err(|error| {
-            let detail = if options.masked_schema_errors {
-                "plan() result could not be decoded as a pipeline specification".to_owned()
-            } else {
-                format!("plan() result: {error}")
-            };
-            PipelineError::Validation(detail)
-        })?;
-        if !options.allow_undeclared_secrets {
-            checks::collect_errors(undeclared_secrets(&spec, declared_secrets))?;
-        }
-        spec.validate_with(options)?;
-        Ok(spec)
-    }
-
     /// Every sandbox the spec declares, for [`crate::sandbox::prepare`] at
     /// run start.
     pub fn sandbox_sites(&mut self) -> impl Iterator<Item = SandboxSite<'_>> {
@@ -443,71 +393,6 @@ impl PipelineSpec {
             .filter_map(|cmd| cmd.sandbox.as_mut())
             .map(|spec| SandboxSite { spec, roots: None });
         commands.chain(agent_sandbox_sites(&mut self.agents, true))
-    }
-
-    /// [`Self::validate_with`] accepting only the built-in providers.
-    ///
-    /// Errors: `PipelineError::Validation` listing every problem found.
-    pub fn validate(&self) -> Result<(), PipelineError> {
-        self.validate_with(&ValidationOptions::default())
-    }
-
-    /// The semantic checks: budgets, commands, the git block, retry, MCP
-    /// defaults and servers, and agents, whose providers are the built-ins
-    /// plus the custom ones `options` registers.
-    ///
-    /// Errors: `PipelineError::Validation` listing every problem found.
-    pub fn validate_with(&self, options: &ValidationOptions) -> Result<(), PipelineError> {
-        let mut errors = Vec::new();
-        // The rule text alone: a rejected name may be anything, so it is never echoed.
-        if self
-            .workflow
-            .as_deref()
-            .is_some_and(|name| !is_valid_workflow(name))
-        {
-            errors.push(WORKFLOW_RULE.to_owned());
-        }
-        validate_budget(&self.budget, &self.agents, &mut errors);
-        validate_commands(&self.commands, &mut errors);
-        checks::validate_callback_tools(&self.callback_tools, &mut errors);
-        if let Some(git) = &self.git {
-            git.validate(&mut errors);
-            // Their calls are the node ids `worktree#<n>` and `merge#<n>`; a
-            // command or agent of that name would share them.
-            for reserved in ["worktree", "merge"] {
-                if self.agents.contains_key(reserved) || self.commands.contains_key(reserved) {
-                    errors.push(format!(
-                        "`{reserved}` names `ctx.{reserved}` once `git` is declared; \
-                         rename the agent or command"
-                    ));
-                }
-            }
-        }
-        if let Some(retry) = &self.retry {
-            checks::validate_retry("retry", retry, &mut errors);
-        }
-        if let Some(defaults) = &self.mcp_defaults {
-            checks::validate_mcp_defaults(defaults, &mut errors);
-        }
-        checks::validate_mcp_servers(&self.mcp_servers, &mut errors);
-        checks::validate_agents(self, options, &mut errors);
-        for name in self.agents.keys() {
-            let window = self
-                .resolved_middleware(name)
-                .expect("declared agent")
-                .context_budget
-                .map(|budget| budget.window_tokens);
-            checks::validate_output_cap(name, &self.agents[name].policy, window, &mut errors);
-        }
-        self.middleware.validate(
-            "middleware",
-            &self
-                .agents
-                .values()
-                .flat_map(|agent| agent.allowed_tools.iter().map(String::as_str)),
-            &mut errors,
-        );
-        checks::collect_errors(errors)
     }
 
     /// Effective middleware for a declared agent, including a child agent.
@@ -551,7 +436,7 @@ impl PipelineSpec {
         });
         missing.sort();
         missing.dedup();
-        checks::collect_errors(
+        collect_errors(
             missing
                 .into_iter()
                 .map(|name| {
@@ -605,7 +490,7 @@ impl PipelineSpec {
             })
     }
 
-    pub(super) fn visit_secret_strings<'a>(
+    pub(crate) fn visit_secret_strings<'a>(
         &'a self,
         mut visit: impl FnMut(String, SecretSite<'a>, &'a SecretString),
     ) {
@@ -655,40 +540,6 @@ impl PipelineSpec {
         out
     }
 
-    /// Validation warnings: the agent checks plus literals under credential-shaped
-    /// env and `bash_env.set` names, which belong in a secret.
-    #[must_use]
-    pub fn warnings(&self) -> Vec<String> {
-        let mut literal_env = Vec::new();
-        self.visit_secret_strings(|at, site, value| {
-            if let SecretSite::Env(key) = site
-                && credential_env_key(key)
-                && value.literal().is_some()
-            {
-                literal_env.push(format!(
-                    "`{at}` holds a literal credential; declare it in `export const secrets` \
-                     and use `secret(\"{key}\")`"
-                ));
-            }
-        });
-        let referenced = self.referenced_mcp_servers();
-        let unreferenced = self
-            .mcp_servers
-            .keys()
-            .filter(|name| !referenced.contains(name.as_str()))
-            .map(|name| {
-                format!(
-                    "MCP server `{name}` is not in any agent's allowed_tools; \
-                     `orno run` will not start it"
-                )
-            });
-        checks::warnings(&self.agents)
-            .into_iter()
-            .chain(literal_env)
-            .chain(unreferenced)
-            .collect()
-    }
-
     /// Declared MCP servers that some agent, subagents included, lists as
     /// `mcp.<server>.<tool>` or `mcp.<server>.*`.
     #[must_use]
@@ -728,93 +579,15 @@ pub fn agent_sandbox_sites(
     })
 }
 
-fn validate_budget(
-    budget: &SpecBudget,
-    agents: &BTreeMap<String, AgentConfig>,
-    errors: &mut Vec<String>,
-) {
-    if budget.max_agent_calls == 0 {
-        errors.push("budget.max_agent_calls must be greater than zero".to_string());
-    }
-    if budget.timeout_secs == 0 {
-        errors.push("budget.timeout_secs must be greater than zero".to_string());
-    }
-    if budget.max_cmd_calls == Some(0) {
-        errors.push("budget.max_cmd_calls must be greater than zero when set".to_string());
-    }
-    if budget.max_total_tokens == Some(0) {
-        errors.push("budget.max_total_tokens must be greater than zero when set".to_string());
-    }
-    if let Some(max) = budget.max_cost_usd {
-        if !(max.is_finite() && max > 0.0) {
-            errors
-                .push("budget.max_cost_usd must be a finite number greater than zero".to_string());
-        }
-        // A call the run cannot price would silently escape the cap.
-        errors.extend(
-            agents
-                .iter()
-                .filter(|(_, cfg)| cfg.price.is_none())
-                .map(|(name, _)| {
-                    format!("budget.max_cost_usd is set but agents.{name} has no `price`")
-                }),
-        );
-    }
-}
-
-fn validate_commands(commands: &BTreeMap<String, CommandSpec>, errors: &mut Vec<String>) {
-    for (name, cmd) in commands {
-        let at = format!("commands.{name}");
-        if name.is_empty() {
-            errors.push("commands: a command name must not be empty".to_string());
-        }
-        match cmd.argv.first() {
-            None => errors.push(format!("{at}.argv must not be empty")),
-            Some(program) if program.is_empty() => {
-                errors.push(format!("{at}.argv[0] (the program) must not be empty"));
-            },
-            Some(_) => {},
-        }
-        if cmd.argv.iter().any(|arg| arg.contains('\0')) {
-            errors.push(format!("{at}.argv must not contain NUL bytes"));
-        }
-        if cmd.timeout_secs == Some(0) {
-            errors.push(format!("{at}.timeout_secs must be greater than zero"));
-        }
-        if let Some(sandbox) = &cmd.sandbox {
-            sandbox.check(&format!("{at}.sandbox"), errors);
-        }
-        if let Some(tool) = &cmd.tool {
-            validate_command_tool(&at, tool, cmd.sandbox.as_ref(), errors);
-        }
-        for (key, value) in &cmd.env {
-            if key.is_empty() || key.contains(['=', '\0']) {
-                errors.push(format!("{at}.env: `{key}` is not a valid variable name"));
-            }
-            if value.literal().is_some_and(|text| text.contains('\0')) {
-                errors.push(format!("{at}.env.{key} must not contain NUL bytes"));
-            }
-        }
-    }
-}
-
-// A read-only claim waives both agent gates, so only a sandbox that can
-// neither write nor reach the network may back it.
-fn validate_command_tool(
-    at: &str,
-    tool: &CommandTool,
-    sandbox: Option<&SandboxSpec>,
-    errors: &mut Vec<String>,
-) {
-    if tool.description.trim().is_empty() {
-        errors.push(format!("{at}.tool.description must not be empty"));
-    }
-    if tool.effect == DeclaredEffect::ReadOnly
-        && !sandbox.is_some_and(|s| !s.network && s.rw.is_empty())
-    {
-        errors.push(format!(
-            "{at}.tool: `effect: read_only` needs a `sandbox` with `network: false` and no `rw` paths"
-        ));
+/// One error is reported as is, several as a numbered list.
+pub(crate) fn collect_errors(mut errors: Vec<String>) -> Result<(), PipelineError> {
+    match errors.len() {
+        0 => Ok(()),
+        1 => Err(PipelineError::Validation(errors.remove(0))),
+        n => Err(PipelineError::Validation(format!(
+            "{n} errors:\n  - {}",
+            errors.join("\n  - ")
+        ))),
     }
 }
 
@@ -825,183 +598,6 @@ pub fn is_secret_name(name: &str) -> bool {
         .next()
         .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-}
-
-/// One error per reference to a secret the script did not declare in
-/// `export const secrets`.
-fn undeclared_secrets(spec: &PipelineSpec, declared: &[String]) -> Vec<String> {
-    let mut errors = Vec::new();
-    spec.visit_secret_strings(|path, _, text| {
-        if let Some(name) = text.secret_name()
-            && !declared.iter().any(|item| item == name)
-        {
-            errors.push(format!(
-                "{path}: secret `{name}` is not declared in `export const secrets`"
-            ));
-        }
-    });
-    errors
-}
-
-fn spec_validator() -> &'static jsonschema::Validator {
-    static VALIDATOR: OnceLock<jsonschema::Validator> = OnceLock::new();
-    VALIDATOR.get_or_init(|| {
-        let schema = schemars::schema_for!(PipelineSpec);
-        jsonschema::validator_for(schema.as_value())
-            .expect("the schema generated from PipelineSpec compiles")
-    })
-}
-
-/// A oneOf error reports the enclosing entry, so the handle can sit deeper.
-fn holds_handle(value: &Value) -> bool {
-    match value {
-        Value::Object(map) => map.contains_key(HANDLE_KEY) || map.values().any(holds_handle),
-        Value::Array(items) => items.iter().any(holds_handle),
-        _ => false,
-    }
-}
-
-/// Shape errors, sorted so the output is stable, each with its field path.
-fn schema_violations(value: &Value, mask_instances: bool) -> Vec<String> {
-    let mut found: Vec<String> = spec_validator()
-        .iter_errors(value)
-        .map(|e| {
-            let pointer = e.instance_path().to_string();
-            let path = schema_error_path(&e, mask_instances);
-            if is_middleware_path(&pointer) {
-                return middleware_shape_error(&e, &path, mask_instances);
-            }
-            let hint = if holds_handle(e.instance()) {
-                "; secret handles go in agent headers and `policy.bash_env.set`, MCP env, headers \
-                 and auth, and command env"
-            } else {
-                ""
-            };
-            // jsonschema prints the rejected value, and a workflow name may be sensitive.
-            let detail = if mask_instances || is_workflow_path(&pointer) {
-                masked_schema_detail(&e)
-            } else {
-                e.to_string()
-            };
-            if path.is_empty() {
-                format!("plan() result: {detail}{hint}")
-            } else {
-                format!("{path}: {detail}{hint}")
-            }
-        })
-        .collect();
-    found.sort();
-    found
-}
-
-fn schema_error_path(error: &jsonschema::ValidationError<'_>, masked: bool) -> String {
-    if !masked {
-        return error
-            .instance_path()
-            .as_str()
-            .trim_start_matches('/')
-            .replace('/', ".");
-    }
-
-    // Schema paths contain the spec's declared fields instead of submitted map keys.
-    let mut segments = error.schema_path().as_str().split('/').skip(1);
-    let mut path = Vec::new();
-    while let Some(segment) = segments.next() {
-        match segment {
-            "properties" => path.extend(segments.next()),
-            "additionalProperties" | "patternProperties" | "items"
-                if segments.clone().next().is_some() =>
-            {
-                path.push("*");
-                if segment == "patternProperties" {
-                    segments.next();
-                }
-            },
-            _ => {},
-        }
-    }
-    path.join(".")
-}
-
-fn masked_schema_detail(error: &jsonschema::ValidationError<'_>) -> String {
-    use jsonschema::error::ValidationErrorKind;
-
-    // jsonschema's masked display still prints unexpected property names.
-    match error.kind() {
-        ValidationErrorKind::AdditionalProperties { .. } => {
-            "Additional properties are not allowed".into()
-        },
-        ValidationErrorKind::UnevaluatedProperties { .. } => {
-            "Unevaluated properties are not allowed".into()
-        },
-        ValidationErrorKind::PropertyNames { .. } => "Invalid property name".into(),
-        kind @ (ValidationErrorKind::Referencing(_)
-        | ValidationErrorKind::BacktrackLimitExceeded { .. }
-        | ValidationErrorKind::Custom { .. }) => {
-            format!("failed the {} constraint", kind.keyword())
-        },
-        _ => error.masked().to_string(),
-    }
-}
-
-fn is_workflow_path(pointer: &str) -> bool {
-    pointer == "/workflow" || pointer.starts_with("/workflow/")
-}
-
-fn is_middleware_path(pointer: &str) -> bool {
-    let mut segments = pointer.split('/').skip(1);
-    match segments.next() {
-        Some("middleware") => true,
-        Some("agents") => segments.nth(1) == Some("middleware"),
-        _ => false,
-    }
-}
-
-fn middleware_shape_error(
-    error: &jsonschema::ValidationError<'_>,
-    path: &str,
-    masked: bool,
-) -> String {
-    use jsonschema::error::ValidationErrorKind;
-
-    // The first alternative is the plugin settings object. Its nested paths
-    // carry the location of shape failures without printing any rule values.
-    if let ValidationErrorKind::AnyOf { context } = error.kind()
-        && error.instance().is_object()
-        && let Some(branch) = context.first()
-    {
-        let mut paths: Vec<_> = branch
-            .iter()
-            .flat_map(|error| middleware_error_paths(error, masked))
-            .collect();
-        paths.sort();
-        paths.dedup();
-        if !paths.is_empty() {
-            return format!("{}: invalid middleware declaration", paths.join(", "));
-        }
-    }
-    format!("{path}: invalid middleware declaration")
-}
-
-fn middleware_error_paths(error: &jsonschema::ValidationError<'_>, masked: bool) -> Vec<String> {
-    use jsonschema::error::ValidationErrorKind;
-
-    // A recognizer's tagged union can report errors from unrelated variants.
-    // Only descend into the branch whose discriminator matched.
-    if let ValidationErrorKind::OneOfNotValid { context } = error.kind()
-        && let Some(branch) = context.iter().find(|branch| {
-            !branch.iter().any(|error| {
-                matches!(error.kind(), ValidationErrorKind::Constant { .. })
-                    && error.instance_path().to_string().ends_with("/kind")
-            })
-        })
-    {
-        return branch
-            .iter()
-            .flat_map(|error| middleware_error_paths(error, masked))
-            .collect();
-    }
-    vec![schema_error_path(error, masked)]
 }
 
 #[cfg(test)]
