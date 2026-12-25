@@ -13,7 +13,9 @@ use tempfile::TempDir;
 use tracing::instrument::WithSubscriber as _;
 
 use super::*;
-use crate::middleware::MiddlewareConfig;
+use crate::error::ToolError;
+use crate::middleware::{MiddlewareConfig, ResolvedMiddleware};
+use crate::pipeline::Root;
 
 const PRIVATE_NAME: &str = "synthetic-private-filename";
 

@@ -6,8 +6,12 @@ use serde_json::json;
 use super::*;
 use crate::error::McpError;
 use crate::events::InMemorySink;
-use crate::mcp::{McpTool, McpToolCallResult};
-use crate::middleware::privacy::{BlockReason, PiiSettings, PrivacyAction, Recognizer};
+use crate::mcp::{McpTool, McpToolCallResult, McpToolReply};
+use crate::middleware::ResolvedMiddleware;
+use crate::middleware::privacy::{
+    BlockReason, Disposition, PiiSettings, PrivacyAction, Recognizer,
+};
+use crate::util::render_error_chain;
 
 #[rstest::rstest]
 #[case::copy_before_stalled_scan(true)]
