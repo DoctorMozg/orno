@@ -13,6 +13,8 @@ use std::path::PathBuf;
 use rstest::rstest;
 use tempfile::TempDir;
 
+use crate::vocab::{Root, RootMode};
+
 use super::*;
 
 fn spec(ro: &[&Path], rw: &[&Path], network: bool) -> SandboxSpec {
