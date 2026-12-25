@@ -122,7 +122,7 @@ fn run_command_bounded(mut cmd: Command, bound: Duration) -> (ExitStatus, String
     (status, stdout, stderr)
 }
 
-#[cfg(any(unix, feature = "test-transport"))]
+#[cfg(feature = "test-transport")]
 fn accept_bounded(listener: &std::net::TcpListener, bound: Duration) -> std::net::TcpStream {
     listener
         .set_nonblocking(true)
@@ -1644,7 +1644,7 @@ fn backpressure_permit_saturation_resumes_cleanly_and_sigterm_bounds_blocked_pip
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "test-transport"))]
 fn record_host_cancel_tape(tape: &Path, start: &Value) {
     let gate = std::net::TcpListener::bind("127.0.0.1:0").expect("bind gate");
     let port = gate.local_addr().unwrap().port();
@@ -1683,7 +1683,7 @@ fn record_host_cancel_tape(tape: &Path, start: &Value) {
         && l["run_started"] == true));
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "test-transport"))]
 #[test]
 fn host_cancel_records_interruption_and_replay_delivers_last_settled_reply_once() {
     let dir = TempDir::new().expect("tempdir");
@@ -1831,7 +1831,7 @@ fn check_resume_live_suffix(dir: &Path, fx: &ResumeFixture) {
     replay_three_calls_offline(&combined, fx);
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "test-transport"))]
 fn replay_resume_eof_offline(tape: &Path, fx: &ResumeFixture) {
     clear_spy_log(&fx.log);
     let cmd = sdk_cmd(&["--host", "python", "--replay", tape.to_str().unwrap()]);
@@ -1852,7 +1852,7 @@ fn replay_resume_eof_offline(tape: &Path, fx: &ResumeFixture) {
     assert!(read_spy_log(&fx.log).is_empty());
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "test-transport"))]
 fn check_resume_eof_interruption(dir: &Path, fx: &ResumeFixture) {
     let combined = dir.join("combined_eof.ndjson");
     clear_spy_log(&fx.log);
@@ -1904,12 +1904,19 @@ fn check_resume_eof_interruption(dir: &Path, fx: &ResumeFixture) {
 }
 
 #[test]
-fn sdk_resume_live_suffix_and_eof_interruption_combined_tapes_replay_offline() {
+fn sdk_resume_live_suffix_combined_tape_replays_offline() {
     let dir = TempDir::new().expect("tempdir");
     let (script, log) = write_spy_cmd(dir.path());
     let fx = record_resume_seed(dir.path(), &script, &log);
     check_resume_live_suffix(dir.path(), &fx);
-    #[cfg(unix)]
+}
+
+#[cfg(all(unix, feature = "test-transport"))]
+#[test]
+fn sdk_resume_eof_interruption_combined_tape_replays_offline() {
+    let dir = TempDir::new().expect("tempdir");
+    let (script, log) = write_spy_cmd(dir.path());
+    let fx = record_resume_seed(dir.path(), &script, &log);
     check_resume_eof_interruption(dir.path(), &fx);
 }
 

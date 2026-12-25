@@ -10,6 +10,7 @@
 //! and replayed.
 
 mod call;
+mod observer;
 mod tape;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -48,6 +49,7 @@ use call::{
     AdmittedInput, AgentCancellation, AgentDispatch, CallAdmission, CallEnv, CallOutput,
     catch_custom_unwind, custom_panic_failure, protect_text,
 };
+use observer::{DeadlineSource, DriverObserver, Unobserved};
 pub use tape::{
     CallEntry, CallResult, CallUsage, InterruptStage, OnMiss, RecordedCall, ReplayTape, ScriptRef,
     ScriptTape, TAPE_FORMAT_VERSION, TapeHeader, TapeHost, TapePhase, TapeRecorder, digest_of,
@@ -189,6 +191,7 @@ pub struct ScriptRunner {
     registry: Arc<NodeRegistry>,
     redactor: Arc<Redactor>,
     config: RunnerConfig,
+    observer: Arc<dyn DriverObserver>,
 }
 
 impl ScriptRunner {
@@ -207,6 +210,7 @@ impl ScriptRunner {
             registry,
             redactor,
             config,
+            observer: Arc::new(Unobserved),
         }
     }
 
@@ -1248,6 +1252,7 @@ impl<'a> Driver<'a> {
             max_node_output_bytes: runner.config.max_node_output_bytes,
             plan_value: inputs.plan_value.clone(),
             recorder: inputs.tape.recorder.clone(),
+            observer: Arc::clone(&runner.observer),
         })
     }
 
@@ -1348,10 +1353,8 @@ impl<'a> Driver<'a> {
             Err(e) => return End::DispatchFailed(e.to_string()),
         };
         let mut deadline = pin!(tokio::time::sleep_until(self.deadline_at));
-        #[cfg(test)]
-        let poll_deadline = tape_tests::replay_driver_timer_enabled();
-        #[cfg(not(test))]
-        let poll_deadline = true;
+        let observer = Arc::clone(&self.env.observer);
+        let poll_deadline = observer.polls_deadline();
 
         loop {
             if cancel.is_some_and(CancelSignal::is_cancelled) {
@@ -1381,11 +1384,9 @@ impl<'a> Driver<'a> {
                     return End::Interrupted(InterruptStage::DuringScript);
                 },
                 () = &mut deadline, if poll_deadline => {
-                    #[cfg(test)]
-                    tape_tests::observe_deadline_candidate(tape_tests::DeadlineWinner::Driver);
+                    observer.deadline_ready(DeadlineSource::Driver);
                     let end = self.deadline_end(cancel);
-                    #[cfg(test)]
-                    tape_tests::observe_deadline_resolution(tape_tests::DeadlineWinner::Driver, &end);
+                    observer.deadline_resolved(DeadlineSource::Driver, &end);
                     script.abort();
                     return end;
                 },
@@ -1421,9 +1422,8 @@ impl<'a> Driver<'a> {
                 },
                 event = async {
                     let event = script.next_with_throw().await;
-                    #[cfg(test)]
-                    if let Some(event) = &event {
-                        tape_tests::before_accept_replay_event(&event.event).await;
+                    if event.as_ref().is_some_and(|event| observer.holds_event(&event.event)) {
+                        std::future::pending::<()>().await;
                     }
                     event
                 }, if !publishing => {
@@ -1451,11 +1451,9 @@ impl<'a> Driver<'a> {
                             if self.managed_vm_replay
                                 && matches!(result, Err(ScriptError::Timeout { phase: "run()", .. }))
                             {
-                                #[cfg(test)]
-                                tape_tests::observe_deadline_candidate(tape_tests::DeadlineWinner::Watchdog);
+                                observer.deadline_ready(DeadlineSource::Watchdog);
                                 let end = self.deadline_end(cancel);
-                                #[cfg(test)]
-                                tape_tests::observe_deadline_resolution(tape_tests::DeadlineWinner::Watchdog, &end);
+                                observer.deadline_resolved(DeadlineSource::Watchdog, &end);
                                 return end;
                             }
                             if let Some(tape) = self.replay.as_ref()
@@ -2856,12 +2854,7 @@ impl<'a> Driver<'a> {
                     self.failed.push(running.node_id.clone());
                 }
                 match output.js {
-                    Ok(value) => {
-                        #[cfg(test)]
-                        tape_tests::deliver_replay_test_reply(call, value);
-                        #[cfg(not(test))]
-                        call.resolve(&value);
-                    },
+                    Ok(value) => env.observer.deliver_reply(call, &value),
                     Err(mut detail) => {
                         let node_id = &running.node_id;
                         if snapshot.is_none_or(|snapshot| {

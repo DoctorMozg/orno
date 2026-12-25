@@ -510,7 +510,7 @@ enum ReplySender {
 
 impl ReplySender {
     fn for_call(&self, id: NonZeroU64) -> Self {
-        #[cfg(not(any(debug_assertions, feature = "test-transport")))]
+        #[cfg(not(feature = "test-transport"))]
         let _ = id;
         match self {
             Self::Dual {
@@ -518,7 +518,7 @@ impl ReplySender {
                 immediate,
             } => {
                 let candidates = candidates.clone();
-                #[cfg(any(debug_assertions, feature = "test-transport"))]
+                #[cfg(feature = "test-transport")]
                 let candidates = test_reply_gate(id, candidates);
                 Self::Dual {
                     candidates,
@@ -528,7 +528,7 @@ impl ReplySender {
             #[cfg(test)]
             Self::Settlement(sender) => {
                 let sender = sender.clone();
-                #[cfg(any(debug_assertions, feature = "test-transport"))]
+                #[cfg(feature = "test-transport")]
                 let sender = test_reply_gate(id, sender);
                 Self::Settlement(sender)
             },
@@ -905,7 +905,7 @@ async fn next_request(
 }
 
 // Native regression hosts hold only the second call's real reply.
-#[cfg(any(debug_assertions, feature = "test-transport"))]
+#[cfg(feature = "test-transport")]
 fn test_reply_gate<T: Send + 'static>(
     id: NonZeroU64,
     replies: mpsc::UnboundedSender<T>,
@@ -5349,6 +5349,19 @@ pub(in crate::commands::run) mod tests {
         waiting.await
     }
 
+    /// Holds the reply window on its own thread until the sender resumes or drops.
+    fn hold_reply_window(window: Arc<ReplyWindow>) -> std::sync::mpsc::Sender<()> {
+        let (resume, paused) = std::sync::mpsc::channel();
+        let (locked, held) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _phase = window.lock();
+            locked.send(()).expect("test waits for the reply window");
+            let _ = paused.recv();
+        });
+        held.recv_timeout(STEP_BOUND).expect("reply window held");
+        resume
+    }
+
     async fn commit_across_deadline(
         mut in_flight: InFlight,
         sink: &Arc<super::SdkEventSink>,
@@ -5356,7 +5369,9 @@ pub(in crate::commands::run) mod tests {
         candidate: super::ExternalSettlement,
     ) {
         let deadline = sink.out.deadline().expect("shared run deadline");
-        let (entered, resume) = super::super::sdk_out::tests::pause_settlement_admission(&sink.out);
+        let out = sink.out.clone();
+        // The commit locks the queue, then the reply window, and only then checks the deadline.
+        let resume = hold_reply_window(Arc::clone(&in_flight.reply_window));
         let sink = sink.clone();
         let redactor = redactor.clone();
         let commit = tokio::task::spawn_blocking(move || {
@@ -5365,13 +5380,18 @@ pub(in crate::commands::run) mod tests {
                 in_flight.commit_reply(slot, &redactor, candidate)
             })
         });
-        tokio::time::timeout(STEP_BOUND, entered)
-            .await
-            .expect("settlement reached FIFO admission")
-            .expect("admission checkpoint is live");
+        // The writer is parked in its flush, so only the commit can hold the queue.
+        tokio::time::timeout_at(deadline, async {
+            while !super::super::sdk_out::tests::queue_is_locked(&out) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("settlement must reach FIFO admission before the run deadline");
+        // The timeout polls the probe first, so a late probe can still succeed.
         assert!(
             super::Instant::now() < deadline,
-            "settlement must reach FIFO admission before the run deadline"
+            "settlement reached FIFO admission after the run deadline"
         );
         tokio::time::sleep_until(deadline).await;
         assert!(super::Instant::now() >= deadline);

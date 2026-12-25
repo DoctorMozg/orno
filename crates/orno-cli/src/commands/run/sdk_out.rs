@@ -59,8 +59,6 @@ struct Queue {
     lines: Arc<Mutex<OutQueue>>,
     condvar: Arc<Condvar>,
     shutdown: Mutex<Option<Drain>>,
-    #[cfg(test)]
-    settlement_checkpoint: Mutex<Option<tests::AdmissionCheckpoint>>,
 }
 
 impl Drop for Queue {
@@ -223,8 +221,6 @@ impl SdkOut {
             lines,
             condvar,
             shutdown: Mutex::new(None),
-            #[cfg(test)]
-            settlement_checkpoint: Mutex::new(None),
         })))
     }
 
@@ -527,10 +523,6 @@ impl SdkOut {
         arbitrate: impl FnOnce(&mut dyn FnMut() -> io::Result<()>) -> io::Result<bool>,
         on_admitted: impl FnOnce(),
     ) -> io::Result<bool> {
-        #[cfg(test)]
-        if matches!(&frames, QueuedFrames::Settlement(_)) {
-            tests::reach_admission_checkpoint(self);
-        }
         let queue = &*self.0;
         let state = &queue.state;
         let mut out_queue = queue.lines.lock().unwrap_or_else(PoisonError::into_inner);
@@ -808,30 +800,11 @@ pub(in crate::commands::run) mod tests {
 
     use super::*;
 
-    pub(super) type AdmissionCheckpoint = (oneshot::Sender<()>, mpsc::Receiver<()>);
-
-    pub(in crate::commands::run) fn pause_settlement_admission(
-        out: &SdkOut,
-    ) -> (oneshot::Receiver<()>, mpsc::Sender<()>) {
-        let (entered, wait) = oneshot::channel();
-        let (resume, paused) = mpsc::channel();
-        let previous = out
-            .0
-            .settlement_checkpoint
-            .lock()
-            .unwrap()
-            .replace((entered, paused));
-        assert!(previous.is_none(), "only one settlement checkpoint");
-        (wait, resume)
-    }
-
-    pub(super) fn reach_admission_checkpoint(out: &SdkOut) {
-        let checkpoint = out.0.settlement_checkpoint.lock().unwrap().take();
-        if let Some((entered, resume)) = checkpoint {
-            entered.send(()).expect("test is waiting for FIFO entry");
-            resume
-                .recv_timeout(Duration::from_secs(5))
-                .expect("resume admission");
+    pub(in crate::commands::run) fn queue_is_locked(out: &SdkOut) -> bool {
+        match out.0.lines.try_lock() {
+            Ok(_) => false,
+            Err(std::sync::TryLockError::WouldBlock) => true,
+            Err(error) => panic!("SDK queue lock: {error}"),
         }
     }
 
@@ -1049,6 +1022,40 @@ pub(in crate::commands::run) mod tests {
             .recv_timeout(Duration::from_secs(5))
             .expect("first event is flushing");
         (out, buffer, resume)
+    }
+
+    /// A check made before the lock could go stale while the commit waits for its turn.
+    #[tokio::test]
+    async fn settlement_is_arbitrated_under_the_queue_lock() {
+        let frame =
+            |line: &[u8]| StdoutFrame::new(line.to_vec(), super::super::sdk::FrameGate::None);
+        // The writer is parked in its flush, so nobody else can hold the lock.
+        let (out, _buffer, resume) = pause_writer_at_event_flush(1024, frame(b"first\n")).await;
+        let admission = SettlementAdmission {
+            permit: out.reserve_event().await.expect("reserve node event"),
+            frames: SettlementFrames {
+                event: frame(b"event\n"),
+                tail: None,
+                reply: None,
+            },
+        };
+        assert!(!queue_is_locked(&out));
+
+        let mut locked = None;
+        let (admitted, _) = out
+            .enqueue_settlement_with_hook(
+                admission,
+                |_push| {
+                    locked = Some(queue_is_locked(&out));
+                    Ok(false)
+                },
+                || {},
+            )
+            .expect("arbitrated settlement");
+
+        assert_eq!(locked, Some(true));
+        assert!(!admitted);
+        resume.send(()).expect("resume the writer");
     }
 
     #[test]

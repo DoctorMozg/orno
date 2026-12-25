@@ -6939,18 +6939,17 @@ async fn strict_fifo_validates_started_slot_before_consumption(
 
 const STRUCTURED_REPLAY_REGISTRATION: &str = "fixture-structured-registration";
 
-type PreparationObserver = Option<Box<dyn FnOnce()>>;
+type PreparationHook = Box<dyn FnOnce() + Send>;
 
-thread_local! {
-    static STRICT_PREPARATION_OBSERVER: std::cell::RefCell<PreparationObserver> =
-        std::cell::RefCell::new(None);
-}
+/// Runs its hook when the first agent input is ready.
+struct OnPreparation(std::sync::Mutex<Option<PreparationHook>>);
 
-pub(super) fn observe_strict_preparation() {
-    if let Some(observer) =
-        STRICT_PREPARATION_OBSERVER.with(|observer| observer.borrow_mut().take())
-    {
-        observer();
+impl DriverObserver for OnPreparation {
+    fn input_prepared(&self) {
+        let hook = self.0.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook();
+        }
     }
 }
 
@@ -7003,7 +7002,7 @@ async fn run_strict_structured_fixture(when: StructuredRegistration) {
         matcher.register("fixture-preexisting-match");
     }
     registered.register(STRUCTURED_REPLAY_REGISTRATION);
-    let (runner, mut inputs) = admission_runner(
+    let (mut runner, mut inputs) = admission_runner(
         sink.clone(),
         ScriptTape::default(),
         &executor,
@@ -7083,8 +7082,8 @@ async fn run_strict_structured_fixture(when: StructuredRegistration) {
     ));
     if matches!(when, StructuredRegistration::DuringPreparation) {
         let writer = redactor.clone();
-        STRICT_PREPARATION_OBSERVER.with(|observer| {
-            *observer.borrow_mut() = Some(Box::new(move || {
+        runner.observer = Arc::new(OnPreparation(std::sync::Mutex::new(Some(Box::new(
+            move || {
                 let (sent, done) = std::sync::mpsc::sync_channel(1);
                 let writer = std::thread::spawn(move || {
                     writer.register(STRUCTURED_REPLAY_REGISTRATION);
@@ -7094,8 +7093,8 @@ async fn run_strict_structured_fixture(when: StructuredRegistration) {
                     "registration must complete while strict structured preparation is paused",
                 );
                 writer.join().unwrap();
-            }));
-        });
+            },
+        )))));
     }
 
     let mut driver = Driver::new(&runner, &inputs);
@@ -7149,7 +7148,7 @@ fn assert_structured_ambiguity(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum DeadlineWinner {
+enum DeadlineWinner {
     Driver,
     Watchdog,
     Cancel,
@@ -7234,26 +7233,29 @@ struct DeadlineProbe {
     trace: std::sync::Mutex<DeadlineTrace>,
 }
 
-tokio::task_local! {
-    static REPLAY_DEADLINE_PROBE: Arc<DeadlineProbe>;
+impl From<DeadlineSource> for DeadlineWinner {
+    fn from(source: DeadlineSource) -> Self {
+        match source {
+            DeadlineSource::Driver => Self::Driver,
+            DeadlineSource::Watchdog => Self::Watchdog,
+        }
+    }
 }
 
-pub(super) fn replay_driver_timer_enabled() -> bool {
-    REPLAY_DEADLINE_PROBE
-        .try_with(|probe| probe.source == DeadlineWinner::Driver)
-        .unwrap_or(true)
-}
+impl DriverObserver for DeadlineProbe {
+    fn polls_deadline(&self) -> bool {
+        self.source == DeadlineWinner::Driver
+    }
 
-pub(super) async fn before_accept_replay_event(event: &ScriptEvent) {
-    let stage = REPLAY_DEADLINE_PROBE
-        .try_with(|probe| match event {
+    fn holds_event(&self, event: &ScriptEvent) -> bool {
+        match event {
             ScriptEvent::Call(call) => {
-                let mut trace = probe.trace.lock().unwrap();
+                let mut trace = self.trace.lock().unwrap();
                 let node_id = call.node_id();
                 trace.calls.push(node_id.clone());
                 if node_id == "probe#1" {
                     trace.probe_args.push(call.payload["args"].clone());
-                    if probe.run == DeadlineRun::CallInTransit {
+                    if self.run == DeadlineRun::CallInTransit {
                         trace.staged_call = true;
                         return true;
                     }
@@ -7261,52 +7263,37 @@ pub(super) async fn before_accept_replay_event(event: &ScriptEvent) {
                 false
             },
             ScriptEvent::Finished(Err(ScriptError::Timeout { phase: "run()", .. })) => {
-                probe.source == DeadlineWinner::Driver
+                self.source == DeadlineWinner::Driver
             },
             ScriptEvent::Finished(_) => false,
-        })
-        .unwrap_or(false);
-    if stage {
-        // Retain the VM message at the driver boundary until deadline arbitration.
-        std::future::pending::<()>().await;
+        }
     }
-}
 
-pub(super) fn observe_deadline_candidate(source: DeadlineWinner) {
-    let _ = REPLAY_DEADLINE_PROBE.try_with(|probe| {
-        probe.trace.lock().unwrap().candidates.push(source);
-        if let Some(cancel) = &probe.cancel_at_deadline {
+    fn deadline_ready(&self, source: DeadlineSource) {
+        self.trace.lock().unwrap().candidates.push(source.into());
+        if let Some(cancel) = &self.cancel_at_deadline {
             cancel.cancel();
         }
-    });
-}
+    }
 
-pub(super) fn observe_deadline_resolution(source: DeadlineWinner, end: &End) {
-    let winner = if matches!(end, End::Interrupted(_)) {
-        DeadlineWinner::Cancel
-    } else {
-        source
-    };
-    let _ = REPLAY_DEADLINE_PROBE.try_with(|probe| {
-        probe.trace.lock().unwrap().selected.push(winner);
-    });
-}
+    fn deadline_resolved(&self, source: DeadlineSource, end: &End) {
+        let winner = if matches!(end, End::Interrupted(_)) {
+            DeadlineWinner::Cancel
+        } else {
+            source.into()
+        };
+        self.trace.lock().unwrap().selected.push(winner);
+    }
 
-pub(super) fn deliver_replay_test_reply(call: HostCall, value: Value) {
-    let id = call.node_id();
-    let held = REPLAY_DEADLINE_PROBE
-        .try_with(|probe| probe.run == DeadlineRun::ReplyInTransit && id == "probe#1")
-        .unwrap_or(false);
-    if held {
-        REPLAY_DEADLINE_PROBE.with(|probe| {
-            let mut trace = probe.trace.lock().unwrap();
-            assert!(trace.held_reply.replace((call, value)).is_none());
-        });
-    } else {
-        let _ = REPLAY_DEADLINE_PROBE.try_with(|probe| {
-            probe.trace.lock().unwrap().sent_replies.push(id);
-        });
-        call.resolve(&value);
+    fn deliver_reply(&self, call: HostCall, value: &Value) {
+        let id = call.node_id();
+        let mut trace = self.trace.lock().unwrap();
+        if self.run == DeadlineRun::ReplyInTransit && id == "probe#1" {
+            assert!(trace.held_reply.replace((call, value.clone())).is_none());
+        } else {
+            trace.sent_replies.push(id);
+            call.resolve(value);
+        }
     }
 }
 
@@ -7437,7 +7424,7 @@ async fn managed_replay_arbitrates_real_vm_deadlines(
     let dir = tmp();
     let executor = Arc::new(AdmissionExecutor::default());
     let sink = Arc::new(InMemorySink::new());
-    let (runner, mut inputs) = admission_runner(
+    let (mut runner, mut inputs) = admission_runner(
         sink.clone(),
         ScriptTape::default(),
         &executor,
@@ -7467,13 +7454,11 @@ async fn managed_replay_arbitrates_real_vm_deadlines(
         cancel_at_deadline: cancel_on_deadline.then_some(cancel_handle),
         trace: std::sync::Mutex::new(DeadlineTrace::default()),
     });
+    runner.observer = probe.clone();
     inputs.started_at = Instant::now();
     let (outcome, cancelled) = tokio::time::timeout(
         Duration::from_secs(5),
-        REPLAY_DEADLINE_PROBE.scope(
-            Arc::clone(&probe),
-            runner.run_replay(&fixture.vm, inputs, &cancel_signal),
-        ),
+        runner.run_replay(&fixture.vm, inputs, &cancel_signal),
     )
     .await
     .expect("managed VM replay did not reach a terminal under the fixture bound");
@@ -9365,7 +9350,7 @@ mod positions {
         vm.inputs.started_at = Instant::now()
             .checked_sub(Duration::from_secs(29))
             .expect("monotonic clock is past 29 s");
-        let vm = vm.tape(&lines, None);
+        let mut vm = vm.tape(&lines, None);
         // The driver timer is the only deadline source: the VM watchdog's timeout is held.
         let probe = Arc::new(DeadlineProbe {
             run: DeadlineRun::AwaitProbe,
@@ -9374,9 +9359,8 @@ mod positions {
             trace: std::sync::Mutex::new(DeadlineTrace::default()),
         });
 
-        let done = REPLAY_DEADLINE_PROBE
-            .scope(Arc::clone(&probe), vm.replay())
-            .await;
+        vm.runner.observer = probe.clone();
+        let done = vm.replay().await;
 
         let trace = probe.trace.lock().unwrap();
         assert_eq!(trace.sent_replies, ["echo#1", "echo#2"]);
