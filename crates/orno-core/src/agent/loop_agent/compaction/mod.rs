@@ -132,7 +132,7 @@ impl LoopAgent {
             prompt: Arc::from(""),
             system: Some(Arc::from(SUMMARIZER_SYSTEM)),
             temperature: None,
-            max_tokens: Self::completion_cap(st, Some(ceiling))?,
+            max_tokens: st.turn_budget().completion_cap(Some(ceiling))?,
             messages: Arc::new(Vec::new()),
             tools: Arc::new(Vec::new()),
             // A one-off summary has no later request to reuse its prefix.

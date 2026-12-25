@@ -241,7 +241,9 @@ impl LoopAgent {
                     let (call, mut result) = self.record_tool_feedback(st, feedback).await?;
                     // Applied here so `after_result` sees the message history receives.
                     if index == last
-                        && let Some(notice) = st.last_turn_notice(st.iteration.saturating_add(1))
+                        && let Some(notice) = st
+                            .turn_budget()
+                            .last_turn_notice(st.iteration.saturating_add(1))
                     {
                         append_last_turn_notice(&mut result, &notice);
                     }

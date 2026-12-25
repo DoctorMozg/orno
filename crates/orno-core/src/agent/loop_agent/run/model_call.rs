@@ -89,7 +89,7 @@ impl LoopAgent {
             st.context.observe(estimated, usage.input_tokens);
         }
         // A received reply can be billable even when privacy blocks its payload.
-        let charged = Self::charge_reply(st, meter, &response);
+        let charged = st.charger.charge_reply(meter, &response);
         let protection = self
             .guard
             .protect_llm_response(&req.middleware, &mut response);
@@ -124,9 +124,9 @@ impl LoopAgent {
                 run_id: st.run_id.to_string(),
                 node_id: st.node_id.to_string(),
                 finish_reason,
-                usage: Self::event_usage(req, response),
+                usage: st.charger.event_usage(response),
                 reported_usage: req.middleware.cache_telemetry.and(response.reported_usage),
-                cost_usd: Self::response_cost(st, response),
+                cost_usd: st.charger.response_cost(response),
                 content_excerpt,
             },
             st.req.cancel.as_ref(),
@@ -204,7 +204,7 @@ impl LoopAgent {
         }
         if let Some((mut spent, latest)) = meter.map(UsageMeter::spent) {
             spent.extend(latest);
-            if let Err(breach) = Self::charge_spent(st, &spent) {
+            if let Err(breach) = st.charger.charge_spent(&spent) {
                 run_debug!(node.id = %st.node_id, error = %breach, "an unfinished stream's usage breached the budget");
             }
         }

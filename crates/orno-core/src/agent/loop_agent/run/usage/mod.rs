@@ -1,14 +1,16 @@
-//! Streamed usage metering and token/cost budget charging.
+//! Streamed usage metering, token/cost charging, and turn-limit views.
+
+mod turn_budget;
 
 use std::sync::{Arc, Mutex, PoisonError};
 
-use crate::agent::AgentRequest;
+use crate::agent::{AgentRequest, BudgetScope};
 use crate::error::AgentError;
 use crate::llm::{LlmResponse, StreamDelta, StreamObserver, Usage};
 use crate::middleware::cache::CacheTtl;
+use crate::pipeline::Price;
 
-use super::super::LoopAgent;
-use super::state::RunState;
+pub(in crate::agent::loop_agent) use turn_budget::TurnBudget;
 
 macro_rules! run_warn {
     ($($tt:tt)*) => {
@@ -65,24 +67,64 @@ impl StreamObserver for UsageMeter {
     }
 }
 
-impl LoopAgent {
+/// Pricing, privacy, and diagnostic context for [`UsageCharger`].
+struct ChargeConfig {
+    price: Option<Price>,
+    write_ttl: CacheTtl,
+    pii: bool,
+    provider: Arc<str>,
+    model: Arc<str>,
+}
+
+/// Charges model usage against a [`BudgetScope`] using the run's price and privacy rules.
+pub(super) struct UsageCharger {
+    budget: Arc<BudgetScope>,
+    price: Option<Price>,
+    write_ttl: CacheTtl,
+    pii: bool,
+    provider: Arc<str>,
+    model: Arc<str>,
+}
+
+impl UsageCharger {
+    fn new(budget: Arc<BudgetScope>, config: ChargeConfig) -> Self {
+        Self {
+            budget,
+            price: config.price,
+            write_ttl: config.write_ttl,
+            pii: config.pii,
+            provider: config.provider,
+            model: config.model,
+        }
+    }
+
+    pub(super) fn for_request(budget: Arc<BudgetScope>, req: &AgentRequest) -> Self {
+        Self::new(
+            budget,
+            ChargeConfig {
+                price: req.price,
+                write_ttl: req
+                    .middleware
+                    .prompt_cache
+                    .and_then(|cache| cache.ttl)
+                    .unwrap_or(CacheTtl::FiveMinutes),
+                pii: req.middleware.pii.is_some(),
+                provider: Arc::clone(&req.provider),
+                model: Arc::clone(&req.model),
+            },
+        )
+    }
+
     /// `None` without a price. Writes reported without a TTL split are priced
     /// at the agent's `prompt_cache` TTL.
-    fn usage_cost(st: &RunState<'_>, usage: &Usage) -> Option<f64> {
-        let price = st.req.price?;
-        let ttl = st
-            .req
-            .middleware
-            .prompt_cache
-            .and_then(|cache| cache.ttl)
-            .unwrap_or(CacheTtl::FiveMinutes);
-        Some(price.cost_usd_with_write_ttl(usage, ttl))
+    fn usage_cost(&self, usage: &Usage) -> Option<f64> {
+        Some(self.price?.cost_usd_with_write_ttl(usage, self.write_ttl))
     }
 
     /// The reply's usage as events carry it: without cache counts under `pii`.
-    pub(super) fn event_usage(req: &AgentRequest, response: &LlmResponse) -> Option<Usage> {
+    pub(super) fn event_usage(&self, response: &LlmResponse) -> Option<Usage> {
         let mut usage = response.usage.clone();
-        if req.middleware.pii.is_some()
+        if self.pii
             && let Some(usage) = &mut usage
         {
             // Cache counts reveal whether a prompt shares a prefix with earlier ones.
@@ -93,14 +135,14 @@ impl LoopAgent {
         usage
     }
 
-    pub(super) fn response_cost(st: &RunState<'_>, response: &LlmResponse) -> Option<f64> {
-        Self::usage_cost(st, response.usage.as_ref()?)
+    pub(super) fn response_cost(&self, response: &LlmResponse) -> Option<f64> {
+        self.usage_cost(response.usage.as_ref()?)
     }
 
     /// Charges the attempts a retry replaced, then the reply's usage, which stands for the
     /// winning attempt's snapshots; a reply without usage is charged that attempt's last one.
     pub(super) fn charge_reply(
-        st: &RunState<'_>,
+        &self,
         meter: Option<&UsageMeter>,
         response: &LlmResponse,
     ) -> Result<(), AgentError> {
@@ -109,47 +151,48 @@ impl LoopAgent {
             && let Some(winner) = winner
         {
             spent.push(winner);
-            return Self::charge_spent(st, &spent);
+            return self.charge_spent(&spent);
         }
-        Self::charge_spent(st, &spent).and(Self::charge_usage(st, response))
+        self.charge_spent(&spent).and(self.charge_usage(response))
     }
 
     /// Charges each usage in turn, every one of them even after a breach.
-    pub(super) fn charge_spent(st: &RunState<'_>, spent: &[Usage]) -> Result<(), AgentError> {
+    pub(super) fn charge_spent(&self, spent: &[Usage]) -> Result<(), AgentError> {
         let mut charged = Ok(());
         for usage in spent {
-            charged = charged.and(Self::charge_spend(st, usage));
+            charged = charged.and(self.charge_spend(usage));
         }
         charged
     }
 
-    fn charge_spend(st: &RunState<'_>, usage: &Usage) -> Result<(), AgentError> {
-        st.budget.record_split(
+    fn charge_spend(&self, usage: &Usage) -> Result<(), AgentError> {
+        self.budget.record_split(
             u64::from(usage.input_tokens),
             u64::from(usage.output_tokens),
         );
         // Cache counts reveal shared prompt prefixes; skipping them here keeps a
         // pii call's counts out of every scope up the chain, not just its own.
-        if st.req.middleware.pii.is_none() {
-            st.budget.record_cache(
+        if !self.pii {
+            self.budget.record_cache(
                 u64::from(usage.cache_read_tokens.unwrap_or(0)),
                 u64::from(usage.cache_write_tokens.unwrap_or(0)),
             );
         }
-        st.budget.record_raw_tokens(usage.raw_total_tokens());
-        let charged = st
-            .req
+        self.budget.record_raw_tokens(usage.raw_total_tokens());
+        let charged = self
             .price
             .map_or(usage.raw_total_tokens(), |price| price.budget_tokens(usage));
-        let token_charge = st.budget.charge_tokens(charged);
-        let cost_charge = Self::usage_cost(st, usage).map(|cost| st.budget.charge_cost(cost));
+        let token_charge = self.budget.charge_tokens(charged);
+        let cost_charge = self
+            .usage_cost(usage)
+            .map(|cost| self.budget.charge_cost(cost));
         if cost_charge.is_none()
-            && let Some(remaining) = st.budget.cost_remaining_usd()
+            && let Some(remaining) = self.budget.cost_remaining_usd()
         {
             run_warn!(
                 budget.cost_remaining_usd = remaining,
-                llm.provider = %st.req.provider,
-                llm.model = %st.req.model,
+                llm.provider = %self.provider,
+                llm.model = %self.model,
                 "agent has no price; cost budget enforcement is degraded for this response",
             );
         }
@@ -158,21 +201,25 @@ impl LoopAgent {
             .map_err(|kind| AgentError::BudgetExceeded { kind })
     }
 
-    fn charge_usage(st: &RunState<'_>, response: &LlmResponse) -> Result<(), AgentError> {
+    fn charge_usage(&self, response: &LlmResponse) -> Result<(), AgentError> {
         if let Some(usage) = &response.usage {
-            Self::charge_spend(st, usage)?;
-        } else if st.budget.tokens_remaining().is_some() || st.budget.cost_remaining_usd().is_some()
+            self.charge_spend(usage)?;
+        } else if self.budget.tokens_remaining().is_some()
+            || self.budget.cost_remaining_usd().is_some()
         {
             // Checks the whole chain: an uncapped child still spends its
             // parent's budget, which this response cannot be charged against.
             run_warn!(
-                budget.tokens_remaining = st.budget.tokens_remaining(),
-                budget.cost_remaining_usd = st.budget.cost_remaining_usd(),
-                llm.provider = %st.req.provider,
-                llm.model = %st.req.model,
+                budget.tokens_remaining = self.budget.tokens_remaining(),
+                budget.cost_remaining_usd = self.budget.cost_remaining_usd(),
+                llm.provider = %self.provider,
+                llm.model = %self.model,
                 "provider returned no usage; token and cost budget enforcement is degraded for this response",
             );
         }
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests;
