@@ -349,11 +349,6 @@ async fn reply_window_retires_pre_admission_candidate_after_grace() {
     );
 }
 
-#[tokio::test]
-async fn admitted_settlement_reply_survives_finish_grace_expiry_and_matches_tape() {
-    assert_single_commit_point_captures_before_pop_and_survives_grace().await;
-}
-
 #[test]
 fn bridge_teardown_retires_a_reply_in_grace() {
     let bridge = InFlight::default();

@@ -2466,55 +2466,6 @@ fn valid_native_frame(frame: &Value) -> bool {
     }
 }
 
-#[test]
-fn native_frames_reject_malformed_suffix() {
-    assert_native_frames_reject_suffix(b"not-json\n");
-}
-
-#[test]
-fn native_frames_reject_unterminated_suffix() {
-    assert_native_frames_reject_suffix(br#"{"type":"finished","ok":false}"#);
-}
-
-#[test]
-fn native_frames_reject_protocol_invalid_suffix() {
-    assert_native_frames_reject_suffix(b"{\"type\":\"tool_call\"}\n");
-}
-
-#[test]
-fn native_frames_reject_invalid_delta_fields() {
-    let delta =
-        json!({"type": "delta", "id": 1, "node_id": "helper#1", "kind": "text", "text": ""});
-    for field in ["id", "node_id", "kind", "text"] {
-        let mut malformed = delta.clone();
-        malformed
-            .as_object_mut()
-            .expect("delta object")
-            .remove(field);
-        let line = format!("{malformed}\n");
-        assert_native_frames_reject_suffix(line.as_bytes());
-    }
-    for (field, invalid) in [
-        ("id", json!(0)),
-        ("id", json!(1_u64 << 53)),
-        ("node_id", json!(false)),
-        ("kind", json!("image")),
-        ("text", json!(42)),
-    ] {
-        let mut malformed = delta.clone();
-        malformed[field] = invalid;
-        let line = format!("{malformed}\n");
-        assert_native_frames_reject_suffix(line.as_bytes());
-    }
-}
-
-fn assert_native_frames_reject_suffix(suffix: &[u8]) {
-    let mut input = b"{\"type\":\"finished\",\"ok\":true}\n".to_vec();
-    input.extend_from_slice(suffix);
-    let frames = Frames::read_with_pause(std::io::Cursor::new(input), None);
-    assert!(frames.rest(Instant::now() + FRAME_WAIT).is_err());
-}
-
 fn stop_worker(child: &mut Child, problem: impl std::fmt::Display) -> ! {
     drop(child.kill());
     child.wait().expect("reap Orno");

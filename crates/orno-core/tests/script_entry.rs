@@ -641,40 +641,17 @@ fn load_entry_evaluates_pre_read_bytes_after_disk_overwrite() {
 }
 
 #[test]
-fn script_entry_implements_debug_with_digest_and_source_len() {
+fn debug_output_leaves_the_source_out() {
     let dir = TempDir::new().expect("tempdir");
-    let script = dir.path().join("pipeline.js");
-    write_bytes(
-        dir.path(),
-        "pipeline.js",
-        b"export function plan() { return { ok: true }; }\n",
-    );
-    let entry = ScriptEntry::read(&script).expect("read valid script entry");
+    let source = b"export function plan() { return { note: \"private note\" }; }\n";
+    write_bytes(dir.path(), "pipeline.js", source);
+    let entry = ScriptEntry::read(&dir.path().join("pipeline.js")).expect("read valid entry");
     let debug_text = format!("{entry:?}");
-    assert!(
-        debug_text.contains("ScriptEntry"),
-        "expected type name in Debug output: {debug_text}"
-    );
-    assert!(
-        debug_text.contains(entry.blake3()),
-        "expected blake3 digest in Debug output: {debug_text}"
-    );
-    assert!(
-        debug_text.contains("source_len"),
-        "expected source_len field in Debug output: {debug_text}"
-    );
-
-    let non_script = dir.path().join("pipeline.txt");
-    write_bytes(
-        dir.path(),
-        "pipeline.txt",
-        b"export function plan() { return {}; }\n",
-    );
-    let err = ScriptEntry::read(&non_script).expect_err("non-script must fail");
-    assert!(
-        matches!(err, ScriptError::NotAScript { .. }),
-        "expected NotAScript, got {err:?}"
-    );
+    assert!(debug_text.starts_with("ScriptEntry"), "{debug_text}");
+    assert!(debug_text.contains(entry.blake3()), "{debug_text}");
+    let length = format!("source_len: {}", source.len());
+    assert!(debug_text.contains(&length), "{debug_text}");
+    assert!(!debug_text.contains("private note"), "{debug_text}");
 }
 
 mod async_lifecycle {

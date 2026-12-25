@@ -49,7 +49,11 @@ mod events {
 }
 
 mod events_git_sink {
-    use orno_core::events::git_sink::GitEventSink;
+    use orno_core::events::GitEventSink as FromEvents;
+    use orno_core::events::git_sink::GitEventSink as FromModule;
+
+    // Compiles only while both paths name the same type.
+    const _: fn(FromModule) -> FromEvents = |sink| sink;
 }
 
 mod execution {
