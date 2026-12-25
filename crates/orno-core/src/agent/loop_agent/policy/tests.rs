@@ -1,4 +1,4 @@
-use super::extract_network_urls;
+use super::network::extract_network_urls;
 use rstest::rstest;
 use serde_json::{Value, json};
 

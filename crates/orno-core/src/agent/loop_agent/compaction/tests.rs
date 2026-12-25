@@ -1,6 +1,6 @@
 use serde_json::{Value, json};
 
-use super::summary_prompt;
+use super::prompt::summary_prompt;
 use crate::llm::{OrnoChatMessage, OrnoChatToolCall, RawBlock};
 
 fn raw(data: Value) -> RawBlock {

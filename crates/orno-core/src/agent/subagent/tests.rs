@@ -1,3 +1,4 @@
+use super::roots::{check_child_roots, check_child_shell};
 use super::*;
 use crate::agent::LoopAgent;
 use crate::events::ToolDenialCode;
