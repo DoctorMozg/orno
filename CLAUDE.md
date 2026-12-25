@@ -205,7 +205,7 @@ Workspace lints live in root `Cargo.toml`'s `[workspace.lints.rust]` and `[works
 
 ## Testing patterns
 
-- **CLI integration tests use `assert_cmd` + `predicates`.** They live in `crates/orno-cli/tests/` and invoke `orno` as a subprocess. `tests/cli.rs` is the template — copy its pattern rather than starting a parallel one. Pipelines under test are small `.js` files written to a tempdir; `ORNO_TEST_LLM_TRANSPORT=dummy` (or `scripted` with `ORNO_TEST_SCRIPTED_TAPE`, a JSON array of canned responses) needs the `test-transport` feature.
+- **CLI integration tests use `assert_cmd` + `predicates`.** They live in `crates/orno-cli/tests/` and invoke `orno` as a subprocess. `tests/cli/run.rs` is the template — copy its pattern rather than starting a parallel one. Pipelines under test are small `.js` files written to a tempdir; `ORNO_TEST_LLM_TRANSPORT=dummy` (or `scripted` with `ORNO_TEST_SCRIPTED_TAPE`, a JSON array of canned responses) needs the `test-transport` feature.
 - **Event-stream assertions use `insta` YAML snapshots.** Snapshots contain `run_<ULID>` ids and RFC 3339 timestamps; redact with `insta::with_settings! { filters => vec![(regex, replacement)] }` alongside the test. The run_id redaction regex is `run_[0-9A-HJKMNP-TV-Z]{26}`; the timestamp regex matches the RFC 3339 form. Keep redactions next to the test, not in a shared helper — it makes the snapshot self-describing.
 - **Parametric tests use `rstest`.** Each strictness dimension (iteration limit, unknown tool, mutation denied, network denied, budget exceeded) lands as an `#[rstest]` + `#[case]` table. Async cases combine `#[rstest]` with `#[tokio::test]` and mark fixture args with `#[future]`.
 - **Hand-rolled fakes, not `mockall`.** The seam count is small enough that a fake struct in a `mod tests` block is clearer than derived mocks. `mockall` adds proc-macro latency and obscures intent.
@@ -217,4 +217,4 @@ Workspace lints live in root `Cargo.toml`'s `[workspace.lints.rust]` and `[works
 
 ## Pipeline reference
 
-- `docs/reference/pipeline-js.md` — user-facing reference for the JS API. Examples in `examples/` are `pipeline.js` files and are validated by `every_example_validates` in `tests/cli.rs`; `schemas/pipeline.schema.json` is the generated source of truth for the spec `plan()` returns.
+- `docs/reference/pipeline-js.md` — user-facing reference for the JS API. Examples in `examples/` are `pipeline.js` files and are validated by `every_example_validates` in `tests/cli/validate.rs`; `schemas/pipeline.schema.json` is the generated source of truth for the spec `plan()` returns.

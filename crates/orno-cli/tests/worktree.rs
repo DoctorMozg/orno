@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use assert_cmd::Command;
 use serde_json::Value;
 
-/// Provider key env vars stripped from every child, as in `script.rs`.
+/// Provider key env vars stripped from every child, as in `script/main.rs`.
 const PROVIDER_KEY_ENVS: [&str; 3] = ["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "OPENROUTER_API_KEY"];
 
 fn orno(cwd: &Path) -> Command {
