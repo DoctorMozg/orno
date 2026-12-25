@@ -17,7 +17,8 @@ async fn without_the_feature_a_sandboxed_call_is_denied(#[case] has_bwrap: bool)
         network: false,
     };
     let handler = BashHandler::with_sandbox(has_bwrap.then(|| {
-        Arc::new(Bwrap::for_test(Path::new("/nonexistent/bwrap"))) as Arc<dyn SandboxBackend>
+        Arc::new(Bwrap::for_test(std::path::Path::new("/nonexistent/bwrap")))
+            as Arc<dyn SandboxBackend>
     }));
 
     let err = handler

@@ -1,6 +1,7 @@
 //! Timeouts and what they leave running.
 
 use super::*;
+use crate::error::RecoverableKind;
 
 #[tokio::test]
 async fn timeout_is_recoverable_and_keeps_partial_output() {

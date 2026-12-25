@@ -4,8 +4,12 @@ mod jail;
 mod paging;
 mod protected_paging;
 
+use std::fmt::Write as _;
+
+use super::render::render_credentials;
 use super::*;
 use crate::error::RecoverableKind;
+use crate::middleware::privacy;
 use crate::pipeline::Root;
 use crate::test_support::scoped_dispatch::scoped_dispatch;
 use serde_json::json;
