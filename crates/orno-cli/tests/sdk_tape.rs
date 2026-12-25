@@ -1904,12 +1904,19 @@ fn check_resume_eof_interruption(dir: &Path, fx: &ResumeFixture) {
 }
 
 #[test]
-fn sdk_resume_live_suffix_and_eof_interruption_combined_tapes_replay_offline() {
+fn sdk_resume_live_suffix_combined_tape_replays_offline() {
     let dir = TempDir::new().expect("tempdir");
     let (script, log) = write_spy_cmd(dir.path());
     let fx = record_resume_seed(dir.path(), &script, &log);
     check_resume_live_suffix(dir.path(), &fx);
-    #[cfg(all(unix, feature = "test-transport"))]
+}
+
+#[cfg(all(unix, feature = "test-transport"))]
+#[test]
+fn sdk_resume_eof_interruption_combined_tape_replays_offline() {
+    let dir = TempDir::new().expect("tempdir");
+    let (script, log) = write_spy_cmd(dir.path());
+    let fx = record_resume_seed(dir.path(), &script, &log);
     check_resume_eof_interruption(dir.path(), &fx);
 }
 

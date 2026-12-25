@@ -985,7 +985,7 @@ fn a_secrets_list_or_string_is_refused() {
 #[cfg(not(feature = "test-transport"))]
 fn require_test_transport() {
     panic!(
-        "this test needs the fake LLM transport: run with `--features test-transport` (or `--all-features`)"
+        "this test needs a worker with the test hooks: run with `--features test-transport` (or `--all-features`)"
     );
 }
 
@@ -3772,6 +3772,7 @@ fn dispatch_watching_worker(
     std::sync::mpsc::Receiver<CutoffLog>,
     std::thread::JoinHandle<String>,
 ) {
+    require_test_transport();
     let mut command = sdk_command();
     if let Some(worker_threads) = worker_threads {
         command.env("TOKIO_WORKER_THREADS", worker_threads.to_string());

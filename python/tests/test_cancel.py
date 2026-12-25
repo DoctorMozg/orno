@@ -661,7 +661,7 @@ def node_event_index(events: list[EventEnvelope], kind: str, node_id: str) -> in
     return matches[0]
 
 
-@pytest.mark.usefixtures("streaming_binary")
+@pytest.mark.usefixtures("streaming_binary", "real_worker")
 def test_real_worker_sends_no_tool_call_after_the_terminal_frame(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

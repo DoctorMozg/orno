@@ -5181,7 +5181,7 @@ pub(in crate::commands::run) mod tests {
         let redactor = Arc::new(Redactor::default());
         let charge = Arc::new(SettlementCharge::new(kind));
         let wall_clock = kind == BudgetKind::WallClock;
-        let timeout_secs = if wall_clock { 2 } else { 10 };
+        let timeout_secs = if wall_clock { 3 } else { 10 };
         let (runner, inputs) = settlement_repair_runner(
             sink.clone(),
             redactor.clone(),
@@ -5370,11 +5370,12 @@ pub(in crate::commands::run) mod tests {
         });
         tokio::time::timeout(STEP_BOUND, entered)
             .await
-            .expect("settlement reached FIFO admission")
+            .expect("commit starts")
             .expect("commit thread is live");
+        // The rest of the commit only encodes three small frames before it needs the lock.
         assert!(
-            super::Instant::now() < deadline,
-            "settlement must reach FIFO admission before the run deadline"
+            super::Instant::now() + Duration::from_millis(500) < deadline,
+            "settlement must have time to reach the queue before the run deadline"
         );
         tokio::time::sleep_until(deadline).await;
         assert!(super::Instant::now() >= deadline);
