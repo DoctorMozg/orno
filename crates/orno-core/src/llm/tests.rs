@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use super::*;
+use crate::vocab::RetryPolicy;
 
 #[test]
 fn from_prompt_initializes_tools_to_empty_arc_vec() {
