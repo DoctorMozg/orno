@@ -1,6 +1,7 @@
 use rstest::rstest;
 use serde_json::{Value, json};
 
+use super::super::TAPE_FORMAT_VERSION;
 use super::*;
 
 const UNKNOWN: &str = ReplayTape::MISSING_CALL;
