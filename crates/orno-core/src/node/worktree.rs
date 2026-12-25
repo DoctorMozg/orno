@@ -7,9 +7,9 @@
 //! a resumed run, whose first calls are answered from a recording, still
 //! finds the worktrees an earlier attempt left there.
 
-use std::collections::HashSet;
-#[cfg(feature = "script")]
-use std::future::Future;
+mod privacy;
+
+use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, PoisonError};
@@ -19,108 +19,21 @@ use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use tracing::{debug, info, instrument, warn};
 
+pub(crate) use self::privacy::CreateError;
+#[cfg(feature = "script")]
+pub(crate) use self::privacy::with_worktree_privacy;
+use self::privacy::{IdentityRule, admit_path, scoped_refused};
 use crate::error::{MergeError, NodeError, WorktreeError};
-use crate::events::{Event, EventSink, Redactor};
+#[cfg(feature = "script")]
+use crate::events::Redactor;
+use crate::events::{Event, EventSink};
+#[cfg(feature = "script")]
 use crate::middleware::ResolvedMiddleware;
-use crate::middleware::privacy::Boundary;
 use crate::util::git::{self, Tree};
 
 use super::{NodeExecutor, NodeRequest, NodeResponse, WorkspaceProvider, WorktreeNodeRequest};
 
 pub(super) const SOURCE_INDEX_PENDING: &str = "orno-source-index";
-
-tokio::task_local! {
-    static IDENTITY_POLICY: IdentityPolicy;
-}
-
-struct IdentityPolicy {
-    redactor: Arc<Redactor>,
-    middleware: ResolvedMiddleware,
-    refused_names: HashSet<String>,
-}
-
-/// Bind the host's policy to this executor invocation without serializing it
-/// into the request. Parallel calls each poll with their own policy.
-#[cfg(feature = "script")]
-pub(crate) async fn with_worktree_privacy<T>(
-    redactor: &Arc<Redactor>,
-    policy: &ResolvedMiddleware,
-    refused_names: HashSet<String>,
-    operation: impl Future<Output = T>,
-) -> T {
-    if policy.pii.is_some() || !redactor.is_noop() || !refused_names.is_empty() {
-        IDENTITY_POLICY
-            .scope(
-                IdentityPolicy {
-                    redactor: Arc::clone(redactor),
-                    middleware: policy.clone(),
-                    refused_names,
-                },
-                operation,
-            )
-            .await
-    } else {
-        operation.await
-    }
-}
-
-#[derive(Debug, thiserror::Error)]
-pub(crate) enum CreateError {
-    #[error(transparent)]
-    Git(#[from] WorktreeError),
-    #[error("worktree identity blocked by privacy policy")]
-    PrivacyBlocked,
-}
-
-fn admit_target(path: &Path, identity: impl FnOnce() -> Value) -> Result<PathBuf, CreateError> {
-    IDENTITY_POLICY
-        .try_with(|scope| {
-            let target = canonical_target(path).map_err(|_| CreateError::PrivacyBlocked)?;
-            let Some(canonical) = target.to_str() else {
-                return Err(CreateError::PrivacyBlocked);
-            };
-            if path.to_str().is_none() {
-                return Err(CreateError::PrivacyBlocked);
-            }
-            let mut value = identity();
-            if !scope
-                .redactor
-                .protect_json(&mut value, &scope.middleware, Boundary::Identity)
-            {
-                return Err(CreateError::PrivacyBlocked);
-            }
-            if target != path {
-                value["path"] = json!(canonical);
-                if !scope
-                    .redactor
-                    .protect_json(&mut value, &scope.middleware, Boundary::Identity)
-                {
-                    return Err(CreateError::PrivacyBlocked);
-                }
-            }
-            Ok(target)
-        })
-        .unwrap_or_else(|_| Ok(path.to_path_buf()))
-}
-
-fn canonical_target(path: &Path) -> std::io::Result<PathBuf> {
-    for ancestor in path.ancestors() {
-        match ancestor.symlink_metadata() {
-            Ok(_) => {
-                let rest = path.strip_prefix(ancestor).expect("ancestor is a prefix");
-                let resolved = ancestor.canonicalize()?;
-                return Ok(if rest.as_os_str().is_empty() {
-                    resolved
-                } else {
-                    resolved.join(rest)
-                });
-            },
-            Err(error) if error.kind() == ErrorKind::NotFound => {},
-            Err(error) => return Err(error),
-        }
-    }
-    Err(ErrorKind::NotFound.into())
-}
 
 /// [`NodeExecutor`] for `ctx.worktree.create` and [`WorkspaceProvider`] for its checkouts.
 pub struct WorktreeExecutor {
@@ -133,6 +46,10 @@ pub struct WorktreeExecutor {
     /// Names this process created, to tell a duplicate from a worktree an
     /// interrupted attempt of the same run left behind.
     created: std::sync::Mutex<HashSet<String>>,
+    /// Policy bound at construction so a missed task-local wrapper cannot disable checks.
+    privacy: Option<IdentityRule>,
+    /// Per-run names refused by privacy on this executor, drained on `end_run`.
+    refused: std::sync::Mutex<HashMap<String, HashSet<String>>>,
 }
 
 impl std::fmt::Debug for WorktreeExecutor {
@@ -153,7 +70,38 @@ impl WorktreeExecutor {
             sink,
             add_lock: Mutex::new(()),
             created: std::sync::Mutex::new(HashSet::new()),
+            privacy: None,
+            refused: std::sync::Mutex::new(HashMap::new()),
         }
+    }
+
+    #[cfg(feature = "script")]
+    #[must_use]
+    pub(crate) fn with_privacy(
+        repo: PathBuf,
+        sink: &Arc<dyn EventSink>,
+        redactor: &Arc<Redactor>,
+        middleware: &ResolvedMiddleware,
+    ) -> Self {
+        let mut exec = Self::new(repo, Arc::clone(sink));
+        exec.privacy = Some(IdentityRule::new(Arc::clone(redactor), middleware.clone()));
+        exec
+    }
+
+    fn admit_target(
+        &self,
+        path: &Path,
+        identity: impl Fn() -> Value,
+    ) -> Result<PathBuf, CreateError> {
+        admit_path(self.privacy.as_ref(), path, identity)
+    }
+
+    fn take_refused(&self, run_id: &str) -> HashSet<String> {
+        self.refused
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(run_id)
+            .unwrap_or_default()
     }
 
     /// Paths of the worktrees `run_id` has on disk, sorted. A failure to
@@ -247,7 +195,19 @@ impl WorktreeExecutor {
             branch: branch_of(run_id, name),
             base_sha,
         };
-        let target = admit_target(&path, || made.output(name, base))?;
+        let target = match self.admit_target(&path, || made.output(name, base)) {
+            Ok(target) => target,
+            Err(CreateError::PrivacyBlocked) => {
+                self.refused
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .entry(run_id.to_owned())
+                    .or_default()
+                    .insert(name.to_owned());
+                return Err(CreateError::PrivacyBlocked);
+            },
+            Err(error) => return Err(error),
+        };
         let fresh = self
             .created
             .lock()
@@ -648,6 +608,7 @@ impl WorkspaceProvider for WorktreeExecutor {
 impl WorktreeExecutor {
     /// Keep failed runs for inspection and resume.
     async fn end_run(&self, run_id: &str, run_ok: bool) -> Vec<String> {
+        let refused = self.take_refused(run_id);
         if !run_ok {
             return self.kept(run_id).await;
         }
@@ -662,14 +623,11 @@ impl WorktreeExecutor {
         let mut kept = Vec::new();
         for (name, path) in list_worktrees(&dir) {
             // A caught refusal must leave a pre-existing target untouched.
-            if IDENTITY_POLICY
-                .try_with(|scope| scope.refused_names.contains(&name))
-                .unwrap_or(false)
-            {
+            if refused.contains(&name) || scoped_refused(&name) {
                 kept.push(path.to_string_lossy().into_owned());
                 continue;
             }
-            let target = admit_target(&path, || {
+            let target = self.admit_target(&path, || {
                 json!({
                     "name": name,
                     "path": path.to_string_lossy(),

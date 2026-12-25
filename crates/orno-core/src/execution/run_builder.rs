@@ -579,18 +579,16 @@ impl RunPreparation {
         let setup = |message: String| RunPreparationError::Setup {
             message: self.redactor.redact(&message).into_owned(),
         };
+        let policy = self.spec.default_middleware();
+        let max = self.config.max_node_output_bytes;
         let shell = Arc::new(
-            ShellExecutor::with_config(
-                sink.clone(),
-                self.config.max_node_output_bytes,
-                Arc::clone(&self.redactor),
-            )
-            .with_private_capture(self.spec.default_middleware().pii.is_some())
-            .with_sandbox(self.sandbox.clone()),
+            ShellExecutor::with_config(sink.clone(), max, Arc::clone(&self.redactor))
+                .with_private_capture(policy.pii.is_some())
+                .with_sandbox(self.sandbox.clone()),
         );
-
         if let Some((repo, git)) = self.repo.take().zip(self.spec.git.clone()) {
-            let worktrees = Arc::new(WorktreeExecutor::new(repo, Arc::clone(sink)));
+            let wt = WorktreeExecutor::with_privacy(repo, sink, &self.redactor, &policy);
+            let worktrees = Arc::new(wt);
             let deps = MergeDeps {
                 worktrees: Arc::clone(&worktrees),
                 shell: shell.clone(),
