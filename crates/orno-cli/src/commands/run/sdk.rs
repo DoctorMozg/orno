@@ -3073,6 +3073,17 @@ pub(in crate::commands::run) mod tests {
         }
     }
 
+    /// Ends the bridge task and checks it exits without a panic.
+    async fn stop_bridge(mut handle: super::BridgeHandle) {
+        if let Some(cutoff) = handle.cutoff.take() {
+            let _ = cutoff.send(());
+        }
+        tokio::time::timeout(STEP_BOUND, &mut handle.task)
+            .await
+            .expect("the bridge task stops at the cutoff")
+            .expect("the bridge task exits normally");
+    }
+
     /// The bridge's result, once its task has also stopped.
     async fn bridge_result(
         mut script: super::ScriptRun,
@@ -3084,16 +3095,26 @@ pub(in crate::commands::run) mod tests {
         let Some(ScriptEvent::Finished(result)) = event else {
             panic!("expected the bridge's result, got {event:?}");
         };
-        handle.drain().await;
+        stop_bridge(handle).await;
         result
     }
 
-    /// Gives the bridge task its turn and checks it neither ended nor sent another call.
-    async fn assert_bridge_idle(script: &mut super::ScriptRun) {
-        tokio::task::yield_now().await;
+    async fn assert_no_event(script: &mut super::ScriptRun) {
         let mut next = std::pin::pin!(script.next());
         let polled = poll_once(&mut next).await;
         assert!(polled.is_pending(), "{polled:?}");
+    }
+
+    /// Requests are read in order, so this call arriving proves the earlier ones were handled.
+    async fn wait_until_read(
+        requests: &mpsc::Sender<anyhow::Result<Incoming>>,
+        script: &mut super::ScriptRun,
+    ) {
+        requests
+            .try_send(frame(json!({"type": "call", "id": 99, "kind": "cmd",
+                "name": "probe", "payload": {}})))
+            .expect("queue the probe call");
+        assert_eq!(next_call(script).await.node_id(), "probe#1");
     }
 
     /// Runs settlement alone, with `replies` as the calls' direct answers.
@@ -3285,6 +3306,7 @@ pub(in crate::commands::run) mod tests {
             let late = handler.invoke(invocation(&bash_env), json!({"q": "grace"}));
             assert_run_ended(&beside(ended.as_mut(), "the bridge", late).await);
         }
+        assert_no_event(&mut script).await;
         cancelled.reject(&json!({"kind": "cancelled", "reason": "cancelled by the embedder"}));
         let ended = bridge_result(script, handle).await;
         assert!(
@@ -3434,14 +3456,37 @@ pub(in crate::commands::run) mod tests {
         })
     }
 
+    /// The process stdout, reporting the reply frames it has accepted.
+    struct ObservedStdout<W> {
+        stdout: W,
+        frames: NotifyingFrames,
+    }
+
+    impl<W: Write> Write for ObservedStdout<W> {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            let written = self.stdout.write(bytes)?;
+            self.frames.write_all(&bytes[..written])?;
+            Ok(written)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.stdout.flush()
+        }
+    }
+
     async fn cancel_with_a_reply_backlog() {
         let (hub, mut calls) = CallbackHub::new();
         let handler = lookup(&hub);
         let bash_env = BashEnv::default();
         let (pending, mut invocation) = queued_call(&handler, &bash_env, &mut calls).await;
         let (mut session, frames) = session(&hub, calls);
-        session.out = SdkOut::stdout().expect("SDK stdout");
-        let out = session.out.clone();
+        let written = NotifyingFrames::default();
+        let stdout = ObservedStdout {
+            stdout: super::open_stdout().expect("SDK stdout"),
+            frames: written.clone(),
+        };
+        session.out = SdkOut::new(stdout, super::super::sdk_out::SDK_OUT_MAX_QUEUED_BYTES)
+            .expect("start writer");
         let (mut script, handle) = start_bridge(session, &Arc::new(Redactor::default()));
         frames
             .try_send(frame(json!({"type": "call", "id": 1, "kind": "agent",
@@ -3449,7 +3494,7 @@ pub(in crate::commands::run) mod tests {
             .expect("submit the cancellable agent");
         let agent = next_call(&mut script).await;
 
-        enqueue_reply_backlog(&frames, &mut script, &out).await;
+        enqueue_reply_backlog(&frames, &mut script, &written).await;
         frames
             .try_send(frame(json!({"type": "cancel", "id": 1})))
             .expect("submit the cancel during reply traffic");
@@ -3490,7 +3535,7 @@ pub(in crate::commands::run) mod tests {
     async fn enqueue_reply_backlog(
         frames: &mpsc::Sender<anyhow::Result<Incoming>>,
         script: &mut super::ScriptRun,
-        out: &SdkOut,
+        written: &NotifyingFrames,
     ) {
         let mut commands = Vec::new();
         for burst in 0..8 {
@@ -3511,17 +3556,9 @@ pub(in crate::commands::run) mod tests {
             .next()
             .expect("first command")
             .resolve(&json!({"ok":true,"stdout":"done","stderr":""}));
-        assert_bridge_idle(script).await;
-        tokio::time::timeout(
-            STEP_BOUND,
-            wait_for_flush(
-                out.enqueue_frame(StdoutFrame::new(Vec::new(), FrameGate::None))
-                    .unwrap(),
-            ),
-        )
-        .await
-        .expect("the first reply flushes before the cancel")
-        .expect("the first reply reaches stdout");
+        tokio::time::timeout(STEP_BOUND, written.wait_for_reply_ids(&[10]))
+            .await
+            .expect("the first reply reaches stdout before the cancel");
         for command in commands {
             command.resolve(&json!({"ok":true,"stdout":"done","stderr":""}));
         }
@@ -3992,18 +4029,6 @@ pub(in crate::commands::run) mod tests {
 
     const STARTED_LINE: &[u8] = b"{\"type\":\"started\"}\n";
 
-    async fn flush_started(out: &SdkOut) {
-        let receipt = out
-            .enqueue_frame(StdoutFrame::new(Vec::new(), FrameGate::None))
-            .expect("queue the writer barrier");
-        assert!(
-            tokio::time::timeout(STEP_BOUND, wait_for_flush(receipt))
-                .await
-                .expect("flush the started frame")
-                .expect("stdout is open")
-        );
-    }
-
     #[tokio::test]
     async fn idle_bridge_returns_engine_error_after_one_stdout_write_failure() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -4028,8 +4053,8 @@ pub(in crate::commands::run) mod tests {
         let out = SdkOut::new(FailingWriter(Arc::clone(&writes)), 1024).expect("start writer");
         let (session, requests) = session_with_output(out.clone());
         let (mut script, handle) = start_bridge(session, &Arc::new(Redactor::default()));
-        flush_started(&out).await;
-        assert_bridge_idle(&mut script).await;
+        wait_until_read(&requests, &mut script).await;
+        assert_no_event(&mut script).await;
 
         out.enqueue(br#"{"type":"event"}"#.to_vec());
         let result = bridge_result(script, handle).await;
@@ -4197,7 +4222,7 @@ pub(in crate::commands::run) mod tests {
         let mut waiter = hub.before_llm_call(&SDK_HOOK_CONTEXT, LlmCallKind::Turn);
         assert_eq!(poll_once(&mut waiter).await, Poll::Pending);
 
-        let (mut script, _handle) = start_bridge(session, &Arc::new(Redactor::default()));
+        let (mut script, handle) = start_bridge(session, &Arc::new(Redactor::default()));
         drop(requests);
         let ended = tokio::time::timeout(STEP_BOUND, script.next())
             .await
@@ -4214,6 +4239,7 @@ pub(in crate::commands::run) mod tests {
             poll_once(&mut waiter).await,
             Poll::Ready(Err(HookAbort::new("the SDK host disconnected")))
         );
+        stop_bridge(handle).await;
     }
 
     struct PausedSettlementWriter {
@@ -6037,8 +6063,8 @@ pub(in crate::commands::run) mod tests {
     ) -> Value {
         use orno_core::middleware::{ResolvedMiddleware, privacy::Boundary};
 
-        let captured = CapturedFrames::default();
-        let out = SdkOut::new(captured.clone(), 4096).expect("start writer");
+        let frames = NotifyingFrames::default();
+        let out = SdkOut::new(frames.clone(), 4096).expect("start writer");
         let (mut session, requests) = session_with_output(out.clone());
         session.set_structured_replies(
             &reply_fixture_plan(schema, defaults, agent_policy),
@@ -6064,7 +6090,10 @@ pub(in crate::commands::run) mod tests {
             redactor.register(token);
         }
 
-        assert_bridge_idle(&mut script).await;
+        {
+            let ended = std::pin::pin!(script.next());
+            beside(ended, "the bridge", frames.wait_for_reply_ids(&[41])).await;
+        }
         requests
             .try_send(Ok(Incoming::Finish { output: None }))
             .expect("queue finish");
@@ -6072,7 +6101,7 @@ pub(in crate::commands::run) mod tests {
         assert!(output.expect("bridge finished").is_none());
         assert_eq!(out.shutdown(), super::super::sdk_out::Drain::Clean);
 
-        let bytes = captured.0.lock().unwrap();
+        let bytes = frames.captured.0.lock().unwrap();
         let wire = std::str::from_utf8(&bytes).unwrap();
         assert!(
             !late_tokens.iter().any(|token| wire.contains(token)),
@@ -6431,10 +6460,19 @@ pub(in crate::commands::run) mod tests {
                 .expect("queue terminal request");
 
             let out = session.out.clone();
+            let handler = lookup(&session.callbacks);
+            let bash_env = BashEnv::default();
+            let sibling = ToolInvocation::new("run_test", "sibling#1", "c1", &bash_env);
+            let mut callback = handler.invoke(sibling, json!({"q": "ada"}));
+            queue(&mut callback).await;
             let (mut script, handle) = start_bridge(session, &Arc::new(Redactor::default()));
             let call = next_call(&mut script).await;
-            // Enter settle before replying, so only the reply can trip the latch.
-            assert_bridge_idle(&mut script).await;
+            // Settlement refuses the callback, so from here only the reply can trip the latch.
+            {
+                let ended = std::pin::pin!(script.next());
+                assert_run_ended(&beside(ended, "the bridge", callback).await);
+            }
+            assert_no_event(&mut script).await;
             assert!(!out.is_broken(), "stdout broke before the cancelled reply");
             call.reject(&json!({"kind": "cancelled"}));
 
@@ -7968,7 +8006,7 @@ pub(in crate::commands::run) mod tests {
         requests
             .try_send(Ok(Incoming::Cancel { id: fixture_id(1) }))
             .expect("send cancel");
-        assert_bridge_idle(&mut script).await;
+        wait_until_read(&requests, &mut script).await;
         assert!(
             hub.is_pending(cb_call.id),
             "offline replay cancel must not cancel in-flight callbacks"
