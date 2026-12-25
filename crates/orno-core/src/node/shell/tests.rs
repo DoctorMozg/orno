@@ -116,12 +116,8 @@ async fn agent_request_rejected_as_execution_error() {
         .await
         .expect_err("agent request must be rejected");
 
-    match err {
-        NodeError::Execution { id, source: _ } => {
-            assert_eq!(id, "wrong_kind");
-        },
-        other => panic!("expected NodeError::Execution, got {other:?}"),
-    }
+    let NodeError::Execution { id, source: _ } = err;
+    assert_eq!(id, "wrong_kind");
 }
 
 #[tokio::test]
@@ -142,12 +138,8 @@ async fn unknown_program_is_execution_error() {
         .await
         .expect_err("spawn failure should return Err");
 
-    match err {
-        NodeError::Execution { id, source: _ } => {
-            assert_eq!(id, "unknown");
-        },
-        other => panic!("expected NodeError::Execution, got {other:?}"),
-    }
+    let NodeError::Execution { id, source: _ } = err;
+    assert_eq!(id, "unknown");
 }
 
 #[cfg(unix)]
@@ -713,18 +705,14 @@ async fn without_the_feature_a_sandboxed_command_is_refused(#[case] has_bwrap: b
         .await
         .expect_err("a sandboxed command must be refused");
 
-    match err {
-        NodeError::Execution { id, source } => {
-            assert_eq!(id, "test_node");
-            assert!(
-                matches!(
-                    source.downcast_ref::<SandboxError>(),
-                    Some(SandboxError::FeatureDisabled)
-                ),
-                "{source:?}"
-            );
-        },
-        other => panic!("expected NodeError::Execution, got {other:?}"),
-    }
+    let NodeError::Execution { id, source } = err;
+    assert_eq!(id, "test_node");
+    assert!(
+        matches!(
+            source.downcast_ref::<SandboxError>(),
+            Some(SandboxError::FeatureDisabled)
+        ),
+        "{source:?}"
+    );
     assert!(!marker.exists(), "the command ran unconfined");
 }

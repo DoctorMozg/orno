@@ -207,11 +207,8 @@ impl CommandToolHandler {
     /// A sandbox that cannot start is denied like Bash's; any other executor failure is an
     /// invocation error.
     fn launch_failure(&self, error: NodeError) -> ToolError {
-        let sandbox_error = match &error {
-            NodeError::Execution { source, .. } => source.downcast_ref::<SandboxError>(),
-            _ => None,
-        };
-        if let Some(sandbox_error) = sandbox_error {
+        let NodeError::Execution { source, .. } = &error;
+        if let Some(sandbox_error) = source.downcast_ref::<SandboxError>() {
             warn!(
                 tool.name = %self.tool_name,
                 error = %sandbox_error,
