@@ -484,3 +484,144 @@ async fn cleanup_never_follows_a_git_file_the_worktree_replaced() {
         "orno ran git with the worktree's own config"
     );
 }
+
+#[cfg(feature = "script")]
+#[tokio::test]
+async fn bound_privacy_blocks_create_and_cleanup_independently_without_task_local() {
+    use std::collections::BTreeMap;
+
+    let repo = test_repo::init();
+    let canonical = repo.path().canonicalize().expect("repo path");
+    test_repo::git(&canonical, &["branch", "secret-base"]);
+    let redactor = Arc::new(Redactor::new(&BTreeMap::from([
+        ("SECRET_NAME".to_string(), "secret_branch".to_string()),
+        ("SECRET_BASE".to_string(), "secret-base".to_string()),
+    ])));
+    let sink: Arc<dyn EventSink> = Arc::new(InMemorySink::new());
+    let guarded =
+        WorktreeExecutor::with_privacy(canonical, &sink, &redactor, &ResolvedMiddleware::default());
+
+    // 1. Direct create without `with_worktree_privacy` blocks on bound policy.
+    let err = guarded
+        .create("run_create", "secret_branch", "HEAD")
+        .await
+        .expect_err("bound privacy must block even without a task-local wrapper");
+    assert!(matches!(err, CreateError::PrivacyBlocked), "{err}");
+
+    // 2. Cleanup admission blocks a pre-existing private checkout with no prior create refusal.
+    let private_existing = executor(repo.path())
+        .create("run_cleanup", "secret_branch", "HEAD")
+        .await
+        .expect("unrestricted setup creates the pre-existing checkout");
+    let kept = guarded.finish_run("run_cleanup", true).await;
+    assert_eq!(kept, vec![private_existing.path.clone()]);
+    assert!(
+        Path::new(&private_existing.path).is_dir(),
+        "cleanup admission must leave a privacy-blocked checkout untouched"
+    );
+
+    // 3. Refusal tracking preserves a clean-named checkout refused only because of its base ref,
+    //    and stays scoped to that run_id so a later run cleans up the same name normally.
+    let clean_r1 = executor(repo.path())
+        .create("run_r1", "clean_work", "HEAD")
+        .await
+        .expect("setup run_r1 checkout");
+    let clean_r2 = executor(repo.path())
+        .create("run_r2", "clean_work", "HEAD")
+        .await
+        .expect("setup run_r2 checkout");
+    let base_err = guarded
+        .create("run_r1", "clean_work", "secret-base")
+        .await
+        .expect_err("secret in base ref must block create");
+    assert!(
+        matches!(base_err, CreateError::PrivacyBlocked),
+        "{base_err}"
+    );
+
+    let kept_r1 = guarded.finish_run("run_r1", true).await;
+    assert_eq!(kept_r1, vec![clean_r1.path.clone()]);
+    assert!(
+        Path::new(&clean_r1.path).is_dir(),
+        "refused create must protect the pre-existing checkout in the same run"
+    );
+    // Finalization drains the run's refusal record, so a subsequent clean retry removes it.
+    let retry_r1 = guarded.finish_run("run_r1", true).await;
+    assert!(
+        retry_r1.is_empty(),
+        "drained refusal must not linger on a later finish of the same run_id: {retry_r1:?}"
+    );
+    assert!(!Path::new(&clean_r1.path).exists());
+    let kept_r2 = guarded.finish_run("run_r2", true).await;
+    assert!(
+        kept_r2.is_empty(),
+        "refusal tracking must not leak across run_ids: {kept_r2:?}"
+    );
+    assert!(!Path::new(&clean_r2.path).exists());
+}
+
+#[cfg(all(unix, feature = "script"))]
+#[tokio::test]
+async fn inactive_task_local_never_replaces_bound_canonical_target() {
+    use std::collections::BTreeMap;
+    use std::os::unix::fs::symlink;
+
+    let outer = tempfile::tempdir().expect("tempdir");
+    let real = outer.path().join("real-repo");
+    std::fs::create_dir(&real).expect("create real dir");
+    let link = outer.path().join("link-repo");
+    symlink(&real, &link).expect("symlink repo");
+    let target_via_link = link.join("worktree");
+    let expected = real.canonicalize().expect("canonical").join("worktree");
+
+    let redactor = Arc::new(Redactor::new(&BTreeMap::from([(
+        "SECRET".to_string(),
+        "never-appears".to_string(),
+    )])));
+    let sink: Arc<dyn EventSink> = Arc::new(InMemorySink::new());
+    let guarded = WorktreeExecutor::with_privacy(
+        real.canonicalize().expect("canonical"),
+        &sink,
+        &redactor,
+        &ResolvedMiddleware::default(),
+    );
+
+    let noop = Arc::new(Redactor::default());
+    let resolved = with_worktree_privacy(
+        &noop,
+        &ResolvedMiddleware::default(),
+        HashSet::from(["other".to_string()]),
+        async {
+            guarded.admit_target(
+                &target_via_link,
+                || json!({"path": target_via_link.to_string_lossy()}),
+            )
+        },
+    )
+    .await
+    .expect("clean target admitted");
+    assert_eq!(resolved, expected);
+}
+
+#[cfg(feature = "script")]
+#[tokio::test]
+async fn task_local_privacy_still_enforces_on_standalone_executor() {
+    use std::collections::BTreeMap;
+
+    let repo = test_repo::init();
+    let exec = executor(repo.path());
+    let redactor = Arc::new(Redactor::new(&BTreeMap::from([(
+        "SECRET_NAME".to_string(),
+        "secret_branch".to_string(),
+    )])));
+
+    let err = with_worktree_privacy(
+        &redactor,
+        &ResolvedMiddleware::default(),
+        HashSet::new(),
+        exec.create("run_local", "secret_branch", "HEAD"),
+    )
+    .await
+    .expect_err("task-local privacy must still block standalone WorktreeExecutor::new");
+    assert!(matches!(err, CreateError::PrivacyBlocked), "{err}");
+}
