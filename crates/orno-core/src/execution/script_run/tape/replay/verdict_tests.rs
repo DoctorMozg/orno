@@ -6,6 +6,7 @@ use super::*;
 const UNKNOWN: &str = ReplayTape::MISSING_CALL;
 const DIFFERS: &str = ReplayTape::REQUEST_DIFFERS;
 const NO_REPLY: &str = "the recorded call has no reply";
+const SPAWN_FAILED: &str = "cannot start the command";
 
 /// How the recording around the call under test ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,8 +48,11 @@ const RESULTS: [&str; 5] = [
 /// The recorded results `ending` can hold, in the order of `RESULTS`.
 fn results(ending: Ending) -> &'static [&'static str] {
     match ending {
-        // A budget or protocol failure ends the run before its script can leave a queue.
-        Ending::OrderedQueue | Ending::LegacyQueue => &RESULTS[..3],
+        // One budget or protocol failure ends a run, so none can be recorded beside these.
+        Ending::OrderedQueue
+        | Ending::LegacyQueue
+        | Ending::SiblingOverBudget
+        | Ending::SiblingProtocolFailure => &RESULTS[..3],
         _ => &RESULTS,
     }
 }
@@ -56,11 +60,43 @@ fn results(ending: Ending) -> &'static [&'static str] {
 fn result(name: &str) -> Value {
     match name {
         "resolved" => json!({ "resolved": 1 }),
-        "rejected" => json!({ "rejected": { "kind": "exit_code", "message": "failed" } }),
+        "rejected" => json!({ "rejected": {
+            "name": "OrnoError", "kind": "executor_error", "message": SPAWN_FAILED,
+        } }),
         "unsettled" => json!("unsettled"),
         "over_budget" => json!({ "budget_exceeded": { "budget_kind": "tokens" } }),
         "protocol_failure" => json!({ "protocol_failure": { "message": "no reply" } }),
         _ => unreachable!("unknown result {name}"),
+    }
+}
+
+fn call_line(node_id: &str, hash: &str, recorded: &str) -> Value {
+    let failure = (recorded == "rejected")
+        .then(|| json!({ "kind": "executor_error", "error": SPAWN_FAILED }));
+    json!({
+        "type": "call", "node_id": node_id, "request_hash": hash, "failure": failure,
+        "result": result(recorded), "events": [],
+        "usage": { "total_tokens": 0, "input_tokens": 0, "output_tokens": 0 },
+    })
+}
+
+/// The line that says how the run ended, if it did not simply finish.
+fn ending_line(ending: Ending) -> Option<Value> {
+    let interrupted = |stage: &str, run_started: bool, queued: &[QueuedCall]| {
+        Some(json!({
+            "type": "interrupted", "stage": stage,
+            "run_started": run_started, "queued": queued,
+        }))
+    };
+    let queued = [QueuedCall::new("cmd#4", "Q".to_owned())];
+    match ending {
+        Ending::Complete | Ending::SiblingOverBudget | Ending::SiblingProtocolFailure => None,
+        Ending::BeforeScript => interrupted("before_script", true, &[]),
+        Ending::DuringScript => interrupted("during_script", true, &[]),
+        Ending::AfterScript => interrupted("after_script", true, &[]),
+        Ending::OrderedQueue | Ending::LegacyQueue => interrupted("after_script", true, &queued),
+        Ending::UnclearQueue => interrupted("after_script", false, &queued),
+        Ending::WallClock => Some(json!({ "type": "budget_breached", "kind": "wall_clock" })),
     }
 }
 
@@ -71,12 +107,8 @@ fn load(ending: Ending, recorded: &str, on_miss: OnMiss) -> ReplayTape {
         "script": { "path": "p.js", "blake3": "ab" },
         "run_id": "run_x", "clock_ms": 1.0, "env": {},
     })];
-    let mut call = |id: &str, hash: &str, recorded: &str, order: [u64; 2]| {
-        let mut line = json!({
-            "type": "call", "node_id": id, "request_hash": hash, "failure": null,
-            "result": result(recorded), "events": [],
-            "usage": { "total_tokens": 0, "input_tokens": 0, "output_tokens": 0 },
-        });
+    let mut call = |node_id: &str, hash: &str, recorded: &str, order: [u64; 2]| {
+        let mut line = call_line(node_id, hash, recorded);
         if ending != Ending::LegacyQueue {
             line["order"] = json!(order);
         }
@@ -88,36 +120,24 @@ fn load(ending: Ending, recorded: &str, on_miss: OnMiss) -> ReplayTape {
             call("cmd#2", "H", recorded, [0, 2]);
             call("cmd#3", "K", "unsettled", [1, 3]);
         },
-        Ending::SiblingOverBudget => {
-            call("cmd#2", "H", recorded, [0, 1]);
-            call("cmd#3", "K", "over_budget", [2, 3]);
-        },
-        Ending::SiblingProtocolFailure => {
-            call("cmd#2", "H", recorded, [0, 1]);
-            call("cmd#3", "K", "protocol_failure", [2, 3]);
+        Ending::SiblingOverBudget | Ending::SiblingProtocolFailure => {
+            let cause = if ending == Ending::SiblingOverBudget {
+                "over_budget"
+            } else {
+                "protocol_failure"
+            };
+            // Only the call that was cut off finishes after its cause.
+            if recorded == "unsettled" {
+                call("cmd#3", "K", cause, [1, 2]);
+                call("cmd#2", "H", recorded, [0, 3]);
+            } else {
+                call("cmd#2", "H", recorded, [0, 2]);
+                call("cmd#3", "K", cause, [1, 3]);
+            }
         },
         _ => call("cmd#2", "H", recorded, [0, 1]),
     }
-    let interrupted = |stage: &str, run_started: bool, queued: Value| {
-        json!({
-            "type": "interrupted", "stage": stage,
-            "run_started": run_started, "queued": queued,
-        })
-    };
-    let queued = json!([QueuedCall::new("cmd#4", "Q".to_owned())]);
-    match ending {
-        Ending::Complete | Ending::SiblingOverBudget | Ending::SiblingProtocolFailure => {},
-        Ending::BeforeScript => lines.push(interrupted("before_script", true, json!([]))),
-        Ending::DuringScript => lines.push(interrupted("during_script", true, json!([]))),
-        Ending::AfterScript => lines.push(interrupted("after_script", true, json!([]))),
-        Ending::OrderedQueue | Ending::LegacyQueue => {
-            lines.push(interrupted("after_script", true, queued));
-        },
-        Ending::UnclearQueue => lines.push(interrupted("after_script", false, queued)),
-        Ending::WallClock => {
-            lines.push(json!({ "type": "budget_breached", "kind": "wall_clock" }));
-        },
-    }
+    lines.extend(ending_line(ending));
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("run.ndjson");
     let lines: Vec<_> = lines.iter().map(Value::to_string).collect();
@@ -154,8 +174,8 @@ fn verdicts(ending: Ending, on_miss: OnMiss, node_id: &str, hash: &str) -> Vec<S
 #[case::legacy_queue(Ending::LegacyQueue, &["replay"; 3])]
 #[case::unclear_queue(Ending::UnclearQueue, &["replay"; 5])]
 #[case::wall_clock(Ending::WallClock, &["replay"; 5])]
-#[case::sibling_over_budget(Ending::SiblingOverBudget, &["replay"; 5])]
-#[case::sibling_protocol_failure(Ending::SiblingProtocolFailure, &["replay"; 5])]
+#[case::sibling_over_budget(Ending::SiblingOverBudget, &["replay"; 3])]
+#[case::sibling_protocol_failure(Ending::SiblingProtocolFailure, &["replay"; 3])]
 fn strict_replay_of_the_same_call(#[case] ending: Ending, #[case] expected: &[&str]) {
     assert_eq!(verdicts(ending, OnMiss::Fail, "cmd#2", "H"), expected);
 }
@@ -170,8 +190,8 @@ fn strict_replay_of_the_same_call(#[case] ending: Ending, #[case] expected: &[&s
 #[case::legacy_queue(Ending::LegacyQueue, &[UNKNOWN; 3])]
 #[case::unclear_queue(Ending::UnclearQueue, &[UNKNOWN; 5])]
 #[case::wall_clock(Ending::WallClock, &["replay"; 5])]
-#[case::sibling_over_budget(Ending::SiblingOverBudget, &["replay"; 5])]
-#[case::sibling_protocol_failure(Ending::SiblingProtocolFailure, &["replay"; 5])]
+#[case::sibling_over_budget(Ending::SiblingOverBudget, &["replay"; 3])]
+#[case::sibling_protocol_failure(Ending::SiblingProtocolFailure, &["replay"; 3])]
 fn strict_replay_of_an_equal_request_under_a_new_id(
     #[case] ending: Ending,
     #[case] expected: &[&str],
