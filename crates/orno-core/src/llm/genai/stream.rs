@@ -2360,7 +2360,7 @@ mod tests {
             AdapterKind::OpenAI,
             vec![
                 json!({"usage": {"prompt_tokens": 20, "completion_tokens": 1, "total_tokens": 90}}),
-                json!({"usage": {"prompt_tokens": 1.5, "completion_tokens": 7, "total_tokens": 4_294_967_296_u64}}),
+                json!({"usage": {"prompt_tokens": 1.5, "completion_tokens": 7, "total_tokens": 4_294_967_396_u64}}),
             ],
             Some((None, Some(7), None, None)),
         )]
@@ -2411,7 +2411,7 @@ mod tests {
                 json!({"prompt_tokens": 20, "completion_tokens": 1, "total_tokens": 90}),
             );
             let unreadable = total_after(
-                json!({"prompt_tokens": 1.5, "completion_tokens": 7, "total_tokens": 4_294_967_296_u64}),
+                json!({"prompt_tokens": 1.5, "completion_tokens": 7, "total_tokens": 4_294_967_396_u64}),
             );
 
             assert_eq!((readable, unreadable), (Some(90), Some(7)));
