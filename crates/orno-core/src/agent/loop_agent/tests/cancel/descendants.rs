@@ -61,7 +61,7 @@ async fn cancel_during_subagent_drops_child() {
 #[case::child(&["leaf"])]
 #[case::grandchild(&["middle", "leaf"])]
 #[tokio::test]
-async fn u11_cancel_pairs_every_started_descendant_and_llm_request(#[case] names: &[&'static str]) {
+async fn cancel_pairs_every_started_descendant_and_llm_request(#[case] names: &[&'static str]) {
     let mut responses = Vec::new();
     let mut children = Vec::new();
     for (i, name) in names.iter().enumerate() {
@@ -192,7 +192,7 @@ impl ToolHandler for PolicyGatedDelegate {
 }
 
 #[tokio::test]
-async fn repair2_cancelled_policy_check_does_not_enter_the_delegate() {
+async fn cancelled_policy_check_does_not_enter_the_delegate() {
     let gate = Arc::new(DelegatePolicyGate::default());
     let delegate = Arc::new(PolicyGatedDelegate::default());
     let transport = Arc::new(RecordingScriptedTransport::new(vec![tool_calls_response(

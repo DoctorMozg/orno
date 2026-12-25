@@ -55,7 +55,7 @@ fn leaf_handler(leaf: &Arc<dyn Agent>, sink: Arc<dyn EventSink>) -> Arc<dyn Tool
 }
 
 #[tokio::test]
-async fn repair_u11_cancels_root_even_when_embedder_child_never_completes() {
+async fn cancels_root_even_when_embedder_child_never_completes() {
     let child = Arc::new(PendingChild::default());
     let child_agent: Arc<dyn Agent> = child.clone();
     let sink = Arc::new(InMemorySink::new());
@@ -140,9 +140,7 @@ impl EventSink for PausedLeafFailure {
 #[case::llm_failure(LeafTerminal::Llm)]
 #[case::subagent_failure(LeafTerminal::Subagent)]
 #[tokio::test]
-async fn repair_u11_root_cancels_before_resuming_paused_child_terminal(
-    #[case] pause_at: LeafTerminal,
-) {
+async fn root_cancels_before_resuming_paused_child_terminal(#[case] pause_at: LeafTerminal) {
     let sink = Arc::new(PausedLeafFailure {
         pause_at,
         ..PausedLeafFailure::default()
@@ -258,7 +256,7 @@ impl LoopHooks for AbortLeafResponse {
 }
 
 #[tokio::test]
-async fn repair_u11_publishes_resumed_leaf_failure_before_parent_failure() {
+async fn publishes_resumed_leaf_failure_before_parent_failure() {
     let sink = Arc::new(PausedLeafFailure::default());
     let transport = Arc::new(RecordingScriptedTransport::new(vec![
         delegation("subagent_middle"),

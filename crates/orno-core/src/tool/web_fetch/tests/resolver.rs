@@ -120,7 +120,7 @@ async fn connection_refused_to_allowed_host_stays_invocation() {
 #[case::blocks_documentation(&["3fff:fff:ffff:ffff:ffff:ffff:ffff:ffff"], true)]
 #[case::allows_next_to_documentation(&["3fff:1000::"], false)]
 #[tokio::test]
-async fn u14_policy_classifies_stub_answers(#[case] ips: &[&str], #[case] blocked: bool) {
+async fn policy_classifies_stub_answers(#[case] ips: &[&str], #[case] blocked: bool) {
     use crate::agent::{Agent, LoopAgent, LoopAgentConfig};
     use crate::events::{Event, InMemorySink, Redactor};
     use crate::llm::ScriptedTransport;

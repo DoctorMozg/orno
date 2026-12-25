@@ -30,7 +30,7 @@ fn read_redactor_for(value: &str) -> crate::events::Redactor {
     )]))
 }
 
-async fn u12_protected_read_page(
+async fn protected_read_page(
     invocation: ToolInvocation<'_>,
     offset: u64,
     limit: u64,

@@ -62,10 +62,10 @@ fn settlement_runner(
 
 const SETTLEMENT_STDERR: &str = "command failed: opaque-late-settlement-fixture";
 
-struct SettlementRepairFixture;
+struct SettlementShellFixture;
 
 #[async_trait::async_trait]
-impl orno_core::node::NodeExecutor for SettlementRepairFixture {
+impl orno_core::node::NodeExecutor for SettlementShellFixture {
     async fn execute(
         &self,
         run_id: &str,
@@ -91,7 +91,7 @@ impl orno_core::node::NodeExecutor for SettlementRepairFixture {
     }
 }
 
-fn settlement_repair_runner(
+fn budgeted_settlement_runner(
     sink: Arc<dyn EventSink>,
     redactor: Arc<Redactor>,
     budget: &Value,

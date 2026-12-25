@@ -2,39 +2,39 @@
 
 use super::*;
 
-const U20_START_MARKERS: [&str; 2] = [
+const START_MARKERS: [&str; 2] = [
     "synthetic-start-key-placeholder",
     "synthetic-start-value-placeholder",
 ];
 #[cfg(unix)]
-const U20_CALL_MARKERS: [&str; 2] = [
+const CALL_MARKERS: [&str; 2] = [
     "synthetic-call-key-placeholder",
     "synthetic-call-value-placeholder",
 ];
 
 #[test]
-fn u20_sdk_rejects_unknown_start_fields_without_echoing_them() {
+fn sdk_rejects_unknown_start_fields_without_echoing_them() {
     let mut frame = start_frame(&small_budget(), &json!({}));
-    frame[U20_START_MARKERS[0]] = json!(true);
-    let output = u20_live_sdk_input(&frame, None, &finish_frame());
-    u20_assert_bad_start(&output);
+    frame[START_MARKERS[0]] = json!(true);
+    let output = live_sdk_input(&frame, None, &finish_frame());
+    assert_bad_start(&output);
 }
 
 #[test]
-fn u20_sdk_rejects_wrong_start_scalar_types_without_echoing_them() {
+fn sdk_rejects_wrong_start_scalar_types_without_echoing_them() {
     let mut frame = start_frame(&small_budget(), &json!({}));
-    frame["max_parallel"] = json!(U20_START_MARKERS[1]);
+    frame["max_parallel"] = json!(START_MARKERS[1]);
     let output = raw_sdk_input(&[frame, finish_frame()]);
-    u20_assert_bad_start(&output);
+    assert_bad_start(&output);
 }
 
-fn u20_assert_bad_start(output: &std::process::Output) {
+fn assert_bad_start(output: &std::process::Output) {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(!stdout.contains("\"started\""), "{stdout}");
-    assert_sdk_decode_refusal(output, "start", "plan", U20_START_MARKERS);
+    assert_sdk_decode_refusal(output, "start", "plan", START_MARKERS);
 }
 
-fn u20_live_sdk_input(start: &Value, call: Option<&Value>, finish: &Value) -> std::process::Output {
+fn live_sdk_input(start: &Value, call: Option<&Value>, finish: &Value) -> std::process::Output {
     let mut child = sdk_command()
         .stderr(Stdio::piped())
         .spawn()
@@ -67,7 +67,7 @@ fn u20_live_sdk_input(start: &Value, call: Option<&Value>, finish: &Value) -> st
             if let Some(call) = call {
                 send(&mut stdin, call);
             }
-            if call.is_none() || u20_call_replied(&frames, &mut child, deadline) {
+            if call.is_none() || call_replied(&frames, &mut child, deadline) {
                 send(&mut stdin, finish);
             }
             frames
@@ -86,7 +86,7 @@ fn u20_live_sdk_input(start: &Value, call: Option<&Value>, finish: &Value) -> st
     }
 }
 
-fn u20_call_replied(frames: &Frames, child: &mut Child, deadline: Instant) -> bool {
+fn call_replied(frames: &Frames, child: &mut Child, deadline: Instant) -> bool {
     loop {
         let frame = frames.next_until(deadline).unwrap_or_else(|error| {
             stop_worker(child, format!("waiting for call outcome: {error}"))
@@ -101,30 +101,30 @@ fn u20_call_replied(frames: &Frames, child: &mut Child, deadline: Instant) -> bo
 
 #[cfg(unix)]
 #[tokio::test]
-async fn u20_sdk_rejects_unknown_post_start_fields_without_echoing_them() {
-    let mut call = u20_fixture_call();
-    call[U20_CALL_MARKERS[0]] = json!(true);
-    u20_assert_bad_call(&call).await;
+async fn sdk_rejects_unknown_post_start_fields_without_echoing_them() {
+    let mut call = fixture_call();
+    call[CALL_MARKERS[0]] = json!(true);
+    assert_bad_call(&call).await;
 }
 
 #[cfg(unix)]
 #[tokio::test]
-async fn u20_sdk_rejects_wrong_post_start_scalar_types_without_echoing_them() {
-    let mut call = u20_fixture_call();
-    call["stream"] = json!(U20_CALL_MARKERS[1]);
-    u20_assert_bad_call(&call).await;
+async fn sdk_rejects_wrong_post_start_scalar_types_without_echoing_them() {
+    let mut call = fixture_call();
+    call["stream"] = json!(CALL_MARKERS[1]);
+    assert_bad_call(&call).await;
 }
 
 #[cfg(unix)]
-fn u20_fixture_call() -> Value {
+fn fixture_call() -> Value {
     json!({"type":"call", "id":7, "kind":"cmd", "name":"fixture", "payload":{}})
 }
 
 #[cfg(unix)]
-const U20_DIAGNOSTIC_LIMIT: usize = 8 * 1024;
+const DIAGNOSTIC_LIMIT: usize = 8 * 1024;
 
 #[cfg(unix)]
-async fn u20_read_handshake(
+async fn read_handshake(
     stdout: &mut (impl tokio::io::AsyncBufRead + Unpin),
     captured: &mut Vec<u8>,
     expected: &str,
@@ -132,7 +132,7 @@ async fn u20_read_handshake(
     use tokio::io::{AsyncBufReadExt, AsyncReadExt};
 
     let offset = captured.len();
-    let available = (U20_DIAGNOSTIC_LIMIT - offset) as u64;
+    let available = (DIAGNOSTIC_LIMIT - offset) as u64;
     stdout.take(available).read_until(b'\n', captured).await?;
     let line = &captured[offset..];
     anyhow::ensure!(line.ends_with(b"\n"), "incomplete SDK {expected} frame");
@@ -143,16 +143,16 @@ async fn u20_read_handshake(
 }
 
 #[cfg(unix)]
-struct U20Diagnostics {
+struct ProtocolDiagnostics {
     total: usize,
     captured: Vec<u8>,
 }
 
 #[cfg(unix)]
-async fn u20_drain_diagnostics(
+async fn drain_diagnostics(
     mut reader: impl tokio::io::AsyncRead + Unpin,
     mut captured: Vec<u8>,
-) -> anyhow::Result<U20Diagnostics> {
+) -> anyhow::Result<ProtocolDiagnostics> {
     use tokio::io::AsyncReadExt;
 
     let mut total = captured.len();
@@ -163,14 +163,14 @@ async fn u20_drain_diagnostics(
             break;
         }
         total += count;
-        let remaining = U20_DIAGNOSTIC_LIMIT - captured.len();
+        let remaining = DIAGNOSTIC_LIMIT - captured.len();
         captured.extend_from_slice(&chunk[..count.min(remaining)]);
     }
-    Ok(U20Diagnostics { total, captured })
+    Ok(ProtocolDiagnostics { total, captured })
 }
 
 #[cfg(unix)]
-async fn u20_started_sdk_input(frame: &Value) -> std::process::Output {
+async fn started_sdk_input(frame: &Value) -> std::process::Output {
     use tokio::io::AsyncWriteExt;
 
     let mut child = tokio::process::Command::from(sdk_command())
@@ -185,17 +185,17 @@ async fn u20_started_sdk_input(frame: &Value) -> std::process::Output {
 
     let exchange = async {
         let mut captured = Vec::new();
-        u20_read_handshake(&mut stdout, &mut captured, "ready").await?;
+        read_handshake(&mut stdout, &mut captured, "ready").await?;
         let start = start_frame(&small_budget(), &json!({}));
         stdin.write_all(format!("{start}\n").as_bytes()).await?;
-        u20_read_handshake(&mut stdout, &mut captured, "started").await?;
+        read_handshake(&mut stdout, &mut captured, "started").await?;
         stdin
             .write_all(format!("{frame}\n{}\n", finish_frame()).as_bytes())
             .await?;
-        u20_drain_diagnostics(stdout, captured).await
+        drain_diagnostics(stdout, captured).await
     };
     let result = tokio::time::timeout_at(deadline, async {
-        tokio::try_join!(exchange, u20_drain_diagnostics(stderr, Vec::new()), async {
+        tokio::try_join!(exchange, drain_diagnostics(stderr, Vec::new()), async {
             Ok(child.wait().await?)
         })
     })
@@ -212,12 +212,12 @@ async fn u20_started_sdk_input(frame: &Value) -> std::process::Output {
         },
     };
     assert!(
-        stdout.total < U20_DIAGNOSTIC_LIMIT,
+        stdout.total < DIAGNOSTIC_LIMIT,
         "oversized SDK stdout ({} bytes)",
         stdout.total
     );
     assert!(
-        stderr.total < U20_DIAGNOSTIC_LIMIT,
+        stderr.total < DIAGNOSTIC_LIMIT,
         "oversized SDK stderr ({} bytes)",
         stderr.total
     );
@@ -229,16 +229,16 @@ async fn u20_started_sdk_input(frame: &Value) -> std::process::Output {
 }
 
 #[cfg(unix)]
-async fn u20_assert_bad_call(frame: &Value) {
-    let output = u20_started_sdk_input(frame).await;
-    assert_sdk_decode_refusal(&output, "call", "payload", U20_CALL_MARKERS);
+async fn assert_bad_call(frame: &Value) {
+    let output = started_sdk_input(frame).await;
+    assert_sdk_decode_refusal(&output, "call", "payload", CALL_MARKERS);
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(!stdout.contains("\"reply\""), "{stdout}");
 }
 
 #[cfg(unix)]
 #[tokio::test]
-async fn u20_sdk_v1_rejects_zero_and_malformed_correlation_ids() {
+async fn sdk_v1_rejects_zero_and_malformed_correlation_ids() {
     let mut calls = [
         json!(0),
         json!(-1),
@@ -255,7 +255,7 @@ async fn u20_sdk_v1_rejects_zero_and_malformed_correlation_ids() {
         json!({"type":"hook_result", "id":0}),
     ]);
     for call in calls {
-        let output = u20_started_sdk_input(&call).await;
+        let output = started_sdk_input(&call).await;
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
@@ -272,7 +272,7 @@ async fn u20_sdk_v1_rejects_zero_and_malformed_correlation_ids() {
 }
 
 #[test]
-fn u20_sdk_v1_finish_output_appears_only_as_a_non_null_run_finished_member() {
+fn sdk_v1_finish_output_appears_only_as_a_non_null_run_finished_member() {
     let start = start_frame(&small_budget(), &json!({}));
     let object = json!({"kept":[1, false, "fixture"]});
     for (finish, expected) in [
@@ -280,7 +280,7 @@ fn u20_sdk_v1_finish_output_appears_only_as_a_non_null_run_finished_member() {
         (json!({"type":"finish", "output":null}), None),
         (json!({"type":"finish", "output":object}), Some(&object)),
     ] {
-        let output = u20_live_sdk_input(&start, None, &finish);
+        let output = live_sdk_input(&start, None, &finish);
         assert!(output.status.success(), "{output:?}");
         let stdout = String::from_utf8(output.stdout).expect("UTF-8 frames");
         let timeline: Vec<Value> = stdout
@@ -318,19 +318,19 @@ fn u20_sdk_v1_finish_output_appears_only_as_a_non_null_run_finished_member() {
 
 #[cfg(unix)]
 #[test]
-fn u20_raw_sdk_rejects_non_object_shell_env_before_dispatch() {
+fn raw_sdk_rejects_non_object_shell_env_before_dispatch() {
     sdk_shell_payload_case(&json!({"env": []}), 7, Err("env"));
 }
 
 #[cfg(unix)]
 #[test]
-fn u20_raw_sdk_rejects_non_string_shell_env_value_before_dispatch() {
+fn raw_sdk_rejects_non_string_shell_env_value_before_dispatch() {
     sdk_shell_payload_case(&json!({"env": {"ORNO_TEST_PAYLOAD": 5}}), 7, Err("env"));
 }
 
 #[cfg(unix)]
 #[test]
-fn u20_raw_sdk_shell_payload_is_validated_before_command_dispatch() {
+fn raw_sdk_shell_payload_is_validated_before_command_dispatch() {
     for (payload, option) in [
         (json!({"env": {"": "fixture"}}), "env"),
         (json!({"env": {"ORNO=FIXTURE": "fixture"}}), "env"),
@@ -346,7 +346,7 @@ fn u20_raw_sdk_shell_payload_is_validated_before_command_dispatch() {
 
 #[cfg(unix)]
 #[test]
-fn u20_raw_sdk_shell_payload_preserves_defaults_and_valid_overrides() {
+fn raw_sdk_shell_payload_preserves_defaults_and_valid_overrides() {
     let wide_id = u64::from(u32::MAX) + 1;
     for (payload, id, expected) in [
         (json!({}), 7, "configured"),
@@ -440,11 +440,11 @@ fn sdk_shell_start(sentinel: &std::path::Path) -> Value {
 
 #[cfg(unix)]
 #[test]
-fn u20_raw_sdk_non_object_shell_payload_never_reaches_the_command() {
+fn raw_sdk_non_object_shell_payload_never_reaches_the_command() {
     let dir = tempfile::tempdir().expect("fixture directory");
     let sentinel = dir.path().join("dispatched");
     let call = json!({"type":"call", "id":7, "kind":"cmd", "name":"probe", "payload":[]});
-    let output = u20_live_sdk_input(&sdk_shell_start(&sentinel), Some(&call), &finish_frame());
+    let output = live_sdk_input(&sdk_shell_start(&sentinel), Some(&call), &finish_frame());
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("\"type\":\"started\""), "{stdout}");
     assert!(!sentinel.exists(), "non-object payload reached the command");

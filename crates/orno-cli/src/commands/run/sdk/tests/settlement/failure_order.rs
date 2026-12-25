@@ -44,11 +44,11 @@ async fn assert_mixed_publication(runner_first: bool) {
         published: tokio::sync::Notify::new(),
     });
     let redactor = Arc::new(Redactor::default());
-    let (runner, inputs) = settlement_repair_runner(
+    let (runner, inputs) = budgeted_settlement_runner(
         sink.clone(),
         redactor.clone(),
         &json!({"max_agent_calls": 1, "timeout_secs": 10}),
-        Arc::new(SettlementRepairFixture),
+        Arc::new(SettlementShellFixture),
     );
     let (events, incoming) = mpsc::unbounded_channel();
     let (first, mut retired) = mpsc::unbounded_channel();

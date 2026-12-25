@@ -2,7 +2,7 @@
 
 use super::*;
 
-fn u14_timeout(error: ToolError) -> String {
+fn timeout_message(error: ToolError) -> String {
     match error {
         ToolError::Recoverable {
             name,
@@ -21,7 +21,7 @@ fn u14_timeout(error: ToolError) -> String {
 #[case::invocation_shorter(5, 3, true)]
 #[case::sufficient_budget(5, 5, false)]
 #[tokio::test]
-async fn u14_deadline_spans_dns_redirect_and_body(
+async fn deadline_spans_dns_redirect_and_body(
     #[case] request_secs: u64,
     #[case] invocation_secs: u64,
     #[case] expires: bool,
@@ -31,7 +31,7 @@ async fn u14_deadline_spans_dns_redirect_and_body(
     use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
 
     // All four waits total 3.45 s. Omitting any one leaves at most 2.60 s.
-    let (body_url, headers_sent, write_started, mut body_task) = u14_body_fixture(
+    let (body_url, headers_sent, write_started, mut body_task) = body_fixture(
         vec![b"ready".to_vec()],
         Duration::from_millis(900),
         Some(b"0\r\n\r\n"),
@@ -95,7 +95,7 @@ async fn u14_deadline_spans_dns_redirect_and_body(
                 "unexpected body write failure: {error}"
             );
         }
-        u14_timeout(result.unwrap_err());
+        timeout_message(result.unwrap_err());
     } else {
         body_result.unwrap();
         assert_eq!(
@@ -128,7 +128,7 @@ impl HostResolver for HeldResolver {
 #[case::request_shorter(1, 4)]
 #[case::invocation_shorter(4, 1)]
 #[tokio::test]
-async fn u14_short_deadline_applies_to_dns_with_safe_diagnostics(
+async fn short_deadline_applies_to_dns_with_safe_diagnostics(
     #[case] request_secs: u64,
     #[case] invocation_secs: u64,
 ) {
@@ -164,7 +164,7 @@ async fn u14_short_deadline_applies_to_dns_with_safe_diagnostics(
 
     assert!(!resolver.completed.load(Ordering::Relaxed));
     assert!(server.received_requests().await.unwrap().is_empty());
-    let message = u14_timeout(result.unwrap_err());
+    let message = timeout_message(result.unwrap_err());
     trace.rewind().unwrap();
     let mut logs = String::new();
     trace.read_to_string(&mut logs).unwrap();
@@ -219,7 +219,7 @@ impl HostResolver for DeadlineFixtureDns {
 #[case::expired(true)]
 #[case::unrepresentable_default(false)]
 #[tokio::test]
-async fn u14_repair_direct_fetch_preserves_timeout_edges(#[case] expired: bool) {
+async fn direct_fetch_preserves_timeout_edges(#[case] expired: bool) {
     let dns = Arc::new(DeadlineFixtureDns {
         delay: Duration::ZERO,
         answer: None,
@@ -240,7 +240,7 @@ async fn u14_repair_direct_fetch_preserves_timeout_edges(#[case] expired: bool) 
     );
     if expired {
         assert_eq!(
-            u14_timeout(error),
+            timeout_message(error),
             "not started: the calling agent's deadline has passed"
         );
     } else {
@@ -258,7 +258,7 @@ async fn u14_repair_direct_fetch_preserves_timeout_edges(#[case] expired: bool) 
 #[case::positional_shared((500, Some(1300)), Some(1), None, None, true)]
 #[case::positional_invalid_timeout((500, Some(0)), Some(0), None, None, true)]
 #[tokio::test]
-async fn u14_repair_agent_policy_dns_uses_the_fetch_deadline(
+async fn agent_policy_dns_uses_the_fetch_deadline(
     #[case] dns_delays: (u64, Option<u64>),
     #[case] timeout_secs: Option<u64>,
     #[case] agent_deadline_ms: Option<u64>,
@@ -370,7 +370,7 @@ async fn u14_repair_agent_policy_dns_uses_the_fetch_deadline(
 #[case::after_cap(true)]
 #[case::before_cap(false)]
 #[tokio::test]
-async fn u14_stalled_body_deadline(#[case] crosses_cap: bool) {
+async fn stalled_body_deadline(#[case] crosses_cap: bool) {
     let chunk = if crosses_cap {
         let mut chunk = vec![b'a'; MAX_BODY_BYTES - 1];
         chunk.extend_from_slice(b"\xf0\x9f");
@@ -378,7 +378,7 @@ async fn u14_stalled_body_deadline(#[case] crosses_cap: bool) {
     } else {
         b"partial".to_vec()
     };
-    let (url, _, write_started, task) = u14_body_fixture(vec![chunk], Duration::ZERO, None).await;
+    let (url, _, write_started, task) = body_fixture(vec![chunk], Duration::ZERO, None).await;
     let handler = loopback_handler();
     let mut inv = ToolInvocation::for_test("stalled-body");
     let deadline = std::time::Instant::now() + Duration::from_secs(1);
@@ -403,6 +403,6 @@ async fn u14_stalled_body_deadline(#[case] crosses_cap: bool) {
         assert!(body == expected, "unexpected bytes in the capped response");
     } else {
         let error = result.expect_err("a pre-cap stall must time out");
-        assert_eq!(u14_timeout(error), "request timed out");
+        assert_eq!(timeout_message(error), "request timed out");
     }
 }

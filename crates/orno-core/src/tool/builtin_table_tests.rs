@@ -16,9 +16,8 @@ fn handlers_match_the_builtin_table() {
     assert_eq!(jailed, JAILED_BUILTINS);
 }
 
-// U11 grouped repair 1 test region
 #[test]
-fn repair_u11_static_builtin_descriptors_match_live_dispatch() {
+fn static_builtin_descriptors_match_live_dispatch() {
     let handlers = builtin_handlers(&Arc::default(), 1024, None);
     for handler in handlers {
         let actual = builtin_descriptor(handler.name()).expect("registered builtin");
@@ -29,8 +28,8 @@ fn repair_u11_static_builtin_descriptors_match_live_dispatch() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn repair_u11_plan_validation_needs_no_tls_trust_store() {
-    const EMPTY_TLS_TEST: &str = "ORNO_REPAIR_U11_EMPTY_TLS_STORE";
+fn plan_validation_needs_no_tls_trust_store() {
+    const EMPTY_TLS_TEST: &str = "ORNO_TEST_EMPTY_TLS_STORE";
     if std::env::var_os(EMPTY_TLS_TEST).is_some() {
         let plan = serde_json::json!({
             "budget": {"max_agent_calls": 1, "timeout_secs": 10},
@@ -61,7 +60,7 @@ fn repair_u11_plan_validation_needs_no_tls_trust_store() {
     let out = std::process::Command::new(std::env::current_exe().expect("test executable"))
         .args([
             "--exact",
-            "tool::builtin_table_tests::repair_u11_plan_validation_needs_no_tls_trust_store",
+            "tool::builtin_table_tests::plan_validation_needs_no_tls_trust_store",
             "--nocapture",
         ])
         .env(EMPTY_TLS_TEST, "1")
@@ -77,4 +76,3 @@ fn repair_u11_plan_validation_needs_no_tls_trust_store() {
         String::from_utf8_lossy(&out.stderr),
     );
 }
-// End U11 grouped repair 1 test region

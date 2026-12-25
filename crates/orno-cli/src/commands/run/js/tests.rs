@@ -289,9 +289,7 @@ async fn assert_sigterm_retires_held_candidate(
     .await
     .expect("command finishes before SIGTERM");
     assert_eq!(candidate.node_id(), "failed#1");
-    // U20-T01 held SIGTERM candidate ID assertion begin
     assert_eq!(candidate.reply().id, std::num::NonZeroU64::new(41).unwrap());
-    // U20-T01 held SIGTERM candidate ID assertion end
     assert_eq!(candidate.reply().value["exit_code"], 3);
     send_sigterm();
     let interrupted = timeout(STEP_BOUND, run)

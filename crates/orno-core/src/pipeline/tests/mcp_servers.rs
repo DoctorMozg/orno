@@ -252,7 +252,7 @@ fn server_names_where_one_prefixes_the_other_are_rejected() {
 #[case::selector_wire_alias("mcp_srv_*", false)]
 #[case::concrete_identity("mcp.srv.lookup", true)]
 #[case::concrete_wire_alias("mcp_srv_lookup", true)]
-fn repair2_mcp_selectors_have_no_concrete_identity(#[case] custom: &str, #[case] concrete: bool) {
+fn mcp_selectors_have_no_concrete_identity(#[case] custom: &str, #[case] concrete: bool) {
     use crate::pipeline::ValidationOptions;
     use crate::tool::{ToolDescriptor, ToolEffects};
 

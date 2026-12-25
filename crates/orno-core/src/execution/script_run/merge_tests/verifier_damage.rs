@@ -6,7 +6,7 @@ use super::*;
 #[case::absent(false)]
 #[case::existing(true)]
 #[tokio::test]
-async fn u5b_successful_verifier_cannot_replace_the_staged_commit(#[case] existing: bool) {
+async fn successful_verifier_cannot_replace_the_staged_commit(#[case] existing: bool) {
     let fx = Fixture::new();
     let base = fx.git(&["rev-parse", "HEAD"]);
     fx.git(&["commit", "-q", "--allow-empty", "-m", "target base"]);
@@ -66,7 +66,7 @@ async fn u5b_successful_verifier_cannot_replace_the_staged_commit(#[case] existi
 const VERIFIER_BRANCH: &str = "refs/heads/verifier-topic";
 
 #[tokio::test]
-async fn u5b_failed_verifier_leaves_its_branch_intact_and_the_queue_continues() {
+async fn failed_verifier_leaves_its_branch_intact_and_the_queue_continues() {
     let fx = Fixture::new();
     let base = fx.git(&["rev-parse", "HEAD"]);
     fx.git(&["branch", "orno/integrate", &base]);
@@ -119,7 +119,7 @@ async fn u5b_failed_verifier_leaves_its_branch_intact_and_the_queue_continues() 
 }
 
 #[tokio::test]
-async fn u5b_reusing_attached_retained_staging_leaves_its_branch_intact() {
+async fn reusing_attached_retained_staging_leaves_its_branch_intact() {
     let fx = Fixture::new();
     let first = merge_script(
         r#"const a = await mk("a");

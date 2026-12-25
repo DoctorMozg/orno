@@ -368,11 +368,11 @@ fn assert_canaries_absent(rendered: &str, canaries: &[&str], surface: &str) {
     );
 }
 
-const REJECTED_FIELD_CANARY: &str = "u6-rejected-field-canary";
-const REJECTED_BODY_CANARY: &str = "u6-rejected-body-canary";
-const INVALID_JSON_CANARY: &str = "u6-invalid-json-canary";
-const NON_JSON_CANARY: &str = "u6-plain-text-body-canary";
-const RETRY_BODY_CANARY: &str = "u6-retry-body-canary";
+const REJECTED_FIELD_CANARY: &str = "rejected-field-canary";
+const REJECTED_BODY_CANARY: &str = "rejected-body-canary";
+const INVALID_JSON_CANARY: &str = "invalid-json-canary";
+const NON_JSON_CANARY: &str = "plain-text-body-canary";
+const RETRY_BODY_CANARY: &str = "retry-body-canary";
 
 async fn openai_errors_with_body_canaries() -> [LlmError; 4] {
     let mut rejected = openai_answer(Some(openai_usage(json!({"cached_tokens": 0}))));
@@ -407,9 +407,9 @@ async fn openai_errors_with_body_canaries() -> [LlmError; 4] {
 
 #[tokio::test]
 async fn provider_bodies_stay_out_of_trace_diagnostics_and_success_errors() {
-    const SUCCESS_CANARY: &str = "u6-success-body-canary";
-    const USAGE_CANARY: &str = "u6-malformed-usage-canary";
-    const TRACE_MARKER: &str = "U6 trace capture is active";
+    const SUCCESS_CANARY: &str = "success-body-canary";
+    const USAGE_CANARY: &str = "malformed-usage-canary";
+    const TRACE_MARKER: &str = "trace capture is active";
 
     let traces = BufferWriter::default();
     let subscriber = tracing_subscriber::fmt()

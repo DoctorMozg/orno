@@ -258,9 +258,8 @@ async fn setup_drain_case_b(dir: &Path, pids: &mut PidCleanup) -> CaseBSetup {
     }
 }
 
-// End-to-end check at the PreparedRun boundary; WU-1's unit test inside
-// `deferred_mcp.rs` additionally tests `handle.abort()` directly against a
-// `pending::<()>()` init task.
+// End-to-end check at the `PreparedRun` boundary; a unit test of
+// `deferred_mcp` aborts a pending init task directly.
 async fn run_drain_case_b(dir: &Path, pids: &mut PidCleanup) {
     let setup = setup_drain_case_b(dir, pids).await;
     let (calls_tx, calls_rx) = mpsc::unbounded_channel();

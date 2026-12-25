@@ -179,7 +179,7 @@ async fn redirect_chain_stops_at_the_hop_limit() {
 #[case::within_limit(5)]
 #[case::over_limit(6)]
 #[tokio::test]
-async fn u14_preserves_the_redirect_hop_limit(#[case] redirects: usize) {
+async fn preserves_the_redirect_hop_limit(#[case] redirects: usize) {
     use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
 
     let server = MockServer::start().await;

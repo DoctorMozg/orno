@@ -7,17 +7,17 @@ use crate::commands::script::workspace_loader_tests::{
 };
 
 #[tokio::test]
-async fn b3_workspace_loader_worker_rejects_fixed_overlap() -> Result<()> {
+async fn workspace_loader_worker_rejects_fixed_overlap() -> Result<()> {
     check_worker_loader(false, false).await
 }
 
 #[tokio::test]
-async fn b3_workspace_loader_worker_rejects_an_ancestors_overlap() -> Result<()> {
+async fn workspace_loader_worker_rejects_an_ancestors_overlap() -> Result<()> {
     check_worker_loader(true, false).await
 }
 
 #[tokio::test]
-async fn b3_workspace_loader_worker_accepts_declared_relocation() -> Result<()> {
+async fn workspace_loader_worker_accepts_declared_relocation() -> Result<()> {
     check_worker_loader(false, true).await
 }
 
@@ -77,12 +77,12 @@ async fn check_worker_loader(delegated: bool, git: bool) -> Result<()> {
 // Begin SDK loader tests for managed Git roots
 
 #[tokio::test]
-async fn repair3_sdk_loader_rejects_direct_overlap_retained_by_managed_git() -> Result<()> {
+async fn sdk_loader_rejects_direct_overlap_retained_by_managed_git() -> Result<()> {
     check_managed_overlap(false).await
 }
 
 #[tokio::test]
-async fn repair3_sdk_loader_rejects_delegated_overlap_retained_by_managed_git() -> Result<()> {
+async fn sdk_loader_rejects_delegated_overlap_retained_by_managed_git() -> Result<()> {
     check_managed_overlap(true).await
 }
 
@@ -130,9 +130,8 @@ async fn check_managed_overlap(delegated: bool) -> Result<()> {
     }
     Ok(())
 }
-// Begin U11 repair 4 SDK loader regression
 #[tokio::test]
-async fn repair4_sdk_loader_admits_relocation_with_invalid_inner_git_metadata() -> Result<()> {
+async fn sdk_loader_admits_relocation_with_invalid_inner_git_metadata() -> Result<()> {
     use crate::commands::script::workspace_loader_tests::{
         invalid_inner_git_plan, managed_loader_child,
     };
@@ -171,5 +170,4 @@ async fn repair4_sdk_loader_admits_relocation_with_invalid_inner_git_metadata() 
     );
     Ok(())
 }
-// End U11 repair 4 SDK loader regression
 // End SDK loader tests for managed Git roots

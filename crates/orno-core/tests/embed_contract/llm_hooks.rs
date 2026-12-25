@@ -37,7 +37,7 @@ impl LoopHooks for Payloads {
 }
 
 #[tokio::test]
-async fn u11_embedder_hooks_see_the_protected_request_and_reply() {
+async fn embedder_hooks_see_the_protected_request_and_reply() {
     let transport = FakeTransport::replying(&format!("Sent to {SYNTHETIC_EMAIL}."));
     let hooks = Arc::new(Payloads::default());
     let agent = LoopAgent::with_defaults(transport.clone(), Arc::new(InMemorySink::new()))

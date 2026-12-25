@@ -65,7 +65,7 @@ fn backpressured_runner(
 #[case::call_timeout(RunnerCutoff::CallTimeout, "timed_out")]
 #[case::run_timeout(RunnerCutoff::RunTimeout, "cancelled")]
 #[tokio::test]
-async fn repair2_runner_cutoff_preserves_a_backpressured_child_terminal(
+async fn runner_cutoff_preserves_a_backpressured_child_terminal(
     #[case] cutoff: RunnerCutoff,
     #[case] reply_kind: &str,
 ) {

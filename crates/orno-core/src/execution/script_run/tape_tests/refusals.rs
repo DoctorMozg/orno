@@ -353,7 +353,7 @@ async fn a_changed_refusal_at_the_call_limit_misses_without_naming_the_identity(
 #[case::low_id(71)]
 #[case::wide_id(u64::from(u32::MAX) + 1)]
 #[tokio::test]
-async fn u20_strict_replay_recognizes_recorded_external_identity_refusals(#[case] id: u64) {
+async fn strict_replay_recognizes_recorded_external_identity_refusals(#[case] id: u64) {
     let dir = tmp();
     let path = dir.path().join("external-refusal.ndjson");
     let live = Arc::new(InMemorySink::new());
@@ -370,7 +370,7 @@ async fn u20_strict_replay_recognizes_recorded_external_identity_refusals(#[case
         &live_executor,
         redactor,
     );
-    u20_refused_external_call(id, &runner, inputs).await;
+    refused_external_call(id, &runner, inputs).await;
     recorder.finish().await.expect("finish refusal recording");
     let tape = std::fs::read_to_string(&path).expect("read refusal recording");
     assert!(tape.contains(&format!("privacy-refusal:{id}")), "{tape}");
@@ -391,7 +391,7 @@ async fn u20_strict_replay_recognizes_recorded_external_identity_refusals(#[case
         &replay_executor,
         Arc::default(),
     );
-    u20_refused_external_call(id, &runner, inputs).await;
+    refused_external_call(id, &runner, inputs).await;
     assert_eq!(replay_executor.shell_calls.load(Ordering::SeqCst), 0);
     let events = replayed.snapshot();
     let terminal: Vec<_> = events
@@ -417,7 +417,7 @@ async fn u20_strict_replay_recognizes_recorded_external_identity_refusals(#[case
     assert_eq!(admission_events(&live), admission_events(&replayed));
 }
 
-async fn u20_refused_external_call(id: u64, runner: &ScriptRunner, inputs: ScriptRunInputs) {
+async fn refused_external_call(id: u64, runner: &ScriptRunner, inputs: ScriptRunInputs) {
     let (events, incoming) = tokio::sync::mpsc::unbounded_channel();
     let (settlements, mut candidates) = tokio::sync::mpsc::unbounded_channel();
     let (reply_to, mut replies) = tokio::sync::mpsc::unbounded_channel();

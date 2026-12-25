@@ -70,7 +70,7 @@ impl Agent for CutoffWitness {
 }
 
 #[tokio::test(start_paused = true)]
-async fn repair3_run_timeout_pairs_children_while_sdk_callback_release_is_held() {
+async fn run_timeout_pairs_children_while_sdk_callback_release_is_held() {
     let (hub, mut callbacks) = CallbackHub::new();
     let sink = Arc::new(RootTerminalGate::default());
     let settled = Arc::new(Notify::new());
@@ -151,7 +151,7 @@ impl Agent for AgentWithOwnCancel {
 #[case::wrapper_signal(true)]
 #[case::runner_deadline(false)]
 #[tokio::test(start_paused = true)]
-async fn repair3_either_cancel_source_stops_a_wrapped_loop_with_a_parked_delegate(
+async fn either_cancel_source_stops_a_wrapped_loop_with_a_parked_delegate(
     #[case] cancel_wrapper: bool,
 ) {
     let (handle, cancel) = crate::agent::cancel_pair();
@@ -207,7 +207,6 @@ async fn repair3_either_cancel_source_stops_a_wrapped_loop_with_a_parked_delegat
     );
     assert_callback_agent_terminals(&sink);
 }
-// Begin U11 repair 4 callback drain regressions
 struct RefusalOnTimeout {
     root: ObservedRootAgent,
     returned: Arc<Notify>,
@@ -226,7 +225,7 @@ impl Agent for RefusalOnTimeout {
 }
 
 #[tokio::test(start_paused = true)]
-async fn repair4_call_timeout_retains_the_accepted_refusal_through_root_publication() {
+async fn call_timeout_retains_the_accepted_refusal_through_root_publication() {
     let (hub, mut callbacks) = CallbackHub::new();
     let sink = Arc::new(RootTerminalGate::default());
     let settled = Arc::new(Notify::new());

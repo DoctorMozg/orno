@@ -115,7 +115,7 @@ async fn protected_read_omits_text_when_continuation_exceeds_scan_bound() {
 }
 
 #[tokio::test]
-async fn u12_protected_read_combines_line_and_contiguous_recognizers() {
+async fn protected_read_combines_line_and_contiguous_recognizers() {
     let contents = concat!(
         "preface\nactivity-label\n",
         "sample entry for the fixture inventory\nrecord-label\n",
@@ -143,24 +143,24 @@ async fn u12_protected_read_combines_line_and_contiguous_recognizers() {
         output_cap: Some(MARKER_RESERVE_BYTES + "[protected line omitted]\n".len()),
         ..ToolInvocation::for_test_with_roots("call-1", &roots)
     };
-    let line_page = u12_protected_read_page(inv.clone(), 2, 1).await.unwrap();
+    let line_page = protected_read_page(inv.clone(), 2, 1).await.unwrap();
     assert_eq!(
         line_page,
         "[REDACTED:REGEX]\n[showing lines 2-2; the file continues, read on with offset=3]"
     );
-    let contiguous_page = u12_protected_read_page(inv.clone(), 3, 1).await.unwrap();
+    let contiguous_page = protected_read_page(inv.clone(), 3, 1).await.unwrap();
     let (body, marker) = contiguous_page.rsplit_once('\n').unwrap();
     assert_eq!(body, "[REDACTED:REGEX]");
     assert_eq!(
         marker,
         "[showing lines 3-3; the file continues, read on with offset=4]"
     );
-    let shared_page = u12_protected_read_page(inv.clone(), 5, 1).await.unwrap();
+    let shared_page = protected_read_page(inv.clone(), 5, 1).await.unwrap();
     assert_eq!(
         shared_page,
         "[REDACTED:REGEX]\n[showing lines 5-5; the file continues, read on with offset=6]"
     );
-    let repeated_page = u12_protected_read_page(inv, 7, 1).await.unwrap();
+    let repeated_page = protected_read_page(inv, 7, 1).await.unwrap();
     assert_eq!(
         repeated_page,
         "[REDACTED:REGEX]\n[showing lines 7-7; the file continues, read on with offset=8]"
@@ -168,7 +168,7 @@ async fn u12_protected_read_combines_line_and_contiguous_recognizers() {
 }
 
 #[test]
-fn u12_protected_read_rejects_unsupported_credential_context() {
+fn protected_read_rejects_unsupported_credential_context() {
     let unsupported = usize::try_from(MAX_FILE_BYTES).unwrap() * 2 + 1;
     let err = credential_context(unsupported).unwrap_err();
     let ToolError::PrivacyBlocked { decision } = err else {
@@ -182,7 +182,7 @@ fn u12_protected_read_rejects_unsupported_credential_context() {
 }
 
 #[tokio::test]
-async fn u12_protected_read_preserves_configured_block_rule() {
+async fn protected_read_preserves_configured_block_rule() {
     let tmp = tempfile::TempDir::new().unwrap();
     std::fs::write(
         tmp.path().join("ordinary.txt"),
@@ -205,7 +205,7 @@ async fn u12_protected_read_preserves_configured_block_rule() {
         ..ToolInvocation::for_test_with_roots("call-1", &roots)
     };
 
-    let err = u12_protected_read_page(inv, 2, 1).await.unwrap_err();
+    let err = protected_read_page(inv, 2, 1).await.unwrap_err();
     let ToolError::PrivacyBlocked { decision } = err else {
         panic!("expected configured rule to block Read, got {err:?}");
     };
@@ -224,7 +224,7 @@ async fn u12_protected_read_preserves_configured_block_rule() {
 }
 
 #[tokio::test]
-async fn u12_protected_read_keeps_separately_paged_and_joined_source_lines() {
+async fn protected_read_keeps_separately_paged_and_joined_source_lines() {
     let tmp = tempfile::TempDir::new().unwrap();
     std::fs::write(
         tmp.path().join("ordinary.txt"),
@@ -241,32 +241,30 @@ async fn u12_protected_read_keeps_separately_paged_and_joined_source_lines() {
         ..ToolInvocation::for_test_with_roots("call-1", &roots)
     };
 
-    let first = u12_protected_read_page(inv.clone(), 4, 1).await.unwrap();
+    let first = protected_read_page(inv.clone(), 4, 1).await.unwrap();
     assert_eq!(
         first,
         "label index\n[showing lines 4-4; the file continues, read on with offset=5]"
     );
-    let second = u12_protected_read_page(inv.clone(), 5, 1).await.unwrap();
+    let second = protected_read_page(inv.clone(), 5, 1).await.unwrap();
     assert_eq!(
         second,
         "étiquette catalogue\n[showing lines 5-5; the file continues, read on with offset=6]"
     );
-    let joined = u12_protected_read_page(inv.clone(), 4, 2).await.unwrap();
+    let joined = protected_read_page(inv.clone(), 4, 2).await.unwrap();
     assert_eq!(
         joined,
         "label index\nétiquette catalogue\n[showing lines 4-5; the file continues, read on with offset=6]"
     );
     for offset in [2, 6] {
-        let affected = u12_protected_read_page(inv.clone(), offset, 1)
-            .await
-            .unwrap();
+        let affected = protected_read_page(inv.clone(), offset, 1).await.unwrap();
         let (body, _) = affected.rsplit_once('\n').unwrap();
         assert_eq!(body, "[REDACTED:REGEX]", "{offset}");
     }
 }
 
 #[tokio::test]
-async fn u12_protected_read_composes_disjoint_policies_and_retains_safe_pages() {
+async fn protected_read_composes_disjoint_policies_and_retains_safe_pages() {
     let tmp = tempfile::TempDir::new().unwrap();
     std::fs::write(
         tmp.path().join("ordinary.txt"),
@@ -282,12 +280,12 @@ async fn u12_protected_read_composes_disjoint_policies_and_retains_safe_pages() 
         ..ToolInvocation::for_test_with_roots("call-1", &roots)
     };
 
-    let middle = u12_protected_read_page(inv.clone(), 3, 1).await.unwrap();
+    let middle = protected_read_page(inv.clone(), 3, 1).await.unwrap();
     assert_eq!(
         middle,
         "middle note\n[showing lines 3-3; the file continues, read on with offset=4]"
     );
-    let joined = u12_protected_read_page(inv, 1, 5).await.unwrap();
+    let joined = protected_read_page(inv, 1, 5).await.unwrap();
     assert_eq!(
         joined,
         "north gate\ntag:[REDACTED:REGEX]\nmiddle note\nlabel:***\nsouth gate\n"
@@ -295,7 +293,7 @@ async fn u12_protected_read_composes_disjoint_policies_and_retains_safe_pages() 
 }
 
 #[tokio::test]
-async fn u12_protected_read_retains_controls_around_overlapping_policies() {
+async fn protected_read_retains_controls_around_overlapping_policies() {
     let tmp = tempfile::TempDir::new().unwrap();
     std::fs::write(
         tmp.path().join("ordinary.txt"),
@@ -311,14 +309,14 @@ async fn u12_protected_read_retains_controls_around_overlapping_policies() {
         ..ToolInvocation::for_test_with_roots("call-1", &roots)
     };
 
-    let before = u12_protected_read_page(inv.clone(), 1, 1).await.unwrap();
+    let before = protected_read_page(inv.clone(), 1, 1).await.unwrap();
     assert_eq!(
         before,
         "west gate\n[showing lines 1-1; the file continues, read on with offset=2]"
     );
-    let after = u12_protected_read_page(inv.clone(), 3, 1).await.unwrap();
+    let after = protected_read_page(inv.clone(), 3, 1).await.unwrap();
     assert_eq!(after, "east gate\n");
-    let overlap = u12_protected_read_page(inv, 2, 1).await.unwrap();
+    let overlap = protected_read_page(inv, 2, 1).await.unwrap();
     let (body, marker) = overlap.rsplit_once('\n').unwrap();
     assert_eq!(body, "[REDACTED:REGEX]");
     assert_eq!(
@@ -331,7 +329,7 @@ async fn u12_protected_read_retains_controls_around_overlapping_policies() {
 #[case::short(false)]
 #[case::large(true)]
 #[tokio::test]
-async fn u12_protected_read_pages_ordinary_credential_only_files(#[case] large: bool) {
+async fn protected_read_pages_ordinary_credential_only_files(#[case] large: bool) {
     use std::io::Write as _;
 
     let tmp = tempfile::TempDir::new().unwrap();
@@ -364,25 +362,23 @@ async fn u12_protected_read_pages_ordinary_credential_only_files(#[case] large: 
         ..ToolInvocation::for_test_with_roots("call-1", &roots)
     };
 
-    let first = u12_protected_read_page(inv.clone(), 1, 1).await.unwrap();
+    let first = protected_read_page(inv.clone(), 1, 1).await.unwrap();
     assert_eq!(
         first,
         "abcdefghijklmnX\n[line 1 truncated to its first 16 bytes; read on with offset=2]"
     );
     assert!(first.len() <= cap);
-    let second = u12_protected_read_page(inv.clone(), 2, 1).await.unwrap();
+    let second = protected_read_page(inv.clone(), 2, 1).await.unwrap();
     assert_eq!(
         second,
         "déjà\n[showing lines 2-2; the file continues, read on with offset=3]"
     );
-    let last = u12_protected_read_page(inv, filler_lines + 3, 1)
-        .await
-        .unwrap();
+    let last = protected_read_page(inv, filler_lines + 3, 1).await.unwrap();
     assert_eq!(last, "最後\n");
 }
 
 #[tokio::test]
-async fn u12_protected_read_refuses_unavailable_configured_context() {
+async fn protected_read_refuses_unavailable_configured_context() {
     let tmp = tempfile::TempDir::new().unwrap();
     let line = "sample heading\n";
     let contents = line.repeat(privacy::MAX_PAYLOAD_BYTES / line.len() + 1);
@@ -395,7 +391,7 @@ async fn u12_protected_read_refuses_unavailable_configured_context() {
         ..ToolInvocation::for_test_with_roots("call-1", &roots)
     };
 
-    let err = u12_protected_read_page(inv, 1, 1).await.unwrap_err();
+    let err = protected_read_page(inv, 1, 1).await.unwrap_err();
     let ToolError::PrivacyBlocked { decision } = err else {
         panic!("expected a typed protection limit, got {err:?}");
     };

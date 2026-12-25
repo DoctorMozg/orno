@@ -55,7 +55,6 @@ fn executor(repo: &Path) -> WorktreeExecutor {
     )
 }
 
-// U5b Git publication test region begins.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_ref_advance_holds_the_same_gate_as_worktree_checkout() {
@@ -313,7 +312,6 @@ async fn wait_for_git_probe(marker: &Path) {
     .await
     .unwrap_or_else(|_| panic!("Git did not reach {}", marker.display()));
 }
-// U5b Git publication test region ends.
 
 #[tokio::test]
 async fn a_run_dir_inside_a_subdirectory_still_lands_in_the_common_git_dir() {

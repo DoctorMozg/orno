@@ -192,7 +192,7 @@ fn assert_ledger_and_provider_history(
 }
 
 #[tokio::test]
-async fn u11_embedder_ledger_receives_text_and_image_tool_results() {
+async fn embedder_ledger_receives_text_and_image_tool_results() {
     let image = ImagePart::base64("image/png", "iVBORw0KGgo=").expect("image fixture");
     let (approvals, mut pending) = mpsc::channel(1);
     let ledger = Arc::new(Ledger {

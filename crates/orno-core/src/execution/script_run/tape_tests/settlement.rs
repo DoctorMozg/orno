@@ -135,7 +135,7 @@ fn directly_rejected_settlement_exposes_an_eventless_reply() {
 }
 
 #[test]
-fn u20_pre_admission_rejection_yields_one_eventless_candidate_with_wide_id() {
+fn pre_admission_rejection_yields_one_eventless_candidate_with_wide_id() {
     let id = u64::from(u32::MAX) + 1;
     let external_id = serde_json::from_value(json!(id)).expect("Rust external ID supports u64");
     let (settlements, mut candidates) = tokio::sync::mpsc::unbounded_channel();

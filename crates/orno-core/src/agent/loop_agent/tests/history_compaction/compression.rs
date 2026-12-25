@@ -147,7 +147,7 @@ async fn eviction_across_the_pinned_task_summarizes_a_live_alias_with_its_active
 }
 
 #[tokio::test]
-async fn u11_paid_summary_compresses_the_same_logs_a_read_tool_preserves() {
+async fn paid_summary_compresses_the_same_logs_a_read_tool_preserves() {
     let log = "INFO production scheduler checked worker availability\n".repeat(14);
     let transport = Arc::new(CapturingTransport::new(vec![
         queued_turn("older"),

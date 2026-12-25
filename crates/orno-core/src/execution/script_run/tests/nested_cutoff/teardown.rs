@@ -62,7 +62,7 @@ async fn assert_cutoff_has_no_ticket(cutoff: crate::tool::DispatchCutoff) {
 }
 
 #[tokio::test(start_paused = true)]
-async fn repair4_post_seal_callback_drain_pairs_descendants_during_teardown() {
+async fn post_seal_callback_drain_pairs_descendants_during_teardown() {
     let (hub, mut callbacks) = CallbackHub::new();
     let sink = Arc::new(PostSealTerminalSink::default());
     let drained = Arc::new(Notify::new());

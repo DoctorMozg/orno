@@ -6,7 +6,7 @@ use super::*;
 #[case::eof("")]
 #[case::continuation("\nnext\n")]
 #[tokio::test]
-async fn review_0079_credential_page_keeps_the_safe_suffix(#[case] following: &str) {
+async fn credential_page_keeps_the_safe_suffix(#[case] following: &str) {
     let tmp = tempfile::TempDir::new().unwrap();
     let label = "fixture-registration-label";
     let source = format!("before\n{} inventory café{following}", [label; 5].join(" "));
@@ -19,7 +19,7 @@ async fn review_0079_credential_page_keeps_the_safe_suffix(#[case] following: &s
         ..ToolInvocation::for_test_with_roots("call-1", &roots)
     };
 
-    let out = u12_protected_read_page(inv.clone(), 2, 1).await.unwrap();
+    let out = protected_read_page(inv.clone(), 2, 1).await.unwrap();
     if following.is_empty() {
         assert_eq!(out, "*** *** *** *** *** inventory café");
     } else {
@@ -27,12 +27,12 @@ async fn review_0079_credential_page_keeps_the_safe_suffix(#[case] following: &s
             out,
             "*** *** *** *** *** inventory café\n[showing lines 2-2; the file continues, read on with offset=3]"
         );
-        assert_eq!(u12_protected_read_page(inv, 3, 1).await.unwrap(), "next\n");
+        assert_eq!(protected_read_page(inv, 3, 1).await.unwrap(), "next\n");
     }
 }
 
 #[tokio::test]
-async fn review_0079_credential_page_only_truncates_rendered_overflow() {
+async fn credential_page_only_truncates_rendered_overflow() {
     let tmp = tempfile::TempDir::new().unwrap();
     std::fs::write(
         tmp.path().join("ordinary.txt"),
@@ -48,7 +48,7 @@ async fn review_0079_credential_page_only_truncates_rendered_overflow() {
     };
 
     assert_eq!(
-        u12_protected_read_page(inv.clone(), 1, 1).await.unwrap(),
+        protected_read_page(inv.clone(), 1, 1).await.unwrap(),
         "tag *** ca\n[line 1 truncated to its first 10 bytes; read on with offset=2]"
     );
     let plain = ToolInvocation {
@@ -56,17 +56,14 @@ async fn review_0079_credential_page_only_truncates_rendered_overflow() {
         ..inv
     };
     assert_eq!(
-        u12_protected_read_page(plain.clone(), 1, 1).await.unwrap(),
+        protected_read_page(plain.clone(), 1, 1).await.unwrap(),
         "tag fixtur\n[line 1 truncated to its first 10 bytes; read on with offset=2]"
     );
-    assert_eq!(
-        u12_protected_read_page(plain, 2, 1).await.unwrap(),
-        "next\n"
-    );
+    assert_eq!(protected_read_page(plain, 2, 1).await.unwrap(), "next\n");
 }
 
 #[tokio::test]
-async fn review_0079_credential_page_blocks_an_unsettled_line_at_the_scan_limit() {
+async fn credential_page_blocks_an_unsettled_line_at_the_scan_limit() {
     let tmp = tempfile::TempDir::new().unwrap();
     let path = tmp.path().join("ordinary.txt");
     std::fs::write(&path, vec![b'a'; byte_budget(None) + 1]).unwrap();
@@ -78,8 +75,8 @@ async fn review_0079_credential_page_blocks_an_unsettled_line_at_the_scan_limit(
         ..ToolInvocation::for_test_with_roots("call-1", &roots)
     };
 
-    let result = u12_protected_read_page(inv, 1, 1).await;
-    assert_review_0079_protection_limit(&result);
+    let result = protected_read_page(inv, 1, 1).await;
+    assert_protection_limit(&result);
 }
 
 #[rstest::rstest]
@@ -139,10 +136,10 @@ async fn credential_page_continues_at_default_scan_limit() {
         format!("[showing lines 1-{lines}; the file continues, read on with offset={next}]");
     assert!(result.ends_with(&marker));
     assert_eq!(result.lines().count(), lines + 1);
-    assert_eq!(u12_protected_read_page(inv, next, 1).await.unwrap(), line);
+    assert_eq!(protected_read_page(inv, next, 1).await.unwrap(), line);
 }
 
-fn assert_review_0079_protection_limit(result: &Result<String, ToolError>) {
+fn assert_protection_limit(result: &Result<String, ToolError>) {
     assert!(
         matches!(
             result,
@@ -157,7 +154,7 @@ fn assert_review_0079_protection_limit(result: &Result<String, ToolError>) {
     );
 }
 
-fn render_review_0079_credential_page(page: &CredentialPage) -> Result<String, ToolError> {
+fn render_credential_page(page: &CredentialPage) -> Result<String, ToolError> {
     let window = Window {
         first_line: 3,
         max_lines: Some(1),
@@ -170,7 +167,7 @@ fn render_review_0079_credential_page(page: &CredentialPage) -> Result<String, T
 #[rstest::rstest]
 #[case::valid("aé界z".as_bytes(), 1..6, "é界")]
 #[case::lossy(b"a\xff\xc3\xa9\xf0\x9f!", 1..6, "\u{fffd}é\u{fffd}")]
-fn review_0079_credential_page_decodes_complete_units(
+fn credential_page_decodes_complete_units(
     #[case] bytes: &[u8],
     #[case] selected: Range<usize>,
     #[case] expected: &str,
@@ -182,14 +179,14 @@ fn review_0079_credential_page_decodes_complete_units(
         end_of_file: true,
         end: WindowEnd::Eof,
     };
-    assert_eq!(render_review_0079_credential_page(&page).unwrap(), expected);
+    assert_eq!(render_credential_page(&page).unwrap(), expected);
 }
 
 #[rstest::rstest]
 #[case::split_scalar_at_start("aéwxyz".as_bytes(), 2..3)]
 #[case::split_scalar_at_end("abcézwx".as_bytes(), 0..4)]
 #[case::split_malformed_unit(b"a\xf0\x9fxyz", 2..3)]
-fn review_0079_credential_page_rejects_split_decoded_units(
+fn credential_page_rejects_split_decoded_units(
     #[case] bytes: &[u8],
     #[case] selected: Range<usize>,
 ) {
@@ -200,11 +197,11 @@ fn review_0079_credential_page_rejects_split_decoded_units(
         end_of_file: true,
         end: WindowEnd::Eof,
     };
-    assert_review_0079_protection_limit(&render_review_0079_credential_page(&page));
+    assert_protection_limit(&render_credential_page(&page));
 }
 
 #[test]
-fn review_0079_credential_page_handles_empty_eof() {
+fn credential_page_handles_empty_eof() {
     let page = CredentialPage {
         bytes: b"before\n".to_vec(),
         selected: 7..7,
@@ -212,11 +209,11 @@ fn review_0079_credential_page_handles_empty_eof() {
         end_of_file: true,
         end: WindowEnd::Eof,
     };
-    assert_eq!(render_review_0079_credential_page(&page).unwrap(), "");
+    assert_eq!(render_credential_page(&page).unwrap(), "");
 }
 
 #[test]
-fn review_0079_credential_page_rejects_empty_continuation() {
+fn credential_page_rejects_empty_continuation() {
     let page = CredentialPage {
         bytes: b"next\n".to_vec(),
         selected: 0..0,
@@ -224,11 +221,11 @@ fn review_0079_credential_page_rejects_empty_continuation() {
         end_of_file: false,
         end: WindowEnd::More,
     };
-    assert_review_0079_protection_limit(&render_review_0079_credential_page(&page));
+    assert_protection_limit(&render_credential_page(&page));
 }
 
 #[test]
-fn review_0079_credential_page_keeps_a_progressing_continuation() {
+fn credential_page_keeps_a_progressing_continuation() {
     let page = CredentialPage {
         bytes: "café\nnext\n".as_bytes().to_vec(),
         selected: 0..6,
@@ -237,7 +234,7 @@ fn review_0079_credential_page_keeps_a_progressing_continuation() {
         end: WindowEnd::More,
     };
     assert_eq!(
-        render_review_0079_credential_page(&page).unwrap(),
+        render_credential_page(&page).unwrap(),
         "café\n[showing lines 3-3; the file continues, read on with offset=4]"
     );
 }
