@@ -1,4 +1,5 @@
-use super::{StderrReader, missing_mcp_auth_message};
+use super::config::missing_mcp_auth_message;
+use super::process::StderrReader;
 
 #[tokio::test]
 async fn shutdown_joins_or_aborts_stderr_reader() {

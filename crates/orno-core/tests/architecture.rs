@@ -53,8 +53,6 @@ const OVERSIZED_FILES: &[(&str, usize)] = &[
     ("orno-core/src/execution/script_run/tape/mod.rs", 410),
     ("orno-core/src/execution/script_run/tape/recorder.rs", 489),
     ("orno-core/src/execution/script_run/tape/replay.rs", 1_011),
-    ("orno-core/src/mcp/rmcp_client.rs", 1_200),
-    ("orno-core/src/mcp/rmcp_client/oauth.rs", 636),
     ("orno-core/src/node/command_tool.rs", 413),
     ("orno-core/src/node/merge.rs", 905),
     ("orno-core/src/node/shell.rs", 401),
