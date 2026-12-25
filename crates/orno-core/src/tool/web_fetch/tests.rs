@@ -5,9 +5,11 @@ mod privacy;
 mod redirects;
 mod resolver;
 
+use super::response::MAX_BODY_BYTES;
 use super::*;
+use crate::events::ToolDenialCode;
 use crate::test_support::scoped_dispatch::scoped_dispatch;
-use crate::tool::net_guard::HostResolver;
+use crate::tool::net_guard::{DomainRules, HostResolver};
 use rstest::rstest;
 use serde_json::json;
 use std::net::IpAddr;
