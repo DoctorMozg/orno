@@ -1,3 +1,4 @@
+use super::super::super::{ToolInvocation, protect_jail_diagnostic};
 use super::*;
 use crate::error::RecoverableKind;
 

@@ -2,10 +2,12 @@ use std::path::{Path, PathBuf};
 
 use tempfile::TempDir;
 
+use super::walk::search_files_capped;
 use super::{
-    IGNORED_ENTRY_LIMIT, PathMatcher, Root, SKIPPED_COUNT_CAP, SearchPolicy, Skipped, display_path,
-    fixtures, measurement, push_skipped_line, search_files, search_files_capped,
+    IGNORED_ENTRY_LIMIT, PathMatcher, SKIPPED_COUNT_CAP, Skipped, display_path, fixtures,
+    measurement, push_skipped_line, search_files,
 };
+use crate::pipeline::{Root, SearchPolicy};
 
 fn tree_of(files: &[&str]) -> TempDir {
     let tmp = TempDir::new().expect("create tempdir");
@@ -350,7 +352,7 @@ fn stopped_ordered_search_bounds_footer_only_directory_entries() {
 fn stopped_ordered_search_stops_reading_the_directory_when_the_count_caps() {
     let tree = tree_of(&["a.rs", "z/one.rs", "z/two.rs", "z/three.rs", "z/four.rs"]);
     std::fs::write(tree.path().join(".gitignore"), "z/*.rs\n").unwrap();
-    let search = super::Search {
+    let search = super::walk::Search {
         root: tree.path(),
         matcher: None,
         policy: SearchPolicy::default(),

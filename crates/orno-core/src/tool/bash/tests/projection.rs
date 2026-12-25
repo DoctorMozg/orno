@@ -1,6 +1,9 @@
 //! Output shortened to its failure evidence.
 
+use super::super::capture::capture_command;
 use super::*;
+use crate::util::child_guard::Finished;
+use tokio::process::Command;
 
 async fn capture_large_cargo_failure(stderr_variant: &str, status_width: &str) -> BashCapture {
     let script = r#"

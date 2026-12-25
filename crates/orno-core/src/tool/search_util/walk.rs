@@ -1,38 +1,42 @@
-//! Walk, glob and path-display helpers shared by `Grep` and `Glob`.
+//! Directory traversal, `.gitignore` matching, and bounded skipped-path probing.
 
-use std::fmt::Write as _;
 use std::fs::{self, DirEntry, FileType, ReadDir};
 use std::io;
 use std::path::{Path, PathBuf};
 
-use globset::{Glob, GlobBuilder, GlobMatcher};
 use ignore::{IncrementalIgnore, WalkBuilder};
-use tracing::{debug, warn};
 
-use super::fs_util::run_blocking;
-use crate::error::ToolError;
-use crate::pipeline::{Root, SearchPolicy};
+use crate::pipeline::SearchPolicy;
 
-/// Most ignored paths a search counts; past it the skipped line reads `N+`.
-pub(super) const SKIPPED_COUNT_CAP: usize = 10_000;
+#[cfg(all(test, debug_assertions))]
+use super::NORMAL_READ_DIR_ENTRIES;
+#[cfg(test)]
+use super::measurement;
+use super::{FOOTER_WALK_LIMIT, IGNORED_ENTRY_LIMIT, PathMatcher, SKIPPED_COUNT_CAP};
 
-/// Raw directory entries the optional count may inspect across all ignored subtrees.
-const IGNORED_ENTRY_LIMIT: usize = 1_024;
+macro_rules! search_warn {
+    ($($tt:tt)*) => {
+        tracing::warn!(target: "orno_core::tool::search_util", $($tt)*)
+    };
+}
 
-/// Directory opens and entry reads allowed in the normal walk after ordered results stop.
-const FOOTER_WALK_LIMIT: usize = 100_000;
+macro_rules! search_debug {
+    ($($tt:tt)*) => {
+        tracing::event!(target: "orno_core::tool::search_util", tracing::Level::DEBUG, $($tt)*)
+    };
+}
 
 /// Paths the ignore rules kept out of a search.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(super) struct Skipped {
+pub(in crate::tool) struct Skipped {
     /// Ignored paths counted before the count stopped.
-    pub(super) paths: usize,
+    pub(in crate::tool) paths: usize,
     /// The count stopped early, at the count cap or the entry limit, so `paths` is a lower bound.
-    pub(super) capped: bool,
+    pub(in crate::tool) capped: bool,
 }
 
 /// Visit all matches without sorting or collecting them.
-pub(super) fn visit_files(
+pub(in crate::tool) fn visit_files(
     root: &Path,
     policy: SearchPolicy,
     matcher: Option<&PathMatcher>,
@@ -52,7 +56,7 @@ pub(super) fn visit_files(
 #[cfg(test)]
 /// Select files with one normal walk and optionally count matches under ignored paths.
 /// Callers sort the selected paths in their output order.
-pub(super) fn search_files(
+pub(in crate::tool) fn search_files(
     root: &Path,
     policy: SearchPolicy,
     matcher: Option<&PathMatcher>,
@@ -61,7 +65,7 @@ pub(super) fn search_files(
 }
 
 /// Visit matches in path component order. A stopped visitor only leaves footer work.
-pub(super) fn visit_ordered_files(
+pub(in crate::tool) fn visit_ordered_files(
     root: &Path,
     policy: SearchPolicy,
     matcher: Option<&PathMatcher>,
@@ -76,7 +80,7 @@ pub(super) fn visit_ordered_files(
 }
 
 #[cfg(test)]
-fn search_files_capped(
+pub(super) fn search_files_capped(
     root: &Path,
     policy: SearchPolicy,
     matcher: Option<&PathMatcher>,
@@ -101,14 +105,14 @@ struct WalkEntry {
     hidden_ancestor: bool,
 }
 
-struct Search<'a> {
-    root: &'a Path,
-    matcher: Option<&'a PathMatcher>,
-    policy: SearchPolicy,
+pub(super) struct Search<'a> {
+    pub(super) root: &'a Path,
+    pub(super) matcher: Option<&'a PathMatcher>,
+    pub(super) policy: SearchPolicy,
 }
 
 impl Search<'_> {
-    fn walk(
+    pub(super) fn walk(
         &self,
         ordered: bool,
         count_cap: usize,
@@ -120,9 +124,9 @@ impl Search<'_> {
         let Ok(kind) = self
             .root
             .symlink_metadata()
-            .inspect_err(
-                |error| warn!(%error, path = %self.root.display(), "could not inspect search root"),
-            )
+            .inspect_err(|error| {
+                search_warn!(%error, path = %self.root.display(), "could not inspect search root");
+            })
             .map(|metadata| metadata.file_type())
         else {
             return Skipped::default();
@@ -168,7 +172,7 @@ impl Search<'_> {
                 probe.footer_steps_left = Some(FOOTER_WALK_LIMIT);
             }
         }
-        debug!(
+        search_debug!(
             search.skipped = probe.skipped.paths,
             search.skipped_capped = probe.skipped.capped,
             "counted paths skipped by ignore rules"
@@ -207,7 +211,7 @@ impl Search<'_> {
             let rule = ignore.as_mut().map(|ignore| {
                 let (rule, error) = ignore.matched_with_errors(relative, kind.is_dir());
                 if let Some(error) = error {
-                    warn!(%error, "could not load some ignore rules during tool walk");
+                    search_warn!(%error, "could not load some ignore rules during tool walk");
                 }
                 rule
             });
@@ -341,22 +345,22 @@ impl SkippedProbe<'_> {
 
 fn read_dir(path: &Path) -> Option<ReadDir> {
     fs::read_dir(path)
-        .inspect_err(
-            |error| warn!(%error, path = %path.display(), "could not open search directory"),
-        )
+        .inspect_err(|error| {
+            search_warn!(%error, path = %path.display(), "could not open search directory");
+        })
         .ok()
 }
 
 fn search_entry(entry: io::Result<DirEntry>) -> Option<(DirEntry, FileType)> {
     let entry = entry
-        .inspect_err(|error| warn!(%error, "skipping unreadable entry during tool walk"))
+        .inspect_err(|error| search_warn!(%error, "skipping unreadable entry during tool walk"))
         .ok()?;
     if entry.file_name() == ".git" {
         return None;
     }
     let kind = entry
         .file_type()
-        .inspect_err(|error| warn!(%error, "could not inspect search entry"))
+        .inspect_err(|error| search_warn!(%error, "could not inspect search entry"))
         .ok()?;
     (kind.is_dir() || kind.is_file()).then_some((entry, kind))
 }
@@ -375,135 +379,3 @@ fn is_hidden(entry: &DirEntry) -> bool {
     }
     entry.file_name().as_encoded_bytes().starts_with(b".")
 }
-
-#[cfg(all(test, debug_assertions))]
-thread_local! {
-    static NORMAL_READ_DIR_ENTRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-#[cfg(test)]
-mod measurement;
-
-/// Add the skipped count or incomplete marker, preserving the trailing newline.
-pub(super) fn push_skipped_line(out: &mut String, skipped: Skipped) {
-    if skipped.paths == 0 && !skipped.capped {
-        return;
-    }
-    let ended_with_newline = out.ends_with('\n');
-    if !out.is_empty() && !ended_with_newline {
-        out.push('\n');
-    }
-    if skipped.paths == 0 {
-        out.push_str("(ignored-path count incomplete)");
-    } else {
-        let plus = if skipped.capped { "+" } else { "" };
-        let _ = write!(
-            out,
-            "({}{plus} paths skipped by ignore rules)",
-            skipped.paths
-        );
-    }
-    if ended_with_newline {
-        out.push('\n');
-    }
-}
-
-/// Compiled glob applied to a file's path relative to the search directory.
-pub(super) struct PathMatcher {
-    matcher: GlobMatcher,
-    name_only: bool,
-    directory_prefix: PathBuf,
-}
-
-impl PathMatcher {
-    /// `bare_matches_name` makes a pattern without `/` match the file name
-    /// at any depth, like `rg --glob`; otherwise the whole relative path
-    /// must match.
-    pub(super) fn new(
-        tool: &str,
-        pattern: &str,
-        bare_matches_name: bool,
-    ) -> Result<Self, ToolError> {
-        let glob: Glob = GlobBuilder::new(pattern)
-            .literal_separator(true)
-            .build()
-            .map_err(|e| ToolError::InvalidArgs {
-                name: tool.to_string(),
-                message: format!("invalid glob `{pattern}`: {e}"),
-            })?;
-        Ok(Self {
-            matcher: glob.compile_matcher(),
-            name_only: bare_matches_name && !pattern.contains('/'),
-            directory_prefix: literal_directory_prefix(pattern),
-        })
-    }
-
-    fn wants_directory(&self, relative: &Path) -> bool {
-        relative.starts_with(&self.directory_prefix) || self.directory_prefix.starts_with(relative)
-    }
-
-    pub(super) fn is_match(&self, search_dir: &Path, file: &Path) -> bool {
-        let relative = file.strip_prefix(search_dir).unwrap_or(file);
-        if self.name_only {
-            return relative
-                .file_name()
-                .is_some_and(|name| self.matcher.is_match(name));
-        }
-        // A search path that is itself a file strips to an empty path.
-        if relative.as_os_str().is_empty() {
-            return file
-                .file_name()
-                .is_some_and(|name| self.matcher.is_match(name));
-        }
-        self.matcher.is_match(relative)
-    }
-}
-
-fn literal_directory_prefix(pattern: &str) -> PathBuf {
-    let Some((directories, _)) = pattern.rsplit_once('/') else {
-        return PathBuf::new();
-    };
-    directories
-        .split('/')
-        .take_while(|component| {
-            !matches!(*component, "" | "." | "..")
-                && !component.bytes().any(|byte| b"*?[]{}\\".contains(&byte))
-        })
-        .collect()
-}
-
-/// Render `file` for the model: relative to `roots[0]` (what `Read` and the
-/// other tools resolve relative paths against), absolute under any other root.
-pub(super) fn display_path(file: &Path, primary_root: &Path) -> String {
-    file.strip_prefix(primary_root)
-        .unwrap_or(file)
-        .display()
-        .to_string()
-}
-
-/// Resolve the display prefix on the same blocking task that walks the search root.
-pub(super) async fn run_search<T: Send + 'static>(
-    tool: &'static str,
-    roots: &[Root],
-    requested: &str,
-    search: PathBuf,
-    scan: impl FnOnce(&Path, &Path) -> Result<T, ToolError> + Send + 'static,
-) -> Result<T, ToolError> {
-    let primary = (requested != ".").then(|| roots[0].path().to_path_buf());
-    run_blocking(tool, move || {
-        let primary = primary
-            .map(|root| {
-                root.canonicalize()
-                    .map_err(|error| ToolError::from_io(tool, &root.display().to_string(), error))
-            })
-            .transpose()?;
-        scan(&search, primary.as_deref().unwrap_or(&search))
-    })
-    .await
-}
-
-#[cfg(test)]
-pub(super) mod fixtures;
-
-#[cfg(test)]
-mod tests;

@@ -4,6 +4,7 @@ mod root_modes;
 mod several_roots;
 
 use super::*;
+use crate::pipeline::RootMode;
 use std::fs;
 
 fn assert_denied(got: Result<PathBuf, ToolError>, want: ToolDenialCode) -> String {
