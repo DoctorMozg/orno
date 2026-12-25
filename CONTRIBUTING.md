@@ -94,7 +94,7 @@ WHY, not WHAT. `pub` items in `orno-core` carry doc comments. No section-header 
 
 ## Testing
 
-CLI integration tests live in `crates/orno-cli/tests/` and use `assert_cmd` + `predicates`. `tests/cli.rs` is the template, so copy its pattern.
+CLI integration tests live in `crates/orno-cli/tests/` and use `assert_cmd` + `predicates`. `tests/cli/run.rs` is the template, so copy its pattern.
 
 Event-stream tests use `insta` YAML snapshots with the standard redaction filters for `run_id` (ULID) and timestamps (RFC 3339).
 
