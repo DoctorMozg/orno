@@ -1,6 +1,7 @@
 //! Keeps the module layering and file sizes from getting worse.
 //!
-//! Both tables list what still breaks the rules. Lower or remove entries, never raise or add one.
+//! `LAYERS` fixes the import order with no cycles; `OVERSIZED_FILES` lists the files
+//! still over the line limit. Lower or remove entries, never raise or add one.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -9,7 +10,7 @@ use std::path::{Path, PathBuf};
 use rstest::rstest;
 
 /// Modules of `orno-core`, lowest first. A module may import only those before it.
-const LAYERS: [&str; 16] = [
+const LAYERS: [&str; 17] = [
     "vocab",
     "error",
     "util",
@@ -22,14 +23,12 @@ const LAYERS: [&str; 16] = [
     "pipeline",
     "mcp",
     "tool",
+    "validate",
     "agent",
     "node",
     "script",
     "execution",
 ];
-
-/// Imports that point up the layers: importer, imported module, number of files that do it.
-const UPWARD_IMPORTS: &[(&str, &str, usize)] = &[("pipeline", "tool", 1)];
 
 const MAX_PRODUCTION_LINES: usize = 400;
 
@@ -70,10 +69,9 @@ const OVERSIZED_FILES: &[(&str, usize)] = &[
     ("orno-core/src/node/merge.rs", 905),
     ("orno-core/src/node/shell.rs", 401),
     ("orno-core/src/node/worktree.rs", 659),
-    ("orno-core/src/pipeline/checks.rs", 1_157),
     ("orno-core/src/pipeline/mask.rs", 1_065),
     ("orno-core/src/pipeline/schema.rs", 807),
-    ("orno-core/src/pipeline/spec.rs", 1_005),
+    ("orno-core/src/pipeline/spec.rs", 601),
     ("orno-core/src/sandbox/mod.rs", 616),
     ("orno-core/src/script/jail.rs", 768),
     ("orno-core/src/script/mod.rs", 505),
@@ -89,14 +87,11 @@ const OVERSIZED_FILES: &[(&str, usize)] = &[
     ("orno-core/src/tool/search_util.rs", 500),
     ("orno-core/src/tool/web_fetch.rs", 523),
     ("orno-core/src/util/child_guard.rs", 481),
+    ("orno-core/src/validate/mod.rs", 1_147),
 ];
 
 #[test]
 fn modules_import_only_lower_layers() {
-    let allowed: BTreeMap<_, _> = UPWARD_IMPORTS
-        .iter()
-        .map(|&(from, to, files)| ((from.to_owned(), to.to_owned()), files))
-        .collect();
     let mut found: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
     for source in production_sources("orno-core") {
         let from = source.top_module();
@@ -116,29 +111,12 @@ fn modules_import_only_lower_layers() {
         }
     }
 
-    let mut problems = Vec::new();
-    for ((from, to), files) in &found {
-        let limit = allowed
-            .get(&(from.clone(), to.clone()))
-            .copied()
-            .unwrap_or(0);
-        if files.len() > limit {
-            problems.push(format!(
-                "`{from}` may import `{to}` from {limit} files, found {}: {files:?}",
-                files.len()
-            ));
-        }
-    }
-    for ((from, to), limit) in &allowed {
-        let count = found
-            .get(&(from.clone(), to.clone()))
-            .map_or(0, BTreeSet::len);
-        if count < *limit {
-            problems.push(format!(
-                "lower the `{from}` -> `{to}` entry from {limit} to {count}"
-            ));
-        }
-    }
+    let problems: Vec<_> = found
+        .iter()
+        .map(|((from, to), files)| {
+            format!("`{from}` must not import higher layer `{to}`: {files:?}")
+        })
+        .collect();
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
 

@@ -36,6 +36,7 @@ pub mod tool;
     )
 )]
 pub(crate) mod util;
+pub(crate) mod validate;
 pub(crate) mod vocab;
 
 pub use error::{
