@@ -1,6 +1,30 @@
-//! Shared privacy decision types carried by error variants and policy results.
+//! Shared privacy decision and boundary types carried across layers.
 
 use serde::Serialize;
+use serde_json::Value;
+
+/// A complete payload, or a source the caller could not safely inspect.
+/// Pass structured data as JSON and classify parse failures as `Malformed`.
+#[non_exhaustive]
+pub enum Payload<'a> {
+    Json(&'a mut Value),
+    Text(&'a mut String),
+    Malformed,
+}
+
+/// Constraints at the sink. Use `Identity` for a standalone target, command,
+/// protocol identifier or schema. Structured callers can protect subtrees
+/// with RFC 6901 pointers and supply a boolean schema check without diagnostics.
+#[derive(Clone, Copy)]
+#[non_exhaustive]
+pub enum Boundary<'a> {
+    Content,
+    Identity,
+    Structured {
+        protected: &'a [&'a str],
+        is_valid: &'a dyn Fn(&Value) -> bool,
+    },
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]

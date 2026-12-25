@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use super::*;
 use crate::events::Redactor;
 use crate::middleware::ResolvedMiddleware;
+use crate::middleware::privacy::apply;
 
 const EMAIL: &str = "synthetic@example.test";
 const EMAIL_MARKER: &str = "[REDACTED:EMAIL]";

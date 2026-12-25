@@ -24,14 +24,12 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
+pub use crate::middleware::privacy::protect_diagnostic_with_snapshot;
 pub use event::{CallMetadata, Event, MergeStatus, RunUsage};
 pub use failure::{BudgetKind, LlmFailure, NodeFailure, RunFailure, ToolDenialCode};
 pub use git_sink::GitEventSink;
 pub use in_memory_sink::InMemorySink;
-pub use redactor::{
-    DeltaRedactor, RedactionSnapshot, Redactor, protect_diagnostic_with_snapshot,
-    valid_output_schema,
-};
+pub use redactor::{DeltaRedactor, RedactionSnapshot, Redactor, valid_output_schema};
 pub use sink::EventSink;
 pub use streaming_sink::StreamingSink;
 

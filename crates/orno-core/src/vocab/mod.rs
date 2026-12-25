@@ -16,7 +16,7 @@ pub use llm::{
     CacheTtl, Effort, EffortResolution, EndpointOverride, PromptCacheSettings, ReportedUsage,
     RetryPolicy, Usage,
 };
-pub use privacy::{BlockReason, Decision, Disposition, EntityType, RuleCount};
+pub use privacy::{BlockReason, Boundary, Decision, Disposition, EntityType, Payload, RuleCount};
 pub use root::{Root, RootMode};
 pub(crate) use tool::builtin_descriptor;
 pub use tool::{

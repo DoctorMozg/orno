@@ -20,6 +20,7 @@ pub mod mcp;
 pub mod middleware;
 pub mod node;
 pub mod pipeline;
+pub(crate) mod privacy;
 pub mod sandbox;
 #[cfg(feature = "script")]
 pub mod script;

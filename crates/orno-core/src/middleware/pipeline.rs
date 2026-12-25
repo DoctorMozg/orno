@@ -252,4 +252,4 @@ fn settle(stage: &dyn MiddlewareStage, outcome: StageOutcome) -> Result<(), Stag
 }
 
 #[cfg(test)]
-pub(crate) mod counters;
+pub(crate) use crate::util::test_counters as counters;

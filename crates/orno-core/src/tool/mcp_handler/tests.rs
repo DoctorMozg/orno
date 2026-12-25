@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use serde_json::json;
@@ -6,7 +7,7 @@ use super::*;
 use crate::error::McpError;
 use crate::events::InMemorySink;
 use crate::mcp::{McpTool, McpToolCallResult};
-use crate::middleware::privacy::{PiiSettings, PrivacyAction, Recognizer};
+use crate::middleware::privacy::{BlockReason, PiiSettings, PrivacyAction, Recognizer};
 
 #[rstest::rstest]
 #[case::copy_before_stalled_scan(true)]
@@ -52,6 +53,7 @@ fn plain_reply_deduplicates_a_document_split_across_blocks() {
 fn failed_value_and_syntax_checks_share_the_same_read_budget() {
     use serde::de::IgnoredAny;
 
+    use crate::privacy::mcp_json::scan_error_decision;
     use crate::util::json_scan::scan_prefix;
 
     let incomplete = r#"{"label":"unfinished"#;

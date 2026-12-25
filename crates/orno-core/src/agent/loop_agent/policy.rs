@@ -11,16 +11,16 @@ use serde_json::Value;
 
 use crate::agent::AgentPublications;
 use crate::error::{AgentError, RecoverableKind, ToolError};
-use crate::events::redactor::Keep;
-use crate::events::{Event, ToolDenialCode};
+use crate::events::{Event, ToolDenialCode, redactor::Keep};
 use crate::llm::{ImagePart, OrnoChatToolCall};
 use crate::middleware::ResolvedMiddleware;
 use crate::middleware::privacy::{BlockReason, Boundary, Decision, Disposition, Payload};
+use crate::middleware::privacy::{check_json_cap, check_rendered_json};
 use crate::pipeline::{AgentPolicy, DenialRecovery};
 use crate::tool::net_guard::{first_blocked_ip, is_blocked_ip, literal_ip};
 use crate::tool::{
     DomainRules, DomainVerdict, ToolEffects, ToolHandler, ToolInvocation, ToolOutput,
-    check_json_cap, check_rendered_json, request_timed_out,
+    request_timed_out,
 };
 
 use super::LoopAgent;

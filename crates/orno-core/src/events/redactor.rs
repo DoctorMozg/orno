@@ -11,7 +11,7 @@
 //! created by replacement or omission are checked with the same matcher.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::ops::Range;
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard};
@@ -21,8 +21,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE_NO_PAD};
 use serde_json::{Map, Value};
 
-use crate::middleware::ResolvedMiddleware;
-use crate::middleware::privacy::{self, Boundary, Disposition, Payload};
+use crate::vocab::Boundary;
 
 use super::{TRUNCATION_MARKER, truncate_excerpt, truncate_tail};
 
@@ -604,40 +603,6 @@ impl RedactionSnapshot<'_> {
     }
 }
 
-/// Fixed replacement when privacy policy blocks or omits a script diagnostic.
-const OMITTED_DIAGNOSTIC: &str = "script diagnostic details omitted by privacy policy";
-
-/// Protect a script or protocol diagnostic using an already-held redaction snapshot.
-///
-/// Applies `metadata_only` omission, `Boundary::Content` PII rules alongside
-/// snapshot secret redaction (including marker-collision stability checks), and
-/// a single final `truncate_excerpt(..., max_output_bytes)` pass without
-/// re-entering [`Redactor`]'s lock.
-#[must_use]
-pub fn protect_diagnostic_with_snapshot(
-    raw: &str,
-    snapshot: &RedactionSnapshot<'_>,
-    defaults: &ResolvedMiddleware,
-    metadata_only: bool,
-    max_output_bytes: usize,
-) -> String {
-    if metadata_only {
-        return OMITTED_DIAGNOSTIC.to_owned();
-    }
-    if defaults.pii.is_some() {
-        let (decision, replacement) =
-            privacy::evaluate_text_with_snapshot(raw, Boundary::Content, defaults, snapshot);
-        if let Disposition::Blocked(reason) = decision.disposition {
-            tracing::debug!(?reason, "privacy protected a diagnostic");
-            return OMITTED_DIAGNOSTIC.to_owned();
-        }
-        let allowed = replacement.as_deref().unwrap_or(raw);
-        return truncate_excerpt(allowed, max_output_bytes);
-    }
-    let redacted = snapshot.redact(raw);
-    truncate_excerpt(&redacted, max_output_bytes)
-}
-
 /// Check a redacted agent result against its declared output schema.
 #[must_use]
 pub fn valid_output_schema(schema: &Value, output: &Value) -> bool {
@@ -645,70 +610,7 @@ pub fn valid_output_schema(schema: &Value, output: &Value) -> bool {
 }
 
 impl Redactor {
-    /// Collect known secret values for this plan, using the caller's environment lookup.
-    /// Identical names in different sources can contribute distinct values.
-    #[must_use]
-    pub fn for_pipeline(
-        spec: &crate::pipeline::PipelineSpec,
-        secrets: &BTreeMap<String, String>,
-        lookup: impl Fn(&str) -> Option<String>,
-    ) -> Self {
-        let values = Self::pipeline_values(spec, secrets, lookup);
-        Self::from_secret_values(values.iter().map(String::as_str))
-    }
-
-    pub(crate) fn pipeline_values(
-        spec: &crate::pipeline::PipelineSpec,
-        secrets: &BTreeMap<String, String>,
-        lookup: impl Fn(&str) -> Option<String>,
-    ) -> BTreeSet<String> {
-        use crate::pipeline::credential_env_key;
-        use crate::pipeline::secret::opaque_env_value;
-
-        let mut values: BTreeSet<_> = secrets.values().cloned().collect();
-        values.extend(spec.literal_credentials().into_values());
-        let provider_keys: BTreeSet<_> = spec
-            .agents
-            .values()
-            .filter_map(|agent| crate::llm::provider_api_key_env(&agent.provider))
-            .collect();
-        let names: BTreeSet<_> = provider_keys
-            .iter()
-            .copied()
-            .chain(
-                spec.agents
-                    .values()
-                    .flat_map(|agent| agent.policy.bash_env.pass.iter().map(String::as_str)),
-            )
-            .collect();
-        for name in names {
-            if let Some(value) = lookup(name)
-                && (provider_keys.contains(name)
-                    || credential_env_key(name)
-                    || opaque_env_value(&value))
-            {
-                values.insert(value);
-            }
-        }
-        values
-    }
-
-    /// Protect a complete JSON value before any caller formats or caps it.
-    /// Return false for a blocked boundary; the value then remains intact.
-    pub fn protect_json(
-        &self,
-        value: &mut Value,
-        policy: &ResolvedMiddleware,
-        boundary: Boundary<'_>,
-    ) -> bool {
-        if policy.pii.is_some() {
-            let decision = privacy::apply(Payload::Json(value), boundary, policy, Some(self));
-            if let Disposition::Blocked(reason) = decision.disposition {
-                tracing::debug!(?reason, "privacy protected a host value");
-                return false;
-            }
-            return true;
-        }
+    pub(crate) fn protect_json_secrets(&self, value: &mut Value, boundary: Boundary<'_>) -> bool {
         RedactionSnapshot(&self.current()).protect_json(value, boundary)
     }
 
