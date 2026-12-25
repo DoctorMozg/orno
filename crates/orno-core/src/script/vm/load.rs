@@ -16,16 +16,7 @@ use super::guards::{Guards, Phase, SavedFailure};
 use super::realm::Loaded;
 
 fn check_load_guards(guards: &Guards) -> Result<(), ScriptError> {
-    if guards.watchdog.cancelled() {
-        return Err(ScriptError::Cancelled);
-    }
-    if guards.watchdog.expired() {
-        return Err(ScriptError::Timeout {
-            phase: "module load",
-            limit: guards.limits.load_deadline,
-        });
-    }
-    Ok(())
+    guards.interruption(Phase::Load).map_or(Ok(()), Err)
 }
 
 enum ExportOutcome {
@@ -152,13 +143,7 @@ pub(super) fn load(
 
     // Pre-evaluate built-in `orno` with its own capability-scoped host before
     // any user entry or helper module runs, then remove the bootstrap global.
-    bootstrap_orno(
-        context,
-        guards,
-        host_state,
-        fence,
-        boot.limits.load_deadline,
-    )?;
+    bootstrap_orno(context, guards, host_state, fence)?;
 
     let name = boot
         .main

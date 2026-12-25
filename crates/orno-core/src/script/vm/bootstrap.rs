@@ -1,7 +1,6 @@
 //! Prelude installation and built-in `orno` module bootstrap.
 
 use std::rc::Rc;
-use std::time::Duration;
 
 use rquickjs::promise::PromiseState;
 use rquickjs::{Context, Ctx, Function, Object, Persistent, Value};
@@ -58,7 +57,6 @@ pub(super) fn bootstrap_orno(
     guards: &Guards,
     host_state: &Rc<HostState>,
     fence: Persistent<Function<'static>>,
-    deadline: Duration,
 ) -> Result<(), ScriptError> {
     let res = context.with(|ctx| {
         let fence_fn = fence
@@ -69,11 +67,10 @@ pub(super) fn bootstrap_orno(
         ctx.globals()
             .set("__orno_host", orno_host)
             .map_err(|e| SavedFailure::from_error(&ctx, e))?;
-        guards.watchdog.arm(deadline);
+        guards.watchdog.arm(guards.limits.load_deadline);
         let orno_namespace = evaluate_module(&ctx, ORNO_SPECIFIER, ORNO_SOURCE)
             .map_err(|e| SavedFailure::from_error(&ctx, e));
-        let cancelled = guards.watchdog.cancelled();
-        let expired = guards.watchdog.expired();
+        let interruption = guards.interruption(Phase::Load);
         guards.watchdog.disarm();
         if let Err(e) = ctx.globals().remove("__orno_host") {
             tracing::event!(
@@ -84,36 +81,12 @@ pub(super) fn bootstrap_orno(
             );
         }
         orno_namespace?;
-        Ok((cancelled, expired))
+        Ok(interruption)
     });
     match res {
-        Ok((cancelled, expired)) => {
-            if cancelled {
-                return Err(ScriptError::Cancelled);
-            }
-            if expired {
-                return Err(ScriptError::Timeout {
-                    phase: "module load",
-                    limit: deadline,
-                });
-            }
-            Ok(())
-        },
-        Err(failure) => {
-            let cancelled = guards.watchdog.cancelled();
-            let expired = guards.watchdog.expired();
-            let err = guards.classify(context, failure, Phase::Load);
-            if cancelled {
-                Err(ScriptError::Cancelled)
-            } else if expired {
-                Err(ScriptError::Timeout {
-                    phase: "module load",
-                    limit: deadline,
-                })
-            } else {
-                Err(err)
-            }
-        },
+        Ok(Some(err)) => Err(err),
+        Ok(None) => Ok(()),
+        Err(failure) => Err(guards.classify(context, failure, Phase::Load)),
     }
 }
 
@@ -139,8 +112,9 @@ fn bootstrap_prelude_ctx<'js>(
     let fence: Function = prelude_out.get("fence")?;
     let make_rejection: Function = prelude_out.get("makeRejection")?;
     let take_rejection: Function = prelude_out.get("takeRejection")?;
-    *guards.make_rejection.borrow_mut() = Some(Persistent::save(ctx, make_rejection));
-    *guards.take_rejection.borrow_mut() = Some(Persistent::save(ctx, take_rejection));
+    guards
+        .rejections
+        .install(ctx, make_rejection, take_rejection);
     let save_fn = |name: &str| -> rquickjs::Result<Persistent<Function<'static>>> {
         let f: Function = prelude_out.get(name)?;
         Ok(Persistent::save(ctx, f))

@@ -59,15 +59,7 @@ pub(super) fn run_script(
     let mut end = drive_run(realm, loaded, inbox, run);
     let memory_failure = matches!(&end.result, Err(ScriptError::MemoryLimit { .. }));
     // Accept the outcome only after active jobs and error inspection are finished.
-    let watchdog = &realm.guards.watchdog;
-    let interruption = if watchdog.cancelled() {
-        Some(ScriptError::Cancelled)
-    } else if watchdog.expired() {
-        Some(realm.guards.timeout_error(Phase::Run(run.params.timeout)))
-    } else {
-        None
-    };
-    if let Some(error) = interruption {
+    if let Some(error) = realm.guards.interruption(Phase::Run(run.params.timeout)) {
         end.result = Err(error);
         end.thrown = None;
     }
@@ -93,21 +85,19 @@ enum PollTurn {
 
 fn poll_run_turn(realm: &Realm, loaded: &Loaded, phase: Phase) -> Option<RunEnd> {
     let poll = realm.context().with(|ctx| {
-        let watchdog = &realm.guards.watchdog;
-        if watchdog.cancelled() || watchdog.expired() {
+        if realm.guards.interrupted() {
             return PollTurn::Pending;
         }
         if let Err(job) = ctx.drain_jobs() {
             return PollTurn::Failure(SavedFailure::from_job(&ctx, &job));
         }
-        if watchdog.cancelled() || watchdog.expired() {
+        if realm.guards.interrupted() {
             return PollTurn::Pending;
         }
         match read_outcome(&ctx, loaded, &realm.guards) {
             Ok(Some(end)) => {
                 // The slot fallback can run finalization outside the first drain.
-                if !watchdog.cancelled()
-                    && !watchdog.expired()
+                if !realm.guards.interrupted()
                     && let Err(job) = ctx.drain_jobs()
                 {
                     return PollTurn::Failure(SavedFailure::from_job(&ctx, &job));
@@ -191,10 +181,7 @@ fn recv_run_request(guards: &Guards, inbox: &Receiver<Request>, timeout: Duratio
         let err = if guards.watchdog.cancelled() {
             ScriptError::Cancelled
         } else {
-            ScriptError::Timeout {
-                phase: "run()",
-                limit: timeout,
-            }
+            guards.timeout_error(Phase::Run(timeout))
         };
         NextEvent::End(RunEnd::done(Err(err)))
     };

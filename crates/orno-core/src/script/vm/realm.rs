@@ -11,10 +11,10 @@ use crate::error::ScriptError;
 
 use super::super::Declared;
 use super::super::host::{HostState, ScriptConsole};
-use super::super::modules::{JailLoader, JailResolver, MakeRejectionSlot, StartupInputs};
+use super::super::modules::{JailLoader, JailResolver, StartupInputs};
 use super::super::watchdog::Watchdog;
 use super::Boot;
-use super::guards::{Guards, MemoryHeadroomGuard};
+use super::guards::{Guards, MemoryHeadroomGuard, RejectionHooks};
 use super::load::load;
 
 /// The functions the prelude hands back.
@@ -67,12 +67,11 @@ impl Realm {
         let handler_watchdog = Rc::clone(&watchdog);
         runtime.set_interrupt_handler(Some(Box::new(move || handler_watchdog.should_interrupt())));
 
-        let make_rejection: MakeRejectionSlot = Rc::new(RefCell::new(None));
-        let take_rejection: MakeRejectionSlot = Rc::new(RefCell::new(None));
+        let rejections = RejectionHooks::new();
         runtime.set_loader(
             JailResolver {
                 jail: boot.jail.clone(),
-                make_rejection: Rc::clone(&make_rejection),
+                make_rejection: rejections.make_slot(),
                 startup: Rc::clone(startup),
             },
             JailLoader {
@@ -83,8 +82,7 @@ impl Realm {
         let guards = Guards {
             watchdog,
             runtime,
-            make_rejection,
-            take_rejection,
+            rejections,
             limits: boot.limits.clone(),
             allocation_failed: Cell::new(false),
         };
@@ -127,8 +125,7 @@ impl Drop for Realm {
         if let Some(context) = self.context.take() {
             // Clear Persistent handles inside context.with before Context and Runtime drop.
             context.with(|_ctx| {
-                *self.guards.make_rejection.borrow_mut() = None;
-                *self.guards.take_rejection.borrow_mut() = None;
+                self.guards.rejections.clear();
                 drop(loaded);
             });
             drop(context);

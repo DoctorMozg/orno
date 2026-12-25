@@ -24,7 +24,9 @@ pub(super) use messages::{
     reasoning_from_genai,
 };
 pub(super) use size::anthropic_input_bytes;
-pub(super) use usage::{convert_reported_usage, convert_usage, convert_usage_snapshot};
+pub(super) use usage::{
+    OLLAMA_USAGE_KEYS, WireUsage, convert_reported_usage, convert_usage, convert_usage_snapshot,
+};
 
 #[cfg(test)]
 mod tests;

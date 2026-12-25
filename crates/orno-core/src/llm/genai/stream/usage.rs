@@ -10,15 +10,8 @@ use genai::adapter::AdapterKind;
 use genai::chat::{ChatFrameSink, FrameCtx, RawFrameRef};
 use serde_json::{Map, Value};
 
-use super::super::convert::convert_usage_snapshot;
+use super::super::convert::{OLLAMA_USAGE_KEYS, WireUsage, convert_usage_snapshot};
 use crate::llm::{StreamObserver, Usage};
-
-/// Ollama reports usage as top-level fields of its final `done` line.
-const OLLAMA_USAGE_KEYS: [&str; 3] = [
-    "prompt_eval_count",
-    "eval_count",
-    "prompt_eval_cached_count",
-];
 
 /// Merges usage independently of native blocks. Only telemetry keeps the raw values.
 pub(super) struct UsageFrames {
@@ -27,7 +20,7 @@ pub(super) struct UsageFrames {
 }
 
 enum UsageFrameState {
-    Counts(UsageCounts),
+    Counts(WireUsage),
     Raw(Value),
 }
 
@@ -37,7 +30,7 @@ impl UsageFrames {
             state: Mutex::new(if telemetry {
                 UsageFrameState::Raw(Value::Object(Map::new()))
             } else {
-                UsageFrameState::Counts(UsageCounts::default())
+                UsageFrameState::Counts(WireUsage::default())
             }),
             fresh: AtomicBool::new(false),
         }
@@ -53,7 +46,7 @@ impl UsageFrames {
             .lock()
             .expect("usage sink lock is never held across a panic");
         let changed = match &mut *state {
-            UsageFrameState::Counts(counts) => counts.record(adapter, usage, frame),
+            UsageFrameState::Counts(counts) => counts.record_frame(adapter, usage, frame),
             UsageFrameState::Raw(Value::Object(body)) => {
                 let mut changed = false;
                 // Gateways send null for fields they did not count.
@@ -93,7 +86,7 @@ impl UsageFrames {
             .lock()
             .expect("usage sink lock is never held across a panic");
         match &*state {
-            UsageFrameState::Counts(counts) => counts.snapshot(adapter),
+            UsageFrameState::Counts(counts) => counts.into_usage(adapter),
             UsageFrameState::Raw(body) => convert_usage_snapshot(adapter, body),
         }
     }
@@ -109,99 +102,6 @@ impl UsageFrames {
             },
             _ => None,
         }
-    }
-}
-
-/// Numeric fields used by the charging snapshot. Some invalid wire values must remain
-/// distinguishable from absent counts, since Anthropic totals sum input and cache fields.
-#[derive(Default)]
-struct UsageCounts {
-    input: Option<u32>,
-    output: Option<u32>,
-    total: Option<u32>,
-    read: Option<Result<u32, ()>>,
-    write: Option<Result<u32, ()>>,
-}
-
-impl UsageCounts {
-    fn record(
-        &mut self,
-        adapter: AdapterKind,
-        usage: Option<&Map<String, Value>>,
-        frame: &Value,
-    ) -> bool {
-        let count = |value: &Value| value.as_u64().and_then(|n| u32::try_from(n).ok()).ok_or(());
-        let wire = |key| usage.and_then(|u| u.get(key)).filter(|v| !v.is_null());
-        let updated = |value: Option<&Value>| value.map(count);
-        if let Some(total) = updated(wire("total_tokens")) {
-            self.total = total.ok();
-        }
-        let (input, output) = match adapter {
-            AdapterKind::OpenAI => {
-                if let Some(details) = wire("prompt_tokens_details") {
-                    self.read = details.get("cached_tokens").map(count);
-                    self.write = details
-                        .get("cache_creation_tokens")
-                        .or_else(|| details.get("cache_write_tokens"))
-                        .map(count);
-                }
-                (wire("prompt_tokens"), wire("completion_tokens"))
-            },
-            AdapterKind::Anthropic => {
-                self.read = updated(wire("cache_read_input_tokens")).or(self.read);
-                self.write = updated(wire("cache_creation_input_tokens")).or(self.write);
-                (wire("input_tokens"), wire("output_tokens"))
-            },
-            AdapterKind::Ollama => {
-                let top = |key| frame.get(key).filter(|v| !v.is_null());
-                self.read = updated(top("prompt_eval_cached_count")).or(self.read);
-                (top("prompt_eval_count"), top("eval_count"))
-            },
-            _ => return false,
-        };
-        if let Some(input) = updated(input) {
-            self.input = input.ok();
-        }
-        if let Some(output) = updated(output) {
-            self.output = output.ok();
-        }
-        usage.is_some_and(|fields| fields.values().any(|value| !value.is_null()))
-            || OLLAMA_USAGE_KEYS
-                .iter()
-                .any(|key| frame.get(key).is_some_and(|value| !value.is_null()))
-    }
-
-    fn snapshot(&self, adapter: AdapterKind) -> Option<Usage> {
-        let read = self.read.and_then(Result::ok);
-        let write = self.write.and_then(Result::ok);
-        let input = if adapter == AdapterKind::Anthropic {
-            self.input.and_then(|uncached| {
-                uncached
-                    .checked_add(self.read.unwrap_or(Ok(0)).ok()?)?
-                    .checked_add(self.write.unwrap_or(Ok(0)).ok()?)
-            })
-        } else {
-            self.input
-        };
-        if [input, self.output, read, write]
-            .iter()
-            .all(Option::is_none)
-        {
-            return None;
-        }
-        let input_tokens = input.unwrap_or(0);
-        let output_tokens = self.output.unwrap_or(0);
-        Some(Usage {
-            input_tokens,
-            output_tokens,
-            total_tokens: self
-                .total
-                .unwrap_or(0)
-                .max(input_tokens.saturating_add(output_tokens)),
-            cache_read_tokens: read.filter(|&n| n > 0),
-            cache_write_tokens: write.filter(|&n| n > 0),
-            cache_write_1h_tokens: None,
-        })
     }
 }
 
