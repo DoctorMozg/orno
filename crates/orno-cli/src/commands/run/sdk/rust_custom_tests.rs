@@ -1,5 +1,6 @@
+use super::SdkOut;
+use super::in_flight::{InFlight, PendingCall};
 use super::tests::{CapturedFrames, drain_captured_frames, fixture_id};
-use super::{InFlight, PendingCall, SdkOut};
 use orno_core::error::ScriptError;
 use orno_core::events::Redactor;
 use orno_core::script::{ExternalReply, HostKind};

@@ -1,6 +1,7 @@
 //! Shutdown and its grace period.
 
 use super::*;
+use crate::commands::Interrupted;
 
 #[test]
 fn enqueue_over_cap_during_shutdown_does_not_break_the_drain() {

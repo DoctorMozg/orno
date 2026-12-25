@@ -3,22 +3,27 @@ use std::io::{self, Write};
 use std::process::Command;
 use std::sync::mpsc;
 use std::task::Poll;
+use std::time::Duration;
 
 use orno_core::agent::loop_agent::{HookContext, LlmCallKind};
 use orno_core::error::ToolError;
+use orno_core::events::EventSink;
 use orno_core::execution::sdk_protocol::{HookKind, StartRequest};
+use orno_core::execution::{RunBindings, RunBuilder, ScriptTape, TapeHeader};
 use orno_core::pipeline::BashEnv;
 use orno_core::tool::ToolHandler;
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 
+use super::managed::commit_cli_completion;
 use super::*;
-use crate::commands::Interrupted;
 use crate::commands::run::sdk::tests::{
     CapturedFrames, drain_captured_frames, invocation, lookup, signal_fixture_session,
 };
-use crate::commands::run::sdk_out::{Drain, STDOUT_DRAIN_GRACE};
+use crate::commands::run::sdk_hooks::SdkHooks;
+use crate::commands::run::sdk_out::{Drain, DrainGuard, STDOUT_DRAIN_GRACE, SdkOut};
+use crate::commands::{Interrupted, ShutdownRequest};
 
 const STEP_BOUND: Duration = Duration::from_secs(5);
 
