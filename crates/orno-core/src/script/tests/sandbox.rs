@@ -46,6 +46,66 @@ fn date_is_frozen_and_still_a_date() {
 }
 
 #[test]
+fn the_real_clock_is_unreachable_through_date() {
+    let value = plan_json(&pipeline_js(
+        "class Stamp extends Date {} \
+         let reads = 0; \
+         const target = new Proxy(function Target() {}, { \
+           get(obj, prop, receiver) { \
+             if (prop === \"prototype\") reads += 1; \
+             return Reflect.get(obj, prop, receiver); \
+           }, \
+         }); \
+         const constructed = Reflect.construct(Date, [], target); \
+         const protoReads = reads; \
+         const clock = (d) => typeof d.now === \"function\" ? d.now() : null; \
+         return { parent: clock(Object.getPrototypeOf(Date)), \
+         inherited: clock(Object.getPrototypeOf(Date.prototype).constructor), \
+         own: clock(Date.prototype.constructor), instance: clock(new Date(5).constructor), \
+         subclass: new Stamp().getTime(), isStamp: new Stamp() instanceof Stamp, \
+         protoReads, constructedTime: Date.prototype.getTime.call(constructed), \
+         constructedProto: Object.getPrototypeOf(constructed) === target.prototype };",
+    ))
+    .expect("plans");
+    assert_eq!(
+        value,
+        json!({
+            "parent": null, "inherited": null, "own": 0, "instance": 0,
+            "subclass": 0, "isStamp": true,
+            "protoReads": 1, "constructedTime": 0, "constructedProto": true,
+        })
+    );
+}
+
+#[test]
+fn performance_reads_the_frozen_clock() {
+    let value = plan_json(&pipeline_js(
+        "return { now: performance.now(), origin: performance.timeOrigin };",
+    ))
+    .expect("plans");
+    assert_eq!(value, json!({"now": 0, "origin": 0}));
+}
+
+#[test]
+fn date_called_as_a_function_returns_the_frozen_time_as_text() {
+    let value = plan_json(&pipeline_js(
+        "Object.prototype.get = () => { throw new Error(\"poisoned\"); }; \
+         try { \
+           return { called: Date(), withArgs: Date(2020, 1), expected: new Date().toString(), \
+             name: Date.name, length: Date.length, nowName: Date.now.name }; \
+         } finally { \
+           delete Object.prototype.get; \
+         }",
+    ))
+    .expect("plans");
+    assert_eq!(value["called"], value["expected"]);
+    assert_eq!(value["withArgs"], value["expected"]);
+    assert_eq!(value["name"], "Date");
+    assert_eq!(value["length"], 7);
+    assert_eq!(value["nowName"], "now");
+}
+
+#[test]
 fn math_random_is_seeded_and_repeatable() {
     let js = pipeline_js("return { r: [Math.random(), Math.random(), Math.random()] };");
     let first = plan_json(&js).expect("plans");

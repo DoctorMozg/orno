@@ -197,7 +197,8 @@ async fn fence_nonces_come_from_the_run_id_and_differ_per_call() {
 
 #[tokio::test]
 async fn date_is_the_run_start_and_math_random_is_seeded_by_the_run_id() {
-    let body = "return [Date.now(), new Date().getTime(), Math.random()];";
+    let body = "return [Date.now(), new Date().getTime(), Math.random(), \
+                performance.timeOrigin + performance.now()];";
     let run_with = |id: &str| {
         let (dir, vm) = vm_for(body);
         let mut p = params(Duration::from_secs(5));
@@ -214,6 +215,7 @@ async fn date_is_the_run_start_and_math_random_is_seeded_by_the_run_id() {
     let b = finished(&mut r3).await.expect("ok").expect("value");
     assert_eq!(a[0], json!(1_700_000_000_000_u64));
     assert_eq!(a[0], a[1]);
+    assert_eq!(a[0], a[3]);
     assert_eq!(a, a2);
     assert_ne!(a[2], b[2]);
 }
