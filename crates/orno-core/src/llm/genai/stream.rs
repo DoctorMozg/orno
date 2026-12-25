@@ -2393,6 +2393,29 @@ mod tests {
                 .map(reported_counts);
             assert_eq!(reported, expected);
         }
+
+        /// A total kept from an earlier frame would charge the budget the wrong amount.
+        #[rstest]
+        #[case::merged_body(true)]
+        #[case::counts_only(false)]
+        fn an_unreadable_total_falls_back_to_the_parts(#[case] keep_body: bool) {
+            let frames = UsageFrames::new(keep_body);
+            let total_after = |usage: Value| {
+                frames.record(AdapterKind::OpenAI, &json!({ "usage": usage }));
+                frames
+                    .take_snapshot(AdapterKind::OpenAI)
+                    .map(|usage| usage.total_tokens)
+            };
+
+            let readable = total_after(
+                json!({"prompt_tokens": 20, "completion_tokens": 1, "total_tokens": 90}),
+            );
+            let unreadable = total_after(
+                json!({"prompt_tokens": 1.5, "completion_tokens": 7, "total_tokens": 4_294_967_296_u64}),
+            );
+
+            assert_eq!((readable, unreadable), (Some(90), Some(7)));
+        }
     }
 
     /// One attempt or usage callback, in arrival order.

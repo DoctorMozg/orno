@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::PathBuf;
@@ -101,12 +103,30 @@ impl CutOffCommit {
         fs::read(self.repo.path().join(".git/index")).expect("read the index")
     }
 
-    fn publish(&self) {
+    fn record_files(&self) -> BTreeMap<OsString, Vec<u8>> {
+        fs::read_dir(self.record())
+            .expect("list the record")
+            .map(|entry| {
+                let entry = entry.expect("record entry");
+                let content = fs::read(entry.path()).expect("read the record");
+                (entry.file_name(), content)
+            })
+            .collect()
+    }
+
+    fn move_branch(&self) {
         test_repo::git(
             self.repo.path(),
             &["update-ref", "refs/heads/main", &self.commit],
         );
-        fs::write(self.record().join("published"), "").expect("mark the commit published");
+    }
+
+    fn mark_published(&self) {
+        fs::write(
+            self.record().join("published"),
+            format!("{}\n", self.commit),
+        )
+        .expect("mark the commit published");
     }
 
     async fn recover(&self) -> Result<Option<String>, MergeError> {
@@ -147,13 +167,17 @@ async fn a_commit_cut_off_before_it_was_published_is_forgotten(#[case] approved:
 }
 
 #[rstest]
-#[case::before_the_index_was_installed(false)]
-#[case::after_the_index_was_installed(true)]
+#[case::before_the_hook_marked_it(false, false)]
+#[case::before_the_index_was_installed(true, false)]
+#[case::after_the_index_was_installed(true, true)]
 #[tokio::test]
-async fn a_published_commit_gets_its_index(#[case] installed: bool) {
+async fn a_published_commit_gets_its_index(#[case] marked: bool, #[case] installed: bool) {
     let cut_off = CutOffCommit::new();
     let prepared = fs::read(cut_off.record().join("index")).expect("read the prepared index");
-    cut_off.publish();
+    cut_off.move_branch();
+    if marked {
+        cut_off.mark_published();
+    }
     if installed {
         fs::write(cut_off.repo.path().join(".git/index"), &prepared).expect("install the index");
     }
@@ -191,7 +215,8 @@ async fn recovery_refuses_a_checkout_that_changed(
 ) {
     let cut_off = CutOffCommit::new();
     let git = |args: &[&str]| test_repo::git(cut_off.repo.path(), args);
-    cut_off.publish();
+    cut_off.move_branch();
+    cut_off.mark_published();
     match interference {
         Interference::StagedAnotherFile => {
             fs::write(cut_off.repo.path().join("b.txt"), "mine\n").expect("write");
@@ -212,6 +237,7 @@ async fn recovery_refuses_a_checkout_that_changed(
         },
     }
     let index = cut_off.index();
+    let record = cut_off.record_files();
 
     let refused = cut_off.recover().await.expect_err("refuse to recover");
 
@@ -224,5 +250,5 @@ async fn recovery_refuses_a_checkout_that_changed(
         "{refused:?}"
     );
     assert_eq!(cut_off.index(), index);
-    assert!(cut_off.record().exists());
+    assert_eq!(cut_off.record_files(), record);
 }
