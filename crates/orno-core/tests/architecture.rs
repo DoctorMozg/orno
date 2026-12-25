@@ -50,8 +50,8 @@ const MAX_PRODUCTION_LINES: usize = 400;
 
 /// Files over the limit, with the most production lines each may have.
 const OVERSIZED_FILES: &[(&str, usize)] = &[
-    ("orno-cli/src/commands/run/js.rs", 1_283),
-    ("orno-cli/src/commands/run/sdk.rs", 2_549),
+    ("orno-cli/src/commands/run/js.rs", 1_280),
+    ("orno-cli/src/commands/run/sdk.rs", 2_543),
     ("orno-cli/src/commands/run/sdk_out.rs", 791),
     ("orno-core/src/agent/loop_agent/compaction.rs", 470),
     ("orno-core/src/agent/loop_agent/mod.rs", 617),
