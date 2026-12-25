@@ -4,9 +4,7 @@ use tokio::process::Command;
 use tracing::instrument;
 
 use crate::error::{NodeError, SandboxError};
-#[cfg(test)]
-use crate::sandbox::probe_test::Probe;
-use crate::sandbox::{SandboxSpec, probe_fs, require_prepared};
+use crate::sandbox::{Probe, SandboxSpec, observe_in, require_prepared};
 use crate::util::child_env;
 use crate::util::child_guard::{
     CaptureOptions, ChildGuard, Collected, Finished, signal_from_status,
@@ -50,9 +48,7 @@ impl ShellExecutor {
         tokio::task::spawn_blocking(move || {
             let cwd = match launch.cwd {
                 Some(dir) => dir,
-                None => {
-                    probe_fs!(Probe::ShellCwdFallback, in Some(&spec), std::env::current_dir())?
-                },
+                None => observe_in(Probe::ShellCwdFallback, Some(&spec), std::env::current_dir)?,
             };
             backend
                 .wrap(&spec, &cwd, &launch.command, &launch.args)

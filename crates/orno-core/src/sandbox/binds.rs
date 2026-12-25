@@ -5,11 +5,9 @@ use std::path::{Component, Path, PathBuf};
 use crate::error::SandboxError;
 use crate::vocab::{Root, RootMode};
 
-#[cfg(test)]
-use super::probe_test::Probe;
 use super::{
-    DOTDOT_REASON, SandboxSpec, has_dotdot, invalid_root, invalid_rw, overlaps_ro_root, probe_fs,
-    ro_overlap,
+    DOTDOT_REASON, Probe, SandboxSpec, has_dotdot, invalid_root, invalid_rw, observe_at,
+    overlaps_ro_root, ro_overlap,
 };
 
 macro_rules! sandbox_debug {
@@ -48,7 +46,7 @@ impl SandboxSpec {
         let locations = roots
             .iter()
             .map(|root| {
-                probe_fs!(Probe::BashRoot, at root.path(), root.path().canonicalize())
+                observe_at(Probe::BashRoot, root.path(), || root.path().canonicalize())
                     .map(|location| vec![location])
                     .map_err(|e| invalid_root(root.path(), &format!("cannot be resolved ({e})")))
             })
@@ -144,7 +142,7 @@ impl SandboxSpec {
     ) -> Result<(), SandboxError> {
         let located = || roots.iter().zip(locations).zip(modes);
         for listed in &self.rw {
-            let resolved = probe_fs!(Probe::BashRwMount, at listed, listed.canonicalize())
+            let resolved = observe_at(Probe::BashRwMount, listed, || listed.canonicalize())
                 .map_err(|e| invalid_rw(listed, &format!("cannot be resolved ({e})")))?;
             let declared = declared_path(listed);
             let holds_resolved =
@@ -217,11 +215,9 @@ impl SandboxSpec {
             let (Component::Normal(name), Some(parent)) = (component, prefix.parent()) else {
                 continue;
             };
-            let meta = probe_fs!(
-                Probe::BashRootMetadata,
-                at & prefix,
+            let meta = observe_at(Probe::BashRootMetadata, &prefix, || {
                 prefix.symlink_metadata()
-            )
+            })
             .map_err(|e| {
                 invalid_root(
                     root,
@@ -231,7 +227,7 @@ impl SandboxSpec {
             if !meta.file_type().is_symlink() {
                 continue;
             }
-            let location = probe_fs!(Probe::BashLinkParent, at parent, parent.canonicalize())
+            let location = observe_at(Probe::BashLinkParent, parent, || parent.canonicalize())
                 .map_err(|e| {
                     invalid_root(
                         root,

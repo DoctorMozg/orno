@@ -9,9 +9,9 @@ use tracing::subscriber::{NoSubscriber, with_default};
 use crate::error::{SandboxError, ToolError};
 use crate::events::ToolDenialCode;
 use crate::pipeline::{BashEnv, RootMode};
-#[cfg(test)]
-use crate::sandbox::probe_test::Probe;
-use crate::sandbox::{SandboxBackend, SandboxSpec, probe_fs, require_prepared};
+use crate::sandbox::{
+    Probe, SandboxBackend, SandboxProbe, SandboxSpec, observe_in, require_prepared,
+};
 use crate::util::child_env;
 
 use super::super::ToolInvocation;
@@ -73,10 +73,8 @@ impl BashHandler {
             with_default(NoSubscriber::default(), || {
                 let start = match workdir.or_else(|| roots.first().map(|root| root.path().into())) {
                     Some(dir) => dir,
-                    None => {
-                        probe_fs!(Probe::BashCwdFallback, in Some(&spec), std::env::current_dir())
-                            .map_err(|e| ToolError::from_io("Bash", "cwd", e))?
-                    },
+                    None => observe_in(Probe::BashCwdFallback, Some(&spec), std::env::current_dir)
+                        .map_err(|e| ToolError::from_io("Bash", "cwd", e))?,
                 };
                 let spec = spec
                     .with_root_binds(&roots, bound.as_deref())
@@ -234,15 +232,11 @@ async fn bash_workdir(
                     .await
                     .map_err(|e| ToolError::from_io("Bash", "cwd", e))?
             } else {
-                #[cfg(test)]
-                let sandbox = inv.sandbox.cloned();
+                let probe = SandboxProbe::from_spec(inv.sandbox);
                 run_blocking("Bash", move || {
-                    probe_fs!(
-                        Probe::BashPrivateCwdFallback,
-                        in sandbox.as_ref(),
-                        std::env::current_dir(),
-                    )
-                    .map_err(|e| ToolError::from_io("Bash", "cwd", e))
+                    probe
+                        .observe(Probe::BashPrivateCwdFallback, std::env::current_dir)
+                        .map_err(|e| ToolError::from_io("Bash", "cwd", e))
                 })
                 .await?
             };

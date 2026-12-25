@@ -4,30 +4,7 @@ use std::sync::{Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
 
-/// Distinguishes probes when several filesystem operations visit one path.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub(crate) enum Probe {
-    RebaseCurrentDir,
-    RebaseOldRoot,
-    RebaseWorkspace,
-    RebaseMount,
-    BashRoot,
-    BashRwMount,
-    BashRootMetadata,
-    BashLinkParent,
-    BashCwdFallback,
-    BashPrivateCwdFallback,
-    ShellCwdFallback,
-    BwrapCwd,
-    #[cfg(feature = "sandbox")]
-    BwrapSystemMetadata,
-    #[cfg(feature = "sandbox")]
-    BwrapSystemReadLink,
-    #[cfg(feature = "sandbox")]
-    BwrapNetworkDir,
-    CommandOverlapMount,
-    CommandOverlapRoot,
-}
+pub(crate) use super::probe::Probe;
 
 type Callback = Box<dyn FnOnce() + Send>;
 static OBSERVERS: Mutex<BTreeMap<(Probe, PathBuf), Callback>> = Mutex::new(BTreeMap::new());

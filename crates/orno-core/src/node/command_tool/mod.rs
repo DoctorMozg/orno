@@ -16,9 +16,9 @@ use super::{ShellExecutor, ShellNodeRequest, move_sandbox_from_current_dir};
 use crate::error::{PipelineError, ToolError};
 use crate::events::ToolDenialCode;
 use crate::pipeline::{CommandSpec, RootMode};
-#[cfg(test)]
-use crate::sandbox::probe_test::Probe;
-use crate::sandbox::{SandboxSpec, canonical_or_absolute, command_root_violations, probe_fs};
+use crate::sandbox::{
+    Probe, SandboxSpec, canonical_or_absolute, command_root_violations, observe_at,
+};
 use crate::tool::fs_util::run_blocking;
 use crate::tool::{ToolEffect, ToolHandler, ToolInvocation, deadline_expired};
 use crate::util::DEFAULT_MAX_OUTPUT_BYTES;
@@ -100,16 +100,7 @@ impl CommandToolHandler {
         let rw = sandbox.map(|spec| {
             spec.rw
                 .iter()
-                .map(|path| {
-                    (
-                        path.as_path(),
-                        located(
-                            path,
-                            #[cfg(test)]
-                            Probe::CommandOverlapMount,
-                        ),
-                    )
-                })
+                .map(|path| (path.as_path(), located(path, Probe::CommandOverlapMount)))
                 .collect::<Vec<_>>()
         });
         let roots = ro_roots.iter().map(|root| {
@@ -117,11 +108,7 @@ impl CommandToolHandler {
             (
                 root.as_path(),
                 if sandbox.is_some() {
-                    located(
-                        root,
-                        #[cfg(test)]
-                        Probe::CommandOverlapRoot,
-                    )
+                    located(root, Probe::CommandOverlapRoot)
                 } else {
                     root.clone()
                 },
@@ -171,8 +158,8 @@ impl CommandToolHandler {
 }
 
 /// `path` canonicalized when it exists, else made absolute as written.
-fn located(path: &Path, #[cfg(test)] probe: Probe) -> PathBuf {
-    canonical_or_absolute(path, probe_fs!(probe, at path, path.canonicalize()))
+fn located(path: &Path, probe: Probe) -> PathBuf {
+    canonical_or_absolute(path, observe_at(probe, path, || path.canonicalize()))
 }
 
 #[async_trait]

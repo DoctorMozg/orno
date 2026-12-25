@@ -50,6 +50,10 @@ use routes::query_route;
 /// `(provider, base_url)` of an overridden endpoint.
 type ClientKey = (String, String);
 
+/// Environment lookup injected at transport construction so Ollama host
+/// normalization and protected-route secret checks avoid reading `std::env` directly.
+type EnvLookup = Box<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
 /// Production transport: one pinned `genai` client per provider in use,
 /// plus one per `(provider, base_url)` an agent overrides.
 pub struct GenAiTransport {
@@ -63,6 +67,7 @@ pub struct GenAiTransport {
     options: GenAiTransportOptions,
     overridden: Mutex<HashMap<ClientKey, Arc<Client>>>,
     effort: EffortResolver,
+    env_lookup: EnvLookup,
 }
 
 impl fmt::Debug for GenAiTransport {
@@ -114,7 +119,7 @@ impl GenAiTransport {
         providers: impl IntoIterator<Item = &'a str>,
         secrets: &BTreeMap<String, String>,
         options: GenAiTransportOptions,
-        lookup: impl Fn(&str) -> Option<String>,
+        lookup: impl Fn(&str) -> Option<String> + Send + Sync + 'static,
     ) -> Result<Self, LlmError> {
         let mut names: Vec<&str> = Vec::new();
         for provider in providers {
@@ -147,7 +152,17 @@ impl GenAiTransport {
         }
         let mut clients: HashMap<String, Arc<Client>> = HashMap::new();
         for provider in names {
-            let client = build_client(provider, &keys, options.env_key_fallback)?;
+            let ollama_host = if protocol_of(provider) == Some(ProviderProtocol::Ollama) {
+                lookup("OLLAMA_HOST")
+            } else {
+                None
+            };
+            let client = build_client(
+                provider,
+                &keys,
+                options.env_key_fallback,
+                ollama_host.as_deref(),
+            )?;
             clients.insert(provider.to_owned(), Arc::new(client));
         }
         let redactor = crate::events::Redactor::new(&keys);
@@ -159,6 +174,7 @@ impl GenAiTransport {
             options,
             overridden: Mutex::new(HashMap::new()),
             effort: EffortResolver::new()?,
+            env_lookup: Box::new(lookup),
         })
     }
 
