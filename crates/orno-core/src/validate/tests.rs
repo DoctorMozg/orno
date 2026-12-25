@@ -1,8 +1,13 @@
+use std::path::PathBuf;
+
 use serde_json::{Value, json};
 
-use crate::pipeline::PipelineSpec;
+use crate::pipeline::{PipelineSpec, ValidationOptions};
 use crate::test_support::rerun::{current_test, is_rerun, with_env};
 use crate::util::git::test_repo;
+
+use super::spec::validate_spec;
+use super::workspace::WorkspaceContext;
 
 #[test]
 fn an_outer_git_dir_does_not_hide_the_managed_worktree_root() {
@@ -17,12 +22,12 @@ fn an_outer_git_dir_does_not_hide_the_managed_worktree_root() {
         );
         return;
     }
-    let repo = std::path::PathBuf::from(std::env::var_os("ORNO_TEST_REPO").expect("repo"))
+    let repo = PathBuf::from(std::env::var_os("ORNO_TEST_REPO").expect("repo"))
         .canonicalize()
         .expect("resolve the repository");
 
     assert_eq!(
-        super::delegation::managed_worktree_root(&repo),
+        super::workspace::managed_worktree_root(&repo),
         Some(repo.join(".git/orno-worktrees"))
     );
 }
@@ -38,7 +43,7 @@ fn managed_worktree_root_uses_enclosing_checkout_when_inner_git_metadata_is_inva
     std::fs::write(inner_git.join("HEAD"), "invalid HEAD\n").expect("write invalid inner HEAD");
 
     assert_eq!(
-        super::delegation::managed_worktree_root(&inner),
+        super::workspace::managed_worktree_root(&inner),
         Some(root.join(".git/orno-worktrees"))
     );
 
@@ -55,7 +60,7 @@ fn managed_worktree_root_uses_enclosing_checkout_when_inner_git_metadata_is_inva
         ],
     );
     assert_eq!(
-        super::delegation::managed_worktree_root(&linked.canonicalize().expect("canonical linked")),
+        super::workspace::managed_worktree_root(&linked.canonicalize().expect("canonical linked")),
         None
     );
 }
@@ -66,11 +71,11 @@ fn managed_worktree_root_accepts_dot_git_directory_and_rejects_bare_repo() {
     let root = repo.path().canonicalize().expect("canonical repo root");
     let dot_git = root.join(".git");
     assert_eq!(
-        super::delegation::managed_worktree_root(&dot_git),
+        super::workspace::managed_worktree_root(&dot_git),
         Some(dot_git.join("orno-worktrees"))
     );
     assert_eq!(
-        super::delegation::managed_worktree_root(&dot_git.join("objects")),
+        super::workspace::managed_worktree_root(&dot_git.join("objects")),
         Some(dot_git.join("orno-worktrees"))
     );
 
@@ -87,7 +92,7 @@ fn managed_worktree_root_accepts_dot_git_directory_and_rejects_bare_repo() {
         ],
     );
     assert_eq!(
-        super::delegation::managed_worktree_root(
+        super::workspace::managed_worktree_root(
             &bare_dot_git.canonicalize().expect("canonical bare")
         ),
         None
@@ -117,10 +122,10 @@ fn managed_worktree_root_preserves_trailing_whitespace_newlines_and_non_utf8_pat
         let sub = root.join("sub");
         std::fs::create_dir_all(&sub).expect("create sub");
         let expected = Some(root.join(".git/orno-worktrees"));
-        assert_eq!(super::delegation::managed_worktree_root(&root), expected);
-        assert_eq!(super::delegation::managed_worktree_root(&sub), expected);
+        assert_eq!(super::workspace::managed_worktree_root(&root), expected);
+        assert_eq!(super::workspace::managed_worktree_root(&sub), expected);
         assert_eq!(
-            super::delegation::managed_worktree_root(&root.join(".git")),
+            super::workspace::managed_worktree_root(&root.join(".git")),
             expected
         );
     }
@@ -335,4 +340,156 @@ fn checks_cyclic_delegation_below_an_ro_root_is_rejected_by_the_depth_rule() {
         ),
         "{err}"
     );
+}
+
+fn command_root_spec(ro_root: &str, mount: &str) -> PipelineSpec {
+    serde_json::from_value(json!({
+        "budget": { "max_agent_calls": 2, "timeout_secs": 60 },
+        "git": { "repo": ".", "max_worktrees": 1 },
+        "commands": {
+            "build": {
+                "argv": ["true"],
+                "sandbox": { "network": false, "rw": [mount] },
+                "tool": { "description": "build", "effect": "mutations" }
+            }
+        },
+        "agents": {
+            "worker": agent(
+                &["cmd.build"],
+                &json!({
+                    "roots": ["/virtual/work", { "path": ro_root, "mode": "ro" }]
+                }),
+            )
+        }
+    }))
+    .expect("valid raw PipelineSpec JSON")
+}
+
+#[test]
+fn pure_command_root_checks_run_without_git_repo_or_process_cwd() {
+    let options = ValidationOptions::default().with_git_only_workspaces();
+    let spec = command_root_spec("/virtual/repo/vendor", "/virtual/repo/vendor");
+
+    // Mount inside cwd can relocate when managed worktrees sit outside the retained ro root.
+    let relocated_ok = WorkspaceContext::pure(
+        Some(PathBuf::from("/virtual/repo")),
+        None,
+        Some(PathBuf::from("/virtual/repo/.git/orno-worktrees")),
+    );
+    validate_spec(&spec, &options, &relocated_ok)
+        .expect("mount under cwd relocates away from unrelated ro root");
+
+    // When managed worktrees sit under the retained ro root, relocation cannot escape the overlap.
+    let worktrees_under_ro = command_root_spec("/virtual/repo", "/virtual/repo/src");
+    let blocked = validate_spec(&worktrees_under_ro, &options, &relocated_ok)
+        .expect_err("retained ro root covering worktrees blocks relocation")
+        .to_string();
+    assert!(
+        blocked.contains("`cmd.build` sandbox `rw` path `/virtual/repo/src` overlaps"),
+        "{blocked}"
+    );
+
+    // A mount outside cwd never relocates even when worktrees sit elsewhere.
+    let outside_cwd = WorkspaceContext::pure(
+        Some(PathBuf::from("/virtual/other")),
+        None,
+        Some(PathBuf::from("/virtual/other/.git/orno-worktrees")),
+    );
+    let err = validate_spec(&spec, &options, &outside_cwd)
+        .expect_err("mount outside cwd cannot relocate")
+        .to_string();
+    assert!(
+        err.contains("`cmd.build` sandbox `rw` path `/virtual/repo/vendor` overlaps"),
+        "{err}"
+    );
+
+    // Relative mount joined against mount_base resolves purely without touching process cwd.
+    let relative = command_root_spec("/virtual/base/sub", "sub");
+    let with_base = WorkspaceContext::pure(
+        Some(PathBuf::from("/virtual/other")),
+        Some(PathBuf::from("/virtual/base")),
+        None,
+    );
+    let err = validate_spec(&relative, &options, &with_base)
+        .expect_err("relative mount under mount_base overlaps ro root")
+        .to_string();
+    assert!(
+        err.contains("`cmd.build` sandbox `rw` path `sub` overlaps"),
+        "{err}"
+    );
+}
+
+#[test]
+fn resolve_skips_git_discovery_for_unrelated_agents_and_filesystem_root_ro() {
+    let repo = test_repo::init();
+    let root = repo.path().canonicalize().expect("canonical repo");
+    #[cfg(feature = "script")]
+    let options = ValidationOptions::default()
+        .with_git_only_workspaces()
+        .with_workspace_paths(&root, Some(&root));
+    #[cfg(not(feature = "script"))]
+    let options = ValidationOptions::default().with_git_only_workspaces();
+
+    // Unrelated agents (one with an ro root, another with cmd.build) need no workspace probing.
+    let unrelated: PipelineSpec = serde_json::from_value(json!({
+        "budget": { "max_agent_calls": 2, "timeout_secs": 60 },
+        "git": { "repo": root.to_str().expect("utf8"), "max_worktrees": 1 },
+        "commands": {
+            "build": {
+                "argv": ["true"],
+                "sandbox": { "network": false, "rw": ["/virtual/src"] },
+                "tool": { "description": "build", "effect": "mutations" }
+            }
+        },
+        "agents": {
+            "reader": agent(&[], &json!({ "roots": ["/virtual/work", { "path": "/virtual/ro", "mode": "ro" }] })),
+            "runner": agent(&["cmd.build"], &json!({}))
+        }
+    }))
+    .expect("valid unrelated spec");
+    let ctx = WorkspaceContext::resolve(&unrelated, &options);
+    assert!(ctx.cwd().is_none());
+    assert!(ctx.managed_worktree_root().is_none());
+
+    // Mounts outside cwd cannot relocate, so Git discovery is skipped even with a non-`/` ro root.
+    let outside = command_root_spec("/virtual/ro", "/virtual/src");
+    let ctx = WorkspaceContext::resolve(&outside, &options);
+    assert!(ctx.managed_worktree_root().is_none());
+
+    // On Unix, a `/` retained ro root protects workspaces even when the mount is inside cwd.
+    #[cfg(unix)]
+    {
+        let cwd = std::env::current_dir()
+            .expect("cwd")
+            .canonicalize()
+            .expect("canonical cwd");
+        let root_ro = command_root_spec("/", cwd.to_str().expect("utf8 cwd"));
+        let ctx = WorkspaceContext::resolve(&root_ro, &options);
+        assert!(ctx.managed_worktree_root().is_none());
+
+        // `link` and `link/.` targeting a regular file must resolve independently in one pass:
+        // `link` resolves to the file target while `link/.` fails canonicalization.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let real_dir = dir.path().canonicalize().expect("canonical tempdir");
+        let target_file = real_dir.join("target.txt");
+        std::fs::write(&target_file, "ok").expect("write target");
+        let file_link = real_dir.join("link");
+        std::os::unix::fs::symlink(&target_file, &file_link).expect("symlink");
+        let dot_link = file_link.join(".");
+        let both_spec = command_root_spec(
+            file_link.to_str().expect("utf8"),
+            dot_link.to_str().expect("utf8"),
+        );
+        let ctx = WorkspaceContext::resolve(&both_spec, &options);
+        assert_eq!(ctx.locate(&file_link), target_file);
+        assert_eq!(ctx.locate(&dot_link), file_link);
+        assert_ne!(ctx.locate(&dot_link), target_file);
+
+        // Pure path resolution matches OS `std::path::absolute`: on Unix `..` stays uncollapsed.
+        let pure = WorkspaceContext::pure(Some(PathBuf::from("/virtual/repo")), None, None);
+        assert_eq!(
+            pure.locate(std::path::Path::new("a/../b")),
+            PathBuf::from("/virtual/repo/a/../b")
+        );
+    }
 }

@@ -11,6 +11,8 @@ use crate::pipeline::spec::{
 };
 use crate::sandbox::SandboxSpec;
 
+use super::workspace::WorkspaceContext;
+
 const WORKFLOW_RULE: &str = "workflow must be 1-128 characters of A-Z a-z 0-9 . _ : / -";
 
 impl PipelineSpec {
@@ -27,56 +29,8 @@ impl PipelineSpec {
     ///
     /// Errors: `PipelineError::Validation` listing every problem found.
     pub fn validate_with(&self, options: &ValidationOptions) -> Result<(), PipelineError> {
-        let mut errors = Vec::new();
-        // The rule text alone: a rejected name may be anything, so it is never echoed.
-        if self
-            .workflow
-            .as_deref()
-            .is_some_and(|name| !is_valid_workflow(name))
-        {
-            errors.push(WORKFLOW_RULE.to_owned());
-        }
-        validate_budget(&self.budget, &self.agents, &mut errors);
-        validate_commands(&self.commands, &mut errors);
-        super::validate_callback_tools(&self.callback_tools, &mut errors);
-        if let Some(git) = &self.git {
-            git.validate(&mut errors);
-            // Their calls are the node ids `worktree#<n>` and `merge#<n>`; a
-            // command or agent of that name would share them.
-            for reserved in ["worktree", "merge"] {
-                if self.agents.contains_key(reserved) || self.commands.contains_key(reserved) {
-                    errors.push(format!(
-                        "`{reserved}` names `ctx.{reserved}` once `git` is declared; \
-                         rename the agent or command"
-                    ));
-                }
-            }
-        }
-        if let Some(retry) = &self.retry {
-            super::validate_retry("retry", retry, &mut errors);
-        }
-        if let Some(defaults) = &self.mcp_defaults {
-            super::validate_mcp_defaults(defaults, &mut errors);
-        }
-        super::validate_mcp_servers(&self.mcp_servers, &mut errors);
-        super::validate_agents(self, options, &mut errors);
-        for name in self.agents.keys() {
-            let window = self
-                .resolved_middleware(name)
-                .expect("declared agent")
-                .context_budget
-                .map(|budget| budget.window_tokens);
-            super::validate_output_cap(name, &self.agents[name].policy, window, &mut errors);
-        }
-        self.middleware.validate(
-            "middleware",
-            &self
-                .agents
-                .values()
-                .flat_map(|agent| agent.allowed_tools.iter().map(String::as_str)),
-            &mut errors,
-        );
-        collect_errors(errors)
+        let workspace = WorkspaceContext::resolve(self, options);
+        validate_spec(self, options, &workspace)
     }
 
     /// Validation warnings: the agent checks plus literals under credential-shaped
@@ -112,6 +66,63 @@ impl PipelineSpec {
             .chain(unreferenced)
             .collect()
     }
+}
+
+pub(super) fn validate_spec(
+    spec: &PipelineSpec,
+    options: &ValidationOptions,
+    workspace: &WorkspaceContext,
+) -> Result<(), PipelineError> {
+    let mut errors = Vec::new();
+    // The rule text alone: a rejected name may be anything, so it is never echoed.
+    if spec
+        .workflow
+        .as_deref()
+        .is_some_and(|name| !is_valid_workflow(name))
+    {
+        errors.push(WORKFLOW_RULE.to_owned());
+    }
+    validate_budget(&spec.budget, &spec.agents, &mut errors);
+    validate_commands(&spec.commands, &mut errors);
+    super::validate_callback_tools(&spec.callback_tools, &mut errors);
+    if let Some(git) = &spec.git {
+        git.validate(&mut errors);
+        // Their calls are the node ids `worktree#<n>` and `merge#<n>`; a
+        // command or agent of that name would share them.
+        for reserved in ["worktree", "merge"] {
+            if spec.agents.contains_key(reserved) || spec.commands.contains_key(reserved) {
+                errors.push(format!(
+                    "`{reserved}` names `ctx.{reserved}` once `git` is declared; \
+                     rename the agent or command"
+                ));
+            }
+        }
+    }
+    if let Some(retry) = &spec.retry {
+        super::validate_retry("retry", retry, &mut errors);
+    }
+    if let Some(defaults) = &spec.mcp_defaults {
+        super::validate_mcp_defaults(defaults, &mut errors);
+    }
+    super::validate_mcp_servers(&spec.mcp_servers, &mut errors);
+    super::validate_agents(spec, options, workspace, &mut errors);
+    for name in spec.agents.keys() {
+        let window = spec
+            .resolved_middleware(name)
+            .expect("declared agent")
+            .context_budget
+            .map(|budget| budget.window_tokens);
+        super::validate_output_cap(name, &spec.agents[name].policy, window, &mut errors);
+    }
+    spec.middleware.validate(
+        "middleware",
+        &spec
+            .agents
+            .values()
+            .flat_map(|agent| agent.allowed_tools.iter().map(String::as_str)),
+        &mut errors,
+    );
+    collect_errors(errors)
 }
 
 fn validate_budget(

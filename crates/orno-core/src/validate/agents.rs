@@ -1,8 +1,6 @@
 //! Per-agent semantic checks: providers, tools, wire-name collisions, and generated tool lookup.
 
-use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::{Path, PathBuf};
 
 use crate::llm::wire::check_tool_alias;
 use crate::llm::{KNOWN_PROVIDERS, ProviderDescriptor, has_legacy_effort_suffix};
@@ -14,18 +12,18 @@ use crate::util::mcp_tool_parts;
 use super::budgets::{
     validate_budgets, validate_cost, validate_cost_coverage, validate_output_schema, validate_retry,
 };
-use super::delegation::{
-    managed_worktree_root, validate_command_roots, validate_compose_down, validate_transitive_roots,
-};
+use super::delegation::{validate_command_roots, validate_compose_down, validate_transitive_roots};
 use super::mcp::endpoint_errors;
 use super::shell::{
     validate_bash_confinement, validate_bash_env, validate_primary_root_is_rw,
     validate_roots_have_no_parent_dir,
 };
+use super::workspace::WorkspaceContext;
 
 pub(super) fn validate_agents(
     spec: &PipelineSpec,
     options: &ValidationOptions,
+    workspace: &WorkspaceContext,
     errors: &mut Vec<String>,
 ) {
     let agents = &spec.agents;
@@ -55,8 +53,8 @@ pub(super) fn validate_agents(
     let declared = Declared {
         spec,
         options,
+        workspace,
         custom_tools,
-        managed_root: OnceCell::new(),
     };
     for (name, config) in agents {
         config.middleware.validate(
@@ -175,28 +173,8 @@ impl PipelineSpec {
 pub(super) struct Declared<'a> {
     pub(super) spec: &'a PipelineSpec,
     pub(super) options: &'a ValidationOptions,
+    pub(super) workspace: &'a WorkspaceContext,
     custom_tools: BTreeMap<&'a str, &'a ToolDescriptor>,
-    managed_root: OnceCell<Option<PathBuf>>,
-}
-
-impl Declared<'_> {
-    pub(super) fn managed_workspace_root(&self, cwd: Option<&Path>) -> Option<&Path> {
-        self.managed_root
-            .get_or_init(|| {
-                if let Some(paths) = &self.options.workspace_paths {
-                    paths
-                        .managed_repo
-                        .as_deref()
-                        .and_then(managed_worktree_root)
-                } else {
-                    cwd.zip(self.options.managed_git(self.spec))
-                        .and_then(|(cwd, git)| cwd.join(&git.repo).canonicalize().ok())
-                        .as_deref()
-                        .and_then(managed_worktree_root)
-                }
-            })
-            .as_deref()
-    }
 }
 
 fn validate_tool(
