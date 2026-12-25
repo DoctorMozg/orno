@@ -8,6 +8,7 @@ import { setImmediate } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import * as orno from "../dist/index.js";
 import { EngineProcess } from "../dist/process.js";
+import { skipStreaming, streamingBinary } from "./streaming-worker.mjs";
 
 const { OrnoError, run } = orno;
 const mockBinary = fileURLToPath(new URL("./mock-engine.mjs", import.meta.url));
@@ -525,14 +526,12 @@ for (const [label, handler, frame] of malformedHooks) {
   });
 }
 
-const streamingBinary = process.env.ORNO_STREAMING_BINARY;
-const skip = streamingBinary ? false : "set ORNO_STREAMING_BINARY to a worker built with --features test-transport";
 const answerText = "Hello brave new world";
 const raw = [{ provider: "anthropic", model: "m", data: { type: "server_tool_use", id: "server-1" } }];
 const hookReasoning = [{ type: "text", text: "look up the user" }, { type: "signature", signature: "sig-hook" }];
 
 test("the real worker allows streaming through a hook and keeps raw blocks and reasoning on both calls",
-  { skip, timeout: 30_000 }, async (t) => {
+  { skip: skipStreaming, timeout: 30_000 }, async (t) => {
     const cwd = tempDir(t);
     const tape = join(cwd, "responses.json");
     const turn = {
