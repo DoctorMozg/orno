@@ -35,6 +35,7 @@ impl<'a> Driver<'a> {
             return self.prepare_strict_start(call, admission, Some(ordered_node));
         }
         self.admissions
+            .claims
             .refresh_identity(call, &mut admission, |id, policy| {
                 self.env.identity_blocked(call, id, policy)
             })

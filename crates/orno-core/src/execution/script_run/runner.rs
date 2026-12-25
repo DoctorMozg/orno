@@ -259,12 +259,8 @@ impl ScriptRunner {
             End::Breach(BudgetKind::WallClock) | End::StartupDeadline
         )
         .then_some(BudgetKind::WallClock);
-        let outcome = self.outcome_of(
-            end,
-            driver.failed,
-            &defaults,
-            has_pii && defaults.pii.is_none(),
-        );
+        let (failed, refused_worktrees) = driver.settlements.into_outcomes();
+        let outcome = self.outcome_of(end, failed, &defaults, has_pii && defaults.pii.is_none());
         DeferredRun {
             outcome,
             usage,
@@ -273,7 +269,7 @@ impl ScriptRunner {
             started: true,
             queued,
             budget_breach,
-            refused_worktrees: driver.refused_worktrees,
+            refused_worktrees,
             reached_recorded_end,
         }
     }

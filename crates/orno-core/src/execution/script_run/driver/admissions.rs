@@ -1,12 +1,12 @@
-//! Pending call queue, node-ID admission claims, and quota accounting.
+//! Pending call queue, node-ID admission claims, and cancel watches.
 
 use std::collections::{BTreeMap, HashMap};
 
-use tokio::task::{AbortHandle, JoinError};
+use tokio::task::{AbortHandle, JoinSet};
 
 use super::super::call::{CallAdmission, CallEnv};
 use super::super::{End, QueuedCall, reject_duplicate_call};
-use super::Driver;
+use super::limits::RunLimits;
 use crate::error::CallAdmissionError;
 use crate::events::BudgetKind;
 use crate::events::redactor::RedactionSnapshot;
@@ -116,14 +116,43 @@ impl CallAdmissions {
     }
 }
 
-impl Driver<'_> {
-    pub(super) fn enqueue_admitted_call(&mut self, call: HostCall, admission: CallAdmission) {
+/// Owns queued calls, claimed node IDs, and per-call cancel watches.
+#[derive(Default)]
+pub(in crate::execution::script_run) struct AdmissionQueue {
+    /// Admission order also lets a cancel notification remove its own call.
+    pub(in crate::execution::script_run) pending: PendingCalls,
+    pub(in crate::execution::script_run) claims: CallAdmissions,
+    next_call_id: u64,
+    pub(super) queued_cancels: JoinSet<u64>,
+}
+
+impl AdmissionQueue {
+    pub(super) fn is_empty(&self) -> bool {
+        self.pending.is_empty()
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.pending.by_id.len()
+    }
+
+    pub(super) fn pop_front(&mut self) -> Option<PendingCall> {
+        self.pending.pop_front()
+    }
+
+    pub(super) fn pop_first(&mut self) -> Option<PendingCall> {
+        self.pending.by_id.pop_first().map(|(_, call)| call)
+    }
+
+    pub(super) fn remove(&mut self, id: u64) -> Option<PendingCall> {
+        self.pending.by_id.remove(&id)
+    }
+
+    pub(super) fn enqueue(&mut self, call: HostCall, admission: CallAdmission, watch_cancel: bool) {
         let id = self.next_call_id;
         self.next_call_id += 1;
         // SDK calls can settle without a slot. Keep recorded starts in the tape's order.
-        let cancel_watch = if call.kind == HostKind::Agent
-            && self.env.recorder.is_none()
-            && self.replay.is_none()
+        let cancel_watch = if watch_cancel
+            && call.kind == HostKind::Agent
             && let Some(signal) = call.controls.cancel.clone()
         {
             Some(self.queued_cancels.spawn(async move {
@@ -143,40 +172,17 @@ impl Driver<'_> {
         );
     }
 
-    pub(super) fn charge_call(&mut self, kind: HostKind) -> Option<BudgetKind> {
-        let (count, limit, budget_kind) = match kind {
-            HostKind::Agent => (
-                &mut self.agent_calls,
-                Some(self.max_agent_calls),
-                BudgetKind::AgentCalls,
-            ),
-            HostKind::Cmd | HostKind::Custom => (
-                &mut self.cmd_calls,
-                self.max_cmd_calls,
-                BudgetKind::CmdCalls,
-            ),
-            HostKind::Worktree => (
-                &mut self.worktree_calls,
-                Some(self.max_worktrees),
-                BudgetKind::Worktrees,
-            ),
-            // Bounded by the spec's `merge_into` and the run's wall clock.
-            HostKind::Merge => return None,
-        };
-        *count += 1;
-        limit.is_some_and(|max| *count > max).then_some(budget_kind)
-    }
-
-    pub(super) fn reconcile_pending_admissions(
+    pub(super) fn reconcile(
         &mut self,
         secrets: &RedactionSnapshot<'_>,
+        limits: &mut RunLimits,
     ) -> Vec<(PendingCall, CallAdmissionError)> {
         let rejected: Vec<_> = self
             .pending
             .by_id
             .iter_mut()
             .filter_map(|(&id, pending)| {
-                self.admissions
+                self.claims
                     .refresh_identity(&pending.call, &mut pending.admission, |id, policy| {
                         CallEnv::identity_blocked_in_view(&pending.call, id, policy, Some(secrets))
                     })
@@ -192,56 +198,42 @@ impl Driver<'_> {
                     .by_id
                     .remove(&id)
                     .expect("queued until rejected");
-                self.refund_pending_call(&pending);
+                self.refund(&pending, limits);
                 (pending, error)
             })
             .collect()
     }
 
-    fn refund_pending_call(&mut self, pending: &PendingCall) {
-        // A failed remap leaves the queued call holding only its original ID.
-        self.admissions.claimed.remove(&pending.admission.node_id);
-        match pending.call.kind {
-            HostKind::Agent => self.agent_calls -= 1,
-            HostKind::Cmd | HostKind::Custom => self.cmd_calls -= 1,
-            HostKind::Worktree => self.worktree_calls -= 1,
-            HostKind::Merge => {},
-        }
-    }
-
-    pub(super) async fn settle_queued_cancel(
+    pub(super) fn refresh(
         &mut self,
-        cancelled: Result<u64, JoinError>,
-    ) -> Option<End> {
-        let id = match cancelled {
-            Ok(id) => id,
-            Err(error) if error.is_cancelled() => return None,
-            Err(error) => {
-                return Some(End::Internal(format!(
-                    "queued cancel watch failed: {error}"
-                )));
-            },
-        };
-        // Taking the FIFO head may have already retired this watch.
-        let call = self.pending.by_id.remove(&id)?;
-        self.start_call(call).await
-    }
-
-    pub(super) fn refresh_pending_call(&mut self, mut pending: PendingCall) -> Option<PendingCall> {
+        env: &CallEnv,
+        mut pending: PendingCall,
+        limits: &mut RunLimits,
+    ) -> Option<PendingCall> {
         if let Err(error) =
-            self.admissions
+            self.claims
                 .refresh_identity(&pending.call, &mut pending.admission, |id, policy| {
-                    self.env.identity_blocked(&pending.call, id, policy)
+                    env.identity_blocked(&pending.call, id, policy)
                 })
         {
-            self.refund_pending_call(&pending);
+            self.refund(&pending, limits);
             pending.reject(&error);
             return None;
         }
         Some(pending)
     }
 
-    pub(in crate::execution::script_run) fn queued_evidence(&self) -> Vec<QueuedCall> {
+    fn refund(&mut self, pending: &PendingCall, limits: &mut RunLimits) {
+        // A failed remap leaves the queued call holding only its original ID.
+        self.claims.claimed.remove(&pending.admission.node_id);
+        limits.refund(pending.call.kind);
+    }
+
+    pub(super) async fn shutdown_cancels(&mut self) {
+        self.queued_cancels.shutdown().await;
+    }
+
+    pub(super) fn queued_evidence(&self, env: &CallEnv) -> Vec<QueuedCall> {
         self.pending
             .by_id
             .values()
@@ -249,19 +241,14 @@ impl Driver<'_> {
                 let requested = pending.call.node_id();
                 let refusal_id = pending.call.identity_refusal_id();
                 let (node_id, hash) = if pending.admission.identity_blocked
-                    || self.env.identity_blocked(
-                        &pending.call,
-                        &requested,
-                        &pending.admission.policy,
-                    ) {
-                    (refusal_id, self.env.identity_refusal_hash(&pending.call))
+                    || env.identity_blocked(&pending.call, &requested, &pending.admission.policy)
+                {
+                    (refusal_id, env.identity_refusal_hash(&pending.call))
                 } else {
-                    let input = self
-                        .env
-                        .prepare_agent_input(&pending.call, &pending.admission.policy);
+                    let input = env.prepare_agent_input(&pending.call, &pending.admission.policy);
                     (
                         pending.admission.node_id.clone(),
-                        self.env.request_hash(&pending.call, input.as_ref()),
+                        env.request_hash(&pending.call, input.as_ref()),
                     )
                 };
                 QueuedCall::new(&node_id, hash)

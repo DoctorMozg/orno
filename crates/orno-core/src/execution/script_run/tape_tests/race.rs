@@ -256,7 +256,7 @@ async fn drive_tape_race(
     let spent = race_spend(&driver.budget);
     let outcome = runner.outcome_of(
         end,
-        driver.failed,
+        driver.settlements.failed.clone(),
         &inputs.spec.middleware.resolve(None),
         false,
     );
@@ -302,11 +302,14 @@ async fn drive_to_budget_reply_probe(driver: &mut Driver<'_>, vm: &ScriptVm) -> 
     assert_eq!(probe.node_id(), "echo#1");
 
     let mut end = driver.start_ready().await;
-    if end.is_none() && !driver.tasks.is_empty() {
-        let joined = tokio::time::timeout(Duration::from_secs(5), driver.tasks.join_next_with_id())
-            .await
-            .expect("a live call must finish")
-            .expect("live task");
+    if end.is_none() && !driver.running.tasks.is_empty() {
+        let joined = tokio::time::timeout(
+            Duration::from_secs(5),
+            driver.running.tasks.join_next_with_id(),
+        )
+        .await
+        .expect("a live call must finish")
+        .expect("live task");
         end = driver.complete(joined).await;
     }
     // The VM drains jobs between replies. A queued winner reply would run its

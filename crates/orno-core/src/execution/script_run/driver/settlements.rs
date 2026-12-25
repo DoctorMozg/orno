@@ -1,6 +1,6 @@
-//! External settlement tracking, abandoned publications, and `NodeFinished` recording.
+//! External settlement ledger, abandoned publications, and `NodeFinished` recording.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -35,18 +35,22 @@ pub(super) struct PublishedAbandoned {
 
 pub(super) type SettlementPublication = Pin<Box<dyn Future<Output = PublishedAbandoned> + Send>>;
 
-pub(in crate::execution::script_run) struct Settlements {
+/// Tracks external settlements, failed nodes, refused worktrees, and budget attribution.
+pub(in crate::execution::script_run) struct SettlementLedger {
     pub(super) gate: Arc<SettlementGate>,
     pub(in crate::execution::script_run) notices:
         tokio::sync::mpsc::UnboundedReceiver<SettlementNotice>,
     pub(in crate::execution::script_run) pending: BTreeMap<u64, PendingSettlement>,
     abandoned: VecDeque<PendingSettlement>,
     pub(super) publishing: Option<SettlementPublication>,
-    pub(super) budget_trigger_key: Option<u64>,
-    pub(super) next_key: u64,
+    budget_trigger_key: Option<u64>,
+    next_key: u64,
+    recorded_budget_cause: bool,
+    pub(in crate::execution::script_run) failed: Vec<String>,
+    refused_worktrees: HashSet<String>,
 }
 
-impl Settlements {
+impl SettlementLedger {
     pub(super) fn new(budget: Arc<BudgetScope>, deadline: Instant) -> Self {
         let (notices, receiver) = tokio::sync::mpsc::unbounded_channel();
         Self {
@@ -57,22 +61,61 @@ impl Settlements {
             publishing: None,
             budget_trigger_key: None,
             next_key: 0,
+            recorded_budget_cause: false,
+            failed: Vec::new(),
+            refused_worktrees: HashSet::new(),
         }
     }
-}
 
-impl Drop for Settlements {
-    fn drop(&mut self) {
+    pub(super) fn close_gate(&self) {
         self.gate.close();
     }
-}
 
-impl Driver<'_> {
-    pub(in crate::execution::script_run) fn account_settlement(
+    pub(super) fn is_publishing(&self) -> bool {
+        self.publishing.is_some()
+    }
+
+    pub(super) fn pending_len(&self) -> usize {
+        self.pending.len()
+    }
+
+    pub(super) fn has_no_pending(&self) -> bool {
+        self.pending.is_empty()
+    }
+
+    pub(super) fn record_failed(&mut self, node_id: String) {
+        self.failed.push(node_id);
+    }
+
+    pub(super) fn retain_refused_worktree(
         &mut self,
-        notice: &SettlementNotice,
+        call: &HostCall,
+        failure: Option<&NodeFailure>,
     ) {
-        let Some(mut pending) = self.settlements.pending.remove(&notice.key) else {
+        if call.kind == HostKind::Worktree
+            && matches!(failure, Some(NodeFailure::PrivacyBlocked))
+            && let Some(name) = call.payload["name"].as_str()
+        {
+            self.refused_worktrees.insert(name.to_string());
+        }
+    }
+
+    pub(super) fn register_pending(
+        &mut self,
+        over_budget: bool,
+        build: impl FnOnce(u64) -> PendingSettlement,
+    ) -> u64 {
+        let key = self.next_key;
+        self.next_key += 1;
+        if over_budget {
+            self.budget_trigger_key.get_or_insert(key);
+        }
+        self.pending.insert(key, build(key));
+        key
+    }
+
+    pub(in crate::execution::script_run) fn account(&mut self, notice: &SettlementNotice) {
+        let Some(mut pending) = self.pending.remove(&notice.key) else {
             return;
         };
         if matches!(
@@ -87,12 +130,52 @@ impl Driver<'_> {
             self.refused_worktrees.insert(worktree);
         }
         if notice.disposition.is_none() {
-            self.settlements.abandoned.push_back(pending);
+            self.abandoned.push_back(pending);
         } else if pending.failure.is_some() {
             self.failed.push(pending.running.node_id);
         }
     }
 
+    pub(super) fn claim_budget_cause(
+        &mut self,
+        budget: &BudgetScope,
+        budget_kind: BudgetKind,
+        node_id: &str,
+        fallback_key: Option<u64>,
+    ) -> CallResult {
+        if budget_kind == BudgetKind::WallClock || self.recorded_budget_cause {
+            return CallResult::Unsettled;
+        }
+        let is_cause = match (budget_kind, budget.first_breach_node()) {
+            (BudgetKind::Tokens | BudgetKind::Cost, Some(offender)) => offender == node_id,
+            _ => fallback_key
+                .is_none_or(|key| self.budget_trigger_key.is_none_or(|trigger| trigger == key)),
+        };
+        if is_cause {
+            self.recorded_budget_cause = true;
+            CallResult::BudgetExceeded { budget_kind }
+        } else {
+            CallResult::Unsettled
+        }
+    }
+
+    pub(in crate::execution::script_run) fn into_outcomes(
+        mut self,
+    ) -> (Vec<String>, HashSet<String>) {
+        (
+            std::mem::take(&mut self.failed),
+            std::mem::take(&mut self.refused_worktrees),
+        )
+    }
+}
+
+impl Drop for SettlementLedger {
+    fn drop(&mut self) {
+        self.gate.close();
+    }
+}
+
+impl Driver<'_> {
     pub(super) fn start_abandoned_publication(&mut self) {
         if self.settlements.publishing.is_none()
             && let Some(mut pending) = self.settlements.abandoned.pop_front()
@@ -136,7 +219,8 @@ impl Driver<'_> {
         end: Option<&End>,
     ) {
         if published.failure.is_some() {
-            self.failed.push(published.running.node_id.clone());
+            self.settlements
+                .record_failed(published.running.node_id.clone());
         }
         let result = self.abandoned_call_result(published.key, &published.running.node_id, end);
         let (protected_running, protected_failure) =
@@ -192,26 +276,11 @@ impl Driver<'_> {
         node_id: &str,
         fallback_key: Option<u64>,
     ) -> CallResult {
-        if budget_kind == BudgetKind::WallClock
-            || self.recorded_budget_cause
-            || self.replays_during_script_interruption()
-        {
+        if self.replays_during_script_interruption() {
             return CallResult::Unsettled;
         }
-        let is_cause = match (budget_kind, self.budget.first_breach_node()) {
-            (BudgetKind::Tokens | BudgetKind::Cost, Some(offender)) => offender == node_id,
-            _ => fallback_key.is_none_or(|key| {
-                self.settlements
-                    .budget_trigger_key
-                    .is_none_or(|trigger| trigger == key)
-            }),
-        };
-        if is_cause {
-            self.recorded_budget_cause = true;
-            CallResult::BudgetExceeded { budget_kind }
-        } else {
-            CallResult::Unsettled
-        }
+        self.settlements
+            .claim_budget_cause(&self.budget, budget_kind, node_id, fallback_key)
     }
 
     fn protect_terminal_record(
@@ -234,19 +303,6 @@ impl Driver<'_> {
         (protected, failure)
     }
 
-    pub(super) fn retain_refused_worktree(
-        &mut self,
-        call: &HostCall,
-        failure: Option<&NodeFailure>,
-    ) {
-        if call.kind == HostKind::Worktree
-            && matches!(failure, Some(NodeFailure::PrivacyBlocked))
-            && let Some(name) = call.payload["name"].as_str()
-        {
-            self.refused_worktrees.insert(name.to_string());
-        }
-    }
-
     pub(in crate::execution::script_run) async fn finish_node(
         &mut self,
         running: &Running,
@@ -261,7 +317,7 @@ impl Driver<'_> {
         }
         self.runner.sink.record(event).await;
         if failure.is_some() {
-            self.failed.push(running.node_id.clone());
+            self.settlements.record_failed(running.node_id.clone());
         }
     }
 

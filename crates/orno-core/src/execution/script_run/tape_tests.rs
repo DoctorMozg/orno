@@ -206,10 +206,13 @@ impl AdmissionRequest {
 
 async fn finish_admission_call(driver: &mut Driver<'_>) {
     assert!(driver.start_ready().await.is_none());
-    let complete = tokio::time::timeout(Duration::from_secs(8), driver.tasks.join_next_with_id())
-        .await
-        .expect("admitted call completes")
-        .expect("admitted task");
+    let complete = tokio::time::timeout(
+        Duration::from_secs(8),
+        driver.running.tasks.join_next_with_id(),
+    )
+    .await
+    .expect("admitted call completes")
+    .expect("admitted task");
     assert!(driver.complete(complete).await.is_none());
 }
 

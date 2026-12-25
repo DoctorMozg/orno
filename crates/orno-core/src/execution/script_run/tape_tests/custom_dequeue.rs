@@ -54,15 +54,24 @@ async fn custom_dequeue_preserves_admission_rejection_at_deadline(
     if duplicate {
         assert!(driver.admit(next).is_none());
     }
-    assert_eq!(driver.pending.by_id.len(), 1 + usize::from(duplicate));
-    assert_eq!(driver.admissions.claimed.get(&requested), Some(&false));
-    assert_eq!(driver.cmd_calls, 2 + u32::from(duplicate));
+    assert_eq!(
+        driver.admissions.pending.by_id.len(),
+        1 + usize::from(duplicate)
+    );
+    assert_eq!(
+        driver.admissions.claims.claimed.get(&requested),
+        Some(&false)
+    );
+    assert_eq!(driver.limits.cmd_calls, 2 + u32::from(duplicate));
     runner.redactor.register(PRIVATE_SECOND);
     hold.release.notify_one();
-    let complete = tokio::time::timeout(Duration::from_secs(2), driver.tasks.join_next_with_id())
-        .await
-        .unwrap()
-        .unwrap();
+    let complete = tokio::time::timeout(
+        Duration::from_secs(2),
+        driver.running.tasks.join_next_with_id(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     assert!(driver.complete(complete).await.is_none());
     assert!(first_rx.try_recv().unwrap().ok);
 
@@ -90,11 +99,20 @@ async fn custom_dequeue_preserves_admission_rejection_at_deadline(
     .unwrap();
     if duplicate {
         assert_custom_dequeue_duplicate(&mut replies);
-        assert_eq!(driver.cmd_calls, 2, "refund the pending admission once");
-        assert!(!driver.admissions.claimed.contains_key(&requested));
-        assert!(driver.admissions.claimed.contains_key("privacy-refusal:71"));
+        assert_eq!(
+            driver.limits.cmd_calls, 2,
+            "refund the pending admission once"
+        );
+        assert!(!driver.admissions.claims.claimed.contains_key(&requested));
+        assert!(
+            driver
+                .admissions
+                .claims
+                .claimed
+                .contains_key("privacy-refusal:71")
+        );
     } else {
-        assert_eq!(driver.cmd_calls, 2);
+        assert_eq!(driver.limits.cmd_calls, 2);
     }
     assert!(matches!(
         replies.try_recv(),
@@ -107,11 +125,14 @@ async fn custom_dequeue_preserves_admission_rejection_at_deadline(
             after, before,
             "neither queued call may start at the deadline"
         );
-        assert_eq!(driver.pending.by_id.len(), usize::from(duplicate));
+        assert_eq!(
+            driver.admissions.pending.by_id.len(),
+            usize::from(duplicate)
+        );
         assert!(next_reply.try_recv().is_err());
     } else {
         assert!(matches!(end, End::Script(Ok(None), _)));
-        assert!(driver.pending.is_empty());
+        assert!(driver.admissions.pending.is_empty());
         let [started, finished] = &after[before.len()..] else {
             panic!("expected one successor lifecycle pair: {after:?}");
         };
@@ -121,7 +142,7 @@ async fn custom_dequeue_preserves_admission_rejection_at_deadline(
         assert_eq!(finished["node_id"], "echo#2");
         assert_eq!(finished["ok"], true);
     }
-    assert!(driver.tasks.is_empty() && driver.running.is_empty());
+    assert!(driver.running.tasks.is_empty() && driver.running.active.is_empty());
     assert_eq!(
         executor.shell_calls.load(Ordering::SeqCst),
         if due { 1 } else { 2 }

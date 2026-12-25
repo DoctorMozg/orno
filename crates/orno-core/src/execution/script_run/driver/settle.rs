@@ -22,16 +22,11 @@ impl Driver<'_> {
         &mut self,
         joined: Result<(Id, CompletedCall), JoinError>,
     ) -> Option<End> {
-        let (id, mut completed) = match joined {
+        let (id, completed) = match joined {
             Ok(done) => done,
             Err(error) => {
-                if error.is_panic()
-                    && self
-                        .running
-                        .get(&error.id())
-                        .is_some_and(|running| running.custom_timing.is_some())
-                {
-                    let running = self.running.remove(&error.id()).expect("known custom call");
+                if error.is_panic() && self.running.is_custom(error.id()) {
+                    let running = self.running.remove(error.id()).expect("known custom call");
                     let failure = custom_panic_failure();
                     let message = failure.message();
                     let end = End::Internal(message);
@@ -39,7 +34,7 @@ impl Driver<'_> {
                     self.finish_custom_at_cutoff(&running, output, &end).await;
                     return Some(end);
                 }
-                if let Some(running) = self.running.remove(&error.id()) {
+                if let Some(running) = self.running.remove(error.id()) {
                     let failure = NodeFailure::ExecutorError {
                         error: format!("the call task failed: {error}"),
                     };
@@ -61,15 +56,9 @@ impl Driver<'_> {
             self.finish_task_at_cutoff(Ok((id, completed)), &end).await;
             return Some(end);
         }
-        let mut running = self.running.remove(&id)?;
+        let mut running = self.running.remove(id)?;
         if !completed.publications.is_empty() {
-            // Cancellation frees the executor slot while the terminal writes keep their order.
-            let publications = std::mem::take(&mut completed.publications);
-            let publisher = self.pending_publications.spawn(async move {
-                publications.settle().await;
-                completed
-            });
-            self.running.insert(publisher.id(), running);
+            self.running.defer_publications(running, completed);
             return self.budget.over_limit().map(End::Breach);
         }
         Self::prepare_completed_custom(&self.env, &mut running, completed.custom).await;
@@ -88,7 +77,8 @@ impl Driver<'_> {
             return self.budget.over_limit().map(End::Breach);
         };
         let _cutoff_publication = output.cutoff_publication.take();
-        self.retain_refused_worktree(&call, output.failure.as_ref());
+        self.settlements
+            .retain_refused_worktree(&call, output.failure.as_ref());
         let cutoff = self.custom_wall_clock(call.kind);
         let recheck = self.rechecks_custom_output(&call);
         let terminal_failure = TerminalOutcome {
@@ -110,7 +100,7 @@ impl Driver<'_> {
             }
             if end.is_none() {
                 if terminal_succeeded && output.failure.is_some() {
-                    self.failed.push(running.node_id.clone());
+                    self.settlements.record_failed(running.node_id.clone());
                 }
                 match output.js {
                     Ok(value) => env.observer.deliver_reply(call, &value),
@@ -209,23 +199,19 @@ impl Driver<'_> {
                 },
             },
         };
-        let key = self.settlements.next_key;
-        self.settlements.next_key += 1;
-        if self.budget.over_limit().is_some() {
-            self.settlements.budget_trigger_key.get_or_insert(key);
-        }
         let usage = output.usage;
-        self.settlements.pending.insert(
-            key,
-            PendingSettlement {
-                key,
-                running: running.clone(),
-                failure: output.failure,
-                usage,
-                worktree,
-                _cutoff_publication: output.cutoff_publication,
-            },
-        );
+        let key = self
+            .settlements
+            .register_pending(self.budget.over_limit().is_some(), |key| {
+                PendingSettlement {
+                    key,
+                    running: running.clone(),
+                    failure: output.failure,
+                    usage,
+                    worktree,
+                    _cutoff_publication: output.cutoff_publication,
+                }
+            });
         let candidate = ExternalSettlement::new(
             reply,
             event,

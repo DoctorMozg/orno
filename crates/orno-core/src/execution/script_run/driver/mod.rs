@@ -5,31 +5,33 @@ mod admit;
 mod cutoff;
 mod dispatch;
 mod drive;
+mod limits;
 mod prepare;
 mod replay;
+mod running;
 mod settle;
 mod settlements;
 
-use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::watch;
-use tokio::task::{Id, JoinSet};
 use tokio::time::Instant;
 
 use super::call::CallEnv;
-use super::custom_timing::CompletedCall;
 use super::{
-    Divergence, End, InterruptStage, ReplayMiss, ReplayTape, Running, ScriptRunInputs, ScriptRunner,
+    Divergence, End, InterruptStage, QueuedCall, ReplayMiss, ReplayTape, ScriptRunInputs,
+    ScriptRunner,
 };
 use crate::agent::{BudgetScope, CancelSignal};
-use crate::events::{BudgetKind, NodeFailure};
-use admissions::{CallAdmissions, PendingCalls};
+use crate::events::BudgetKind;
+use admissions::AdmissionQueue;
+use limits::RunLimits;
 pub(in crate::execution::script_run) use replay::ReplayCursor;
-use settlements::Settlements;
+use running::RunningCalls;
+use settlements::SettlementLedger;
 
-/// The mutable state of one run: queue, running tasks, counters.
+/// The mutable state of one run, split across disjoint collaborators so
+/// `Driver::drive`'s `select!` can borrow each subsystem independently.
 pub(in crate::execution::script_run) struct Driver<'a> {
     pub(in crate::execution::script_run) runner: &'a ScriptRunner,
     pub(in crate::execution::script_run) env: Arc<CallEnv>,
@@ -38,28 +40,10 @@ pub(in crate::execution::script_run) struct Driver<'a> {
     wall_clock_at: Option<Instant>,
     cancel: Option<CancelSignal>,
     run_id: String,
-    pub(in crate::execution::script_run) max_agent_calls: u32,
-    max_cmd_calls: Option<u32>,
-    /// Zero without a `git` block, where no worktree call can be made.
-    max_worktrees: u32,
-    max_parallel: usize,
-    pub(in crate::execution::script_run) agent_calls: u32,
-    pub(in crate::execution::script_run) cmd_calls: u32,
-    worktree_calls: u32,
-    /// Admission order also lets a cancel notification remove its own call.
-    pub(in crate::execution::script_run) pending: PendingCalls,
-    pub(in crate::execution::script_run) admissions: CallAdmissions,
-    next_call_id: u64,
-    queued_cancels: JoinSet<u64>,
-    pub(in crate::execution::script_run) tasks: JoinSet<CompletedCall>,
-    agent_cutoff: watch::Sender<Option<String>>,
-    pending_publications: JoinSet<CompletedCall>,
-    pub(in crate::execution::script_run) running: HashMap<Id, Running>,
-    undispatched: Option<Box<(Running, NodeFailure)>>,
-    pub(in crate::execution::script_run) settlements: Settlements,
-    recorded_budget_cause: bool,
-    pub(in crate::execution::script_run) failed: Vec<String>,
-    pub(in crate::execution::script_run) refused_worktrees: HashSet<String>,
+    pub(in crate::execution::script_run) limits: RunLimits,
+    pub(in crate::execution::script_run) admissions: AdmissionQueue,
+    pub(in crate::execution::script_run) running: RunningCalls,
+    pub(in crate::execution::script_run) settlements: SettlementLedger,
     /// Present only when replaying or resuming a recording.
     pub(in crate::execution::script_run) replay: Option<ReplayCursor>,
 }
@@ -89,17 +73,17 @@ impl<'a> Driver<'a> {
         runner: &'a ScriptRunner,
         inputs: &ScriptRunInputs,
     ) -> Self {
-        let limits = &inputs.spec.budget;
+        let budget_spec = &inputs.spec.budget;
         let budget = BudgetScope::new(
-            limits.max_total_tokens.unwrap_or(0),
-            limits.max_cost_usd,
+            budget_spec.max_total_tokens.unwrap_or(0),
+            budget_spec.max_cost_usd,
             0,
             None,
         );
         let env = Self::call_env(runner, inputs, &budget);
         let replay = inputs.tape.replay.clone().map(ReplayCursor::new);
-        let deadline_at = inputs.started_at + Duration::from_secs(limits.timeout_secs);
-        let settlements = Settlements::new(Arc::clone(&budget), deadline_at);
+        let deadline_at = inputs.started_at + Duration::from_secs(budget_spec.timeout_secs);
+        let settlements = SettlementLedger::new(Arc::clone(&budget), deadline_at);
         Self {
             runner,
             env,
@@ -108,26 +92,10 @@ impl<'a> Driver<'a> {
             wall_clock_at: None,
             cancel: None,
             run_id: inputs.run_id.clone(),
-            max_agent_calls: limits.max_agent_calls,
-            max_cmd_calls: limits.max_cmd_calls,
-            max_worktrees: inputs.spec.git.as_ref().map_or(0, |git| git.max_worktrees),
-            max_parallel: runner.config.max_parallel_calls.max(1),
-            agent_calls: 0,
-            cmd_calls: 0,
-            worktree_calls: 0,
-            pending: PendingCalls::default(),
-            admissions: CallAdmissions::default(),
-            next_call_id: 0,
-            queued_cancels: JoinSet::new(),
-            tasks: JoinSet::new(),
-            agent_cutoff: watch::channel(None).0,
-            pending_publications: JoinSet::new(),
-            running: HashMap::new(),
-            undispatched: None,
+            limits: RunLimits::new(&inputs.spec, runner.config.max_parallel_calls),
+            admissions: AdmissionQueue::default(),
+            running: RunningCalls::new(),
             settlements,
-            recorded_budget_cause: false,
-            failed: Vec::new(),
-            refused_worktrees: HashSet::new(),
             replay,
         }
     }
@@ -173,10 +141,9 @@ impl<'a> Driver<'a> {
     }
 
     fn live_queues_empty(&self) -> bool {
-        self.tasks.is_empty()
-            && self.pending_publications.is_empty()
-            && self.settlements.pending.is_empty()
-            && self.pending.is_empty()
+        !self.running.has_in_flight_tasks()
+            && self.settlements.has_no_pending()
+            && self.admissions.is_empty()
     }
 
     fn waiting_on_unresolved_replay_evidence(&self) -> bool {
@@ -190,8 +157,9 @@ impl<'a> Driver<'a> {
         self.replay
             .as_ref()
             .is_some_and(ReplayCursor::is_exhausted_idle)
-            && self.running.is_empty()
-            && self.live_queues_empty()
+            && self.running.is_idle()
+            && self.settlements.has_no_pending()
+            && self.admissions.is_empty()
     }
 
     fn interrupted_replay_exhausted(&self) -> bool {
@@ -211,5 +179,9 @@ impl<'a> Driver<'a> {
         self.replay
             .as_ref()
             .is_some_and(|replay| replay.reached_recorded_end(end))
+    }
+
+    pub(in crate::execution::script_run) fn queued_evidence(&self) -> Vec<QueuedCall> {
+        self.admissions.queued_evidence(&self.env)
     }
 }
