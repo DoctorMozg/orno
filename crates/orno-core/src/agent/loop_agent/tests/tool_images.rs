@@ -2,7 +2,7 @@
 //! and `after_result` whole, stay out of events, and are refused under `pii`; invalid ones
 //! turn the call into a tool error.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use rstest::rstest;
@@ -11,14 +11,15 @@ use serde_json::{Value, json};
 use crate::agent::loop_agent::policy::{
     MAX_TOOL_IMAGE_BYTES, MAX_TOOL_IMAGES, MAX_TOOL_IMAGES_TOTAL_BYTES,
 };
-use crate::agent::{Agent, AgentRequest, AgentRun, HookAbort, HookContext, LoopHooks};
+use crate::agent::{Agent, AgentRequest, AgentRun};
 use crate::error::{AgentError, ToolError};
 use crate::events::{Event, InMemorySink};
-use crate::llm::{ImagePart, OrnoChatMessage, OrnoChatToolCall};
+use crate::llm::{ImagePart, OrnoChatMessage};
 use crate::middleware::ResolvedMiddleware;
 use crate::middleware::privacy::{
     BlockReason, Disposition, PiiSettings, PrivacyAction, Recognizer,
 };
+use crate::test_support::agent::ResultLog;
 use crate::test_support::agent::{
     EchoTool, RecordingScriptedTransport, agent_with_tools, request, text_response,
     tool_calls_response,
@@ -102,32 +103,6 @@ impl ToolHandler for ImageTool {
             text: self.text.clone(),
             images: self.images.clone(),
         })
-    }
-}
-
-/// Keeps every `ToolResult` handed to `after_result`.
-#[derive(Default)]
-struct ResultLog(Mutex<Vec<OrnoChatMessage>>);
-
-impl ResultLog {
-    fn results(&self) -> Vec<OrnoChatMessage> {
-        self.0.lock().expect("ResultLog mutex poisoned").clone()
-    }
-}
-
-#[async_trait]
-impl LoopHooks for ResultLog {
-    async fn after_result(
-        &self,
-        _ctx: &HookContext<'_>,
-        _call: &OrnoChatToolCall,
-        result: &OrnoChatMessage,
-    ) -> Result<(), HookAbort> {
-        self.0
-            .lock()
-            .expect("ResultLog mutex poisoned")
-            .push(result.clone());
-        Ok(())
     }
 }
 

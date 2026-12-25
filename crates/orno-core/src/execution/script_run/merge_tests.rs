@@ -1421,19 +1421,29 @@ async fn staging_directory_uses_a_full_128_bit_target_suffix() {
 #[cfg(unix)]
 const GIT_PROBE_DIR: &str = "ORNO_TEST_MERGE_GIT_PROBE";
 
+/// Installs `script` as `git` in `probe` and returns a `PATH` that finds it first.
+/// The real lookup path is in `original-path`, for the script to restore.
 #[cfg(unix)]
-async fn run_git_probe(test: &str, command: &str) {
+fn path_with_git_shim(probe: &Path, script: &str) -> std::ffi::OsString {
     use std::os::unix::fs::PermissionsExt;
 
+    let original = std::env::var_os("PATH").expect("Git needs PATH");
+    std::fs::write(probe.join("original-path"), original.as_encoded_bytes())
+        .expect("save real Git lookup path");
+    let shim = probe.join("git");
+    std::fs::write(&shim, script).expect("write Git shim");
+    std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o700))
+        .expect("make Git shim executable");
+    std::env::join_paths(
+        std::iter::once(probe.to_path_buf()).chain(std::env::split_paths(&original)),
+    )
+    .expect("prepend Git shim to PATH")
+}
+
+#[cfg(unix)]
+async fn run_git_probe(test: &str, command: &str) {
     // Only the child test resolves Git through the shim.
     let probe = tempfile::tempdir().expect("Git probe directory");
-    let original_path = std::env::var_os("PATH").expect("Git needs PATH");
-    std::fs::write(
-        probe.path().join("original-path"),
-        original_path.as_encoded_bytes(),
-    )
-    .expect("save real Git lookup path");
-    let shim = probe.path().join("git");
     let prefix = r#"#!/bin/sh
 set -eu
 probe=${0%/*}
@@ -1466,14 +1476,7 @@ pause_git() {
     done
 }
 "#;
-    std::fs::write(&shim, format!("{prefix}{command}")).expect("write Git probe");
-    std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o700))
-        .expect("make Git probe executable");
-
-    let path = std::env::join_paths(
-        std::iter::once(probe.path().to_path_buf()).chain(std::env::split_paths(&original_path)),
-    )
-    .expect("prepend probe to PATH");
+    let path = path_with_git_shim(probe.path(), &format!("{prefix}{command}"));
     let output = tokio::time::timeout(
         Duration::from_secs(20),
         tokio::process::Command::new(std::env::current_exe().expect("test binary"))
@@ -1510,32 +1513,19 @@ const ISOLATED_SOURCE_COMMIT_TEST: &str = "ORNO_TEST_ISOLATED_SOURCE_COMMIT";
 
 #[cfg(unix)]
 async fn run_isolated_source_commit_test() {
-    use std::os::unix::fs::PermissionsExt;
-
     use crate::util::child_guard::{ChildGuard, Finished};
 
     let probe = tempfile::tempdir().expect("isolated Git directory");
-    let path = std::env::var_os("PATH").expect("Git needs PATH");
-    std::fs::write(probe.path().join("original-path"), path.as_encoded_bytes())
-        .expect("save real Git lookup path");
-    let shim = probe.path().join("git");
     // The merge executor scrubs Git environment variables before each call.
-    std::fs::write(
-        &shim,
+    let path = path_with_git_shim(
+        probe.path(),
         r#"#!/bin/sh
 set -eu
 PATH=$(cat "${0%/*}/original-path")
 export PATH GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
 exec git -c core.hooksPath=/dev/null "$@"
 "#,
-    )
-    .expect("write isolated Git wrapper");
-    std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o700))
-        .expect("make isolated Git wrapper executable");
-    let path = std::env::join_paths(
-        std::iter::once(probe.path().to_path_buf()).chain(std::env::split_paths(&path)),
-    )
-    .expect("prepend isolated Git wrapper to PATH");
+    );
 
     let thread = std::thread::current();
     let test = thread.name().expect("libtest case name");
@@ -1978,27 +1968,11 @@ const ISOLATED_GIT_CAPABILITY_TEST: &str = "ORNO_TEST_ISOLATED_GIT_CAPABILITY";
 
 #[cfg(unix)]
 async fn run_isolated_git_capability_test() {
-    use std::os::unix::fs::PermissionsExt;
-
     use crate::util::child_guard::{ChildGuard, Finished};
 
     let temp = tempfile::tempdir().expect("isolated Git capability directory");
     let probe = temp.path().canonicalize().expect("absolute probe path");
-    let original_path = std::env::var_os("PATH").expect("Git needs PATH");
-    std::fs::write(
-        probe.join("original-path"),
-        original_path.as_encoded_bytes(),
-    )
-    .expect("save real Git lookup path");
-    let shim = probe.join("git");
-    std::fs::write(&shim, GIT_WITHOUT_REFERENCE_TRANSACTION_HOOK)
-        .expect("write Git capability shim");
-    std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o700))
-        .expect("make Git capability shim executable");
-    let path = std::env::join_paths(
-        std::iter::once(probe.clone()).chain(std::env::split_paths(&original_path)),
-    )
-    .expect("prepend Git capability shim to PATH");
+    let path = path_with_git_shim(&probe, GIT_WITHOUT_REFERENCE_TRANSACTION_HOOK);
 
     let thread = std::thread::current();
     let test = thread.name().expect("libtest case name");

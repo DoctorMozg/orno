@@ -23,6 +23,7 @@ use crate::node::{
     WorktreeExecutor,
 };
 use crate::pipeline::Root;
+use crate::test_support::sink::HoldingSink;
 #[cfg(unix)]
 use crate::util::tape::{REPLAY_LOAD_PROBE, ReplayLoadCheckpoint, ReplayLoadProbe};
 
@@ -3595,24 +3596,6 @@ fn assert_custom_dequeue_duplicate(
     assert_eq!(reply.value["node_id"], "privacy-refusal:71");
 }
 
-#[derive(Default)]
-struct HoldQueuedDeadlinePublication {
-    events: InMemorySink,
-    entered: Notify,
-    release: Notify,
-}
-
-#[async_trait::async_trait]
-impl EventSink for HoldQueuedDeadlinePublication {
-    async fn record(&self, event: Event) {
-        if matches!(&event, Event::NodeFinished { node_id, .. } if node_id == "echo#1") {
-            self.entered.notify_one();
-            self.release.notified().await;
-        }
-        self.events.record(event).await;
-    }
-}
-
 #[rstest::rstest]
 #[case::external(false)]
 #[case::go_live(true)]
@@ -3620,7 +3603,9 @@ impl EventSink for HoldQueuedDeadlinePublication {
 async fn custom_dequeue_deadline_emits_one_wall_clock_terminal(#[case] go_live: bool) {
     use tokio::sync::mpsc;
 
-    let sink = Arc::new(HoldQueuedDeadlinePublication::default());
+    let sink = Arc::new(HoldingSink::before(
+        |event| matches!(event, Event::NodeFinished { node_id, .. } if node_id == "echo#1"),
+    ));
     let (runner, mut inputs, executor) = custom_dequeue_runner(sink.clone());
     let (send, incoming) = mpsc::unbounded_channel();
     let (tx, mut replies) = mpsc::unbounded_channel();

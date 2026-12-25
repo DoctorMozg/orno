@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 
@@ -217,5 +218,44 @@ impl ToolHandler for QueuedOutputTool {
             .expect("QueuedOutputTool mutex poisoned")
             .pop_front()
             .expect("QueuedOutputTool ran out of scripted outputs"))
+    }
+}
+
+/// What a [`CountingTool`] call returns.
+pub(crate) const COUNTED: &str = "counted";
+
+/// Read-only tool that counts its invocations.
+#[derive(Default)]
+pub(crate) struct CountingTool {
+    calls: AtomicUsize,
+}
+
+impl CountingTool {
+    pub(crate) fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl ToolHandler for CountingTool {
+    fn name(&self) -> &str {
+        "CountingTool"
+    }
+    fn description(&self) -> &str {
+        "Counts its calls."
+    }
+    fn schema(&self) -> serde_json::Value {
+        serde_json::json!({})
+    }
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::ReadOnly
+    }
+    async fn invoke(
+        &self,
+        _inv: ToolInvocation<'_>,
+        _args: serde_json::Value,
+    ) -> Result<String, ToolError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(COUNTED.to_owned())
     }
 }

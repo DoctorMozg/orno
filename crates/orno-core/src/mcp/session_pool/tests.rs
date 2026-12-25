@@ -2,6 +2,7 @@ use serde_json::{Value, json};
 
 use super::*;
 use crate::events::InMemorySink;
+use crate::test_support::sink::HoldingSink;
 
 const SERVER: &str = r#"
 import json, signal, sys, time
@@ -180,23 +181,6 @@ async fn pool_drains_initialized_servers_when_later_startup_stops(#[case] cancel
     );
 }
 
-struct StalledStartupSink {
-    inner: InMemorySink,
-    handshake: bool,
-}
-
-#[async_trait::async_trait]
-impl EventSink for StalledStartupSink {
-    async fn record(&self, event: Event) {
-        if (self.handshake && matches!(event, Event::McpServerHandshaked { .. }))
-            || (!self.handshake && matches!(event, Event::McpServerStarting { .. }))
-        {
-            std::future::pending::<()>().await;
-        }
-        self.inner.record(event).await;
-    }
-}
-
 #[rstest::rstest]
 #[case::starting(false)]
 #[case::handshaked(true)]
@@ -211,10 +195,13 @@ async fn startup_deadline_includes_lifecycle_publication(#[case] handshake: bool
         json!({"transport":"stdio","command":["false"],"effect":"read_only"})
     };
     let mut spec = plan(&json!({"first":command}), &["mcp.first.*"], 1);
-    let sink = Arc::new(StalledStartupSink {
-        inner: InMemorySink::new(),
-        handshake,
-    });
+    let sink = Arc::new(HoldingSink::before(move |event| {
+        if handshake {
+            matches!(event, Event::McpServerHandshaked { .. })
+        } else {
+            matches!(event, Event::McpServerStarting { .. })
+        }
+    }));
     let result = tokio::time::timeout(
         Duration::from_secs(4),
         McpSessionPool::start(&mut spec, config(sink.clone()), std::future::pending()),
@@ -232,7 +219,7 @@ async fn startup_deadline_includes_lifecycle_publication(#[case] handshake: bool
         .unwrap();
     assert_eq!(timeout.limit, "budget.timeout_secs");
     assert_eq!(timeout.limit_secs, 1);
-    let events = lifecycle(&sink.inner);
+    let events = lifecycle(&sink.events);
     assert!(events.contains(&("crashed", "first".into())));
     assert_eq!(events.contains(&("exit", "first".into())), handshake);
     assert_eq!(spec.agents["a"].allowed_tools, ["mcp.first.*"]);
@@ -276,18 +263,6 @@ fn pool_start_error_has_a_safe_typed_chain(#[case] metadata_only: bool) {
     }
 }
 
-struct StalledCrashSink(InMemorySink);
-
-#[async_trait::async_trait]
-impl EventSink for StalledCrashSink {
-    async fn record(&self, event: Event) {
-        if matches!(event, Event::McpServerCrashed { .. }) {
-            std::future::pending::<()>().await;
-        }
-        self.0.record(event).await;
-    }
-}
-
 #[tokio::test]
 async fn pool_drains_started_servers_even_when_crash_record_stalls() {
     if !python_available() {
@@ -301,7 +276,9 @@ async fn pool_drains_started_servers_even_when_crash_record_stalls() {
         &["mcp.first.*", "mcp.later.*"],
         60,
     );
-    let sink = Arc::new(StalledCrashSink(InMemorySink::new()));
+    let sink = Arc::new(HoldingSink::before(|event| {
+        matches!(event, Event::McpServerCrashed { .. })
+    }));
     let result = tokio::time::timeout(
         SHUTDOWN_GRACE + Duration::from_secs(2),
         McpSessionPool::start(&mut spec, config(sink.clone()), std::future::pending()),
@@ -309,7 +286,10 @@ async fn pool_drains_started_servers_even_when_crash_record_stalls() {
     .await
     .expect("crash publication and partial cleanup must complete within the grace period");
     assert!(matches!(result, Err(McpSessionStartError::Server { .. })));
-    assert_eq!(lifecycle(&sink.0).last(), Some(&("exit", "first".into())));
+    assert_eq!(
+        lifecycle(&sink.events).last(),
+        Some(&("exit", "first".into()))
+    );
 }
 
 fn lifecycle(sink: &InMemorySink) -> Vec<(&'static str, String)> {
@@ -359,12 +339,14 @@ async fn server_failure_drain_observes_deadline_upgrade_after_unbounded_cancel()
         &["mcp.first.*", "mcp.later.*"],
         60,
     );
-    let sink = Arc::new(StalledCrashSink(InMemorySink::new()));
+    let sink = Arc::new(HoldingSink::before(|event| {
+        matches!(event, Event::McpServerCrashed { .. })
+    }));
     let (cancel_tx, cancel_rx) = watch::channel(McpStartupCancel::Active);
     let trigger = {
         let sink = Arc::clone(&sink);
         tokio::spawn(async move {
-            while !lifecycle(&sink.0)
+            while !lifecycle(&sink.events)
                 .iter()
                 .any(|(kind, srv)| *kind == "shutdown" && srv == "first")
             {
@@ -392,7 +374,10 @@ async fn server_failure_drain_observes_deadline_upgrade_after_unbounded_cancel()
         elapsed < Duration::from_secs(3),
         "deadline upgrade after Cancelled(None) must shorten failure drain: {elapsed:?}"
     );
-    assert_eq!(lifecycle(&sink.0).last(), Some(&("exit", "first".into())));
+    assert_eq!(
+        lifecycle(&sink.events).last(),
+        Some(&("exit", "first".into()))
+    );
 }
 
 #[rstest::rstest]

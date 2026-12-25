@@ -1,9 +1,7 @@
 //! Process-wide WARN+ tracing capture shared by tests that assert on log output.
 //!
-//! One global subscriber captures WARN+ into a shared buffer and a mutex
-//! serializes the tests reading it. A per-test thread-local default came
-//! back empty under CI load when sibling tests scheduled their own
-//! subscribers across tokio workers.
+//! The subscriber is global because a thread-local one misses events from other tokio workers.
+//! The buffer is therefore shared, so a mutex lets only one test read it at a time.
 
 use std::io::Write;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -13,19 +11,20 @@ pub(crate) static TRACE_CAPTURE_LOCK: Mutex<()> = Mutex::new(());
 static TRACE_BUFFER: OnceLock<Arc<Mutex<Vec<u8>>>> = OnceLock::new();
 static TRACE_INIT: OnceLock<()> = OnceLock::new();
 
-#[derive(Clone)]
-struct BufferWriter(Arc<Mutex<Vec<u8>>>);
+/// Sends trace output to a buffer the test can read afterwards.
+#[derive(Clone, Default)]
+pub(crate) struct BufferWriter(pub(crate) Arc<Mutex<Vec<u8>>>);
 
 impl<'a> MakeWriter<'a> for BufferWriter {
-    type Writer = BufferGuard;
+    type Writer = BufferHandle;
     fn make_writer(&'a self) -> Self::Writer {
-        BufferGuard(self.0.clone())
+        BufferHandle(self.0.clone())
     }
 }
 
-struct BufferGuard(Arc<Mutex<Vec<u8>>>);
+pub(crate) struct BufferHandle(Arc<Mutex<Vec<u8>>>);
 
-impl Write for BufferGuard {
+impl Write for BufferHandle {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         self.0.lock().expect("buffer mutex").write(buf)
     }

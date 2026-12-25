@@ -8,6 +8,7 @@ use crate::llm::{
     dummy::ScriptedTransport,
 };
 use crate::pipeline::{AgentConfig, AgentPolicy, OnHistoryOverflow, Root};
+use crate::test_support::agent::CountingTool;
 use crate::test_support::agent::{
     AlwaysInvalid, DottedEchoTool, RecordingScriptedTransport, request, text_response,
     tool_calls_response,
@@ -375,33 +376,6 @@ async fn unlisted_subagent_call_terminates_with_unknown_tool(#[case] called: &st
     );
 }
 
-/// Tool that counts how many times it ran.
-struct CountingTool(std::sync::atomic::AtomicU32);
-
-#[async_trait::async_trait]
-impl ToolHandler for CountingTool {
-    fn name(&self) -> &str {
-        "CountingTool"
-    }
-    fn description(&self) -> &str {
-        "Counts calls."
-    }
-    fn schema(&self) -> serde_json::Value {
-        serde_json::json!({})
-    }
-    fn effect(&self) -> crate::tool::ToolEffect {
-        crate::tool::ToolEffect::ReadOnly
-    }
-    async fn invoke(
-        &self,
-        _inv: crate::tool::ToolInvocation<'_>,
-        _args: serde_json::Value,
-    ) -> Result<String, crate::error::ToolError> {
-        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Ok("counted".into())
-    }
-}
-
 /// Parent loop wired with a `SubagentHandler` per `(name, config)` pair, the
 /// same way the CLI does it.
 pub(super) fn agent_with_subagents(
@@ -599,7 +573,7 @@ async fn child_tool_calls_count_against_the_parent_limit() {
     let mut child = child_agent_config();
     child.allowed_tools = vec!["CountingTool".into()];
     child.policy.max_iterations = 5;
-    let counting = Arc::new(CountingTool(std::sync::atomic::AtomicU32::new(0)));
+    let counting = Arc::new(CountingTool::default());
 
     let transport = Arc::new(RecordingScriptedTransport::new(vec![
         tool_calls_response(&[("c1", "subagent_child", serde_json::json!({"prompt": "go"}))]),
@@ -629,7 +603,7 @@ async fn child_tool_calls_count_against_the_parent_limit() {
         .expect("the parent survives its child's failure");
 
     assert_eq!(
-        counting.0.load(std::sync::atomic::Ordering::Relaxed),
+        counting.calls(),
         1,
         "the child's second call must be refused",
     );

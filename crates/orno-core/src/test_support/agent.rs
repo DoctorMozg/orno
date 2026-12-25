@@ -1,5 +1,6 @@
 //! Agent requests, transports and tools for tests that drive the agent loop.
 
+mod result_log;
 mod tools;
 mod transports;
 
@@ -10,17 +11,21 @@ use async_trait::async_trait;
 use crate::agent::AgentRequest;
 use crate::agent::loop_agent::{LoopAgent, LoopAgentConfig};
 use crate::events::{EventSink, Redactor};
-use crate::llm::{LlmResponse, LlmTransport};
+use crate::llm::{LlmResponse, LlmTransport, OrnoChatMessage};
 use crate::middleware::privacy::{PiiSettings, PrivacyAction, Recognizer};
 use crate::middleware::{MiddlewareConfig, ResolvedMiddleware};
 use crate::pipeline::{AgentPolicy, OnHistoryOverflow, RetryPolicy};
 use crate::tool::ToolHandler;
 use crate::tool::net_guard::HostResolver;
 
+pub(crate) use result_log::ResultLog;
 pub(crate) use tools::{
-    AlwaysInvalid, DottedEchoTool, DottedMutationTool, EchoTool, LongOutputTool, QueuedOutputTool,
+    AlwaysInvalid, COUNTED, CountingTool, DottedEchoTool, DottedMutationTool, EchoTool,
+    LongOutputTool, QueuedOutputTool,
 };
-pub(crate) use transports::{CapturingTransport, FailingTransport, RecordingScriptedTransport};
+pub(crate) use transports::{
+    CapturingTransport, FailingTransport, HighEffortTransport, RecordingScriptedTransport,
+};
 
 pub(crate) fn policy() -> AgentPolicy {
     AgentPolicy {
@@ -237,4 +242,22 @@ pub(crate) fn assert_paired_agent_replies(
         })
         .collect();
     assert_eq!(llm, ["start", "response"].repeat(calls));
+}
+
+/// One line per message, so transcripts compare with `assert_eq!`.
+pub(crate) fn turns(messages: &[OrnoChatMessage]) -> Vec<String> {
+    messages
+        .iter()
+        .map(|m| match m {
+            OrnoChatMessage::User { content, .. } => format!("user: {content}"),
+            OrnoChatMessage::Assistant { content, .. } => format!("assistant: {content}"),
+            OrnoChatMessage::ToolCalls { calls, .. } => {
+                let ids: Vec<&str> = calls.iter().map(|c| c.call_id.as_str()).collect();
+                format!("calls: {}", ids.join(", "))
+            },
+            OrnoChatMessage::ToolResult {
+                call_id, content, ..
+            } => format!("result {call_id}: {content}"),
+        })
+        .collect()
 }

@@ -1,7 +1,6 @@
 //! `LoopHooks`: what an embedder sees before each model call, before a batch
 //! of tool calls runs and after each tool result, and what an abort leaves.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -22,6 +21,7 @@ use crate::error::{AgentError, ToolError};
 use crate::events::{Event, EventSink, InMemorySink};
 use crate::llm::{LlmResponse, LlmTransport, OrnoChatMessage, OrnoChatToolCall, ReasoningPart};
 use crate::pipeline::{AgentConfig, OnHistoryOverflow};
+use crate::test_support::agent::{COUNTED, CountingTool, turns};
 use crate::test_support::agent::{
     DottedEchoTool, LongOutputTool, RecordingScriptedTransport, agent_with_tools, request,
     text_response, tool_calls_response,
@@ -35,7 +35,6 @@ use crate::tool::{SubagentHandler, ToolEffect, ToolHandler, ToolInvocation};
 use u11_llm_hook_precedence::{Settlement, Slot};
 
 const ABORT_REASON: &str = "spend ledger refused";
-const COUNTED: &str = "counted";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Hook {
@@ -186,56 +185,6 @@ impl LoopHooks for RecordingHooks {
         };
         self.observe(ctx, seen)
     }
-}
-
-/// Read-only tool that counts its invocations.
-#[derive(Default)]
-struct CountingTool {
-    calls: AtomicUsize,
-}
-
-impl CountingTool {
-    fn calls(&self) -> usize {
-        self.calls.load(Ordering::SeqCst)
-    }
-}
-
-#[async_trait]
-impl ToolHandler for CountingTool {
-    fn name(&self) -> &str {
-        "CountingTool"
-    }
-    fn description(&self) -> &str {
-        "Counts its calls."
-    }
-    fn schema(&self) -> Value {
-        json!({})
-    }
-    fn effect(&self) -> ToolEffect {
-        ToolEffect::ReadOnly
-    }
-    async fn invoke(&self, _inv: ToolInvocation<'_>, _args: Value) -> Result<String, ToolError> {
-        self.calls.fetch_add(1, Ordering::SeqCst);
-        Ok(COUNTED.to_owned())
-    }
-}
-
-/// One line per message, so transcripts compare with `assert_eq!`.
-fn turns(messages: &[OrnoChatMessage]) -> Vec<String> {
-    messages
-        .iter()
-        .map(|m| match m {
-            OrnoChatMessage::User { content, .. } => format!("user: {content}"),
-            OrnoChatMessage::Assistant { content, .. } => format!("assistant: {content}"),
-            OrnoChatMessage::ToolCalls { calls, .. } => {
-                let ids: Vec<&str> = calls.iter().map(|c| c.call_id.as_str()).collect();
-                format!("calls: {}", ids.join(", "))
-            },
-            OrnoChatMessage::ToolResult {
-                call_id, content, ..
-            } => format!("result {call_id}: {content}"),
-        })
-        .collect()
 }
 
 /// Every `ToolResult` of the transcript, serialized like `RecordingHooks` logs it.

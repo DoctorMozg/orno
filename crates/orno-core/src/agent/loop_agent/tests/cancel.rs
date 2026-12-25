@@ -26,6 +26,7 @@ use crate::test_support::agent::{
     EchoTool, RecordingScriptedTransport, agent_with_tools, request, text_response,
     tool_calls_response,
 };
+use crate::test_support::agent::{ResultLog, turns};
 use crate::tool::{ToolEffect, ToolHandler, ToolInvocation};
 
 /// Generous bound so a loop that ignores cancellation fails instead of hanging.
@@ -95,50 +96,6 @@ impl ToolHandler for ParkedTool {
         self.started.notify_one();
         std::future::pending().await
     }
-}
-
-/// Logs the call id of every result `after_result` sees.
-#[derive(Default)]
-struct ResultLog(Mutex<Vec<String>>);
-
-impl ResultLog {
-    fn call_ids(&self) -> Vec<String> {
-        self.0.lock().expect("ResultLog mutex poisoned").clone()
-    }
-}
-
-#[async_trait]
-impl LoopHooks for ResultLog {
-    async fn after_result(
-        &self,
-        _ctx: &HookContext<'_>,
-        call: &OrnoChatToolCall,
-        _result: &OrnoChatMessage,
-    ) -> Result<(), HookAbort> {
-        self.0
-            .lock()
-            .expect("ResultLog mutex poisoned")
-            .push(call.call_id.clone());
-        Ok(())
-    }
-}
-
-/// One line per message, so transcripts compare with `assert_eq!`.
-fn turns(messages: &[OrnoChatMessage]) -> Vec<String> {
-    messages
-        .iter()
-        .map(|m| match m {
-            OrnoChatMessage::User { content, .. } => format!("user: {content}"),
-            OrnoChatMessage::Assistant { content, .. } => format!("assistant: {content}"),
-            OrnoChatMessage::ToolCalls { calls, .. } => {
-                let ids: Vec<&str> = calls.iter().map(|c| c.call_id.as_str()).collect();
-                format!("calls: {}", ids.join(", "))
-            },
-            OrnoChatMessage::ToolResult {
-                call_id, content, ..
-            } => format!("result {call_id}: {content}"),
-        })
-        .collect()
 }
 
 fn interrupted(call_id: &str) -> String {
