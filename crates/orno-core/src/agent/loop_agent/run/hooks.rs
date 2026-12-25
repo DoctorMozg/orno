@@ -27,8 +27,8 @@ fn hook_outcome(
 ) -> Result<(), AgentError> {
     outcome.map_err(|abort| {
         run_warn!(
-            node.id = %st.node_id,
-            agent.depth = st.req.depth,
+            node.id = %st.ctx.node_id,
+            agent.depth = st.ctx.req.depth,
             hook.name = hook,
             // Host-supplied text, unredacted: only its size reaches the logs.
             hook.reason_len = abort.reason.len(),
@@ -45,8 +45,8 @@ fn hook_outcome(
 fn stage_outcome<T>(st: &RunState<'_>, outcome: Result<T, StageAbort>) -> Result<T, AgentError> {
     outcome.map_err(|abort| {
         run_warn!(
-            node.id = %st.node_id,
-            agent.depth = st.req.depth,
+            node.id = %st.ctx.node_id,
+            agent.depth = st.ctx.req.depth,
             middleware.stage = %abort.stage,
             // Stage-supplied text, unredacted: only its size reaches the logs.
             stage.reason_len = abort.reason.len(),
@@ -66,10 +66,10 @@ async fn await_hook(
     answer: impl Future<Output = Result<(), HookAbort>>,
 ) -> Result<(), AgentError> {
     st.check_cancel()?;
-    let outcome = if st.req.depth == 0 {
-        answer_unless_cancelled(st.req.cancel.as_ref(), answer).await
+    let outcome = if st.ctx.req.depth == 0 {
+        answer_unless_cancelled(st.ctx.req.cancel.as_ref(), answer).await
     } else {
-        unless_cancelled(st.req.cancel.as_ref(), answer).await
+        unless_cancelled(st.ctx.req.cancel.as_ref(), answer).await
     };
     let Some(outcome) = outcome else {
         return Err(st.cancelled());
@@ -128,7 +128,7 @@ impl LoopAgent {
             endpoint: None,
             ..request.clone()
         };
-        let middleware = &st.req.middleware;
+        let middleware = &st.ctx.req.middleware;
         if middleware.pii.is_some() {
             for (index, message) in request.messages.iter().enumerate() {
                 let (OrnoChatMessage::Assistant { reasoning, .. }
@@ -136,9 +136,9 @@ impl LoopAgent {
                 else {
                     continue;
                 };
-                let protected = self
-                    .guard
-                    .transcript_reasoning(middleware, st.node_id, reasoning);
+                let protected =
+                    self.guard
+                        .transcript_reasoning(middleware, st.ctx.node_id, reasoning);
                 if protected != *reasoning {
                     let (OrnoChatMessage::Assistant { reasoning, .. }
                     | OrnoChatMessage::ToolCalls { reasoning, .. }) =
@@ -165,15 +165,15 @@ impl LoopAgent {
         response: &LlmResponse,
     ) -> Result<(), AgentError> {
         let mut observed = response.clone();
-        let middleware = &st.req.middleware;
+        let middleware = &st.ctx.req.middleware;
         for call in &mut observed.tool_calls {
             self.guard
                 .protect_denied_arguments(middleware, &mut call.fn_arguments);
         }
         observed.reasoning =
             self.guard
-                .transcript_reasoning(middleware, st.node_id, &response.reasoning);
-        observed.usage = st.charger.event_usage(response);
+                .transcript_reasoning(middleware, st.ctx.node_id, &response.reasoning);
+        observed.usage = st.ctx.charger.event_usage(response);
         let ctx = st.hook_context();
         let answer = self.hooks.after_llm_call(&ctx, kind.call_kind(), &observed);
         await_hook(st, "after_llm_call", answer).await?;
@@ -192,7 +192,7 @@ impl LoopAgent {
         }
         let before = request.clone();
         let staged = self.stages.on_request(kind.call_kind(), request);
-        let Some(outcome) = unless_cancelled(st.req.cancel.as_ref(), staged).await else {
+        let Some(outcome) = unless_cancelled(st.ctx.req.cancel.as_ref(), staged).await else {
             return Err(st.cancelled());
         };
         stage_outcome(st, outcome)?;
@@ -200,12 +200,12 @@ impl LoopAgent {
             st,
             self.stages.check_request(
                 kind.call_kind(),
-                !st.req.history.is_empty(),
+                !st.ctx.req.history.is_empty(),
                 &before,
                 request,
             ),
         )?;
-        let middleware = &st.req.middleware;
+        let middleware = &st.ctx.req.middleware;
         if middleware.pii.is_some() {
             if request.prompt != before.prompt {
                 self.guard.protect_request_string(
@@ -240,12 +240,12 @@ impl LoopAgent {
         }
         let before = response.clone();
         let staged = self.stages.on_response(kind.call_kind(), response);
-        let Some(outcome) = unless_cancelled(st.req.cancel.as_ref(), staged).await else {
+        let Some(outcome) = unless_cancelled(st.ctx.req.cancel.as_ref(), staged).await else {
             return Err(st.cancelled());
         };
         stage_outcome(st, outcome)?;
         stage_outcome(st, check_response(&before, response))?;
-        let middleware = &st.req.middleware;
+        let middleware = &st.ctx.req.middleware;
         if middleware.pii.is_some() {
             self.guard.protect_text(middleware, &mut response.content)?;
         }

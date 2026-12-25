@@ -8,7 +8,7 @@ use crate::llm::{OrnoChatMessage, OrnoChatToolCall};
 
 use super::super::LoopAgent;
 use super::super::policy::ToolFeedback;
-use super::state::RunState;
+use super::state::RunCtx;
 
 macro_rules! run_debug {
     ($($tt:tt)*) => {
@@ -19,16 +19,16 @@ macro_rules! run_debug {
 impl LoopAgent {
     pub(super) async fn record_tool_feedback(
         &self,
-        st: &RunState<'_>,
+        ctx: &RunCtx<'_>,
         feedback: ToolFeedback,
     ) -> Result<(OrnoChatToolCall, OrnoChatMessage), AgentError> {
-        let cap = st.model_output_cap();
-        let tool_name = st
+        let cap = ctx.model_output_cap();
+        let tool_name = ctx
             .wire_to_declared
             .get(&feedback.call.fn_name)
             .copied()
             .unwrap_or(feedback.call.fn_name.as_str());
-        let middleware = &st.req.middleware;
+        let middleware = &ctx.req.middleware;
         let structured = self
             .find_handler(tool_name)
             .is_some_and(|handler| handler.structured_output());
@@ -40,7 +40,7 @@ impl LoopAgent {
                 .redactor
                 .redact_bounded(&feedback.content, cap, Keep::Head)
         };
-        self.record_tool_call(st, &feedback.call, &feedback.content, feedback.denial)
+        self.record_tool_call(ctx, &feedback.call, &feedback.content, feedback.denial)
             .await;
         if !feedback.images.is_empty() {
             run_debug!(tool.name = %tool_name, tool.images = feedback.images.len(), "tool result carries images");
@@ -56,7 +56,7 @@ impl LoopAgent {
 
     pub(super) async fn record_tool_call(
         &self,
-        st: &RunState<'_>,
+        ctx: &RunCtx<'_>,
         tool_call: &OrnoChatToolCall,
         result_content: &str,
         reason_code: Option<ToolDenialCode>,
@@ -64,8 +64,8 @@ impl LoopAgent {
         AgentPublications::record(
             &self.config.sink,
             Event::ToolCallRecorded {
-                run_id: st.run_id.to_string(),
-                node_id: st.node_id.to_string(),
+                run_id: ctx.run_id.to_string(),
+                node_id: ctx.node_id.to_string(),
                 tool_name: tool_call.fn_name.clone(),
                 call_id: tool_call.call_id.clone(),
                 input_excerpt: self.excerpt_for_wire(
@@ -74,7 +74,7 @@ impl LoopAgent {
                 output_excerpt: self.excerpt_for_wire(result_content),
                 reason_code,
             },
-            st.req.cancel.as_ref(),
+            ctx.req.cancel.as_ref(),
         )
         .await;
     }

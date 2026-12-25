@@ -12,7 +12,7 @@ use crate::llm::{
 };
 
 use super::super::LoopAgent;
-use super::state::{RequestKind, RunState};
+use super::state::{RequestKind, RunCtx, RunState};
 use super::usage::UsageMeter;
 
 macro_rules! run_debug {
@@ -41,10 +41,13 @@ fn reject_empty_reply(kind: RequestKind, response: &LlmResponse) -> Result<(), A
 }
 
 impl LoopAgent {
-    pub(super) async fn request_llm(&self, st: &RunState<'_>) -> Result<LlmResponse, AgentError> {
+    pub(super) async fn request_llm(
+        &self,
+        st: &mut RunState<'_>,
+    ) -> Result<LlmResponse, AgentError> {
         let llm_req = Self::build_llm_request(st)?;
         let kind = RequestKind::Turn {
-            require_respond: st.output.is_some(),
+            require_respond: st.progress.output.is_some(),
         };
         self.send_llm(st, llm_req, kind).await
     }
@@ -53,47 +56,59 @@ impl LoopAgent {
     /// and accounts for every paid response.
     pub(in crate::agent::loop_agent) async fn send_llm(
         &self,
-        st: &RunState<'_>,
+        st: &mut RunState<'_>,
         llm_req: LlmRequest,
         kind: RequestKind,
     ) -> Result<LlmResponse, AgentError> {
-        let req = st.req;
         let (llm_req, estimated_input_tokens) = self.prepare_llm_request(st, llm_req, kind).await?;
         self.hook_before_llm_call(st, kind).await?;
         self.hook_before_llm_request(st, kind, &llm_req).await?;
+        let req = st.ctx.req;
         let prompt_excerpt = self.prompt_excerpt(req, &llm_req)?;
         let system_excerpt = llm_req.system.as_deref().map(|s| self.excerpt_for_wire(s));
         let effort_req = llm_req.effort.is_some().then(|| llm_req.clone());
         let owned_meter = UsageMeter::for_stream(req.stream.as_ref());
         let meter = owned_meter.as_ref();
-        let completion = self.prepare_completion(st, llm_req, kind, meter).await?;
-        let effort = self.resolve_effort(st, effort_req.as_ref(), kind).await?;
+        let iteration = st.progress.iteration;
+        let completion = self
+            .prepare_completion(&st.ctx, llm_req, (iteration, kind), meter)
+            .await?;
+        let effort = self
+            .resolve_effort(&st.ctx, iteration, effort_req.as_ref())
+            .await?;
+        if matches!(kind, RequestKind::Turn { .. }) {
+            st.progress.last_effort.clone_from(&effort);
+        }
         AgentPublications::record(
             &self.config.sink,
             Event::LlmRequestStarted {
-                run_id: st.run_id.to_string(),
-                node_id: st.node_id.to_string(),
+                run_id: st.ctx.run_id.to_string(),
+                node_id: st.ctx.node_id.to_string(),
                 provider: req.provider.to_string(),
                 model: req.model.to_string(),
                 prompt_excerpt,
                 system_excerpt,
                 effort,
             },
-            st.req.cancel.as_ref(),
+            req.cancel.as_ref(),
         )
         .await;
 
-        let mut response = self.await_completion(st, completion, meter).await?;
+        let mut response = self
+            .await_completion(&st.ctx, iteration, completion, meter)
+            .await?;
 
         if let (Some(estimated), Some(usage)) = (estimated_input_tokens, &response.usage) {
-            st.context.observe(estimated, usage.input_tokens);
+            st.conversation
+                .context
+                .observe(estimated, usage.input_tokens);
         }
         // A received reply can be billable even when privacy blocks its payload.
-        let charged = st.charger.charge_reply(meter, &response);
+        let charged = st.ctx.charger.charge_reply(meter, &response);
         let protection = self
             .guard
             .protect_llm_response(&req.middleware, &mut response);
-        self.record_llm_response(st, &response, protection.is_ok())
+        self.record_llm_response(&st.ctx, &response, protection.is_ok())
             .await;
         protection?;
         charged?;
@@ -103,13 +118,8 @@ impl LoopAgent {
         Ok(response)
     }
 
-    async fn record_llm_response(
-        &self,
-        st: &RunState<'_>,
-        response: &LlmResponse,
-        protected: bool,
-    ) {
-        let req = st.req;
+    async fn record_llm_response(&self, ctx: &RunCtx<'_>, response: &LlmResponse, protected: bool) {
+        let req = ctx.req;
         let (finish_reason, content_excerpt) = if protected {
             (
                 response.finish_reason.clone(),
@@ -121,15 +131,15 @@ impl LoopAgent {
         AgentPublications::record(
             &self.config.sink,
             Event::LlmResponseReceived {
-                run_id: st.run_id.to_string(),
-                node_id: st.node_id.to_string(),
+                run_id: ctx.run_id.to_string(),
+                node_id: ctx.node_id.to_string(),
                 finish_reason,
-                usage: st.charger.event_usage(response),
+                usage: ctx.charger.event_usage(response),
                 reported_usage: req.middleware.cache_telemetry.and(response.reported_usage),
-                cost_usd: st.charger.response_cost(response),
+                cost_usd: ctx.charger.response_cost(response),
                 content_excerpt,
             },
-            st.req.cancel.as_ref(),
+            req.cancel.as_ref(),
         )
         .await;
     }
@@ -138,24 +148,19 @@ impl LoopAgent {
     /// checked discovery. A turn's resolution becomes `AgentOutput.effort`.
     async fn resolve_effort(
         &self,
-        st: &RunState<'_>,
+        ctx: &RunCtx<'_>,
+        iteration: u32,
         llm_req: Option<&LlmRequest>,
-        kind: RequestKind,
     ) -> Result<Option<EffortResolution>, AgentError> {
         let Some(llm_req) = llm_req else {
             return Ok(None);
         };
-        let policy = DestinationPolicy::from_middleware(Arc::clone(&st.req.middleware));
+        let policy = DestinationPolicy::from_middleware(Arc::clone(&ctx.req.middleware));
         let discovery = self.config.transport.resolve_effort(llm_req, &policy);
         // No request has started yet, so a cancel here has no `LlmRequestFailed` to pair.
-        let Some(effort) = unless_cancelled(st.req.cancel.as_ref(), discovery).await else {
-            return Err(st.cancelled());
+        let Some(effort) = unless_cancelled(ctx.req.cancel.as_ref(), discovery).await else {
+            return Err(ctx.cancelled(iteration));
         };
-        if matches!(kind, RequestKind::Turn { .. })
-            && let Ok(mut last) = st.last_effort.lock()
-        {
-            last.clone_from(&effort);
-        }
         Ok(effort)
     }
 
@@ -163,17 +168,17 @@ impl LoopAgent {
     /// observer unless `pii` is set.
     async fn prepare_completion<'a>(
         &'a self,
-        st: &'a RunState<'_>,
+        ctx: &'a RunCtx<'_>,
         llm_req: LlmRequest,
-        kind: RequestKind,
+        (iteration, kind): (u32, RequestKind),
         meter: Option<&'a UsageMeter>,
     ) -> Result<PreparedCompletion<'a>, AgentError> {
-        let req = st.req;
+        let req = ctx.req;
         let transport = &self.config.transport;
         if req.middleware.pii.is_some() {
             if req.stream.is_some() && matches!(kind, RequestKind::Turn { .. }) {
                 // Redaction works on whole replies, so it cannot span stream chunks.
-                run_debug!(node.id = %st.node_id, "pii middleware set, not streaming the turn");
+                run_debug!(node.id = %ctx.node_id, "pii middleware set, not streaming the turn");
             }
             // Preparation can probe the endpoint; no request has started, so a
             // cancel here has no `LlmRequestFailed` to pair.
@@ -181,7 +186,7 @@ impl LoopAgent {
             let preparation = transport.prepare_protected(llm_req, &policy);
             return unless_cancelled(req.cancel.as_ref(), preparation)
                 .await
-                .unwrap_or_else(|| Err(st.cancelled()));
+                .unwrap_or_else(|| Err(ctx.cancelled(iteration)));
         }
         Ok(match (meter, kind) {
             (Some(meter), RequestKind::Turn { .. }) => transport.stream(llm_req, meter),
@@ -194,47 +199,48 @@ impl LoopAgent {
     /// `over_limit`; the call keeps its transport or cancel error.
     async fn await_completion(
         &self,
-        st: &RunState<'_>,
+        ctx: &RunCtx<'_>,
+        iteration: u32,
         completion: impl Future<Output = Result<LlmResponse, LlmError>> + Send,
         meter: Option<&UsageMeter>,
     ) -> Result<LlmResponse, AgentError> {
-        let outcome = unless_cancelled(st.req.cancel.as_ref(), completion).await;
+        let outcome = unless_cancelled(ctx.req.cancel.as_ref(), completion).await;
         if let Some(Ok(response)) = outcome {
             return Ok(response);
         }
         if let Some((mut spent, latest)) = meter.map(UsageMeter::spent) {
             spent.extend(latest);
-            if let Err(breach) = st.charger.charge_spent(&spent) {
-                run_debug!(node.id = %st.node_id, error = %breach, "an unfinished stream's usage breached the budget");
+            if let Err(breach) = ctx.charger.charge_spent(&spent) {
+                run_debug!(node.id = %ctx.node_id, error = %breach, "an unfinished stream's usage breached the budget");
             }
         }
         match outcome {
-            Some(Err(err)) => Err(self.report_llm_error(st, err).await),
-            _ => Err(self.report_llm_cancel(st).await),
+            Some(Err(err)) => Err(self.report_llm_error(ctx, err).await),
+            _ => Err(self.report_llm_cancel(ctx, iteration).await),
         }
     }
 
     /// Pairs the started request with a failure, since its completion was dropped.
-    async fn report_llm_cancel(&self, st: &RunState<'_>) -> AgentError {
+    async fn report_llm_cancel(&self, ctx: &RunCtx<'_>, iteration: u32) -> AgentError {
         AgentPublications::record(
             &self.config.sink,
             Event::LlmRequestFailed {
-                run_id: st.run_id.to_string(),
-                node_id: st.node_id.to_string(),
-                provider: st.req.provider.to_string(),
-                model: st.req.model.to_string(),
+                run_id: ctx.run_id.to_string(),
+                node_id: ctx.node_id.to_string(),
+                provider: ctx.req.provider.to_string(),
+                model: ctx.req.model.to_string(),
                 failure: LlmFailure::Other {
                     message: "cancelled".to_owned(),
                 },
             },
-            st.req.cancel.as_ref(),
+            ctx.req.cancel.as_ref(),
         )
         .await;
-        st.cancelled()
+        ctx.cancelled(iteration)
     }
 
-    async fn report_llm_error(&self, st: &RunState<'_>, error: LlmError) -> AgentError {
-        let req = st.req;
+    async fn report_llm_error(&self, ctx: &RunCtx<'_>, error: LlmError) -> AgentError {
+        let req = ctx.req;
         let error = self.guard.protect_llm_error(&req.middleware, error);
         let failure = LlmFailure::from_llm_error(
             &error,
@@ -244,13 +250,13 @@ impl LoopAgent {
         AgentPublications::record(
             &self.config.sink,
             Event::LlmRequestFailed {
-                run_id: st.run_id.to_string(),
-                node_id: st.node_id.to_string(),
+                run_id: ctx.run_id.to_string(),
+                node_id: ctx.node_id.to_string(),
                 provider: req.provider.to_string(),
                 model: req.model.to_string(),
                 failure,
             },
-            st.req.cancel.as_ref(),
+            req.cancel.as_ref(),
         )
         .await;
         // The body becomes the node failure message, and providers can echo
