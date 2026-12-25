@@ -11,13 +11,15 @@ fn ps_stat(pid: u32) -> String {
 
 #[tokio::test]
 async fn exit_is_observed_without_reaping() {
-    let mut child = tokio::process::Command::new("sh")
-        .args(["-c", "sleep 0.2"])
+    let mut child = tokio::process::Command::new("cat")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
         .spawn()
-        .expect("spawn sh");
+        .expect("spawn cat");
     let raw = child.id().expect("running child has a pid");
     let pid = Pid::from_raw(i32::try_from(raw).expect("pid fits i32")).expect("nonzero pid");
     assert_eq!(exited_unreaped(pid), Some(false), "still running");
+    drop(child.stdin.take());
 
     let observed = tokio::time::timeout(Duration::from_secs(5), wait_exited_unreaped(pid))
         .await

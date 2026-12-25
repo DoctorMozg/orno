@@ -88,7 +88,13 @@ fn owner_with_starting_handle(
     DeferredMcpOwner { runtime }
 }
 
-#[tokio::test]
+/// Needs a paused clock. Tokio timers may fire up to a few milliseconds late.
+fn assert_took(elapsed: Duration, expected: Duration) {
+    let latest = expected + Duration::from_millis(10);
+    assert!((expected..=latest).contains(&elapsed), "{elapsed:?}");
+}
+
+#[tokio::test(start_paused = true)]
 async fn drain_shares_single_deadline_across_initializer_join_and_completed_pool_shutdown() {
     let runtime = empty_runtime();
     let sink = Arc::new(SlowShuttingDownSink {
@@ -127,13 +133,10 @@ async fn drain_shares_single_deadline_across_initializer_join_and_completed_pool
         sink.exited_seen.load(Ordering::SeqCst),
         "pool.shutdown_until must emit McpServerExited after close_deadline"
     );
-    assert!(
-        elapsed <= Duration::from_secs(6),
-        "drain exceeded single SHUTDOWN_GRACE budget across join + pool shutdown: {elapsed:?}"
-    );
-    assert!(
-        elapsed >= Duration::from_millis(4_000),
-        "drain returned too early for 2.5s init + remaining close_deadline: {elapsed:?}"
+    // The pool stops half a second early to leave time for the exit event.
+    assert_took(
+        elapsed,
+        SHUTDOWN_GRACE.saturating_sub(Duration::from_millis(500)),
     );
     assert!(matches!(*runtime.lock_slot(), DeferredSlot::Drained));
 }
@@ -217,7 +220,7 @@ fn test_pool(sink: Arc<dyn EventSink>, client: Arc<dyn McpClient>) -> McpSession
     )
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn drain_aborts_and_joins_stalled_initializer_synchronously_before_returning() {
     let runtime = empty_runtime();
     let entered = Arc::new(Notify::new());
@@ -252,14 +255,7 @@ async fn drain_aborts_and_joins_stalled_initializer_synchronously_before_returni
         dropped.load(Ordering::SeqCst),
         "per-server inline drain future must drop synchronously before drain() returns"
     );
-    assert!(
-        elapsed >= SHUTDOWN_GRACE.saturating_sub(Duration::from_millis(50)),
-        "drain aborted before SHUTDOWN_GRACE elapsed: {elapsed:?}"
-    );
-    assert!(
-        elapsed <= SHUTDOWN_GRACE + Duration::from_secs(1),
-        "drain exceeded SHUTDOWN_GRACE: {elapsed:?}"
-    );
+    assert_took(elapsed, SHUTDOWN_GRACE);
     assert!(matches!(*runtime.lock_slot(), DeferredSlot::Drained));
 }
 
