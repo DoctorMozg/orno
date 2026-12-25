@@ -27,6 +27,19 @@ def required_native_worker() -> Path:
 
 
 @pytest.fixture
+def streaming_binary(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Point ORNO_BINARY at a worker built with `test-transport`."""
+    binary = os.environ.get("ORNO_STREAMING_BINARY")
+    if not binary:
+        missing = "ORNO_STREAMING_BINARY names no test-transport worker"
+        # CI sets this so that a lost worker build cannot pass as skipped tests.
+        if os.environ.get("ORNO_REQUIRE_STREAMING_WORKER"):
+            pytest.fail(missing)
+        pytest.skip(missing)
+    monkeypatch.setenv("ORNO_BINARY", binary)
+
+
+@pytest.fixture
 def stub_worker(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> Callable[[str], Path]:

@@ -139,7 +139,7 @@ The npm and Python SDKs require the worker's `hooks` capability when registering
 
 Treat hook inputs as sensitive. The trusted host's `before_dispatch` hook sees the model's original tool arguments and reasoning, which bypass PII filtering and secret redaction. With PII middleware enabled, response privacy checks cover turn text, tool names and IDs, and readable raw-block data. Opaque raw fields pass through. `after_result` sees the call and result prepared for history. The worker applies settlement privacy rules separately to SDK replies.
 
-Deltas carry text. Provider raw blocks and reasoning travel in the returned transcript for both streamed and unstreamed calls, subject to privacy controls. The npm and Python real-worker hook tests use `ORNO_STREAMING_BINARY` to select a worker built with `test-transport`. They check that an allowing hook preserves text streaming and that both modes retain raw blocks and reasoning.
+Deltas carry text. Provider raw blocks and reasoning travel in the returned transcript for both streamed and unstreamed calls, subject to privacy controls. The npm and Python real-worker streaming tests use `ORNO_STREAMING_BINARY` to select a worker built with `test-transport`. They skip without it, except in CI, which sets `ORNO_REQUIRE_STREAMING_WORKER` to make a missing worker a failure. They check that an allowing hook preserves text streaming and that both modes retain raw blocks and reasoning.
 
 ### CLI streams
 

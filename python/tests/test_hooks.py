@@ -959,14 +959,10 @@ class TestRealWorkerHooks:
 
 
 def test_real_worker_combines_hooks_and_deltas_and_keeps_raw_blocks(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    streaming_binary: None, tmp_path: Path
 ) -> None:
-    binary = os.environ.get("ORNO_STREAMING_BINARY")
-    if not binary:
-        pytest.skip("ORNO_STREAMING_BINARY names no test-transport worker")
     from orno import HookContext
 
-    monkeypatch.setenv("ORNO_BINARY", binary)
     tape = tmp_path / "tape.json"
     text = "Hello brave new world"
     tape.write_text(

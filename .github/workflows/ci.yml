@@ -170,6 +170,8 @@ jobs:
   test-npm:
     name: test (npm SDK)
     runs-on: ubuntu-latest
+    env:
+      ORNO_REQUIRE_STREAMING_WORKER: '1'
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -182,6 +184,12 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/master' }}
+      # Only this build has the scripted transport the real-worker streaming tests need.
+      - name: Build the streaming test worker
+        run: |
+          cargo build --locked -p orno --features test-transport
+          cp target/debug/orno "$RUNNER_TEMP/orno-streaming"
+          echo "ORNO_STREAMING_BINARY=$RUNNER_TEMP/orno-streaming" >> "$GITHUB_ENV"
       - run: cargo build --locked -p orno
       - run: node --test npm/package-binaries.test.mjs
       - working-directory: npm/orno
@@ -195,6 +203,7 @@ jobs:
     name: test (Python SDK)
     runs-on: ubuntu-latest
     env:
+      ORNO_REQUIRE_STREAMING_WORKER: '1'
       MYPYPATH: python/src
       PYTHONPATH: python/src
     steps:
@@ -217,6 +226,12 @@ jobs:
           python scripts/generate_pipeline_types.py --check
           python scripts/generate_event_types.py --check
       - run: python -m pytest -q scripts/test_generate_pipeline_types.py
+      # Only this build has the scripted transport the real-worker streaming tests need.
+      - name: Build the streaming test worker
+        run: |
+          cargo build --locked -p orno --features test-transport
+          cp target/debug/orno "$RUNNER_TEMP/orno-streaming"
+          echo "ORNO_STREAMING_BINARY=$RUNNER_TEMP/orno-streaming" >> "$GITHUB_ENV"
       - run: cargo build --locked -p orno
       - run: ORNO_BINARY="$GITHUB_WORKSPACE/target/debug/orno" python -m pytest -q python/tests
 
