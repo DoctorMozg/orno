@@ -188,7 +188,7 @@ The [hello example](../../examples/hello/) requests `NONE` for a short reply. Th
 
 ##### Capability probe
 
-An agent with `effort` set and provider `anthropic`, `openrouter` or `ollama` makes one metadata request per model before its first completion. Orno reads the model's supported effort levels from the response (`crates/orno-core/src/llm/genai/effort.rs`, `MetadataProbe::plan`).
+An agent with `effort` set and provider `anthropic`, `openrouter` or `ollama` makes one metadata request per model before its first completion. Orno reads the model's supported effort levels from the response (`crates/orno-core/src/llm/genai/effort/probe.rs`, `MetadataProbe::plan`).
 
 | Provider     | Request                                  | Auth headers                                   |
 | ------------ | ---------------------------------------- | ---------------------------------------------- |
@@ -202,7 +202,7 @@ Any failure (bad status, timeout, oversize or unparsable body) falls back to the
 
 The probe URL goes through the same [privacy and network checks](middleware.md#privacy-limits) as the completion URL, before any send (`crates/orno-core/src/llm/genai/routes.rs`, `prepare_routes`).
 
-Completions send `anthropic-version: 2023-06-01` because `2026-10-21` removes `temperature`, `top_p` and `top_k` and answers a request that sends them with 400 ([API versions](https://platform.claude.com/docs/en/api/versioning)). The two values are `ANTHROPIC_API_VERSION` (`routes.rs`) and `ANTHROPIC_MODELS_API_VERSION` (`effort.rs`). The probe sends the newer version because the [Models API reference](https://platform.claude.com/docs/en/api/models/retrieve) documents `capabilities.effort` and `capabilities.thinking.types` under it, and the probe sends no completion parameters. An `anthropic-version` header in the agent's `headers` overrides both.
+Completions send `anthropic-version: 2023-06-01` because `2026-10-21` removes `temperature`, `top_p` and `top_k` and answers a request that sends them with 400 ([API versions](https://platform.claude.com/docs/en/api/versioning)). The two values are `ANTHROPIC_API_VERSION` (`routes.rs`) and `ANTHROPIC_MODELS_API_VERSION` (`effort/probe.rs`). The probe sends the newer version because the [Models API reference](https://platform.claude.com/docs/en/api/models/retrieve) documents `capabilities.effort` and `capabilities.thinking.types` under it, and the probe sends no completion parameters. An `anthropic-version` header in the agent's `headers` overrides both.
 
 #### allowed_tools
 
