@@ -5181,7 +5181,7 @@ pub(in crate::commands::run) mod tests {
         let redactor = Arc::new(Redactor::default());
         let charge = Arc::new(SettlementCharge::new(kind));
         let wall_clock = kind == BudgetKind::WallClock;
-        let timeout_secs = if wall_clock { 3 } else { 10 };
+        let timeout_secs = if wall_clock { 2 } else { 10 };
         let (runner, inputs) = settlement_repair_runner(
             sink.clone(),
             redactor.clone(),
@@ -5349,6 +5349,19 @@ pub(in crate::commands::run) mod tests {
         waiting.await
     }
 
+    /// Holds the reply window on its own thread until the sender resumes or drops.
+    fn hold_reply_window(window: Arc<ReplyWindow>) -> std::sync::mpsc::Sender<()> {
+        let (resume, paused) = std::sync::mpsc::channel();
+        let (locked, held) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _phase = window.lock();
+            locked.send(()).expect("test waits for the reply window");
+            let _ = paused.recv();
+        });
+        held.recv_timeout(STEP_BOUND).expect("reply window held");
+        resume
+    }
+
     async fn commit_across_deadline(
         mut in_flight: InFlight,
         sink: &Arc<super::SdkEventSink>,
@@ -5356,27 +5369,25 @@ pub(in crate::commands::run) mod tests {
         candidate: super::ExternalSettlement,
     ) {
         let deadline = sink.out.deadline().expect("shared run deadline");
-        // Admission checks the deadline under the queue lock, so holding it parks the commit there.
-        let resume = super::super::sdk_out::tests::hold_queue(&sink.out);
-        let (entering, entered) = oneshot::channel();
+        let out = sink.out.clone();
+        // The commit locks the queue, then the reply window, and only then checks the deadline.
+        let resume = hold_reply_window(Arc::clone(&in_flight.reply_window));
         let sink = sink.clone();
         let redactor = redactor.clone();
         let commit = tokio::task::spawn_blocking(move || {
             tokio::runtime::Handle::current().block_on(async {
                 let slot = settlement_slot(&sink).await;
-                entering.send(()).expect("test waits for the commit");
                 in_flight.commit_reply(slot, &redactor, candidate)
             })
         });
-        tokio::time::timeout(STEP_BOUND, entered)
-            .await
-            .expect("commit starts")
-            .expect("commit thread is live");
-        // The rest of the commit only encodes three small frames before it needs the lock.
-        assert!(
-            super::Instant::now() + Duration::from_millis(500) < deadline,
-            "settlement must have time to reach the queue before the run deadline"
-        );
+        // The writer is parked in its flush, so only the commit can hold the queue.
+        tokio::time::timeout_at(deadline, async {
+            while !super::super::sdk_out::tests::queue_is_locked(&out) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("settlement must reach FIFO admission before the run deadline");
         tokio::time::sleep_until(deadline).await;
         assert!(super::Instant::now() >= deadline);
         resume.send(()).expect("resume FIFO admission");

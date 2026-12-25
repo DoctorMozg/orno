@@ -800,20 +800,8 @@ pub(in crate::commands::run) mod tests {
 
     use super::*;
 
-    /// Holds the queue lock on its own thread until the sender resumes it.
-    pub(in crate::commands::run) fn hold_queue(out: &SdkOut) -> mpsc::Sender<()> {
-        let (resume, paused) = mpsc::channel();
-        let (locked, held) = mpsc::channel();
-        let lines = Arc::clone(&out.0.lines);
-        thread::spawn(move || {
-            let _queue = lines.lock().unwrap();
-            locked.send(()).expect("test waits for the lock");
-            // A failed test drops the sender, which also releases the lock.
-            let _ = paused.recv();
-        });
-        held.recv_timeout(Duration::from_secs(5))
-            .expect("queue lock held");
-        resume
+    pub(in crate::commands::run) fn queue_is_locked(out: &SdkOut) -> bool {
+        out.0.lines.try_lock().is_err()
     }
 
     pub(in crate::commands::run) fn hold_available_event_permits(
@@ -1030,41 +1018,6 @@ pub(in crate::commands::run) mod tests {
             .recv_timeout(Duration::from_secs(5))
             .expect("first event is flushing");
         (out, buffer, resume)
-    }
-
-    /// A check made before the lock could go stale while the commit waits for its turn.
-    #[tokio::test]
-    async fn settlement_is_arbitrated_under_the_queue_lock() {
-        let frame =
-            |line: &[u8]| StdoutFrame::new(line.to_vec(), super::super::sdk::FrameGate::None);
-        // The writer is parked in its flush, so nobody else can hold the lock.
-        let (out, _buffer, resume) = pause_writer_at_event_flush(1024, frame(b"first\n")).await;
-        let admission = SettlementAdmission {
-            permit: out.reserve_event().await.expect("reserve node event"),
-            frames: SettlementFrames {
-                event: frame(b"event\n"),
-                tail: None,
-                reply: None,
-            },
-        };
-        let queue_is_locked = || out.0.lines.try_lock().is_err();
-        assert!(!queue_is_locked());
-
-        let mut locked = None;
-        let (admitted, _) = out
-            .enqueue_settlement_with_hook(
-                admission,
-                |_push| {
-                    locked = Some(queue_is_locked());
-                    Ok(false)
-                },
-                || {},
-            )
-            .expect("arbitrated settlement");
-
-        assert_eq!(locked, Some(true));
-        assert!(!admitted);
-        resume.send(()).expect("resume the writer");
     }
 
     #[test]
