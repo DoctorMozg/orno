@@ -29,19 +29,17 @@ impl RunBuilder {
         {
             redactor.register(&value);
         }
-        let setup = |message: String| RunPreparationError::Setup {
-            message: redactor.redact(&message).into_owned(),
-        };
         let host_workspace = self.registry.workspace_provider().is_some();
         if host_workspace && self.plan.git.is_some() {
-            return Err(setup(
-                "managed Git cannot be combined with a host workspace provider".to_owned(),
+            return Err(RunPreparationError::setup(
+                redactor,
+                "managed Git cannot be combined with a host workspace provider",
             ));
         }
         let plan_value = self
             .plan
             .to_plan_value()
-            .map_err(|error| setup(error.to_string()))?;
+            .map_err(|error| RunPreparationError::setup(redactor, error))?;
         let repo = self
             .plan
             .git
@@ -53,13 +51,18 @@ impl RunBuilder {
             repo.as_ref().ok().and_then(Option::as_deref),
         );
         let mut spec = self.resolve_spec(secrets, &options)?;
-        let sandbox = prepare_sandboxes(&mut spec, &self.base_dir)
-            .map_err(|error| setup(format!("the run needs a sandbox it cannot set up: {error}")))?;
+        let sandbox = prepare_sandboxes(&mut spec, &self.base_dir).map_err(|error| {
+            RunPreparationError::setup(
+                redactor,
+                format_args!("the run needs a sandbox it cannot set up: {error}"),
+            )
+        })?;
         // Keep sandbox setup diagnostics ahead of a missing repository.
         let repo = repo.map_err(|error| {
-            setup(format!(
-                "the run needs a git repository it cannot find: {error}"
-            ))
+            RunPreparationError::setup(
+                redactor,
+                format_args!("the run needs a git repository it cannot find: {error}"),
+            )
         })?;
         let merge_matcher = self.validate_executors(&spec)?;
         let transport = self.resolve_transport(&spec, secrets)?;
@@ -91,11 +94,11 @@ impl RunBuilder {
         let providers = spec.agents.values().map(|agent| agent.provider.as_str());
         GenAiTransport::from_providers(providers, secrets)
             .map(|transport| Arc::new(transport) as Arc<dyn LlmTransport>)
-            .map_err(|error| RunPreparationError::Setup {
-                message: self
-                    .redactor
-                    .redact(&format!("constructing LLM transport: {error}"))
-                    .into_owned(),
+            .map_err(|error| {
+                RunPreparationError::setup(
+                    &self.redactor,
+                    format_args!("constructing LLM transport: {error}"),
+                )
             })
     }
 
@@ -117,27 +120,27 @@ impl RunBuilder {
         secrets: &BTreeMap<String, String>,
         options: &ValidationOptions,
     ) -> Result<PipelineSpec, RunPreparationError> {
-        let setup = |message: String| RunPreparationError::Setup {
-            message: self.redactor.redact(&message).into_owned(),
-        };
         self.plan
             .validate_with(options)
-            .map_err(|error| setup(error.to_string()))?;
-        let spec = self
-            .plan
-            .resolve_secrets(secrets)
-            .map_err(|error| setup(format!("resolving secrets: {error}")))?;
+            .map_err(|error| RunPreparationError::setup(&self.redactor, error))?;
+        let spec = self.plan.resolve_secrets(secrets).map_err(|error| {
+            RunPreparationError::setup(&self.redactor, format_args!("resolving secrets: {error}"))
+        })?;
         for value in spec.literal_credentials().into_values() {
             self.redactor.register(&value);
         }
         for (name, config) in &spec.agents {
             check_endpoint(name, config.base_url.as_deref(), &config.headers)
-                .map_err(|error| setup(error.to_string()))?;
+                .map_err(|error| RunPreparationError::setup(&self.redactor, error))?;
         }
         if !spec.callback_tools.is_empty() && self.callbacks.is_none() {
-            return Err(setup("callback tools require a callback hub".to_owned()));
+            return Err(RunPreparationError::setup(
+                &self.redactor,
+                "callback tools require a callback hub",
+            ));
         }
-        check_mcp_features(&spec).map_err(|message| setup(message.to_owned()))?;
+        check_mcp_features(&spec)
+            .map_err(|message| RunPreparationError::setup(&self.redactor, message))?;
         Ok(spec)
     }
 
@@ -145,17 +148,18 @@ impl RunBuilder {
         &self,
         spec: &PipelineSpec,
     ) -> Result<Option<GlobSet>, RunPreparationError> {
-        let setup = |message: String| RunPreparationError::Setup {
-            message: self.redactor.redact(&message).into_owned(),
-        };
         let merge_matcher = spec
             .git
             .as_ref()
             .map(GitSpec::merge_matcher)
             .transpose()
-            .map_err(|error| setup(error.to_string()))?;
-        validate_command_tools(&spec.commands)
-            .map_err(|error| setup(format!("building the `cmd.<name>` tools: {error}")))?;
+            .map_err(|error| RunPreparationError::setup(&self.redactor, error))?;
+        validate_command_tools(&spec.commands).map_err(|error| {
+            RunPreparationError::setup(
+                &self.redactor,
+                format_args!("building the `cmd.<name>` tools: {error}"),
+            )
+        })?;
         Ok(merge_matcher)
     }
 }

@@ -58,6 +58,14 @@ pub enum RunPreparationError {
     },
 }
 
+impl RunPreparationError {
+    pub(super) fn setup(redactor: &Redactor, message: impl std::fmt::Display) -> Self {
+        Self::Setup {
+            message: redactor.redact(&message.to_string()).into_owned(),
+        }
+    }
+}
+
 /// The terminal recording could not be made durable.
 #[derive(Debug, thiserror::Error)]
 #[error("finishing the recording: {message}")]

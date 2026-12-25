@@ -4,7 +4,6 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
-#[cfg(feature = "mcp")]
 use tokio::time::Instant;
 use tracing::instrument;
 
@@ -39,7 +38,6 @@ struct McpSetup<'a> {
     run_id: &'a str,
     started_at: Instant,
     sink: &'a Arc<dyn EventSink>,
-    body_excerpt_max_bytes: usize,
     deadline: Instant,
     tape: &'a ScriptTape,
 }
@@ -50,10 +48,6 @@ impl RunPreparation {
     /// # Errors
     /// On startup failure or cancellation, already-open sessions are drained.
     /// Use [`ScriptRunner::run_replay`] for strict offline replay.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one fallible handoff from validated setup to a live run"
-    )]
     #[instrument(target = "orno_core::execution::run_builder", skip_all, fields(pipeline.run_id = %bindings.run_id))]
     pub async fn start(
         mut self,
@@ -78,7 +72,6 @@ impl RunPreparation {
         }
         let sink = self.capture_sink(&tape);
         self.install_executors(&sink)?;
-        let body_excerpt_max_bytes = self.config.max_output_bytes;
         let deadline = started_at + Duration::from_secs(self.spec.budget.timeout_secs);
         #[cfg(feature = "mcp")]
         let mcp = self
@@ -87,7 +80,6 @@ impl RunPreparation {
                     run_id: &run_id,
                     started_at,
                     sink: &sink,
-                    body_excerpt_max_bytes,
                     deadline,
                     tape: &tape,
                 },
@@ -97,19 +89,7 @@ impl RunPreparation {
         #[cfg(not(feature = "mcp"))]
         {
             check_startup_cancelled(cancelled, tape.recorder.as_deref(), &self.redactor).await?;
-            self.registry.register(
-                "agent",
-                Arc::new(build_agent_executor(BuildLoopAgentArgs {
-                    transport: self.transport,
-                    builtin_tools: self.tools,
-                    spec: &self.spec,
-                    sink: sink.clone(),
-                    redactor: Arc::clone(&self.redactor),
-                    body_excerpt_max_bytes,
-                    run_deadline: Some(deadline.into_std()),
-                    hooks: self.hooks,
-                })),
-            );
+            self.register_agent_executor(&sink, deadline);
         }
         Ok(PreparedRun::new(
             ScriptRunner::new(
@@ -134,6 +114,22 @@ impl RunPreparation {
         ))
     }
 
+    fn register_agent_executor(&mut self, sink: &Arc<dyn EventSink>, deadline: Instant) {
+        self.registry.register(
+            "agent",
+            Arc::new(build_agent_executor(BuildLoopAgentArgs {
+                transport: Arc::clone(&self.transport),
+                builtin_tools: std::mem::take(&mut self.tools),
+                spec: &self.spec,
+                sink: Arc::clone(sink),
+                redactor: Arc::clone(&self.redactor),
+                body_excerpt_max_bytes: self.config.max_output_bytes,
+                run_deadline: Some(deadline.into_std()),
+                hooks: self.hooks.take(),
+            })),
+        );
+    }
+
     #[cfg(feature = "mcp")]
     async fn prepare_mcp_and_agent(
         &mut self,
@@ -145,7 +141,7 @@ impl RunPreparation {
             started_at: setup.started_at,
             sink: Arc::clone(setup.sink),
             redactor: Arc::clone(&self.redactor),
-            body_excerpt_max_bytes: setup.body_excerpt_max_bytes,
+            body_excerpt_max_bytes: self.config.max_output_bytes,
             metadata_only: self.spec.has_any_pii(),
         };
         let defer_mcp =
@@ -173,19 +169,7 @@ impl RunPreparation {
         )
         .await?;
         self.tools.extend(pool.take_tool_handlers());
-        self.registry.register(
-            "agent",
-            Arc::new(build_agent_executor(BuildLoopAgentArgs {
-                transport: Arc::clone(&self.transport),
-                builtin_tools: std::mem::take(&mut self.tools),
-                spec: &self.spec,
-                sink: Arc::clone(setup.sink),
-                redactor: Arc::clone(&self.redactor),
-                body_excerpt_max_bytes: setup.body_excerpt_max_bytes,
-                run_deadline: Some(setup.deadline.into_std()),
-                hooks: self.hooks.take(),
-            })),
-        );
+        self.register_agent_executor(setup.sink, setup.deadline);
         Ok(McpLifecycle::Eager(pool))
     }
 
@@ -207,9 +191,6 @@ impl RunPreparation {
     }
 
     fn install_executors(&mut self, sink: &Arc<dyn EventSink>) -> Result<(), RunPreparationError> {
-        let setup = |message: String| RunPreparationError::Setup {
-            message: self.redactor.redact(&message).into_owned(),
-        };
         let policy = self.spec.default_middleware();
         let max = self.config.max_node_output_bytes;
         let shell = Arc::new(
@@ -230,7 +211,8 @@ impl RunPreparation {
             };
             let merge = match self.merge_matcher.take() {
                 Some(allowed) => MergeExecutor::with_matcher(deps, allowed),
-                None => MergeExecutor::new(deps).map_err(|error| setup(error.to_string()))?,
+                None => MergeExecutor::new(deps)
+                    .map_err(|error| RunPreparationError::setup(&self.redactor, error))?,
             };
             self.registry.register_workspace_provider(worktrees.clone());
             self.registry.register("worktree", worktrees);
@@ -246,7 +228,12 @@ impl RunPreparation {
                 callback_tools: &self.spec.callback_tools,
                 callbacks: self.callbacks.as_ref(),
             })
-            .map_err(|error| setup(format!("building the `cmd.<name>` tools: {error}")))?,
+            .map_err(|error| {
+                RunPreparationError::setup(
+                    &self.redactor,
+                    format_args!("building the `cmd.<name>` tools: {error}"),
+                )
+            })?,
         );
         self.registry.register("shell", shell);
         Ok(())
@@ -264,11 +251,7 @@ async fn check_startup_cancelled(
             let recording_error = finish_recording(
                 recorder,
                 redactor,
-                TerminalRecord {
-                    interruption: Some(InterruptStage::BeforeScript),
-                    queued: Vec::new(),
-                    budget_breach: None,
-                },
+                TerminalRecord::interrupted(InterruptStage::BeforeScript),
                 SyncBound::Bounded,
             )
             .await
@@ -290,51 +273,46 @@ async fn start_mcp(
     let mut cancelled = std::pin::pin!(cancelled);
     match McpSessionPool::start(spec, config, &mut cancelled).await {
         Ok(pool) => Ok(pool),
-        Err(McpSessionStartError::Cancelled) => {
-            let recording_error = finish_recording(
-                recorder,
-                &redactor,
-                TerminalRecord {
-                    interruption: Some(InterruptStage::BeforeScript),
-                    queued: Vec::new(),
-                    budget_breach: None,
-                },
-                SyncBound::Bounded,
-            )
-            .await
-            .err();
-            Err(RunPreparationError::Cancelled { recording_error })
-        },
-        Err(error @ McpSessionStartError::Server { .. }) => {
-            let message = redactor
-                .redact(&crate::util::render_error_chain(&error))
-                .into_owned();
-            let McpSessionStartError::Server { server, reason, .. } = error else {
-                unreachable!()
-            };
-            let server = redactor.redact(&server).into_owned();
-            let reason = redactor.redact(&reason).into_owned();
-            if let Some(recorder) = recorder {
-                recorder.record_startup_failure(RunFailure::McpServerFailed {
-                    server: server.clone(),
-                    reason: reason.clone(),
-                });
-                if let Err(error) =
-                    sync_recorder_with_cancel(recorder, &redactor, &mut cancelled).await
-                {
-                    tracing::event!(
-                        target: "orno_core::execution::run_builder",
-                        tracing::Level::ERROR,
-                        %error,
-                        "recording finalization failed"
-                    );
+        Err(error) => match &error {
+            McpSessionStartError::Cancelled => {
+                let recording_error = finish_recording(
+                    recorder,
+                    &redactor,
+                    TerminalRecord::interrupted(InterruptStage::BeforeScript),
+                    SyncBound::Bounded,
+                )
+                .await
+                .err();
+                Err(RunPreparationError::Cancelled { recording_error })
+            },
+            McpSessionStartError::Server { server, reason, .. } => {
+                let message = redactor
+                    .redact(&crate::util::render_error_chain(&error))
+                    .into_owned();
+                let server = redactor.redact(server).into_owned();
+                let reason = redactor.redact(reason).into_owned();
+                if let Some(recorder) = recorder {
+                    recorder.record_startup_failure(RunFailure::McpServerFailed {
+                        server: server.clone(),
+                        reason: reason.clone(),
+                    });
+                    if let Err(error) =
+                        sync_recorder_with_cancel(recorder, &redactor, &mut cancelled).await
+                    {
+                        tracing::event!(
+                            target: "orno_core::execution::run_builder",
+                            tracing::Level::ERROR,
+                            %error,
+                            "recording finalization failed"
+                        );
+                    }
                 }
-            }
-            Err(RunPreparationError::Mcp {
-                server,
-                reason,
-                message,
-            })
+                Err(RunPreparationError::Mcp {
+                    server,
+                    reason,
+                    message,
+                })
+            },
         },
     }
 }

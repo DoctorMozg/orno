@@ -1,29 +1,22 @@
-//! Top-level run entrypoints and worktree finalization for [`ScriptRunner`].
+//! Top-level run entrypoints for [`ScriptRunner`].
 
-use std::collections::HashSet;
 use std::future::Future;
 use std::sync::Arc;
 
-use serde_json::json;
 use tokio::time::Instant;
 use tracing::instrument;
-use tracing::instrument::WithSubscriber;
 
-use super::call::protect_text;
 use super::driver::{Driver, ReplayCursor};
 use super::observer::Unobserved;
 use super::{
     DeferredRun, End, InterruptStage, QueuedCall, ReplayHooks, ReplayOptions, ReplaySource,
-    ReplayTape, RunnerConfig, ScriptEntry, ScriptRunInputs, ScriptRunOutcome, ScriptRunner,
+    RunTerminator, RunnerConfig, ScriptEntry, ScriptRunInputs, ScriptRunOutcome, ScriptRunner,
     run_usage,
 };
 use crate::agent::CancelSignal;
 use crate::error::ScriptError;
 use crate::events::{BudgetKind, Event, EventSink, ORNO_VERSION, Redactor};
-use crate::middleware::ResolvedMiddleware;
-use crate::middleware::privacy::Boundary;
 use crate::node::NodeRegistry;
-use crate::node::worktree::with_worktree_privacy;
 use crate::script::{RunParams, ScriptRun, ScriptVm};
 
 impl ScriptRunner {
@@ -156,12 +149,12 @@ impl ScriptRunner {
             .await
             .0;
         }
-        let mut run = self
+        let run = self
             .run_deferred(&inputs, start, cancel, None::<fn()>)
             .await;
-        self.clean_worktrees(&inputs, &mut run).await;
-        self.sink.record(run.terminal_event(&inputs.run_id)).await;
-        run.outcome
+        RunTerminator::new(self, &inputs)
+            .finish_standalone(run)
+            .await
     }
 
     pub(super) async fn record_run_started(&self, run_id: &str) {
@@ -272,85 +265,5 @@ impl ScriptRunner {
             refused_worktrees,
             reached_recorded_end,
         }
-    }
-
-    pub(in crate::execution) async fn clean_worktrees(
-        &self,
-        inputs: &ScriptRunInputs,
-        run: &mut DeferredRun,
-    ) {
-        if !inputs
-            .tape
-            .replay
-            .as_ref()
-            .is_some_and(ReplayTape::is_offline)
-        {
-            run.outcome.kept_worktrees = self
-                .finish_worktrees(
-                    &inputs.run_id,
-                    run.outcome.ok,
-                    &inputs.spec.default_middleware(),
-                    std::mem::take(&mut run.refused_worktrees),
-                )
-                .await;
-        }
-        tracing::info!(
-            target: "orno_core::execution::script_run",
-            ok = run.outcome.ok,
-            failed_nodes = run.outcome.failed_nodes.len(),
-            kept_worktrees = run.outcome.kept_worktrees.len(),
-            "run finished"
-        );
-    }
-
-    #[instrument(
-        target = "orno_core::execution::script_run",
-        level = "debug",
-        skip_all,
-        fields(pipeline.run_id = %run_id, run.ok = run_ok)
-    )]
-    async fn finish_worktrees(
-        &self,
-        run_id: &str,
-        run_ok: bool,
-        policy: &ResolvedMiddleware,
-        refused: HashSet<String>,
-    ) -> Vec<String> {
-        let Some(provider) = self.registry.workspace_provider() else {
-            return Vec::new();
-        };
-        let cleanup = with_worktree_privacy(
-            &self.redactor,
-            policy,
-            refused,
-            provider.finish_run(run_id, run_ok),
-        );
-        let paths = if policy.pii.is_some() || !self.redactor.is_noop() {
-            cleanup.with_subscriber(tracing::Dispatch::none()).await
-        } else {
-            cleanup.await
-        };
-        if policy.pii.is_none() {
-            if self.redactor.is_noop() {
-                return paths;
-            }
-            return self.redactor.with_snapshot(|snapshot| {
-                if !snapshot.protect_json(&mut json!("kept_worktrees"), Boundary::Identity) {
-                    return Vec::new();
-                }
-                paths
-                    .into_iter()
-                    .map(|path| protect_text(snapshot, path))
-                    .collect()
-            });
-        }
-        let mut details = json!({ "kept_worktrees": paths });
-        if !self
-            .redactor
-            .protect_json(&mut details, policy, Boundary::Content)
-        {
-            return Vec::new();
-        }
-        serde_json::from_value(details["kept_worktrees"].take()).unwrap_or_default()
     }
 }

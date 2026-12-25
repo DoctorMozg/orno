@@ -14,7 +14,9 @@ use crate::script::{RunParams, ScriptRun, ScriptVm};
 use super::super::deferred_mcp::{CancelForwardGuard, DeferredMcpOwner};
 #[cfg(feature = "mcp")]
 use super::super::mcp_pool::McpSessionPool;
-use super::super::script_run::{DeferredRun, InterruptStage, TerminalRecord};
+use super::super::script_run::{
+    DeferredRun, InterruptStage, ManagedCommit, ManagedTerminal, RunTerminator, TerminalRecord,
+};
 use super::super::{ScriptRunInputs, ScriptRunOutcome, ScriptRunner};
 use super::recording::{SyncBound, finish_recording};
 use super::{ManagedHooks, RunCompletion, RunRecordingError};
@@ -141,72 +143,66 @@ impl PreparedRun {
         let recording_error = finish_recording(
             self.inputs.tape.recorder.as_deref(),
             &self.redactor,
-            TerminalRecord {
-                interruption: Some(InterruptStage::BeforeScript),
-                queued: Vec::new(),
-                budget_breach: None,
-            },
+            TerminalRecord::interrupted(InterruptStage::BeforeScript),
             SyncBound::Cancel(cancel),
         )
         .await
         .err();
         RunCompletion {
             started: false,
-            outcome: ScriptRunOutcome {
-                ok: false,
-                failed_nodes: Vec::new(),
-                output: None,
-                error: Some(RunFailure::Internal {
-                    message: self.redactor.redact(&error.to_string()).into_owned(),
-                }),
-                kept_worktrees: Vec::new(),
-            },
+            outcome: ScriptRunOutcome::failed(Some(RunFailure::Internal {
+                message: self.redactor.redact(&error.to_string()).into_owned(),
+            })),
             interrupt_stage: None,
             recording_error,
         }
     }
 
-    async fn finish_managed_run(
-        mut self,
-        cancel: &CancelSignal,
-        mut run: DeferredRun,
-    ) -> RunCompletion {
-        self.drain().await;
-        if cancel.is_cancelled() {
-            run.interrupt();
-        }
-        // No cancellation can revise the outcome after this point.
-        self.runner.clean_worktrees(&self.inputs, &mut run).await;
-        let recording_error = finish_recording(
-            self.inputs.tape.recorder.as_deref(),
-            &self.redactor,
-            TerminalRecord {
-                interruption: run.stage,
-                queued: std::mem::take(&mut run.queued),
-                budget_breach: run.budget_breach,
-            },
-            SyncBound::Cancel(cancel),
-        )
-        .await
-        .err();
-        if let Some(error) = &recording_error
-            && run.stage.is_none()
-        {
-            run.outcome.ok = false;
-            run.outcome.output = None;
-            run.outcome.error = Some(RunFailure::Internal {
-                message: error.to_string(),
-            });
-        }
-        if run.started {
-            self.downstream
-                .record(run.terminal_event(&self.inputs.run_id))
-                .await;
-        }
+    async fn finish_managed_run(self, cancel: &CancelSignal, run: DeferredRun) -> RunCompletion {
+        let Self {
+            runner,
+            inputs,
+            downstream,
+            redactor,
+            #[cfg(feature = "mcp")]
+            mcp,
+        } = self;
+        let ManagedTerminal {
+            started,
+            outcome,
+            interrupt_stage,
+            recording_error,
+        } = RunTerminator::new(&runner, &inputs)
+            .finish_managed(
+                run,
+                ManagedCommit {
+                    cancel,
+                    downstream: &*downstream,
+                },
+                async {
+                    #[cfg(feature = "mcp")]
+                    drain_mcp(mcp).await;
+                },
+                |run| {
+                    let record = TerminalRecord {
+                        interruption: run.stage,
+                        queued: std::mem::take(&mut run.queued),
+                        budget_breach: run.budget_breach,
+                    };
+                    let recorder = inputs.tape.recorder.as_deref();
+                    let redactor = &redactor;
+                    async move {
+                        finish_recording(recorder, redactor, record, SyncBound::Cancel(cancel))
+                            .await
+                            .err()
+                    }
+                },
+            )
+            .await;
         RunCompletion {
-            started: run.started,
-            outcome: run.outcome,
-            interrupt_stage: run.stage,
+            started,
+            outcome,
+            interrupt_stage,
             recording_error,
         }
     }
@@ -220,11 +216,7 @@ impl PreparedRun {
         finish_recording(
             self.inputs.tape.recorder.as_deref(),
             &self.redactor,
-            TerminalRecord {
-                interruption: None,
-                queued: Vec::new(),
-                budget_breach: None,
-            },
+            TerminalRecord::empty(),
             SyncBound::Unbounded,
         )
         .await
@@ -242,11 +234,7 @@ impl PreparedRun {
         finish_recording(
             self.inputs.tape.recorder.as_deref(),
             &self.redactor,
-            TerminalRecord {
-                interruption: Some(stage),
-                queued: Vec::new(),
-                budget_breach: None,
-            },
+            TerminalRecord::interrupted(stage),
             SyncBound::Bounded,
         )
         .await
@@ -269,12 +257,17 @@ impl PreparedRun {
 
     async fn drain(&mut self) {
         #[cfg(feature = "mcp")]
-        match std::mem::replace(&mut self.mcp, McpLifecycle::None) {
-            McpLifecycle::None => {},
-            McpLifecycle::Eager(pool) => pool.shutdown().await,
-            McpLifecycle::Deferred(mut owner) => owner.drain().await,
-        }
+        drain_mcp(std::mem::replace(&mut self.mcp, McpLifecycle::None)).await;
         #[cfg(not(feature = "mcp"))]
         std::future::ready(()).await;
+    }
+}
+
+#[cfg(feature = "mcp")]
+async fn drain_mcp(mcp: McpLifecycle) {
+    match mcp {
+        McpLifecycle::None => {},
+        McpLifecycle::Eager(pool) => pool.shutdown().await,
+        McpLifecycle::Deferred(mut owner) => owner.drain().await,
     }
 }
