@@ -22,7 +22,7 @@ fn an_outer_git_dir_does_not_hide_the_managed_worktree_root() {
         .expect("resolve the repository");
 
     assert_eq!(
-        super::managed_worktree_root(&repo),
+        super::delegation::managed_worktree_root(&repo),
         Some(repo.join(".git/orno-worktrees"))
     );
 }
@@ -38,7 +38,7 @@ fn managed_worktree_root_uses_enclosing_checkout_when_inner_git_metadata_is_inva
     std::fs::write(inner_git.join("HEAD"), "invalid HEAD\n").expect("write invalid inner HEAD");
 
     assert_eq!(
-        super::managed_worktree_root(&inner),
+        super::delegation::managed_worktree_root(&inner),
         Some(root.join(".git/orno-worktrees"))
     );
 
@@ -55,7 +55,7 @@ fn managed_worktree_root_uses_enclosing_checkout_when_inner_git_metadata_is_inva
         ],
     );
     assert_eq!(
-        super::managed_worktree_root(&linked.canonicalize().expect("canonical linked")),
+        super::delegation::managed_worktree_root(&linked.canonicalize().expect("canonical linked")),
         None
     );
 }
@@ -66,11 +66,11 @@ fn managed_worktree_root_accepts_dot_git_directory_and_rejects_bare_repo() {
     let root = repo.path().canonicalize().expect("canonical repo root");
     let dot_git = root.join(".git");
     assert_eq!(
-        super::managed_worktree_root(&dot_git),
+        super::delegation::managed_worktree_root(&dot_git),
         Some(dot_git.join("orno-worktrees"))
     );
     assert_eq!(
-        super::managed_worktree_root(&dot_git.join("objects")),
+        super::delegation::managed_worktree_root(&dot_git.join("objects")),
         Some(dot_git.join("orno-worktrees"))
     );
 
@@ -87,7 +87,9 @@ fn managed_worktree_root_accepts_dot_git_directory_and_rejects_bare_repo() {
         ],
     );
     assert_eq!(
-        super::managed_worktree_root(&bare_dot_git.canonicalize().expect("canonical bare")),
+        super::delegation::managed_worktree_root(
+            &bare_dot_git.canonicalize().expect("canonical bare")
+        ),
         None
     );
 }
@@ -115,9 +117,12 @@ fn managed_worktree_root_preserves_trailing_whitespace_newlines_and_non_utf8_pat
         let sub = root.join("sub");
         std::fs::create_dir_all(&sub).expect("create sub");
         let expected = Some(root.join(".git/orno-worktrees"));
-        assert_eq!(super::managed_worktree_root(&root), expected);
-        assert_eq!(super::managed_worktree_root(&sub), expected);
-        assert_eq!(super::managed_worktree_root(&root.join(".git")), expected);
+        assert_eq!(super::delegation::managed_worktree_root(&root), expected);
+        assert_eq!(super::delegation::managed_worktree_root(&sub), expected);
+        assert_eq!(
+            super::delegation::managed_worktree_root(&root.join(".git")),
+            expected
+        );
     }
 }
 
