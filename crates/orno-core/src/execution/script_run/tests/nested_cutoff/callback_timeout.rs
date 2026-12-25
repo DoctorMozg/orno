@@ -285,6 +285,301 @@ async fn call_timeout_retains_the_accepted_refusal_through_root_publication() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn call_timeout_preserves_timed_out_status_after_post_seal_callback_teardown() {
+    let (hub, mut callbacks) = CallbackHub::new();
+    let sink = Arc::new(InMemorySink::new());
+    let settled = Arc::new(Notify::new());
+    let returned = Arc::new(Notify::new());
+    let (runner, inputs) = sdk_callback_runner(sink.clone(), hub.clone(), |inner| {
+        Arc::new(RefusalOnTimeout {
+            root: ObservedRootAgent {
+                inner,
+                settled: settled.clone(),
+            },
+            returned: returned.clone(),
+        })
+    });
+    let (events, receiver) = tokio::sync::mpsc::unbounded_channel();
+    let (replies, mut reply) = tokio::sync::mpsc::unbounded_channel();
+    let mut call = sdk_lens_call(1, 1, &replies);
+    call.payload["timeout_secs"] = json!(1);
+    events
+        .send(ScriptEvent::Call(call))
+        .expect("queue the call");
+
+    let host = async {
+        let call = callbacks.recv().await.expect("the leaf queues a callback");
+        hub.mark_sent(call.id);
+        let cutoff = hub.close_dispatch();
+        // Seal admission before the callback drains, producing a ticketless refusal.
+        cutoff.seal_admission();
+        hub.finish_dispatch();
+        settled.notified().await;
+        returned.notified().await;
+        assert_eq!(
+            failed_descendant_lifecycle(&sink.snapshot(), "run_test", "lens#1"),
+            [("start", "middle", 1), ("start", "leaf", 2)],
+            "post-seal descendant failures wait for run teardown even after per-call timeout",
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), reply.recv())
+                .await
+                .is_err(),
+            "the sealed callback must not produce an ordinary SDK reply while the driver is active",
+        );
+        events
+            .send(ScriptEvent::Finished(Ok(None)))
+            .expect("tear down the run");
+    };
+    let (outcome, ()) = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(
+            runner.run_with(inputs, |_| Ok(ScriptRun::external(receiver))),
+            host
+        )
+    })
+    .await
+    .expect("the timed-out call settles during teardown");
+
+    assert!(outcome.ok, "{outcome:?}");
+    assert!(
+        reply.try_recv().is_err(),
+        "the sealed callback must not produce an ordinary SDK reply"
+    );
+    assert_call_timeout_events(&sink);
+    assert_callback_agent_terminals(&sink);
+}
+
+struct UncooperativeAgent {
+    entered: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[async_trait]
+impl NodeExecutor for UncooperativeAgent {
+    async fn execute(
+        &self,
+        _run_id: &str,
+        _node_id: &str,
+        _request: NodeRequest,
+    ) -> Result<NodeResponse, NodeError> {
+        self.entered.store(true, Ordering::Release);
+        std::future::pending().await
+    }
+}
+
+fn call_env_with_agent(sink: Arc<InMemorySink>, agent: Arc<dyn NodeExecutor>) -> CallEnv {
+    let spec = Arc::new(fixture().spec);
+    let plan_value = spec.to_plan_value().expect("plan serializes");
+    let mut registry = NodeRegistry::new();
+    registry.register("agent", agent);
+    CallEnv {
+        run_id: "run_test".into(),
+        spec,
+        registry: Arc::new(registry),
+        sink,
+        redactor: Arc::new(Redactor::default()),
+        budget: BudgetScope::new(0, None, 0, None),
+        max_output_bytes: 16 * 1024,
+        max_node_output_bytes: 64 * 1024,
+        plan_value,
+        recorder: None,
+        observer: Arc::new(Unobserved),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn run_cutoff_before_per_call_timeout_stays_cancelled_on_delayed_poll() {
+    let sink = Arc::new(InMemorySink::new());
+    let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let env = call_env_with_agent(
+        Arc::clone(&sink),
+        Arc::new(UncooperativeAgent {
+            entered: Arc::clone(&entered),
+        }),
+    );
+    let (replies, _reply) = tokio::sync::mpsc::unbounded_channel();
+    let mut call = sdk_lens_call(1, 1, &replies);
+    call.payload["timeout_secs"] = json!(1);
+    let policy = ResolvedMiddleware::default();
+    let (cutoff_tx, cutoff_rx) = watch::channel(None);
+    let cancellation = AgentCancellation::new(cutoff_rx);
+
+    let mut run = pin!(cancellation.run(
+        async {
+            let mut hash = None;
+            let dispatch = AgentDispatch {
+                input: None,
+                budget: None,
+                cancellation: Some(&cancellation),
+            };
+            env.execute(&call, &policy, dispatch, &mut hash).await
+        },
+        None,
+    ));
+
+    // Arm the executor and its 1s timeout without completing either.
+    let pending = poll_fn(|cx| Poll::Ready(run.as_mut().poll(cx).is_pending())).await;
+    assert!(pending, "uncooperative agent stays pending on first poll");
+    assert!(
+        entered.load(Ordering::Acquire),
+        "executor must be polled so execute_agent arms the per-call deadline"
+    );
+
+    // Run cutoff arrives before the deadline, then scheduling lags past the deadline.
+    cutoff_tx.send_replace(Some("run finished".to_string()));
+    tokio::time::advance(Duration::from_secs(2)).await;
+
+    let (output, _publications) = run.await;
+    assert!(
+        matches!(
+            output.failure,
+            Some(NodeFailure::Cancelled { ref reason }) if reason == "run finished"
+        ),
+        "run cutoff that won before timeout must not turn into TimedOut: {:?}",
+        output.failure
+    );
+    assert!(
+        !sink
+            .snapshot()
+            .iter()
+            .any(|entry| matches!(entry.event, Event::NodeTimedOut { .. })),
+        "no NodeTimedOut event should be emitted when run cutoff already won"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn wait_deadline_uses_prestarted_timer_across_first_poll_delay() {
+    let (_cutoff_tx, cutoff_rx) = watch::channel(None);
+    let cancellation = AgentCancellation::new(cutoff_rx);
+    let sleep = tokio::time::sleep(Duration::from_secs(1));
+
+    // Simulate 800ms spent before the deadline future is ever polled.
+    tokio::time::advance(Duration::from_millis(800)).await;
+    let mut deadline = pin!(cancellation.wait_deadline(sleep));
+    let pending = poll_fn(|cx| Poll::Ready(deadline.as_mut().poll(cx).is_pending())).await;
+    assert!(pending, "200ms should still remain on the 1s timer");
+
+    tokio::time::advance(Duration::from_millis(200)).await;
+    let ready = poll_fn(|cx| Poll::Ready(deadline.as_mut().poll(cx).is_ready())).await;
+    assert!(ready, "timer must fire at 1s total, not 1.8s");
+}
+
+#[tokio::test(start_paused = true)]
+async fn ordinary_timeout_preserves_timed_out_if_cutoff_arrives_during_record_timeout() {
+    let (cutoff_tx, cutoff_rx) = watch::channel(None);
+    let cancellation = AgentCancellation::new(cutoff_rx);
+    let timeout = NodeFailure::TimedOut {
+        limit_secs: 1,
+        stderr_tail: None,
+    };
+
+    // Model an ordinary timeout that preserved TimedOut before yielding inside record_timeout,
+    // then finishes with TimedOut (and no callback ticket) on cutoff's final stop poll.
+    let mut run = pin!(cancellation.run(
+        async {
+            cancellation.preserve_teardown_failure(timeout.clone());
+            tokio::task::yield_now().await;
+            CallOutput::rejected(timeout.clone())
+        },
+        None,
+    ));
+
+    let pending = poll_fn(|cx| Poll::Ready(run.as_mut().poll(cx).is_pending())).await;
+    assert!(pending, "work yields once after preserving TimedOut");
+
+    cutoff_tx.send_replace(Some("run finished".to_string()));
+    let (output, _publications) = run.await;
+    assert!(
+        matches!(
+            output.failure,
+            Some(NodeFailure::TimedOut {
+                limit_secs: 1,
+                stderr_tail: None
+            })
+        ),
+        "already-triggered timeout must survive a cutoff during publication: {:?}",
+        output.failure
+    );
+}
+
+struct CutoffOnSecondPollAgent {
+    polls: AtomicUsize,
+    cutoff_tx: watch::Sender<Option<String>>,
+}
+
+#[async_trait]
+impl NodeExecutor for CutoffOnSecondPollAgent {
+    async fn execute(
+        &self,
+        _run_id: &str,
+        _node_id: &str,
+        _request: NodeRequest,
+    ) -> Result<NodeResponse, NodeError> {
+        poll_fn(|_| {
+            if self.polls.fetch_add(1, Ordering::AcqRel) == 1 {
+                self.cutoff_tx
+                    .send_replace(Some("run finished".to_string()));
+            }
+            Poll::Pending
+        })
+        .await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn same_poll_cutoff_publish_blocks_per_call_timeout() {
+    let sink = Arc::new(InMemorySink::new());
+    let (cutoff_tx, cutoff_rx) = watch::channel(None);
+    let env = call_env_with_agent(
+        Arc::clone(&sink),
+        Arc::new(CutoffOnSecondPollAgent {
+            polls: AtomicUsize::new(0),
+            cutoff_tx,
+        }),
+    );
+    let (replies, _reply) = tokio::sync::mpsc::unbounded_channel();
+    let mut call = sdk_lens_call(1, 1, &replies);
+    call.payload["timeout_secs"] = json!(1);
+    let policy = ResolvedMiddleware::default();
+    let cancellation = AgentCancellation::new(cutoff_rx);
+
+    let mut run = pin!(cancellation.run(
+        async {
+            let mut hash = None;
+            let dispatch = AgentDispatch {
+                input: None,
+                budget: None,
+                cancellation: Some(&cancellation),
+            };
+            env.execute(&call, &policy, dispatch, &mut hash).await
+        },
+        None,
+    ));
+
+    let pending = poll_fn(|cx| Poll::Ready(run.as_mut().poll(cx).is_pending())).await;
+    assert!(pending);
+    tokio::time::advance(Duration::from_secs(2)).await;
+
+    // On the next poll, outer cutoff sees None, then the executor publishes cutoff
+    // before wait_deadline is polled on the already-expired 1s timer.
+    let (output, _publications) = run.await;
+    assert!(
+        matches!(
+            output.failure,
+            Some(NodeFailure::Cancelled { ref reason }) if reason == "run finished"
+        ),
+        "cutoff published mid-poll must still beat the per-call timer: {:?}",
+        output.failure
+    );
+    assert!(
+        !sink
+            .snapshot()
+            .iter()
+            .any(|entry| matches!(entry.event, Event::NodeTimedOut { .. })),
+        "no NodeTimedOut event should be emitted when cutoff was already published"
+    );
+}
+
 async fn assert_sdk_timeout_reply(reply: &mut tokio::sync::mpsc::UnboundedReceiver<ExternalReply>) {
     let answer = reply
         .recv()

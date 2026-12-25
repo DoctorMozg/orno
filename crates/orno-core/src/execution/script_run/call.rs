@@ -1,22 +1,22 @@
 //! One host call: build the node request, run it under its limits, and turn
 //! the outcome into what the script and the event stream each see.
 
+mod cancel;
+
 use std::collections::{BTreeMap, BTreeSet};
-use std::future::{Future, poll_fn};
 use std::io::{self, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
-use std::pin::{Pin, pin};
+use std::pin::pin;
 use std::sync::Arc;
-use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use tokio::sync::watch;
 use tracing::instrument::WithSubscriber;
 
-use crate::agent::{AgentPublications, BudgetScope, CancelHandle, CancelSignal, cancel_pair};
+pub(super) use self::cancel::AgentCancellation;
+use crate::agent::{AgentPublications, BudgetScope};
 use crate::error::{AgentError, NodeError, ToolError};
 use crate::events::redactor::RedactionSnapshot;
 use crate::events::{
@@ -117,90 +117,6 @@ pub(super) struct AgentDispatch<'a, Input> {
     pub(super) input: Input,
     pub(super) budget: Option<Arc<BudgetScope>>,
     pub(super) cancellation: Option<&'a AgentCancellation>,
-}
-
-pub(super) struct AgentCancellation {
-    handle: CancelHandle,
-    signal: CancelSignal,
-}
-
-impl AgentCancellation {
-    pub(super) fn new() -> Self {
-        let (handle, signal) = cancel_pair();
-        Self { handle, signal }
-    }
-
-    pub(super) async fn run(
-        &self,
-        work: impl Future<Output = CallOutput>,
-        external: Option<&CancelSignal>,
-        mut cutoff: watch::Receiver<Option<String>>,
-    ) -> (CallOutput, AgentPublications) {
-        let mut cutoff = pin!(async {
-            let reason = cutoff
-                .wait_for(Option::is_some)
-                .await
-                .expect("driver owns cutoff");
-            reason.clone().expect("cutoff reason")
-        });
-        let mut external_wait = pin!(async {
-            match external {
-                Some(cancel) => cancel.cancelled().await,
-                None => std::future::pending().await,
-            }
-        });
-        let (mut output, mut publications) =
-            AgentPublications::scope(Some(self.signal.clone()), external.cloned(), async {
-                let mut work = pin!(work);
-                let mut polled = false;
-                loop {
-                    tokio::select! {
-                        biased;
-                        reason = &mut cutoff => {
-                            if polled
-                                && let Some(output) = self.stop(work.as_mut()).await
-                                && output.cutoff_publication.is_some()
-                            {
-                                return output;
-                            }
-                            return CallOutput::rejected(NodeFailure::Cancelled { reason });
-                        },
-                        () = &mut external_wait, if !self.signal.is_cancelled() => self.handle.cancel(),
-                        output = poll_fn(|cx| {
-                            polled = true;
-                            work.as_mut().poll(cx)
-                        }) => return output,
-                    }
-                }
-            })
-            .await;
-        if let Some(cutoff_publication) = &mut output.cutoff_publication {
-            // The executor has stopped. Only the accepted refusal's ordered writes can wait.
-            let mut settle = pin!(async {
-                std::mem::take(&mut publications).settle().await;
-                cutoff_publication.publish_failures().await;
-            });
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = &mut cutoff, if !self.signal.is_cancelled() => self.handle.cancel(),
-                    () = &mut external_wait, if !self.signal.is_cancelled() => self.handle.cancel(),
-                    () = &mut settle => break,
-                }
-            }
-        }
-        (output, publications)
-    }
-
-    async fn stop<F: Future>(&self, mut work: Pin<&mut F>) -> Option<F::Output> {
-        self.handle.cancel();
-        // Cooperative loops close their events on this poll. Other executors still stop at cutoff.
-        tokio::task::unconstrained(poll_fn(|cx| match work.as_mut().poll(cx) {
-            Poll::Ready(output) => Poll::Ready(Some(output)),
-            Poll::Pending => Poll::Ready(None),
-        }))
-        .await
-    }
 }
 
 /// Everything a call needs that outlives it.
@@ -1153,17 +1069,20 @@ impl CallEnv {
         }
         let mut execution = pin!(exec.execute(&self.run_id, &node_id, request));
         let result = if let Some(limit) = limit {
+            // Start the timer before polling `execution` so synchronous setup counts toward `limit`.
+            let deadline = tokio::time::sleep(limit);
             tokio::select! {
                 biased;
                 result = &mut execution => result,
-                () = tokio::time::sleep(limit) => {
+                () = cancellation.wait_deadline(deadline) => {
                     let elapsed = started.elapsed();
-                    let stopped = cancellation.stop(execution).await;
-                    self.record_timeout(&node_id, limit, elapsed).await;
                     let failure = NodeFailure::TimedOut {
                         limit_secs: limit.as_secs(),
                         stderr_tail: None,
                     };
+                    cancellation.preserve_teardown_failure(failure.clone());
+                    let stopped = cancellation.stop(execution).await;
+                    self.record_timeout(&node_id, limit, elapsed).await;
                     return match stopped {
                         Some(Err(err)) => Self::reject_agent_error(err, failure).await,
                         _ => CallOutput::rejected(failure),

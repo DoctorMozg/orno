@@ -2482,7 +2482,7 @@ impl<'a> Driver<'a> {
         let dispatch = wait_for_dispatch(self.cancel.clone(), self.deadline_at);
         let handle = self.tasks.spawn(async move {
             let mut custom_input_hash = None;
-            let cancellation = agent.then(AgentCancellation::new);
+            let cancellation = agent.then(|| AgentCancellation::new(cutoff));
             let execute = async {
                 dispatch.await;
                 if start.identity_blocked {
@@ -2504,8 +2504,7 @@ impl<'a> Driver<'a> {
             let mut publications = AgentPublications::default();
             let (output, custom_timeout_elapsed) = if let Some(cancellation) = &cancellation {
                 let (output, pending) =
-                    Box::pin(cancellation.run(execute, call.controls.cancel.as_ref(), cutoff))
-                        .await;
+                    Box::pin(cancellation.run(execute, call.controls.cancel.as_ref())).await;
                 publications = pending;
                 (output, None)
             } else if let Some(timing) = timing {
