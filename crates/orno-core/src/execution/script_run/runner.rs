@@ -10,7 +10,7 @@ use tracing::instrument;
 use tracing::instrument::WithSubscriber;
 
 use super::call::protect_text;
-use super::driver::Driver;
+use super::driver::{Driver, ReplayCursor};
 use super::observer::Unobserved;
 use super::{
     DeferredRun, End, InterruptStage, QueuedCall, ReplayHooks, ReplayOptions, ReplaySource,
@@ -203,10 +203,10 @@ impl ScriptRunner {
         let capture_queue = stop.is_some() && inputs.tape.recorder.is_some();
         self.record_run_started(&inputs.run_id).await;
         let mut driver = Driver::new(self, inputs);
-        driver.managed_vm_replay = entry.source == ReplaySource::ManagedVm
-            && driver.replay.as_ref().is_some_and(ReplayTape::is_offline);
-        driver.publishes_run_events = entry.phased;
-        let end = if !driver.replay.as_ref().is_some_and(ReplayTape::is_offline)
+        if let Some(replay) = &mut driver.replay {
+            replay.configure(entry.source == ReplaySource::ManagedVm, entry.phased);
+        }
+        let end = if !driver.is_offline_replay()
             && !cancel.is_some_and(CancelSignal::is_cancelled)
             && Instant::now() >= driver.deadline_at
         {
@@ -226,7 +226,7 @@ impl ScriptRunner {
         } else {
             Vec::new()
         };
-        if let Some(unused) = driver.replay.as_ref().map(ReplayTape::unused)
+        if let Some(unused) = driver.replay.as_ref().map(ReplayCursor::unused)
             && unused > 0
         {
             tracing::info!(

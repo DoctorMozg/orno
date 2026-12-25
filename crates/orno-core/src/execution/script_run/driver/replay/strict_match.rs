@@ -1,10 +1,9 @@
 //! Strict replay slot matching and call-limit verification.
 
-use super::super::call::{CallAdmission, CallEnv};
-use super::super::tape::Publication;
-use super::super::{End, ReplayMiss, ReplayTape};
-use super::Driver;
-use crate::events::BudgetKind;
+use super::super::super::call::{CallAdmission, CallEnv};
+use super::super::super::tape::Publication;
+use super::super::super::{ReplayMiss, ReplayTape};
+use super::ReplayCursor;
 use crate::events::redactor::RedactionSnapshot;
 use crate::middleware::ResolvedMiddleware;
 use crate::script::{HostCall, HostKind};
@@ -47,73 +46,64 @@ pub(super) struct StrictSlot<'a> {
     pub(super) refused: bool,
 }
 
-impl Driver<'_> {
-    pub(super) fn check_replay_at_call_limit(
+impl ReplayCursor {
+    pub(in crate::execution::script_run::driver) fn check_at_call_limit(
         &self,
+        env: &CallEnv,
         call: &HostCall,
         admission: &CallAdmission,
-        kind: BudgetKind,
-    ) -> End {
-        let Some(tape) = self
-            .replay
-            .as_ref()
-            .filter(|tape| tape.is_offline() && tape.interrupt_stage().is_some())
-        else {
-            return End::Breach(kind);
-        };
-        if tape.has_after_script_queue() {
-            return self.check_after_script_queue_at_call_limit(tape, call, admission, kind);
+        pending_len: usize,
+    ) -> Result<(), ReplayMiss> {
+        if !(self.tape.is_offline() && self.tape.interrupt_stage().is_some()) {
+            return Ok(());
         }
-        match self.match_replay_queue(call, admission) {
-            Ok(Some(_)) => return End::Breach(kind),
-            Err(miss) => return End::ReplayMiss(miss),
-            Ok(None) => {},
+        if self.tape.has_after_script_queue() {
+            return self.check_after_script_queue_at_call_limit(env, call, admission, pending_len);
+        }
+        if self.match_replay_queue(env, call, admission)?.is_some() {
+            return Ok(());
         }
         let ordered_node = self
             .publications
             .iter()
             .filter_map(Publication::start_node_id)
-            .nth(self.pending.by_id.len());
+            .nth(pending_len);
         let matched = if ordered_node.is_none() && !self.publications.is_empty() {
             Err(ReplayTape::MISSING_CALL.to_owned())
         } else {
             let hash = if admission.identity_blocked {
-                self.env.identity_refusal_hash(call)
+                env.identity_refusal_hash(call)
             } else {
-                let input = self.env.prepare_agent_input(call, &admission.policy);
-                self.env.request_hash(call, input.as_ref())
+                let input = env.prepare_agent_input(call, &admission.policy);
+                env.request_hash(call, input.as_ref())
             };
             let custom = call.kind == HostKind::Custom;
-            tape.matching_entry(&admission.node_id, &hash, ordered_node, custom)
+            self.tape
+                .matching_entry(&admission.node_id, &hash, ordered_node, custom)
                 .map_err(str::to_owned)
                 .and_then(|entry| {
                     if custom {
-                        self.env
-                            .check_custom_replay_size(call, entry)
+                        env.check_custom_replay_size(call, entry)
                             .map_err(|failure| failure.message())
                     } else {
                         Ok(())
                     }
                 })
         };
-        match matched {
-            Ok(()) => End::Breach(kind),
-            Err(reason) => End::ReplayMiss(ReplayMiss {
-                node_id: admission.node_id.clone(),
-                reason,
-            }),
-        }
+        matched.map_err(|reason| ReplayMiss {
+            node_id: admission.node_id.clone(),
+            reason,
+        })
     }
 
     pub(in crate::execution::script_run) fn check_after_script_queue_at_call_limit(
         &self,
-        tape: &ReplayTape,
+        env: &CallEnv,
         call: &HostCall,
         admission: &CallAdmission,
-        kind: BudgetKind,
-    ) -> End {
-        let pending_len = self.pending.by_id.len();
-        if !tape.is_legacy_single_reply_queue() {
+        pending_len: usize,
+    ) -> Result<(), ReplayMiss> {
+        if !self.tape.is_legacy_single_reply_queue() {
             let remaining_starts = self
                 .publications
                 .iter()
@@ -121,53 +111,48 @@ impl Driver<'_> {
                 .count();
             if pending_len >= remaining_starts {
                 let q_offset = pending_len - remaining_starts;
-                return match self.check_queued_call(call, admission, tape.queued_at(q_offset)) {
-                    Ok(_) => End::Breach(kind),
-                    Err(miss) => End::ReplayMiss(miss),
-                };
+                return self
+                    .check_queued_call(env, call, admission, self.tape.queued_at(q_offset))
+                    .map(drop);
             }
             let ordered_node = self
                 .publications
                 .iter()
                 .filter_map(Publication::start_node_id)
                 .nth(pending_len);
-            return self.check_started_slot_at_call_limit(call, admission, ordered_node, kind);
+            return self.check_started_slot_at_call_limit(env, call, admission, ordered_node);
         }
-        let remaining_started = tape.unused();
+        let remaining_started = self.tape.unused();
         if pending_len >= remaining_started {
             let q_offset = pending_len - remaining_started;
-            return match self.check_queued_call(call, admission, tape.queued_at(q_offset)) {
-                Ok(_) => End::Breach(kind),
-                Err(miss) => End::ReplayMiss(miss),
-            };
+            return self
+                .check_queued_call(env, call, admission, self.tape.queued_at(q_offset))
+                .map(drop);
         }
-        self.check_started_slot_at_call_limit(call, admission, None, kind)
+        self.check_started_slot_at_call_limit(env, call, admission, None)
     }
 
     pub(in crate::execution::script_run) fn check_started_slot_at_call_limit(
         &self,
+        env: &CallEnv,
         call: &HostCall,
         admission: &CallAdmission,
         ordered_node: Option<&str>,
-        kind: BudgetKind,
-    ) -> End {
-        let tape = self.replay.as_ref().expect("after_script queue tape");
-        let matched = self.env.redactor.with_stable_matcher(
-            || StrictRequest::prepare(&self.env, call, &admission.policy),
-            |request, secrets| {
-                self.strict_started_slot(tape, &request, ordered_node, secrets)
-                    .map(drop)
-            },
-        );
-        match matched.unwrap_or_else(|| Err(unstable_matcher())) {
-            Ok(()) => End::Breach(kind),
-            Err(miss) => End::ReplayMiss(miss),
-        }
+    ) -> Result<(), ReplayMiss> {
+        env.redactor
+            .with_stable_matcher(
+                || StrictRequest::prepare(env, call, &admission.policy),
+                |request, secrets| {
+                    self.strict_started_slot(env, &request, ordered_node, secrets)
+                        .map(drop)
+                },
+            )
+            .unwrap_or_else(|| Err(unstable_matcher()))
     }
 
     pub(super) fn strict_started_slot<'t>(
-        &self,
-        tape: &'t ReplayTape,
+        &'t self,
+        env: &CallEnv,
         request: &'t StrictRequest<'_>,
         ordered_node: Option<&str>,
         secrets: &RedactionSnapshot<'_>,
@@ -177,12 +162,14 @@ impl Driver<'_> {
         let refusal_id = call.identity_refusal_id();
         let blocked = request.identity_blocked(secrets);
         let exact_refusal = ordered_node.is_none_or(|id| id == refusal_id)
-            && tape.identity_refusal_hash(&refusal_id) == Some(request.refusal_hash.as_str());
+            && self.tape.identity_refusal_hash(&refusal_id) == Some(request.refusal_hash.as_str());
         let custom = call.kind == HostKind::Custom;
         if !blocked
             && exact_refusal
             && ordered_node.is_none()
-            && tape.exact_ordinary_matches(&requested, &request.ordinary_hash, custom)
+            && self
+                .tape
+                .exact_ordinary_matches(&requested, &request.ordinary_hash, custom)
         {
             return Err(ReplayMiss {
                 node_id: "<run>".to_owned(),
@@ -195,14 +182,20 @@ impl Driver<'_> {
         } else {
             (requested, request.ordinary_hash.as_str())
         };
-        let entry = tape
+        let entry = self
+            .tape
             .matching_entry(&node_id, hash, ordered_node, custom)
             .map_err(|reason| {
-                mask_after_script_started_miss(tape, call, refused, ordered_node, reason.to_owned())
+                mask_after_script_started_miss(
+                    &self.tape,
+                    call,
+                    refused,
+                    ordered_node,
+                    reason.to_owned(),
+                )
             })?;
         if custom {
-            self.env
-                .check_custom_replay_size(call, entry)
+            env.check_custom_replay_size(call, entry)
                 .map_err(|failure| ReplayMiss {
                     node_id: node_id.clone(),
                     reason: failure.message(),
@@ -216,7 +209,7 @@ impl Driver<'_> {
     }
 }
 
-pub(super) fn unstable_matcher() -> ReplayMiss {
+pub(in crate::execution::script_run::driver) fn unstable_matcher() -> ReplayMiss {
     ReplayMiss {
         node_id: "<run>".to_owned(),
         reason: ReplayTape::AMBIGUOUS_IDENTITY.to_owned(),

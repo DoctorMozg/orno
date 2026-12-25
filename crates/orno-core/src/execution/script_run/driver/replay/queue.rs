@@ -1,89 +1,49 @@
-//! After-script FIFO queue evidence capture and strict queue replay matching.
+//! Strict after-script FIFO queue matching for [`ReplayCursor`].
 
-use std::sync::Arc;
-
-use super::super::call::CallAdmission;
-use super::super::{QueuedCall, ReplayMiss, ReplayTape};
-use super::Driver;
+use super::super::super::call::{CallAdmission, CallEnv};
+use super::super::super::{QueuedCall, ReplayMiss, ReplayTape};
+use super::ReplayCursor;
 use super::strict_match::{StrictRequest, unstable_matcher};
 use crate::events::redactor::RedactionSnapshot;
 use crate::script::HostCall;
 
-impl Driver<'_> {
-    pub(in crate::execution::script_run) fn queued_evidence(&self) -> Vec<QueuedCall> {
-        self.pending
-            .by_id
-            .values()
-            .map(|pending| {
-                let requested = pending.call.node_id();
-                let refusal_id = pending.call.identity_refusal_id();
-                let (node_id, hash) = if pending.admission.identity_blocked
-                    || self.env.identity_blocked(
-                        &pending.call,
-                        &requested,
-                        &pending.admission.policy,
-                    ) {
-                    (refusal_id, self.env.identity_refusal_hash(&pending.call))
-                } else {
-                    let input = self
-                        .env
-                        .prepare_agent_input(&pending.call, &pending.admission.policy);
-                    (
-                        pending.admission.node_id.clone(),
-                        self.env.request_hash(&pending.call, input.as_ref()),
-                    )
-                };
-                QueuedCall::new(&node_id, hash)
-            })
-            .collect()
-    }
-
-    pub(super) fn at_replay_queue(&self, tape: &ReplayTape) -> bool {
-        tape.reached_after_script_queue()
+impl ReplayCursor {
+    pub(in crate::execution::script_run::driver) fn at_replay_queue(&self) -> bool {
+        self.tape.reached_after_script_queue()
             && (self.publications.is_empty() || self.ordered_cutoff_pending())
     }
 
     pub(super) fn match_replay_queue(
         &self,
+        env: &CallEnv,
         call: &HostCall,
         admission: &CallAdmission,
     ) -> Result<Option<bool>, ReplayMiss> {
-        let Some(tape) = self.replay.as_ref() else {
-            return Ok(None);
-        };
-        if self.at_replay_queue(tape) {
+        if self.at_replay_queue() {
             let matched_refusal =
-                self.check_queued_call(call, admission, tape.next_queued_call())?;
+                self.check_queued_call(env, call, admission, self.tape.next_queued_call())?;
             return Ok(Some(matched_refusal));
         }
         Ok(None)
     }
 
-    pub(super) fn commit_replay_queue(
+    pub(in crate::execution::script_run::driver) fn commit_replay_queue(
         &mut self,
+        env: &CallEnv,
         call: &HostCall,
         admission: &CallAdmission,
     ) -> Result<bool, ReplayMiss> {
-        if !self
-            .replay
-            .as_ref()
-            .is_some_and(|tape| self.at_replay_queue(tape))
-        {
+        if !self.at_replay_queue() {
             return Ok(false);
         }
-        let env = Arc::clone(&self.env);
         let refused = env
             .redactor
             .with_stable_matcher(
-                || StrictRequest::prepare(&env, call, &admission.policy),
+                || StrictRequest::prepare(env, call, &admission.policy),
                 |request, secrets| {
-                    let tape = self.replay.as_ref().expect("offline replay");
                     let refused =
-                        self.match_queued_call(&request, tape.next_queued_call(), secrets)?;
-                    self.replay
-                        .as_mut()
-                        .expect("offline replay")
-                        .pop_queued_call();
+                        self.match_queued_call(&request, self.tape.next_queued_call(), secrets)?;
+                    self.tape.pop_queued_call();
                     Ok(refused)
                 },
             )
@@ -94,14 +54,14 @@ impl Driver<'_> {
 
     pub(super) fn check_queued_call(
         &self,
+        env: &CallEnv,
         call: &HostCall,
         admission: &CallAdmission,
         recorded: Option<&QueuedCall>,
     ) -> Result<bool, ReplayMiss> {
-        self.env
-            .redactor
+        env.redactor
             .with_stable_matcher(
-                || StrictRequest::prepare(&self.env, call, &admission.policy),
+                || StrictRequest::prepare(env, call, &admission.policy),
                 |request, secrets| self.match_queued_call(&request, recorded, secrets),
             )
             .unwrap_or_else(|| Err(unstable_matcher()))

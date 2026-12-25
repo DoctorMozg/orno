@@ -33,7 +33,7 @@ use crate::middleware::privacy;
 use crate::pipeline::PipelineSpec;
 use crate::util::canonical_json;
 
-pub(super) use order::{OrderedCall, Publication};
+pub(super) use order::{Publication, PublicationAction};
 pub(crate) use recorder::FinishedCall;
 pub use recorder::TapeRecorder;
 pub(crate) use replay::Decision;
@@ -199,7 +199,7 @@ pub(in crate::execution) struct TerminalRecord {
 }
 
 impl CallResult {
-    fn has_reply(&self) -> bool {
+    pub(super) fn has_reply(&self) -> bool {
         matches!(self, Self::Resolved(_) | Self::Rejected(_))
     }
 }

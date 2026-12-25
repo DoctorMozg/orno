@@ -7,7 +7,7 @@ use super::super::observer::DeadlineSource;
 use super::super::{
     Divergence, End, InterruptStage, ReplayMiss, ReplayTape, ScriptRunInputs, run_params,
 };
-use super::Driver;
+use super::{Driver, ReplayCursor};
 use crate::agent::CancelSignal;
 use crate::error::ScriptError;
 use crate::events::BudgetKind;
@@ -31,7 +31,7 @@ impl Driver<'_> {
         if self
             .replay
             .as_ref()
-            .is_some_and(ReplayTape::has_insufficient_after_script_timeline)
+            .is_some_and(ReplayCursor::has_insufficient_after_script_timeline)
         {
             return End::ReplayMiss(ReplayMiss {
                 node_id: "<run>".to_owned(),
@@ -151,7 +151,7 @@ impl Driver<'_> {
                                 self.diverge(Divergence::StoppedLocally);
                                 return End::Interrupted(InterruptStage::DuringScript);
                             }
-                            if self.managed_vm_replay
+                            if self.is_managed_vm_replay()
                                 && matches!(result, Err(ScriptError::Timeout { phase: "run()", .. }))
                             {
                                 observer.deadline_ready(DeadlineSource::Watchdog);
@@ -159,17 +159,10 @@ impl Driver<'_> {
                                 observer.deadline_resolved(DeadlineSource::Watchdog, &end);
                                 return end;
                             }
-                            if let Some(tape) = self.replay.as_ref()
-                                && tape.is_offline()
-                                && if tape.interrupt_stage().is_some()
-                                    || tape.is_wall_clock_breach()
-                                {
-                                    tape.unused() > 0
-                                        || tape.next_queued_call().is_some()
-                                        || (!self.publications.is_empty() && !self.ordered_cutoff_pending())
-                                } else {
-                                    result.is_ok() && tape.unused() > 0
-                                }
+                            if self
+                                .replay
+                                .as_ref()
+                                .is_some_and(|replay| replay.has_unconsumed_on_finish(result.is_ok()))
                             {
                                 return End::ReplayMiss(ReplayMiss {
                                     node_id: "<run>".to_owned(),

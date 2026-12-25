@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 use tokio::task::{AbortHandle, JoinError};
 
 use super::super::call::{CallAdmission, CallEnv};
-use super::super::{End, reject_duplicate_call};
+use super::super::{End, QueuedCall, reject_duplicate_call};
 use super::Driver;
 use crate::error::CallAdmissionError;
 use crate::events::BudgetKind;
@@ -239,5 +239,33 @@ impl Driver<'_> {
             return None;
         }
         Some(pending)
+    }
+
+    pub(in crate::execution::script_run) fn queued_evidence(&self) -> Vec<QueuedCall> {
+        self.pending
+            .by_id
+            .values()
+            .map(|pending| {
+                let requested = pending.call.node_id();
+                let refusal_id = pending.call.identity_refusal_id();
+                let (node_id, hash) = if pending.admission.identity_blocked
+                    || self.env.identity_blocked(
+                        &pending.call,
+                        &requested,
+                        &pending.admission.policy,
+                    ) {
+                    (refusal_id, self.env.identity_refusal_hash(&pending.call))
+                } else {
+                    let input = self
+                        .env
+                        .prepare_agent_input(&pending.call, &pending.admission.policy);
+                    (
+                        pending.admission.node_id.clone(),
+                        self.env.request_hash(&pending.call, input.as_ref()),
+                    )
+                };
+                QueuedCall::new(&node_id, hash)
+            })
+            .collect()
     }
 }
