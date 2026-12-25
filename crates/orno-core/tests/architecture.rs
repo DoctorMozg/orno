@@ -6,6 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use rstest::rstest;
+
 /// Modules of `orno-core`, lowest first. A module may import only those before it.
 const LAYERS: [&str; 13] = [
     "error",
@@ -42,7 +44,7 @@ const UPWARD_IMPORTS: &[(&str, &str, usize)] = &[
     ("pipeline", "tool", 3),
     ("script", "execution", 1),
     ("tool", "agent", 2),
-    ("tool", "execution", 5),
+    ("tool", "execution", 4),
     ("tool", "node", 1),
 ];
 
@@ -190,11 +192,65 @@ fn production_files_stay_within_the_line_limit() {
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
 
+#[test]
+fn unit_tests_live_outside_the_source_file() {
+    let problems: Vec<_> = ["orno-core", "orno-cli"]
+        .into_iter()
+        .flat_map(production_sources)
+        .flat_map(|source| {
+            source
+                .inline_tests
+                .iter()
+                .map(|module| {
+                    let module = module.display();
+                    format!(
+                        "{}: move test module `{module}` to its own file",
+                        source.path
+                    )
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+#[rstest]
+#[case::plain("#[cfg(test)]\nmod tests {", &["tests"])]
+#[case::empty("#[cfg(test)]\nmod tests {}", &["tests"])]
+#[case::test_listed_last("#[cfg(all(unix, test))]\nmod tests {", &["tests"])]
+#[case::nested("mod unix {\n    #[cfg(test)]\n    mod tests {", &["unix/tests"])]
+#[case::comment_between("#[cfg(test)]\n/// Why.\nmod tests {", &["tests"])]
+#[case::broken_attribute("#[cfg(test)]\n#[expect(\n    lint\n)]\nmod tests {", &["tests"])]
+#[case::bracket_in_string("#[cfg(test)]\n#[doc = \"[\"]\nmod tests {", &["tests"])]
+#[case::broken_gate("#[cfg(all(\n    test,\n    any(unix, windows)\n))]\nmod tests {", &["tests"])]
+#[case::broken_platform_gate("#[cfg(test)]\n#[cfg(not(all(\n    unix\n)))]\nmod tests;", &["tests"])]
+#[case::only_allows_test("#[cfg(any(unix, test))]\nmod support {", &[])]
+#[case::without_test("#[cfg(not(test))]\nmod support {", &[])]
+#[case::gated_item_before_module("#[cfg(test)]\npub const HELP: &str = \"mod a;\";\nmod a;", &[])]
+fn test_modules_are_recognized(#[case] text: &str, #[case] expected: &[&str]) {
+    let found: Vec<_> = test_modules(text)
+        .into_iter()
+        .map(|module| module.path)
+        .collect();
+    assert_eq!(
+        found,
+        expected.iter().map(PathBuf::from).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn code_after_an_empty_test_module_still_counts() {
+    let text = "#[cfg(test)]\nmod tests {}\nfn kept() {\n}";
+    assert_eq!(production_lines(text), ["fn kept() {", "}"]);
+}
+
 struct Source {
     /// Path from `crates/`, with forward slashes.
     path: String,
     /// Lines outside top-level test modules.
     lines: Vec<String>,
+    /// Test modules at any depth with their body in this file.
+    inline_tests: Vec<PathBuf>,
 }
 
 impl Source {
@@ -229,28 +285,33 @@ fn production_sources(krate: &str) -> Vec<Source> {
     assert!(!files.is_empty(), "no sources found for {krate}");
 
     let mut sources = Vec::new();
-    let mut test_modules = Vec::new();
+    let mut test_files = Vec::new();
     for file in files {
         let text = fs::read_to_string(&file).expect("readable source");
-        let (lines, tests) = split_off_tests(&text);
+        let modules = test_modules(&text);
         let children = child_directory(&file);
-        test_modules.extend(tests.iter().map(|name| children.join(name)));
-        sources.push((file, lines));
+        test_files.extend(modules.iter().map(|module| children.join(&module.path)));
+        let inline_tests: Vec<_> = modules
+            .into_iter()
+            .filter_map(|module| module.inline.then_some(module.path))
+            .collect();
+        sources.push((file, production_lines(&text), inline_tests));
     }
     sources
         .into_iter()
-        .filter(|(file, _)| {
-            !test_modules
+        .filter(|(file, ..)| {
+            !test_files
                 .iter()
                 .any(|module| file.with_extension("").starts_with(module))
         })
-        .map(|(file, lines)| Source {
+        .map(|(file, lines, inline_tests)| Source {
             path: file
                 .strip_prefix(crates)
                 .expect("file under crates")
                 .to_string_lossy()
                 .replace('\\', "/"),
             lines,
+            inline_tests,
         })
         .collect()
 }
@@ -276,27 +337,23 @@ fn child_directory(file: &Path) -> PathBuf {
     }
 }
 
-/// Lines outside top-level `#[cfg(test)]` modules, and the names of those modules.
+/// Lines outside top-level `#[cfg(test)]` modules.
 ///
 /// rustfmt closes a top-level inline module with a brace at column zero.
-fn split_off_tests(text: &str) -> (Vec<String>, Vec<String>) {
+fn production_lines(text: &str) -> Vec<String> {
     let lines: Vec<_> = text.lines().collect();
     let mut kept = Vec::new();
-    let mut test_modules = Vec::new();
     let mut index = 0;
     while index < lines.len() {
-        if lines[index].starts_with("#[cfg(test") || lines[index].starts_with("#[cfg(all(test") {
-            let item = (index + 1..lines.len())
-                .find(|&next| !lines[next].starts_with("#["))
-                .unwrap_or(index);
-            if let Some((name, inline)) = declared_module(lines[item]) {
-                test_modules.push(name.to_owned());
+        if lines[index].starts_with('#') && is_test_gate(&lines, index) {
+            let item = gated_item(&lines, index);
+            if let Some((_, inline)) = declared_module(lines[item]) {
                 // The gap above a test module comes and goes with it.
                 while kept.last().is_some_and(|line: &String| line.is_empty()) {
                     kept.pop();
                 }
                 index = item + 1;
-                if inline {
+                if inline && !lines[item].ends_with("{}") {
                     index += lines[index..]
                         .iter()
                         .position(|line| *line == "}")
@@ -309,15 +366,120 @@ fn split_off_tests(text: &str) -> (Vec<String>, Vec<String>) {
         kept.push(lines[index].to_owned());
         index += 1;
     }
-    (kept, test_modules)
+    kept
+}
+
+/// A `#[cfg(test)]` module declared at any depth of a file.
+struct TestModule {
+    /// Path below the directory that holds the file's child modules.
+    path: PathBuf,
+    inline: bool,
+}
+
+fn test_modules(text: &str) -> Vec<TestModule> {
+    let lines: Vec<_> = text.lines().collect();
+    let mut enclosing: Vec<(usize, &str)> = Vec::new();
+    let mut modules = Vec::new();
+    let mut index = 0;
+    while index < lines.len() {
+        let gated = is_test_gate(&lines, index);
+        if gated {
+            index = gated_item(&lines, index);
+        }
+        let item = lines[index];
+        index += 1;
+        let Some((name, inline)) = declared_module(item.trim_start()) else {
+            continue;
+        };
+        // rustfmt indents a nested module deeper than the one around it.
+        let indent = item.len() - item.trim_start().len();
+        enclosing.retain(|(outer, _)| *outer < indent);
+        if gated {
+            let parents = enclosing.iter().map(|(_, name)| *name);
+            modules.push(TestModule {
+                path: parents.chain([name]).collect(),
+                inline,
+            });
+        }
+        if inline {
+            enclosing.push((indent, name));
+        }
+    }
+    modules
+}
+
+/// Whether a `cfg` needs `test`. A gate that only allows it, such as `any(test, ..)`, does not count.
+fn is_test_gate(lines: &[&str], index: usize) -> bool {
+    if !lines[index].trim_start().starts_with("#[cfg(") {
+        return false;
+    }
+    let attribute: String = lines[index..=attribute_end(lines, index)]
+        .iter()
+        .map(|line| line.trim())
+        .collect();
+    let condition = attribute
+        .strip_prefix("#[cfg(")
+        .and_then(|rest| rest.strip_suffix(")]"));
+    let Some(condition) = condition else {
+        return false;
+    };
+    let required = condition
+        .strip_prefix("all(")
+        .and_then(|rest| rest.strip_suffix(')'))
+        .unwrap_or(condition);
+    let mut depth = 0;
+    required
+        .split(|c| {
+            match c {
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                _ => {},
+            }
+            c == ',' && depth == 0
+        })
+        .any(|part| part.trim() == "test")
+}
+
+/// Index of the last line of the attribute that starts at `start`.
+fn attribute_end(lines: &[&str], start: usize) -> usize {
+    // A string in a one-line attribute may hold an unpaired bracket.
+    if lines[start].ends_with(']') {
+        return start;
+    }
+    let mut open = 0;
+    for (index, line) in lines.iter().enumerate().skip(start) {
+        open += line.matches('[').count();
+        open = open.saturating_sub(line.matches(']').count());
+        if open == 0 {
+            return index;
+        }
+    }
+    panic!("unclosed attribute: {}", lines[start]);
+}
+
+/// Index of the item under the gate at `gate`, past comments and other attributes.
+fn gated_item(lines: &[&str], gate: usize) -> usize {
+    let mut index = gate;
+    loop {
+        let line = lines[index].trim_start();
+        if line.starts_with("#[") {
+            index = attribute_end(lines, index) + 1;
+        } else if line.starts_with("//") {
+            index += 1;
+        } else {
+            return index;
+        }
+    }
 }
 
 /// The module a line declares, whatever its visibility, and whether its body follows.
 fn declared_module(line: &str) -> Option<(&str, bool)> {
     let item = match line.strip_prefix("pub") {
-        Some(rest) => rest.split_once("mod ")?.1,
-        None => line.strip_prefix("mod ")?,
+        Some(rest) if rest.starts_with('(') => rest.split_once(") ")?.1,
+        Some(rest) => rest.trim_start(),
+        None => line,
     };
+    let item = item.strip_prefix("mod ")?;
     let end = item.find(|c: char| !c.is_alphanumeric() && c != '_')?;
     let (name, rest) = item.split_at(end);
     Some((name, rest.trim_start().starts_with('{')))
