@@ -3,12 +3,15 @@ mod providers;
 mod raw_blocks;
 mod round_trip;
 
+use super::convert::reasoning_from_genai;
 use super::test_support::{
     block_delta, block_start, block_stop, message_end, message_start, sse, text_block,
     thinking_block,
 };
 use super::*;
-use crate::llm::{ImagePart, OrnoChatMessage, OrnoChatToolCall, RawBlock, ReasoningPart};
+use crate::llm::{
+    EndpointOverride, ImagePart, OrnoChatMessage, OrnoChatToolCall, RawBlock, ReasoningPart,
+};
 use rstest::rstest;
 use serde_json::{Value, json};
 use wiremock::matchers::method;

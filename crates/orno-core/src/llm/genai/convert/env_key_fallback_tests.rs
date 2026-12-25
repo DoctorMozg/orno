@@ -1,6 +1,10 @@
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 
-use super::*;
+use genai::adapter::AdapterKind;
+use genai::resolver::AuthData;
+
+use super::client::{override_target, provider_target};
 
 fn key_of(auth: &AuthData) -> &str {
     match auth {

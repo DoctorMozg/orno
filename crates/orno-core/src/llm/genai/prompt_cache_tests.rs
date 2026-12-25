@@ -1,6 +1,8 @@
+use super::request::with_prompt_cache;
 use super::*;
-use crate::llm::OrnoChatTool;
+use crate::llm::{EndpointOverride, OrnoChatTool};
 use crate::middleware::cache::{CacheTtl, PromptCacheSettings};
+use genai::chat::ChatOptions;
 use rstest::rstest;
 use serde_json::{Value, json};
 use wiremock::matchers::method;

@@ -1,4 +1,17 @@
+use std::collections::BTreeMap;
+
+use genai::ModelIden;
+use genai::adapter::AdapterKind;
+use genai::chat::{ChatMessage, ContentPart};
+use genai::resolver::{AuthData, Endpoint};
+use serde_json::json;
+
+use super::client::{override_target, provider_target, resolve_auth, warn_if_ollama_remote};
+use super::errors::{MAX_API_ERR_BODY_BYTES, missing_api_key, status_to_error};
+use super::messages::reasoning_format;
 use super::*;
+use crate::error::LlmError;
+use crate::llm::{OrnoChatMessage, OrnoChatTool, RawBlock, ReasoningPart};
 
 #[test]
 fn resolve_auth_prefers_cli_secret_over_env_lookup() {

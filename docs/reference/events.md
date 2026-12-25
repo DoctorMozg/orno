@@ -245,7 +245,7 @@ Emitted immediately after a successful transport call.
 
 `finish_reason` is the provider-normalized value (`stop`, `length`, `tool_calls`, etc.) or `null` when the provider did not return one. `usage` is `null` when the provider did not return token counts. When the provider reports them, `usage` also carries `cache_read_tokens`, `cache_write_tokens` and `cache_write_1h_tokens` (the part of the writes made with the one-hour TTL), each a part of `input_tokens`. Under `pii` the three cache fields are omitted, since they reveal whether prompts share a prefix.
 
-Each count is a `u32`: genai reports per-response usage as `i32`, and orno clamps negative values to 0 when it converts a response (`convert_usage` in `crates/orno-core/src/llm/genai/convert.rs`). Run totals accumulate as `u64` with saturating adds (`crates/orno-core/src/agent/budget.rs`), so a large count cannot wrap and re-enable a spent budget.
+Each count is a `u32`: genai reports per-response usage as `i32`, and orno clamps negative values to 0 when it converts a response (`convert_usage` in `crates/orno-core/src/llm/genai/convert/usage.rs`). Run totals accumulate as `u64` with saturating adds (`crates/orno-core/src/agent/budget.rs`), so a large count cannot wrap and re-enable a spent budget.
 
 `cost_usd` is the call's cost from the agent's [`price`](pipeline-js.md#agents). Cache reads are priced at `cache_read_usd_per_mtok`, five-minute cache writes at `cache_write_usd_per_mtok` and one-hour writes at `cache_write_1h_usd_per_mtok`; each falls back to the input price when unset. Writes reported without a TTL split are priced at the agent's `prompt_cache` TTL, five minutes by default. The key is absent when the agent has no price or `usage` is `null`.
 
