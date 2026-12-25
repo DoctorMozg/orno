@@ -66,7 +66,7 @@ impl GenAiTransport {
             .keys()
             .filter_map(|provider| provider_api_key_env(provider))
             .filter(|env| !self.secrets.contains_key(*env))
-            .filter_map(|env| std::env::var(env).ok())
+            .filter_map(|env| (self.env_lookup)(env))
             .collect::<Vec<_>>();
         let secrets = destination_secrets(
             req,

@@ -1,12 +1,13 @@
 //! Filesystem and network confinement for commands and the `Bash` tool.
 //!
 //! A [`SandboxSpec`] declares what a child may touch. A [`SandboxBackend`] enforces
-//! that policy, with Linux Bubblewrap as the built-in backend. [`prepare`]
+//! that policy, with Linux Bubblewrap as the built-in backend. [`prepare()`]
 //! refuses configured sandboxes without the `sandbox` feature.
 
 mod binds;
 mod bwrap;
 mod prepare;
+mod probe;
 mod roots;
 
 use std::fmt::Debug;
@@ -21,6 +22,7 @@ pub use bwrap::Bwrap;
 use prepare::require_feature;
 pub use prepare::{SandboxSite, prepare};
 pub(crate) use prepare::{canonical_or_absolute, require_prepared};
+pub(crate) use probe::{Probe, SandboxProbe, observe_at, observe_in};
 pub(crate) use roots::{command_root_violations, overlaps_ro_root};
 
 use crate::error::SandboxError;
@@ -163,27 +165,6 @@ fn ro_overlap(declared: &Path, resolved: &Path, ro_root: &Path) -> SandboxError 
         ),
     )
 }
-
-// Keep the operation in the same synchronous call as the test observer.
-macro_rules! probe_fs {
-    ($probe:expr, at $path:expr, $operation:expr $(,)?) => {{
-        #[cfg(test)]
-        let result = $crate::sandbox::probe_test::observe($probe, $path, || $operation);
-        #[cfg(not(test))]
-        let result = $operation;
-        result
-    }};
-    ($probe:expr, in $sandbox:expr, $operation:expr $(,)?) => {{
-        #[cfg(test)]
-        let result =
-            $crate::sandbox::probe_test::observe_for_sandbox($probe, $sandbox, || $operation);
-        #[cfg(not(test))]
-        let result = $operation;
-        result
-    }};
-}
-
-pub(crate) use probe_fs;
 
 #[cfg(test)]
 mod tests;

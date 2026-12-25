@@ -276,14 +276,10 @@ pub(in crate::llm::genai) fn build_client(
     provider: &str,
     secrets: &BTreeMap<String, String>,
     env_key_fallback: bool,
+    ollama_host: Option<&str>,
 ) -> Result<Client, LlmError> {
-    let ollama_host = if protocol_of(provider) == Some(ProviderProtocol::Ollama) {
-        std::env::var("OLLAMA_HOST").ok()
-    } else {
-        None
-    };
     let (endpoint, auth, adapter) =
-        provider_target(provider, secrets, ollama_host.as_deref(), env_key_fallback)?;
+        provider_target(provider, secrets, ollama_host, env_key_fallback)?;
     if adapter == AdapterKind::Ollama {
         warn_if_ollama_remote(endpoint.base_url());
     }

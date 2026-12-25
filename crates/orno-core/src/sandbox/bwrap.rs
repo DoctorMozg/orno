@@ -6,9 +6,7 @@ use std::path::{Path, PathBuf};
 use tokio::process::Command;
 use tracing::debug;
 
-#[cfg(test)]
-use super::probe_test::Probe;
-use super::{SandboxBackend, SandboxSpec, probe_fs};
+use super::{Probe, SandboxBackend, SandboxSpec, observe_in};
 use crate::error::SandboxError;
 
 /// Host paths that make up the read-only system view. A symlink on the host
@@ -111,13 +109,12 @@ impl Bwrap {
         args: &[String],
     ) -> Result<Command, SandboxError> {
         super::require_feature()?;
-        let cwd =
-            probe_fs!(Probe::BwrapCwd, in Some(sandbox), cwd.canonicalize()).map_err(|source| {
-                SandboxError::Workdir {
-                    cwd: cwd.display().to_string(),
-                    source,
-                }
-            })?;
+        let cwd = observe_in(Probe::BwrapCwd, Some(sandbox), || cwd.canonicalize()).map_err(
+            |source| SandboxError::Workdir {
+                cwd: cwd.display().to_string(),
+                source,
+            },
+        )?;
         let mut cmd = Command::new(&self.program);
         cmd.args(sandbox_args(sandbox, &cwd)?);
         cmd.arg("--").arg(program).args(args);
@@ -210,15 +207,12 @@ pub(super) fn sandbox_args(
         args.push("--share-net".into());
     }
     for dir in SYSTEM_DIRS {
-        system_mount(
-            Path::new(dir),
-            &mut args,
-            #[cfg(test)]
-            sandbox,
-        );
+        system_mount(Path::new(dir), &mut args, sandbox);
     }
     if sandbox.network
-        && probe_fs!(Probe::BwrapNetworkDir, in Some(sandbox), Path::new(RESOLVED_DIR).is_dir())
+        && observe_in(Probe::BwrapNetworkDir, Some(sandbox), || {
+            Path::new(RESOLVED_DIR).is_dir()
+        })
     {
         bind("--ro-bind", Path::new(RESOLVED_DIR), &mut args);
     }
@@ -290,20 +284,16 @@ fn bind(flag: &str, path: &Path, args: &mut Vec<OsString>) {
 /// Mount one system path read-only, recreate it as a symlink when the host
 /// has a symlink, or leave it out when the host lacks it.
 #[cfg(feature = "sandbox")]
-fn system_mount(path: &Path, args: &mut Vec<OsString>, #[cfg(test)] sandbox: &SandboxSpec) {
-    let Ok(meta) = probe_fs!(
-        Probe::BwrapSystemMetadata,
-        in Some(sandbox),
-        std::fs::symlink_metadata(path),
-    ) else {
+fn system_mount(path: &Path, args: &mut Vec<OsString>, sandbox: &SandboxSpec) {
+    let Ok(meta) = observe_in(Probe::BwrapSystemMetadata, Some(sandbox), || {
+        std::fs::symlink_metadata(path)
+    }) else {
         return;
     };
     if meta.file_type().is_symlink() {
-        if let Ok(target) = probe_fs!(
-            Probe::BwrapSystemReadLink,
-            in Some(sandbox),
-            std::fs::read_link(path),
-        ) {
+        if let Ok(target) = observe_in(Probe::BwrapSystemReadLink, Some(sandbox), || {
+            std::fs::read_link(path)
+        }) {
             args.extend([
                 OsString::from("--symlink"),
                 target.into_os_string(),

@@ -114,13 +114,17 @@ fn remote_ollama_warning_omits_the_unchecked_destination() {
 }
 
 #[test]
-fn build_client_ollama_succeeds_regardless_of_env_state() {
-    // build_client reads OLLAMA_HOST internally; the construction
-    // path must not error on either branch even when the env is
-    // unset. (We avoid mutating the process env here because
-    // `std::env::set_var` is forbidden by the workspace clippy
-    // policy.)
-    assert!(build_client("ollama", &BTreeMap::new(), true).is_ok());
+fn build_client_ollama_succeeds_with_default_and_explicit_host() {
+    assert!(build_client("ollama", &BTreeMap::new(), true, None).is_ok());
+    assert!(
+        build_client(
+            "ollama",
+            &BTreeMap::new(),
+            true,
+            Some("http://127.0.0.1:11434")
+        )
+        .is_ok()
+    );
 }
 
 fn assert_status_maps_to_typed_error(status: u16, err: &LlmError) {
