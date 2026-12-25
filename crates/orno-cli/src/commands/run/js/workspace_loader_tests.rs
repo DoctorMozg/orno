@@ -170,4 +170,53 @@ async fn sdk_loader_admits_relocation_with_invalid_inner_git_metadata() -> Resul
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn sdk_loader_rejects_enclosing_overlap_with_invalid_inner_git_metadata() -> Result<()> {
+    use crate::commands::script::workspace_loader_tests::{
+        invalid_inner_git_enclosing_plan, managed_loader_child,
+    };
+
+    if in_loader_child() {
+        return run_sdk(SdkRunArgs::default()).await;
+    }
+
+    for delegated in [false, true] {
+        let dir = tempfile::tempdir().expect("create an isolated process workspace");
+        let cwd = dir
+            .path()
+            .canonicalize()
+            .expect("resolve the fixture checkout");
+        let plan = invalid_inner_git_enclosing_plan(&cwd, delegated);
+        let start = json!({"type": "start", "plan": plan, "env": {}, "secrets": {}});
+        let output = managed_loader_child(&cwd)
+            .write_stdin(format!("{start}\n"))
+            .output()
+            .expect("run the SDK worker fixture");
+
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(!output.status.success(), "{stdout}\n{stderr}");
+        assert!(stdout.contains(r#""type":"ready""#), "{stdout}\n{stderr}");
+        assert!(
+            !stdout.contains(r#""type":"started""#),
+            "{stdout}\n{stderr}"
+        );
+        for message in [
+            "validating the SDK pipeline plan",
+            "`cmd.local`",
+            "overlaps the read-only root",
+            cwd.join(".git").to_str().expect("fixture path is UTF-8"),
+        ] {
+            assert!(stderr.contains(message), "missing {message:?} in {stderr}");
+        }
+        if delegated {
+            assert!(
+                stderr.contains("agent `leaf` delegates from rooted agent `parent`"),
+                "{stderr}"
+            );
+        }
+    }
+    Ok(())
+}
 // End SDK loader tests for managed Git roots

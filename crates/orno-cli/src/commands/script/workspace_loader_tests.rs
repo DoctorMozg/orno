@@ -235,16 +235,14 @@ async fn check_managed_overlap(delegated: bool) {
         "{error:#}"
     );
 }
-pub(in crate::commands) fn invalid_inner_git_plan(workspace: &Path) -> Value {
-    let mut plan = managed_overlap_plan(workspace, false);
+pub(in crate::commands) fn invalid_inner_git_enclosing_plan(
+    workspace: &Path,
+    delegated: bool,
+) -> Value {
+    let mut plan = managed_overlap_plan(workspace, delegated);
     let inner = workspace.join("inner");
     let metadata = inner.join(".git");
-    let mount = metadata.join("fixture-mount");
-    for directory in [
-        mount.as_path(),
-        &metadata.join("objects"),
-        &metadata.join("refs"),
-    ] {
+    for directory in [metadata.join("objects"), metadata.join("refs")] {
         std::fs::create_dir_all(directory).expect("create the inner fixture directories");
     }
     std::fs::write(metadata.join("HEAD"), "invalid HEAD\n")
@@ -269,6 +267,14 @@ pub(in crate::commands) fn invalid_inner_git_plan(workspace: &Path) -> Value {
     );
 
     plan["git"]["repo"] = json!("inner");
+    plan
+}
+
+pub(in crate::commands) fn invalid_inner_git_plan(workspace: &Path) -> Value {
+    let mut plan = invalid_inner_git_enclosing_plan(workspace, false);
+    let metadata = workspace.join("inner/.git");
+    let mount = metadata.join("fixture-mount");
+    std::fs::create_dir_all(&mount).expect("create the inner fixture mount");
     plan["agents"]["parent"]["policy"]["roots"][1]["path"] = json!(metadata);
     plan["commands"]["local"]["sandbox"]["rw"] = json!([mount]);
     plan
@@ -287,5 +293,54 @@ async fn file_loader_admits_relocation_with_invalid_inner_git_metadata() {
     load_fixture_plan(&cwd.join("pipeline.mjs"), &plan)
         .await
         .unwrap_or_else(|error| panic!("Git selects the enclosing repository: {error:#}"));
+}
+
+#[tokio::test]
+async fn file_loader_rejects_enclosing_overlap_with_invalid_inner_git_metadata() {
+    const DELEGATED: &str = "ORNO_TEST_ENCLOSING_OVERLAP_DELEGATED";
+
+    if !in_loader_child() {
+        for delegated in [false, true] {
+            let dir = tempfile::tempdir().expect("create an isolated process workspace");
+            managed_loader_child(dir.path())
+                .env(DELEGATED, delegated.to_string())
+                .assert()
+                .success()
+                .stdout(predicates::str::contains("test result: ok. 1 passed;"));
+        }
+        return;
+    }
+
+    let cwd = std::env::current_dir().expect("fixture process workspace");
+    let delegated = std::env::var(DELEGATED).is_ok_and(|value| value == "true");
+    let plan = invalid_inner_git_enclosing_plan(&cwd, delegated);
+    let path = cwd.join("pipeline.mjs");
+    let mut disjoint = plan.clone();
+    disjoint["commands"]["local"]["sandbox"]["rw"] = json!([cwd.join("writable")]);
+    load_fixture_plan(&path, &disjoint)
+        .await
+        .expect("a mount disjoint from the enclosing Git root must load");
+
+    let error = load_fixture_plan(&path, &plan)
+        .await
+        .expect_err("enclosing checkout's retained read-only Git root must reject the overlap");
+    assert!(
+        error
+            .to_string()
+            .contains("pipeline plan validation failed"),
+        "{error:#}"
+    );
+    let direct = PipelineSpec::from_plan_value_with(
+        plan,
+        &[],
+        &ValidationOptions::default().with_git_only_workspaces(),
+    )
+    .expect_err("validation must report the enclosing Git root overlap");
+    let detail = direct.to_string();
+    assert!(
+        detail.contains("overlaps the read-only root")
+            && detail.contains(cwd.join(".git").to_str().expect("fixture path is UTF-8")),
+        "{detail}"
+    );
 }
 // End file loader tests for managed Git roots

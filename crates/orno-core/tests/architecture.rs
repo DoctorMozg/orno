@@ -86,7 +86,7 @@ const OVERSIZED_FILES: &[(&str, usize)] = &[
     ("orno-core/src/node/merge.rs", 905),
     ("orno-core/src/node/shell.rs", 401),
     ("orno-core/src/node/worktree.rs", 659),
-    ("orno-core/src/pipeline/checks.rs", 1_198),
+    ("orno-core/src/pipeline/checks.rs", 1_171),
     ("orno-core/src/pipeline/mask.rs", 1_065),
     ("orno-core/src/pipeline/schema.rs", 922),
     ("orno-core/src/pipeline/spec.rs", 1_005),

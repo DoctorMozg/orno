@@ -27,6 +27,100 @@ fn an_outer_git_dir_does_not_hide_the_managed_worktree_root() {
     );
 }
 
+#[test]
+fn managed_worktree_root_uses_enclosing_checkout_when_inner_git_metadata_is_invalid() {
+    let repo = test_repo::init();
+    let root = repo.path().canonicalize().expect("canonical repo root");
+    let inner = root.join("inner");
+    let inner_git = inner.join(".git");
+    std::fs::create_dir_all(inner_git.join("objects")).expect("create inner objects");
+    std::fs::create_dir_all(inner_git.join("refs")).expect("create inner refs");
+    std::fs::write(inner_git.join("HEAD"), "invalid HEAD\n").expect("write invalid inner HEAD");
+
+    assert_eq!(
+        super::managed_worktree_root(&inner),
+        Some(root.join(".git/orno-worktrees"))
+    );
+
+    // Linked worktrees still have no static containment proof.
+    let linked = root.join("linked-wt");
+    test_repo::git(
+        &root,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "linked-check",
+            linked.to_str().expect("UTF-8 path"),
+        ],
+    );
+    assert_eq!(
+        super::managed_worktree_root(&linked.canonicalize().expect("canonical linked")),
+        None
+    );
+}
+
+#[test]
+fn managed_worktree_root_accepts_dot_git_directory_and_rejects_bare_repo() {
+    let repo = test_repo::init();
+    let root = repo.path().canonicalize().expect("canonical repo root");
+    let dot_git = root.join(".git");
+    assert_eq!(
+        super::managed_worktree_root(&dot_git),
+        Some(dot_git.join("orno-worktrees"))
+    );
+    assert_eq!(
+        super::managed_worktree_root(&dot_git.join("objects")),
+        Some(dot_git.join("orno-worktrees"))
+    );
+
+    // A bare repository literally named `.git` is not a standard working tree.
+    let bare_parent = tempfile::tempdir().expect("bare parent");
+    let bare_dot_git = bare_parent.path().join(".git");
+    test_repo::git(
+        bare_parent.path(),
+        &[
+            "init",
+            "--bare",
+            "-q",
+            bare_dot_git.to_str().expect("UTF-8"),
+        ],
+    );
+    assert_eq!(
+        super::managed_worktree_root(&bare_dot_git.canonicalize().expect("canonical bare")),
+        None
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn managed_worktree_root_preserves_trailing_whitespace_newlines_and_non_utf8_paths() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let base = tempfile::tempdir().expect("temp dir");
+    // macOS APFS rejects non-UTF-8 path components; test raw bytes on Linux.
+    #[cfg(target_os = "linux")]
+    let names: &[&[u8]] = &[b"repo ", b"repo\nline", b"repo-\xff"];
+    #[cfg(not(target_os = "linux"))]
+    let names: &[&[u8]] = &[b"repo ", b"repo\nline"];
+    for name in names {
+        let dir = base.path().join(OsStr::from_bytes(name));
+        std::fs::create_dir_all(&dir).expect("create repo dir");
+        let mut cmd = crate::util::git::command();
+        cmd.arg("-C").arg(&dir).args(["init", "-q"]);
+        let status = cmd.into_std().status().expect("git init");
+        assert!(status.success(), "git init failed for {dir:?}");
+        let root = dir.canonicalize().expect("canonical repo");
+        let sub = root.join("sub");
+        std::fs::create_dir_all(&sub).expect("create sub");
+        let expected = Some(root.join(".git/orno-worktrees"));
+        assert_eq!(super::managed_worktree_root(&root), expected);
+        assert_eq!(super::managed_worktree_root(&sub), expected);
+        assert_eq!(super::managed_worktree_root(&root.join(".git")), expected);
+    }
+}
+
 fn agent(tools: &[&str], policy_patch: &Value) -> Value {
     let mut policy = json!({
         "max_iterations": 3, "max_total_tokens": 1000, "max_tool_calls": 5,
