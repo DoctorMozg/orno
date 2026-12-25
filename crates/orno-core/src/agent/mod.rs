@@ -13,7 +13,7 @@ pub mod budget {
     pub use crate::control::budget::BudgetScope;
 }
 pub mod loop_agent;
-pub(crate) use crate::llm::output_schema;
+pub(crate) mod subagent;
 
 use std::cell::RefCell;
 use std::future::Future;

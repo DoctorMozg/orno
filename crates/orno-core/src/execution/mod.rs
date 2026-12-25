@@ -9,6 +9,8 @@ mod deferred_mcp;
     expect(dead_code, reason = "typed_agent_failure only serves script_run")
 )]
 mod failure;
+#[cfg(feature = "mcp")]
+pub(crate) mod mcp_pool;
 #[cfg(feature = "script")]
 mod run_builder;
 #[cfg(feature = "script")]

@@ -5,9 +5,8 @@
 
 pub(crate) mod bash;
 pub(crate) mod callback;
-pub(crate) mod command;
 pub(crate) mod edit;
-mod fs_util;
+pub(crate) mod fs_util;
 pub(crate) mod glob;
 pub(crate) mod grep;
 pub(crate) mod mcp_handler;
@@ -16,7 +15,6 @@ mod path_guard;
 pub(crate) mod read;
 mod search_util;
 pub(crate) mod set_state;
-pub(crate) mod subagent;
 pub(crate) mod web_fetch;
 pub(crate) mod write;
 
@@ -42,6 +40,8 @@ pub use crate::vocab::{
     BUILTIN_TOOLS, JAILED_BUILTINS, ToolDescriptor, ToolEffect, ToolEffects, builtin_effect,
 };
 
+pub use crate::agent::subagent::SubagentHandler;
+pub use crate::node::command_tool::{CommandToolHandler, command_tool_handlers};
 pub use bash::BashHandler;
 pub(crate) use callback::CallbackFailure;
 pub use callback::{
@@ -50,9 +50,6 @@ pub use callback::{
 };
 #[cfg(feature = "script")]
 pub(crate) use callback::{CutOffCause, CutoffPublication};
-#[cfg(feature = "script")]
-pub(crate) use command::validate_command_tools;
-pub use command::{CommandToolHandler, command_tool_handlers};
 pub use edit::EditHandler;
 pub use glob::GlobHandler;
 pub use grep::GrepHandler;
@@ -60,7 +57,6 @@ pub use mcp_handler::{McpToolHandler, McpToolHandlerConfig};
 pub use net_guard::{DomainRules, DomainVerdict};
 pub use read::ReadHandler;
 pub use set_state::SetStateHandler;
-pub use subagent::SubagentHandler;
 pub use web_fetch::WebFetchHandler;
 pub use write::WriteHandler;
 
@@ -234,7 +230,7 @@ impl<'a> ToolInvocation<'a> {
         self.deadline
     }
 
-    fn pii_policy(&self) -> Option<&ResolvedMiddleware> {
+    pub(crate) fn pii_policy(&self) -> Option<&ResolvedMiddleware> {
         self.middleware.filter(|policy| policy.pii.is_some())
     }
 
@@ -268,7 +264,7 @@ impl<'a> ToolInvocation<'a> {
     }
 }
 
-fn deadline_expired(name: &str) -> ToolError {
+pub(crate) fn deadline_expired(name: &str) -> ToolError {
     ToolError::Recoverable {
         name: name.to_string(),
         kind: crate::error::RecoverableKind::Timeout,

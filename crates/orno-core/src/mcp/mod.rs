@@ -9,19 +9,15 @@
 
 #[cfg(feature = "mcp")]
 mod rmcp_client;
-#[cfg(feature = "mcp")]
-mod session_pool;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 #[cfg(feature = "mcp")]
-pub use rmcp_client::RmcpClient;
+pub use crate::execution::mcp_pool::{McpSessionConfig, McpSessionPool, McpSessionStartError};
 #[cfg(feature = "mcp")]
-pub use session_pool::{McpSessionConfig, McpSessionPool, McpSessionStartError};
-#[cfg(all(feature = "script", feature = "mcp"))]
-pub(crate) use session_pool::{McpStartupCancel, SHUTDOWN_GRACE};
+pub use rmcp_client::RmcpClient;
 
 use crate::error::McpError;
 use crate::util::json_scan::{matches_structured_copy, scan_json_documents};

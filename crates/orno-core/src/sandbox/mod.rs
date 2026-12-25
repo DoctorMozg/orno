@@ -5,6 +5,7 @@
 //! refuses configured sandboxes without the `sandbox` feature.
 
 mod bwrap;
+mod roots;
 
 use std::fmt::Debug;
 use std::path::{Component, Path, PathBuf};
@@ -16,6 +17,7 @@ use tokio::process::Command;
 use tracing::{debug, info, warn};
 
 pub use bwrap::Bwrap;
+pub(crate) use roots::{command_root_violations, overlaps_ro_root};
 
 #[cfg(test)]
 use probe_test::Probe;
@@ -467,12 +469,6 @@ pub(crate) fn canonical_or_absolute(path: &Path, resolved: std::io::Result<PathB
     resolved
         .or_else(|_| std::path::absolute(path))
         .unwrap_or_else(|_| path.to_path_buf())
-}
-
-/// Whether a writable `path` equals, contains or lies under `ro_root`, compared by whole
-/// components; both paths must already be canonical.
-pub(crate) fn overlaps_ro_root(path: &Path, ro_root: &Path) -> bool {
-    path.starts_with(ro_root) || ro_root.starts_with(path)
 }
 
 fn check_rw_in_roots(

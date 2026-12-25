@@ -16,11 +16,9 @@ use crate::agent::{CancelSignal, LoopAgent, LoopAgentConfig};
 use crate::error::ScriptError;
 use crate::events::{EventSink, GitEventSink, Redactor, RunFailure};
 use crate::llm::{GenAiTransport, LlmTransport, ProviderDescriptor};
-#[cfg(feature = "mcp")]
-use crate::mcp::{McpSessionConfig, McpSessionPool, McpSessionStartError};
 use crate::node::{
     AgentExecutor, MergeDeps, MergeExecutor, NodeExecutor, NodeRegistry, ShellExecutor,
-    WorkspaceProvider, WorktreeExecutor,
+    WorkspaceProvider, WorktreeExecutor, command_tool::validate_command_tools,
 };
 use crate::pipeline::checks::check_endpoint;
 use crate::pipeline::{CallbackToolSpec, CommandSpec, GitSpec, PipelineSpec, ValidationOptions};
@@ -28,13 +26,15 @@ use crate::sandbox::SandboxBackend;
 use crate::script::{RunParams, ScriptRun, ScriptVm};
 use crate::tool::{
     CallbackHub, SubagentHandler, ToolHandler, builtin_handlers, callback_tool_handlers,
-    command_tool_handlers, validate_command_tools,
+    command_tool_handlers,
 };
 
 #[cfg(feature = "mcp")]
 use super::deferred_mcp::{
     CancelForwardGuard, DeferredMcpAgentExecutor, DeferredMcpIngredients, DeferredMcpOwner,
 };
+#[cfg(feature = "mcp")]
+use super::mcp_pool::{McpSessionConfig, McpSessionPool, McpSessionStartError};
 use super::script_run::{DeferredRun, InterruptStage, TerminalRecord};
 use super::{
     RunnerConfig, ScriptRunInputs, ScriptRunOutcome, ScriptRunner, ScriptTape, TapeRecorder,

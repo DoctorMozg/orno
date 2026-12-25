@@ -11,15 +11,15 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 use tracing::{debug, instrument, warn};
 
-use super::fs_util::run_blocking;
-use super::{ToolEffect, ToolHandler, ToolInvocation, deadline_expired};
+use super::{ShellExecutor, ShellNodeRequest, ShellOutput, move_sandbox_from_current_dir};
 use crate::error::{NodeError, PipelineError, RecoverableKind, SandboxError, ToolError};
 use crate::events::{ToolDenialCode, truncate_tail};
-use crate::node::{ShellExecutor, ShellNodeRequest, ShellOutput, move_sandbox_from_current_dir};
 use crate::pipeline::{CommandSpec, RootMode};
 #[cfg(test)]
 use crate::sandbox::probe_test::Probe;
-use crate::sandbox::{SandboxSpec, canonical_or_absolute, overlaps_ro_root, probe_fs};
+use crate::sandbox::{SandboxSpec, canonical_or_absolute, command_root_violations, probe_fs};
+use crate::tool::fs_util::run_blocking;
+use crate::tool::{ToolEffect, ToolHandler, ToolInvocation, deadline_expired};
 use crate::util::DEFAULT_MAX_OUTPUT_BYTES;
 
 /// A declared command as the agent tool `cmd.<name>`. Arguments the model
@@ -279,46 +279,6 @@ impl CommandToolHandler {
         }
         Err(self.recoverable(kind, message))
     }
-}
-
-pub(crate) struct CommandRootViolation<'a> {
-    root: &'a Path,
-    mount: Option<&'a Path>,
-}
-
-impl CommandRootViolation<'_> {
-    pub(crate) fn reason(&self, tool: &str) -> String {
-        let root = self.root.display();
-        match self.mount {
-            Some(mount) => format!(
-                "`{tool}` sandbox `rw` path `{}` overlaps the read-only root `{root}`",
-                mount.display(),
-            ),
-            None => {
-                format!("`{tool}` needs a `sandbox` to keep the read-only root `{root}` read-only")
-            },
-        }
-    }
-}
-
-/// Match each writable mount against the resolved roots. Missing mounts describe an unconfined command.
-pub(crate) fn command_root_violations<'a>(
-    roots: &'a [(&'a Path, PathBuf)],
-    mounts: Option<&'a [(&'a Path, PathBuf)]>,
-) -> impl Iterator<Item = CommandRootViolation<'a>> {
-    let unconfined = roots
-        .first()
-        .filter(|_| mounts.is_none())
-        .map(|(root, _)| CommandRootViolation { root, mount: None });
-    unconfined
-        .into_iter()
-        .chain(mounts.unwrap_or_default().iter().filter_map(|(mount, at)| {
-            let (root, _) = roots.iter().find(|(_, root)| overlaps_ro_root(at, root))?;
-            Some(CommandRootViolation {
-                root,
-                mount: Some(mount),
-            })
-        }))
 }
 
 /// `path` canonicalized when it exists, else made absolute as written.

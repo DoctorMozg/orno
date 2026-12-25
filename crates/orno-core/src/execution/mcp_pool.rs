@@ -12,9 +12,9 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 use tracing::instrument;
 
-use super::{McpClient, McpTool, RmcpClient};
 use crate::error::{McpAuthFailure, McpError, McpStartupTimeout};
 use crate::events::{Event, EventSink, Redactor};
+use crate::mcp::{McpClient, McpTool, RmcpClient};
 use crate::pipeline::{McpServerConfig, PipelineSpec, expand_agent_wildcards};
 use crate::tool::{McpToolHandler, McpToolHandlerConfig, ToolEffect, ToolHandler};
 
@@ -410,7 +410,7 @@ impl McpSessionPool {
             return Box::new(std::io::Error::from(io.kind()));
         }
         if !self.config.metadata_only
-            && let Some(protocol) = source.and_then(super::protocol_error)
+            && let Some(protocol) = source.and_then(crate::mcp::protocol_error)
         {
             let message = self.config.redactor.redact(protocol.message).into_owned();
             return Box::new(std::io::Error::other(message));
