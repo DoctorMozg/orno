@@ -1,6 +1,7 @@
 //! One host call: build the node request, run it under its limits, and turn
 //! the outcome into what the script and the event stream each see.
 
+mod admission;
 mod agent;
 mod cancel;
 mod custom;
@@ -8,6 +9,7 @@ mod git;
 mod identity;
 mod messages;
 mod protect;
+mod recorder;
 mod shell;
 
 use std::sync::Arc;
@@ -18,10 +20,12 @@ use tracing::instrument::WithSubscriber;
 
 pub(super) use self::cancel::AgentCancellation;
 pub(super) use self::custom::{catch_custom_unwind, custom_input_hash_of, custom_panic_failure};
-pub(super) use self::protect::protect_text;
-use crate::agent::{AgentPublications, BudgetScope};
+pub(super) use self::identity::RequestIdentity;
+pub(super) use self::protect::{ResultGuard, protect_text};
+pub(super) use self::recorder::CallRecorder;
+use crate::agent::BudgetScope;
 use crate::error::NodeError;
-use crate::events::{Event, EventSink, NodeFailure, Redactor};
+use crate::events::{EventSink, NodeFailure, Redactor};
 use crate::middleware::ResolvedMiddleware;
 use crate::middleware::privacy::Boundary;
 use crate::node::worktree::with_worktree_privacy;
@@ -32,8 +36,8 @@ use crate::tool::CutoffPublication;
 use crate::util::render_error_chain;
 
 use super::super::typed_agent_failure;
-use super::tape::{CallEntry, CallResult, CallUsage, FinishedCall, TapeRecorder};
-use super::{DriverObserver, Running, TerminalOutcome};
+use super::tape::{CallEntry, CallResult, CallUsage, TapeRecorder};
+use super::{DriverObserver, RunnerConfig};
 
 /// What the script and the stream each get from one finished call.
 pub(super) struct CallOutput {
@@ -113,78 +117,82 @@ pub(super) struct AgentDispatch<'a, Input> {
     pub(super) cancellation: Option<&'a AgentCancellation>,
 }
 
-/// Everything a call needs that outlives it.
-pub(super) struct CallEnv {
+/// Inputs used to construct one run's [`CallEnv`].
+pub(super) struct CallEnvParts {
     pub(super) run_id: String,
     pub(super) spec: Arc<PipelineSpec>,
     pub(super) registry: Arc<NodeRegistry>,
     pub(super) sink: Arc<dyn EventSink>,
     pub(super) redactor: Arc<Redactor>,
     pub(super) budget: Arc<BudgetScope>,
-    pub(super) max_output_bytes: usize,
-    pub(super) max_node_output_bytes: usize,
-    /// Unresolved declarations. Request hashes include the call's reachable specs.
+    pub(super) config: RunnerConfig,
     pub(super) plan_value: Value,
     pub(super) recorder: Option<Arc<TapeRecorder>>,
     pub(super) observer: Arc<dyn DriverObserver>,
 }
 
+/// Per-run host-call dispatcher composing identity hashing, privacy guarding, and recording.
+pub(super) struct CallEnv {
+    run_id: String,
+    registry: Arc<NodeRegistry>,
+    pub(super) observer: Arc<dyn DriverObserver>,
+    pub(super) identity: RequestIdentity,
+    pub(super) guard: ResultGuard,
+    pub(super) recorder: CallRecorder,
+}
+
 impl CallEnv {
-    /// Re-emit what a recorded call emitted and spend what it spent.
-    pub(super) async fn replay(&self, entry: &CallEntry) {
-        for event in &entry.events {
-            self.sink.record(event.clone()).await;
+    pub(super) fn new(parts: CallEnvParts) -> Self {
+        let CallEnvParts {
+            run_id,
+            spec,
+            registry,
+            sink,
+            redactor,
+            budget,
+            config,
+            plan_value,
+            recorder,
+            observer,
+        } = parts;
+        Self {
+            identity: RequestIdentity::new(plan_value),
+            guard: ResultGuard::new(
+                redactor,
+                spec,
+                config.max_output_bytes,
+                config.max_node_output_bytes,
+            ),
+            recorder: CallRecorder::new(run_id.clone(), sink, budget, recorder),
+            run_id,
+            registry,
+            observer,
         }
-        self.replay_charge(entry.usage);
     }
 
-    pub(super) fn replay_charge(&self, usage: CallUsage) {
-        self.budget
-            .record_split(usage.input_tokens, usage.output_tokens);
-        self.budget
-            .record_cache(usage.cache_read_tokens, usage.cache_write_tokens);
-        self.budget.record_raw_tokens(
-            usage
-                .raw_total_tokens
-                .unwrap_or_else(|| usage.implied_raw_total()),
-        );
-        // A breach shows through `over_limit` once the call settles.
-        let _ = self.budget.charge_tokens(usage.total_tokens);
-        if let Some(cost) = usage.cost_usd {
-            let _ = self.budget.charge_cost(cost);
-        }
-    }
-
-    pub(super) fn record_result(
+    pub(in crate::execution::script_run) fn prepare_agent_input(
         &self,
-        running: &Running,
-        outcome: TerminalOutcome<'_>,
-        result: CallResult,
-        usage: CallUsage,
-    ) {
-        let Some(recorder) = &self.recorder else {
-            return;
-        };
-        recorder.complete(FinishedCall {
-            node_id: running.node_id.clone(),
-            metadata: running.metadata.clone(),
-            request_hash: running.request_hash.clone(),
-            failure: outcome.failure.cloned(),
-            result,
-            usage,
-            terminal_succeeded: outcome.succeeded_before_refusal,
-        });
+        call: &HostCall,
+        policy: &ResolvedMiddleware,
+    ) -> Option<Result<AdmittedInput, NodeFailure>> {
+        self.guard
+            .prepare_agent_input(call, policy, &*self.observer)
+    }
+
+    pub(in crate::execution::script_run) fn prepare_strict_input(
+        &self,
+        call: &HostCall,
+        policy: &ResolvedMiddleware,
+    ) -> Option<Result<AdmittedInput, NodeFailure>> {
+        self.guard
+            .prepare_strict_input(call, policy, &*self.observer)
     }
 
     pub(super) async fn execute(
         &self,
         call: &HostCall,
         policy: &ResolvedMiddleware,
-        AgentDispatch {
-            input,
-            budget,
-            cancellation,
-        }: AgentDispatch<'_, Option<Result<AdmittedInput, NodeFailure>>>,
+        agent: AgentDispatch<'_, Option<Result<AdmittedInput, NodeFailure>>>,
         custom_input_hash: &mut Option<blake3::Hash>,
     ) -> CallOutput {
         let node_id = call.node_id();
@@ -196,31 +204,21 @@ impl CallEnv {
         };
         let git = matches!(call.kind, HostKind::Worktree | HostKind::Merge);
         if git
-            && !self
-                .redactor
-                .protect_json(&mut call.payload.clone(), policy, Boundary::Identity)
+            && !self.guard.redactor().protect_json(
+                &mut call.payload.clone(),
+                policy,
+                Boundary::Identity,
+            )
         {
             return CallOutput::rejected(NodeFailure::PrivacyBlocked);
         }
         let dispatch = async {
             match call.kind {
-                HostKind::Agent => match input.unwrap_or_else(|| self.admit_input(call, policy)) {
-                    Ok(input) => {
-                        let agent = AgentDispatch {
-                            input,
-                            budget: budget.clone(),
-                            cancellation,
-                        };
-                        let mut output = self.run_agent(call, &exec, agent).await;
-                        output.usage = usage_of(budget.as_deref(), policy.pii.is_some());
-                        output
-                    },
-                    Err(failure) => CallOutput::rejected(failure),
-                },
+                HostKind::Agent => self.dispatch_agent(call, &exec, policy, agent).await,
                 HostKind::Cmd => self.run_cmd(call, &node_id, &exec).await,
                 HostKind::Worktree => {
                     with_worktree_privacy(
-                        &self.redactor,
+                        self.guard.redactor(),
                         policy,
                         Default::default(),
                         self.run_worktree(call, &node_id, &exec),
@@ -234,18 +232,44 @@ impl CallEnv {
                 },
             }
         };
-        let raw = if git && (policy.pii.is_some() || !self.redactor.is_noop()) {
+        let raw = if git && (policy.pii.is_some() || !self.guard.redactor().is_noop()) {
             // Git's internal diagnostics can contain paths and excerpts.
             // The host logs the outcome when the complete payload is available.
             dispatch.with_subscriber(tracing::Dispatch::none()).await
         } else {
             dispatch.await
         };
-        let output = self.protect_settlement(call, raw, policy);
+        let output = self.guard.protect_settlement(call, raw, policy);
         if let Err(detail) = &output.js {
             tracing::warn!(node.id = %node_id, node.kind = kind, failure = %detail["kind"], "call rejected");
         }
         output
+    }
+
+    async fn dispatch_agent(
+        &self,
+        call: &HostCall,
+        exec: &Arc<dyn NodeExecutor>,
+        policy: &ResolvedMiddleware,
+        AgentDispatch {
+            input,
+            budget,
+            cancellation,
+        }: AgentDispatch<'_, Option<Result<AdmittedInput, NodeFailure>>>,
+    ) -> CallOutput {
+        match input.unwrap_or_else(|| self.guard.admit_input(call, policy)) {
+            Ok(input) => {
+                let agent = AgentDispatch {
+                    input,
+                    budget: budget.clone(),
+                    cancellation,
+                };
+                let mut output = self.run_agent(call, exec, agent).await;
+                output.usage = usage_of(budget.as_deref(), policy.pii.is_some());
+                output
+            },
+            Err(failure) => CallOutput::rejected(failure),
+        }
     }
 
     fn executor(&self, call: &HostCall) -> Option<Arc<dyn NodeExecutor>> {
@@ -288,22 +312,6 @@ impl CallEnv {
                 error: render_error_chain(err),
             }
         })
-    }
-
-    pub(super) async fn record_timeout(&self, node_id: &str, limit: Duration, elapsed: Duration) {
-        let elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
-        AgentPublications::record(
-            &self.sink,
-            Event::NodeTimedOut {
-                run_id: self.run_id.clone(),
-                node_id: node_id.to_string(),
-                limit_secs: limit.as_secs(),
-                elapsed_ms,
-            },
-            AgentPublications::runner_cancel().as_ref(),
-        )
-        .await;
-        tracing::warn!(node.id = %node_id, limit_secs = limit.as_secs(), elapsed_ms, "call timed out");
     }
 }
 

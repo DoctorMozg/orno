@@ -14,9 +14,9 @@ use crate::script::HostCall;
 use crate::util::render_error_chain;
 
 use super::super::tape::{CallEntry, CallResult, CallUsage};
-use super::{CallEnv, CallOutput};
+use super::{CallEnv, CallOutput, ResultGuard};
 
-impl CallEnv {
+impl ResultGuard {
     pub(in crate::execution::script_run) fn check_custom_replay_size(
         &self,
         call: &HostCall,
@@ -51,50 +51,6 @@ impl CallEnv {
             _ => false,
         };
         Some((output, unchanged))
-    }
-
-    pub(super) async fn run_custom(
-        &self,
-        call: &HostCall,
-        exec: &Arc<dyn NodeExecutor>,
-        policy: &ResolvedMiddleware,
-        input_hash: &mut Option<blake3::Hash>,
-    ) -> CallOutput {
-        let payload = match self.admit_custom_input(call, policy) {
-            Ok(payload) => payload,
-            Err(failure) => return CallOutput::rejected(failure),
-        };
-        *input_hash = self
-            .recorder
-            .as_ref()
-            .map(|_| custom_input_hash_of(&payload));
-        let result = async {
-            let request = NodeRequest::Custom(CustomNodeRequest {
-                name: call.name.clone(),
-                payload,
-            });
-            let response = match exec.execute(&self.run_id, &call.node_id(), request).await {
-                Ok(response) => response,
-                Err(error) => {
-                    // Rendering can panic too, so release the source after the unwind is caught.
-                    let diagnostic = catch_custom_unwind(|| render_error_chain(&error));
-                    drop(error);
-                    return Err(NodeFailure::ExecutorError { error: diagnostic? });
-                },
-            };
-            self.check_custom_size("result", &response.output)?;
-            Ok(response.output)
-        }
-        .await;
-        match result {
-            Ok(value) => CallOutput {
-                failure: None,
-                js: Ok(value),
-                usage: CallUsage::default(),
-                cutoff_publication: None,
-            },
-            Err(failure) => CallOutput::rejected(failure),
-        }
     }
 
     pub(in crate::execution::script_run) fn admit_custom_input(
@@ -136,6 +92,52 @@ impl CallEnv {
                 error: format!("custom {side} exceeds {} bytes", self.max_node_output_bytes),
             }
         })
+    }
+}
+
+impl CallEnv {
+    pub(super) async fn run_custom(
+        &self,
+        call: &HostCall,
+        exec: &Arc<dyn NodeExecutor>,
+        policy: &ResolvedMiddleware,
+        input_hash: &mut Option<blake3::Hash>,
+    ) -> CallOutput {
+        let payload = match self.guard.admit_custom_input(call, policy) {
+            Ok(payload) => payload,
+            Err(failure) => return CallOutput::rejected(failure),
+        };
+        *input_hash = self
+            .recorder
+            .is_recording()
+            .then(|| custom_input_hash_of(&payload));
+        let result = async {
+            let request = NodeRequest::Custom(CustomNodeRequest {
+                name: call.name.clone(),
+                payload,
+            });
+            let response = match exec.execute(&self.run_id, &call.node_id(), request).await {
+                Ok(response) => response,
+                Err(error) => {
+                    // Rendering can panic too, so release the source after the unwind is caught.
+                    let diagnostic = catch_custom_unwind(|| render_error_chain(&error));
+                    drop(error);
+                    return Err(NodeFailure::ExecutorError { error: diagnostic? });
+                },
+            };
+            self.guard.check_custom_size("result", &response.output)?;
+            Ok(response.output)
+        }
+        .await;
+        match result {
+            Ok(value) => CallOutput {
+                failure: None,
+                js: Ok(value),
+                usage: CallUsage::default(),
+                cutoff_publication: None,
+            },
+            Err(failure) => CallOutput::rejected(failure),
+        }
     }
 }
 

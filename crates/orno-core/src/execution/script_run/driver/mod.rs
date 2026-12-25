@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
-use super::call::CallEnv;
+use super::call::{CallEnv, CallEnvParts};
 use super::{
     Divergence, End, InterruptStage, QueuedCall, ReplayMiss, ReplayTape, ScriptRunInputs,
     ScriptRunner,
@@ -54,19 +54,18 @@ impl<'a> Driver<'a> {
         inputs: &ScriptRunInputs,
         budget: &Arc<BudgetScope>,
     ) -> Arc<CallEnv> {
-        Arc::new(CallEnv {
+        Arc::new(CallEnv::new(CallEnvParts {
             run_id: inputs.run_id.clone(),
             spec: Arc::clone(&inputs.spec),
             registry: Arc::clone(&runner.registry),
             sink: Arc::clone(&runner.sink),
             redactor: Arc::clone(&runner.redactor),
             budget: Arc::clone(budget),
-            max_output_bytes: runner.config.max_output_bytes,
-            max_node_output_bytes: runner.config.max_node_output_bytes,
+            config: runner.config.clone(),
             plan_value: inputs.plan_value.clone(),
             recorder: inputs.tape.recorder.clone(),
             observer: Arc::clone(&runner.observer),
-        })
+        }))
     }
 
     pub(in crate::execution::script_run) fn new(

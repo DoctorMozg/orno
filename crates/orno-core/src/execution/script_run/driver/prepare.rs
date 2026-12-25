@@ -37,7 +37,7 @@ impl<'a> Driver<'a> {
         self.admissions
             .claims
             .refresh_identity(call, &mut admission, |id, policy| {
-                self.env.identity_blocked(call, id, policy)
+                self.env.guard.identity_blocked(call, id, policy)
             })
             .map_err(|error| ReplayMiss {
                 node_id: call.identity_refusal_id(),
@@ -63,9 +63,11 @@ impl<'a> Driver<'a> {
             .then(|| self.env.prepare_agent_input(call, &admission.policy))
             .flatten();
         let request_hash = if admission.identity_blocked {
-            self.env.identity_refusal_hash(call)
+            self.env.identity.identity_refusal_hash(call)
         } else {
-            self.env.request_hash(call, prepared_input.as_ref())
+            self.env
+                .identity
+                .request_hash(call, prepared_input.as_ref())
         };
         let defer_custom_resume = call.kind == HostKind::Custom
             && !admission.identity_blocked
@@ -162,7 +164,7 @@ impl<'a> Driver<'a> {
         let metadata = match decision {
             _ if identity_blocked => CallMetadata::default(),
             Decision::Replay(line) if offline => line.entry.metadata.clone(),
-            _ => self.env.scrub_metadata(&call.metadata, policy),
+            _ => self.env.guard.scrub_metadata(&call.metadata, policy),
         };
         let request_hash = match decision {
             Decision::Replay(line) if call.kind == HostKind::Custom => {

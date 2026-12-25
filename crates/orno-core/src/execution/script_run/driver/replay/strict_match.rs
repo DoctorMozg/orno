@@ -1,6 +1,6 @@
 //! Strict replay slot matching and call-limit verification.
 
-use super::super::super::call::{CallAdmission, CallEnv};
+use super::super::super::call::{CallAdmission, CallEnv, ResultGuard};
 use super::super::super::tape::Publication;
 use super::super::super::{ReplayMiss, ReplayTape};
 use super::ReplayCursor;
@@ -25,13 +25,13 @@ impl<'a> StrictRequest<'a> {
         Self {
             call,
             policy,
-            ordinary_hash: env.request_hash(call, prepared_input.as_ref()),
-            refusal_hash: env.identity_refusal_hash(call),
+            ordinary_hash: env.identity.request_hash(call, prepared_input.as_ref()),
+            refusal_hash: env.identity.identity_refusal_hash(call),
         }
     }
 
     pub(super) fn identity_blocked(&self, secrets: &RedactionSnapshot<'_>) -> bool {
-        CallEnv::identity_blocked_in_view(
+        ResultGuard::identity_blocked_in_view(
             self.call,
             &self.call.node_id(),
             self.policy,
@@ -72,10 +72,10 @@ impl ReplayCursor {
             Err(ReplayTape::MISSING_CALL.to_owned())
         } else {
             let hash = if admission.identity_blocked {
-                env.identity_refusal_hash(call)
+                env.identity.identity_refusal_hash(call)
             } else {
                 let input = env.prepare_agent_input(call, &admission.policy);
-                env.request_hash(call, input.as_ref())
+                env.identity.request_hash(call, input.as_ref())
             };
             let custom = call.kind == HostKind::Custom;
             self.tape
@@ -83,7 +83,8 @@ impl ReplayCursor {
                 .map_err(str::to_owned)
                 .and_then(|entry| {
                     if custom {
-                        env.check_custom_replay_size(call, entry)
+                        env.guard
+                            .check_custom_replay_size(call, entry)
                             .map_err(|failure| failure.message())
                     } else {
                         Ok(())
@@ -139,7 +140,8 @@ impl ReplayCursor {
         admission: &CallAdmission,
         ordered_node: Option<&str>,
     ) -> Result<(), ReplayMiss> {
-        env.redactor
+        env.guard
+            .redactor()
             .with_stable_matcher(
                 || StrictRequest::prepare(env, call, &admission.policy),
                 |request, secrets| {
@@ -195,7 +197,8 @@ impl ReplayCursor {
                 )
             })?;
         if custom {
-            env.check_custom_replay_size(call, entry)
+            env.guard
+                .check_custom_replay_size(call, entry)
                 .map_err(|failure| ReplayMiss {
                     node_id: node_id.clone(),
                     reason: failure.message(),

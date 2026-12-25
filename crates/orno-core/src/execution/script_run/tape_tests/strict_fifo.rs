@@ -65,6 +65,7 @@ async fn strict_fifo_masks_unproved_identity_at_empty_cap_probe() {
     let unproved = external_agent_call(3, PRIVATE_SECOND, 1, "unproved", replies_tx);
     let admission = driver
         .env
+        .guard
         .admission(&unproved, &unproved.node_id(), false, None);
     let miss = replay
         .check_after_script_queue_at_call_limit(
@@ -192,7 +193,10 @@ async fn strict_fifo_validates_started_slot_before_consumption(
         queued_hash,
     ));
     let mut driver = Driver::new(&runner, &inputs);
-    let admission = driver.env.admission(&call, &call.node_id(), false, None);
+    let admission = driver
+        .env
+        .guard
+        .admission(&call, &call.node_id(), false, None);
     let cap = driver
         .replay
         .as_ref()
@@ -403,7 +407,10 @@ async fn run_strict_structured_fixture(when: StructuredRegistration) {
 
     let mut driver = Driver::new(&runner, &inputs);
     if matches!(when, StructuredRegistration::BeforeCap) {
-        let recorded_refusal = driver.env.admission(&call, &call.node_id(), true, None);
+        let recorded_refusal = driver
+            .env
+            .guard
+            .admission(&call, &call.node_id(), true, None);
         redactor.register(STRUCTURED_REPLAY_REGISTRATION);
         let end = driver
             .replay

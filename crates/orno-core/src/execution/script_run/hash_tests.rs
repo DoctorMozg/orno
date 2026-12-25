@@ -66,9 +66,9 @@ fn hash(plan: &Value, call: &HostCall) -> String {
         started_at: Instant::now(),
     };
     let driver = Driver::new(&runner, &inputs);
-    let policy = driver.env.policy(call);
+    let policy = driver.env.guard.policy(call);
     let input = driver.env.prepare_agent_input(call, &policy);
-    driver.env.request_hash(call, input.as_ref())
+    driver.env.identity.request_hash(call, input.as_ref())
 }
 
 /// The digest of `["agent","lens",<payload>,<lens config>]`, written out by hand.
@@ -315,7 +315,7 @@ fn admitted_prompt(plan: &Value, call: &HostCall) -> String {
         started_at: Instant::now(),
     };
     let driver = Driver::new(&runner, &inputs);
-    let policy = driver.env.policy(call);
+    let policy = driver.env.guard.policy(call);
     match driver.env.prepare_agent_input(call, &policy) {
         Some(Ok(input)) => input.prompt,
         other => panic!("structured input is admitted: {:?}", other.map(Result::err)),

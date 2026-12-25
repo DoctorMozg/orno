@@ -30,7 +30,7 @@ impl Driver<'_> {
                     let failure = custom_panic_failure();
                     let message = failure.message();
                     let end = End::Internal(message);
-                    let output = self.env.custom_panic_output(failure);
+                    let output = self.env.guard.custom_panic_output(failure);
                     self.finish_custom_at_cutoff(&running, output, &end).await;
                     return Some(end);
                 }
@@ -91,11 +91,11 @@ impl Driver<'_> {
         let env = Arc::clone(&self.env);
         let publish = |snapshot: Option<&RedactionSnapshot<'_>>| {
             let output = match snapshot {
-                Some(snapshot) => env.recheck_custom_output(output, snapshot),
+                Some(snapshot) => env.guard.recheck_custom_output(output, snapshot),
                 None => output,
             };
             let (end, withheld) = self.immediate_settlement_limit(&running.node_id, &call, cutoff);
-            if self.env.recorder.is_some() {
+            if self.env.recorder.is_recording() {
                 self.record_immediate_settlement(running, &output, withheld, terminal_succeeded);
             }
             if end.is_none() {
@@ -122,7 +122,8 @@ impl Driver<'_> {
         };
         // Tape and reply commit together, under the same current matcher.
         if recheck {
-            env.redactor
+            env.guard
+                .redactor()
                 .with_snapshot(|snapshot| publish(Some(snapshot)))
         } else {
             publish(None)
@@ -170,6 +171,7 @@ impl Driver<'_> {
             Err(detail) => CallResult::Rejected(detail.clone()),
         });
         self.env
+            .recorder
             .record_result(running, outcome, result, output.usage);
     }
 
@@ -180,7 +182,7 @@ impl Driver<'_> {
         output: CallOutput,
     ) -> Option<CallOutput> {
         let Some((id, candidates)) = call.settlement().filter(|_| {
-            !self.is_offline_replay() && self.env.recorder.as_ref().is_none_or(|r| !r.has_inner())
+            !self.is_offline_replay() && self.env.recorder.allows_external_settlement()
         }) else {
             return Some(output);
         };

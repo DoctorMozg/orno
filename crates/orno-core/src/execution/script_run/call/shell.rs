@@ -26,7 +26,8 @@ impl CallEnv {
         cwd: Option<PathBuf>,
     ) -> Result<(ShellNodeRequest, Option<Duration>), NodeFailure> {
         let spec = self
-            .spec
+            .guard
+            .spec()
             .commands
             .get(name)
             .ok_or_else(|| unknown("command", name))?;
@@ -112,8 +113,8 @@ impl CallEnv {
         payload: &Value,
         request: &ShellNodeRequest,
     ) -> Result<(), NodeFailure> {
-        let policy = self.spec.default_middleware();
-        if policy.pii.is_none() && self.redactor.is_noop() {
+        let policy = self.guard.spec().default_middleware();
+        if policy.pii.is_none() && self.guard.redactor().is_noop() {
             return Ok(());
         }
         // Explicit secret handles are the command's credential channel.
@@ -122,19 +123,18 @@ impl CallEnv {
             .iter()
             .filter(|(key, _)| {
                 payload["env"].get(key.as_str()).is_some()
-                    || self.plan_value["commands"][name]["env"][key.as_str()]
-                        .get("$secret")
-                        .is_none()
+                    || !self.identity.is_declared_secret_env(name, key.as_str())
             })
             .collect::<BTreeMap<_, _>>();
         let mut effects = payload
             .as_object()
             .cloned()
             .map_or_else(|| json!({}), Value::Object);
-        effects["argv"] = json!(self.spec.commands[name].argv);
+        effects["argv"] = json!(self.guard.spec().commands[name].argv);
         effects["env"] = json!(env);
         effects["cwd"] = json!(request.cwd.clone().or_else(|| std::env::current_dir().ok()));
-        self.redactor
+        self.guard
+            .redactor()
             .protect_json(&mut effects, &policy, Boundary::Identity)
             .then_some(())
             .ok_or(NodeFailure::PrivacyBlocked)
@@ -170,7 +170,9 @@ impl CallEnv {
         };
         let failure = if timed_out {
             let limit = limit.unwrap_or_default();
-            self.record_timeout(node_id, limit, started.elapsed()).await;
+            self.recorder
+                .record_timeout(node_id, limit, started.elapsed())
+                .await;
             Some(NodeFailure::TimedOut {
                 limit_secs: limit.as_secs(),
                 stderr_tail: None,

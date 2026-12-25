@@ -128,7 +128,7 @@ impl CallEnv {
         path: &str,
     ) -> Result<PathBuf, NodeFailure> {
         let Some(provider) = self.registry.workspace_provider() else {
-            let error = if self.spec.git.is_some() {
+            let error = if self.guard.spec().git.is_some() {
                 "`workspace` needs a registered workspace provider"
             } else {
                 "`workspace` needs a `git` block in the spec and a registered workspace provider"
@@ -138,7 +138,7 @@ impl CallEnv {
             });
         };
         let lookup = provider.locate(&self.run_id, name, path);
-        let result = if self.policy(call).pii.is_some() || !self.redactor.is_noop() {
+        let result = if self.guard.policy(call).pii.is_some() || !self.guard.redactor().is_noop() {
             lookup.with_subscriber(tracing::Dispatch::none()).await
         } else {
             lookup.await

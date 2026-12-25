@@ -35,11 +35,11 @@ impl Driver<'_> {
                 return Some(End::ReplayMiss(unstable_matcher()));
             };
             admission
-        } else if self.env.redactor.is_noop() {
+        } else if self.env.guard.redactor().is_noop() {
             // Secrets only accumulate, so this observation is a coherent empty view.
             (Vec::new(), self.admit_incoming(&call, None))
         } else {
-            let redactor = Arc::clone(&self.env.redactor);
+            let redactor = Arc::clone(self.env.guard.redactor());
             redactor.with_snapshot(|secrets| {
                 let rejected = self.admissions.reconcile(secrets, &mut self.limits);
                 let incoming = self.admit_incoming(&call, Some(secrets));
@@ -72,7 +72,7 @@ impl Driver<'_> {
             },
             IncomingAdmission::End(end) => return Some(end),
         };
-        let watch_cancel = self.env.recorder.is_none() && self.replay.is_none();
+        let watch_cancel = !self.env.recorder.is_recording() && self.replay.is_none();
         self.admissions.enqueue(call, admission, watch_cancel);
         None
     }
@@ -85,11 +85,11 @@ impl Driver<'_> {
             .compare_ordinary_on_strict_admit();
         let env = Arc::clone(&self.env);
         let requested = call.node_id();
-        env.redactor.with_stable_matcher(
+        env.guard.redactor().with_stable_matcher(
             || {
                 compare_ordinary.then(|| {
-                    let input = env.prepare_strict_input(call, &env.policy(call));
-                    env.request_hash(call, input.as_ref())
+                    let input = env.prepare_strict_input(call, &env.guard.policy(call));
+                    env.identity.request_hash(call, input.as_ref())
                 })
             },
             |ordinary_hash, secrets| {
@@ -121,13 +121,12 @@ impl Driver<'_> {
             });
         let admission = self
             .env
+            .guard
             .admission(call, &requested, recorded_refusal, secrets);
         if call.kind == HostKind::Custom {
             let kind = call.node_kind(false);
             // A declared built-in owns every ordinal of this name, including on replay.
-            if self.env.spec.agents.contains_key(&kind)
-                || self.env.spec.commands.contains_key(&kind)
-            {
+            if self.env.guard.has_builtin_kind(&kind) {
                 return IncomingAdmission::Duplicate(CallAdmissionError::DuplicateNodeId {
                     node_id: admission.node_id,
                 });
@@ -184,12 +183,11 @@ impl Driver<'_> {
         );
         let admission = self
             .env
+            .guard
             .admission(call, requested, recorded_refusal, Some(secrets));
         if call.kind == HostKind::Custom {
             let kind = call.node_kind(false);
-            if self.env.spec.agents.contains_key(&kind)
-                || self.env.spec.commands.contains_key(&kind)
-            {
+            if self.env.guard.has_builtin_kind(&kind) {
                 return IncomingAdmission::Duplicate(CallAdmissionError::DuplicateNodeId {
                     node_id: admission.node_id,
                 });

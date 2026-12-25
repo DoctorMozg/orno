@@ -155,7 +155,7 @@ impl Driver<'_> {
                 | CallResult::BudgetExceeded { .. }
                 | CallResult::ProtocolFailure { .. }
         ) {
-            self.env.replay(entry).await;
+            self.env.recorder.replay(entry).await;
             self.finish_unsettled(
                 &start.running,
                 TerminalOutcome {
@@ -178,7 +178,7 @@ impl Driver<'_> {
                 .as_ref()
                 .is_some_and(|replay| !replay.is_offline())
         {
-            self.env.resume_custom(&call, entry, &start.policy)
+            self.env.guard.resume_custom(&call, entry, &start.policy)
         } else {
             CallOutput::from_entry(entry).map(|output| (output, true))
         };
@@ -188,9 +188,9 @@ impl Driver<'_> {
             ));
         };
         if replay_events {
-            self.env.replay(entry).await;
+            self.env.recorder.replay(entry).await;
         } else {
-            self.env.replay_charge(output.usage);
+            self.env.recorder.replay_charge(output.usage);
         }
         self.settle(&start.running, call, output, line.terminal_succeeded)
             .await
@@ -198,7 +198,7 @@ impl Driver<'_> {
 
     async fn replay_finish(&mut self, call: OrderedCall) -> Option<End> {
         if let Some(output) = CallOutput::from_entry(&call.line.entry) {
-            self.env.replay_charge(output.usage);
+            self.env.recorder.replay_charge(output.usage);
             return self
                 .settle(
                     &call.running,
@@ -223,7 +223,7 @@ impl Driver<'_> {
             usage,
             ..
         } = call.line.entry;
-        self.env.replay_charge(usage);
+        self.env.recorder.replay_charge(usage);
         let outcome = TerminalOutcome {
             failure: failure.as_ref(),
             succeeded_before_refusal: call.line.terminal_succeeded,
@@ -357,7 +357,7 @@ impl Driver<'_> {
         for (_, running, line) in cutoffs {
             if replay_unsettled {
                 let entry = &line.entry;
-                self.env.replay(entry).await;
+                self.env.recorder.replay(entry).await;
                 self.finish_unsettled(
                     &running,
                     TerminalOutcome {

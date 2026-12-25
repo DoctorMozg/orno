@@ -394,10 +394,10 @@ fn hashes_for_call(
     call: &HostCall,
 ) -> (String, String) {
     let driver = Driver::new(runner, inputs);
-    let policy = driver.env.policy(call);
+    let policy = driver.env.guard.policy(call);
     let input = driver.env.prepare_agent_input(call, &policy);
-    let ordinary = driver.env.request_hash(call, input.as_ref());
-    let refusal = driver.env.identity_refusal_hash(call);
+    let ordinary = driver.env.identity.request_hash(call, input.as_ref());
+    let refusal = driver.env.identity.identity_refusal_hash(call);
     (ordinary, refusal)
 }
 

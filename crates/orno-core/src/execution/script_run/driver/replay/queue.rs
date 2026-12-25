@@ -37,7 +37,8 @@ impl ReplayCursor {
             return Ok(false);
         }
         let refused = env
-            .redactor
+            .guard
+            .redactor()
             .with_stable_matcher(
                 || StrictRequest::prepare(env, call, &admission.policy),
                 |request, secrets| {
@@ -59,7 +60,8 @@ impl ReplayCursor {
         admission: &CallAdmission,
         recorded: Option<&QueuedCall>,
     ) -> Result<bool, ReplayMiss> {
-        env.redactor
+        env.guard
+            .redactor()
             .with_stable_matcher(
                 || StrictRequest::prepare(env, call, &admission.policy),
                 |request, secrets| self.match_queued_call(&request, recorded, secrets),

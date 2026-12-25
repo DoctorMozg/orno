@@ -1,4 +1,4 @@
-//! Agent host-call input admission, execution, timeout handling, and result shaping.
+//! Agent host-call execution, timeout handling, and result shaping.
 
 use std::pin::pin;
 use std::sync::Arc;
@@ -9,17 +9,13 @@ use serde_json::{Map, Value, json};
 use crate::agent::AgentPublications;
 use crate::error::{AgentError, NodeError, ToolError};
 use crate::events::NodeFailure;
-use crate::middleware::ResolvedMiddleware;
-use crate::middleware::privacy::Boundary;
 use crate::node::{AgentNodeRequest, NodeExecutor, NodeRequest, NodeResponse};
 use crate::script::HostCall;
 use crate::tool::CutOffCause;
 
 use super::super::tape::CallUsage;
 use super::cancel::AgentCancellation;
-use super::messages::{
-    MessageGuard, check_history_shape, check_transcript, parse_history, take_array,
-};
+use super::messages::{check_transcript, parse_history};
 use super::{AdmittedInput, AgentDispatch, CallEnv, CallOutput, unknown};
 
 macro_rules! call_debug {
@@ -40,7 +36,7 @@ impl CallEnv {
         }: AgentDispatch<'_, AdmittedInput>,
     ) -> CallOutput {
         let cancellation = cancellation.expect("live agent call owns cancellation");
-        let Some(cfg) = self.spec.agents.get(&call.name) else {
+        let Some(cfg) = self.guard.spec().agents.get(&call.name) else {
             return CallOutput::rejected(unknown("agent", &call.name));
         };
         let history = match parse_history(&input.history) {
@@ -91,109 +87,6 @@ impl CallEnv {
         })
     }
 
-    /// Admit active, structured input before a tape hit can settle the call.
-    pub(in crate::execution::script_run) fn prepare_agent_input(
-        &self,
-        call: &HostCall,
-        policy: &ResolvedMiddleware,
-    ) -> Option<Result<AdmittedInput, NodeFailure>> {
-        let input = call.agent_input.as_ref()?;
-        policy.pii.as_ref()?;
-        let prepared = (|| {
-            check_history_shape(call)?;
-            if !input.inspectable {
-                return Err(NodeFailure::PrivacyBlocked);
-            }
-            let original: Value =
-                serde_json::from_str(&input.json).map_err(|_| NodeFailure::PrivacyBlocked)?;
-            let mut payload = call.payload.clone();
-            payload["prompt"] = json!(input.prompt);
-            payload["input"] = original.clone();
-            self.admit_agent_payload(call, &mut payload, policy)?;
-            let identity = (
-                payload["prompt"].as_str().unwrap_or_default().to_string(),
-                payload["input"].clone(),
-            );
-
-            // Keep the JS serializer's exact JSON bytes whenever policy left them alone.
-            let mut allowed = std::borrow::Cow::Borrowed(input.json.as_str());
-            if payload["input"] != original {
-                allowed = std::borrow::Cow::Owned(payload["input"].to_string());
-            }
-            let prompt = input.fence(payload["prompt"].as_str().unwrap_or_default(), &allowed);
-            // A rule on the legacy /prompt field still covers the whole rendered prompt.
-            let mut rendered = json!({ "prompt": &prompt });
-            self.admit_agent_payload(call, &mut rendered, policy)?;
-            let effective = rendered["prompt"].as_str().unwrap_or_default().to_string();
-            Ok(AdmittedInput {
-                render_redacted: effective != prompt,
-                prompt: effective,
-                history: payload["history"].take(),
-                identity: Some(identity),
-            })
-        })();
-        self.observer.input_prepared();
-        Some(prepared)
-    }
-
-    pub(in crate::execution::script_run) fn prepare_strict_input(
-        &self,
-        call: &HostCall,
-        policy: &ResolvedMiddleware,
-    ) -> Option<Result<AdmittedInput, NodeFailure>> {
-        // Speculative history checks can trace the raw call identity.
-        tracing::dispatcher::with_default(&tracing::Dispatch::none(), || {
-            self.prepare_agent_input(call, policy)
-        })
-    }
-
-    pub(super) fn admit_input(
-        &self,
-        call: &HostCall,
-        policy: &ResolvedMiddleware,
-    ) -> Result<AdmittedInput, NodeFailure> {
-        check_history_shape(call)?;
-        let mut payload = call.payload.clone();
-        self.admit_agent_payload(call, &mut payload, policy)?;
-        Ok(AdmittedInput {
-            prompt: payload["prompt"].as_str().unwrap_or_default().to_string(),
-            history: payload["history"].take(),
-            identity: None,
-            render_redacted: false,
-        })
-    }
-
-    /// Callers run `check_history_shape` first, so a malformed history never
-    /// reaches the privacy steps here.
-    fn admit_agent_payload(
-        &self,
-        call: &HostCall,
-        payload: &mut Value,
-        policy: &ResolvedMiddleware,
-    ) -> Result<(), NodeFailure> {
-        // History is protected per message below, so the size cap applies to each message.
-        let history = take_array(payload, "history");
-        let boundary = Boundary::Structured {
-            protected: &["/workspace", "/timeout_secs"],
-            is_valid: &|value| value["prompt"].is_string(),
-        };
-        if !self.redactor.protect_json(payload, policy, boundary) {
-            return Err(NodeFailure::PrivacyBlocked);
-        }
-        if let Some(messages) = history {
-            let guard = MessageGuard {
-                redactor: &self.redactor,
-                policy,
-                call,
-            };
-            let messages = guard
-                .protect("history", messages)
-                .ok_or(NodeFailure::PrivacyBlocked)?;
-            payload["history"] = Value::Array(messages);
-        }
-        Ok(())
-    }
-
     /// Run the agent under the call's own `timeout_secs`.
     async fn execute_agent(
         &self,
@@ -228,7 +121,7 @@ impl CallEnv {
                     };
                     cancellation.preserve_teardown_failure(failure.clone());
                     let stopped = cancellation.stop(execution).await;
-                    self.record_timeout(&node_id, limit, elapsed).await;
+                    self.recorder.record_timeout(&node_id, limit, elapsed).await;
                     return match stopped {
                         Some(Err(err)) => Self::reject_agent_error(err, failure).await,
                         _ => CallOutput::rejected(failure),

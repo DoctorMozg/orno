@@ -58,7 +58,7 @@ impl ReplayCursor {
         if offline
             && call.kind == HostKind::Custom
             && let Decision::Replay(line) = &decision
-            && let Err(failure) = env.check_custom_replay_size(call, &line.entry)
+            && let Err(failure) = env.guard.check_custom_replay_size(call, &line.entry)
         {
             return Err(ReplayMiss {
                 node_id: node_id.to_owned(),
@@ -76,7 +76,8 @@ impl ReplayCursor {
         ordered_node: Option<&str>,
     ) -> Result<StrictDecision, ReplayMiss> {
         let decision = env
-            .redactor
+            .guard
+            .redactor()
             .with_stable_matcher(
                 || StrictRequest::prepare(env, call, policy),
                 |request, secrets| {
@@ -122,6 +123,7 @@ impl ReplayCursor {
         let running = &mut start.running;
         // Publishing the start can let other calls register secrets.
         let key = env
+            .guard
             .admit_custom_input(call, &start.policy)
             .ok()
             .map(|input| {
