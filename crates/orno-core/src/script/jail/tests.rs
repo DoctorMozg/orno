@@ -1,3 +1,4 @@
+use super::bounded::MAX_FILE_BYTES;
 use super::*;
 
 fn jail() -> (tempfile::TempDir, PipelineDir) {
