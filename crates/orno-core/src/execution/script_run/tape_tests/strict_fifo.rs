@@ -1,6 +1,5 @@
 //! Strict matching of queued calls against the recorded queue.
 
-use super::super::tape::Publication;
 use super::*;
 
 fn strict_fifo_fixture(
@@ -59,23 +58,22 @@ async fn strict_fifo_masks_unproved_identity_at_empty_cap_probe() {
         assert!(driver.admit(call).is_none());
         assert!(driver.start_ready().await.is_none());
     }
-    let tape = driver.replay.as_ref().unwrap();
-    assert_eq!(tape.unused(), 0);
-    assert!(tape.next_queued_call().is_none());
+    let replay = driver.replay.as_ref().unwrap();
+    assert_eq!(replay.unused(), 0);
+    assert!(replay.next_queued_call().is_none());
     let original = admission_events(&sink);
     let unproved = external_agent_call(3, PRIVATE_SECOND, 1, "unproved", replies_tx);
     let admission = driver
         .env
         .admission(&unproved, &unproved.node_id(), false, None);
-    let end = driver.check_after_script_queue_at_call_limit(
-        tape,
-        &unproved,
-        &admission,
-        BudgetKind::AgentCalls,
-    );
-    let End::ReplayMiss(miss) = end else {
-        panic!("empty cap probe must be a miss");
-    };
+    let miss = replay
+        .check_after_script_queue_at_call_limit(
+            &driver.env,
+            &unproved,
+            &admission,
+            driver.pending.by_id.len(),
+        )
+        .expect_err("empty cap probe must be a miss");
     assert_eq!(admission_events(&sink), original);
     assert_eq!(driver.budget.tokens_used(), 0);
     assert!(replies.try_recv().is_err());
@@ -195,24 +193,28 @@ async fn strict_fifo_validates_started_slot_before_consumption(
     ));
     let mut driver = Driver::new(&runner, &inputs);
     let admission = driver.env.admission(&call, &call.node_id(), false, None);
-    let cap = driver.check_started_slot_at_call_limit(
-        &call,
-        &admission,
-        ordered.then_some(recorded_id),
-        BudgetKind::CmdCalls,
-    );
+    let cap = driver
+        .replay
+        .as_ref()
+        .unwrap()
+        .check_started_slot_at_call_limit(
+            &driver.env,
+            &call,
+            &admission,
+            ordered.then_some(recorded_id),
+        );
     let valid = matches!(
         scenario,
         StrictCustomSlot::Valid | StrictCustomSlot::RecordedRejection
     );
-    assert_eq!(matches!(cap, End::Breach(BudgetKind::CmdCalls)), valid);
+    assert_eq!(cap.is_ok(), valid);
     assert_eq!(driver.replay.as_ref().unwrap().unused(), 2);
     assert!(driver.admit(call).is_none());
     let end = driver.start_ready().await;
-    let tape = driver.replay.as_ref().unwrap();
+    let replay = driver.replay.as_ref().unwrap();
     if valid {
         assert!(end.is_none());
-        assert_eq!(tape.unused(), 1);
+        assert_eq!(replay.unused(), 1);
         assert_eq!(driver.budget.tokens_used(), 3);
         let reply = replies.try_recv().expect("one replayed reply");
         assert_eq!(reply.ok, matches!(scenario, StrictCustomSlot::Valid));
@@ -222,17 +224,14 @@ async fn strict_fifo_validates_started_slot_before_consumption(
         assert_eq!(driver.budget.tokens_used(), 0);
         assert!(admission_events(&sink).is_empty());
         assert_eq!(
-            tape.unused(),
+            replay.unused(),
             2,
             "failed validation must retain the candidate"
         );
-        assert!(tape.has_ordinary_call(recorded_id));
+        assert!(replay.tape().has_ordinary_call(recorded_id));
         if ordered {
             assert_eq!(
-                driver
-                    .publications
-                    .front()
-                    .and_then(Publication::start_node_id),
+                replay.front_start_node_id(),
                 Some(recorded_id),
                 "failed validation must retain the next Start",
             );
@@ -406,12 +405,12 @@ async fn run_strict_structured_fixture(when: StructuredRegistration) {
     if matches!(when, StructuredRegistration::BeforeCap) {
         let recorded_refusal = driver.env.admission(&call, &call.node_id(), true, None);
         redactor.register(STRUCTURED_REPLAY_REGISTRATION);
-        let end = driver.check_started_slot_at_call_limit(
-            &call,
-            &recorded_refusal,
-            None,
-            BudgetKind::AgentCalls,
-        );
+        let end = driver
+            .replay
+            .as_ref()
+            .unwrap()
+            .check_started_slot_at_call_limit(&driver.env, &call, &recorded_refusal, None)
+            .map_or_else(End::ReplayMiss, |()| End::Breach(BudgetKind::AgentCalls));
         assert_structured_ambiguity(end, &driver, &sink, &mut replies);
     } else {
         assert!(driver.admit(call).is_none());

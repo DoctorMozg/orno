@@ -6,12 +6,11 @@ mod cutoff;
 mod dispatch;
 mod drive;
 mod prepare;
-mod replay_queue;
+mod replay;
 mod settle;
 mod settlements;
-mod strict_match;
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -21,14 +20,13 @@ use tokio::time::Instant;
 
 use super::call::CallEnv;
 use super::custom_timing::CompletedCall;
-use super::tape::{CallLine, OrderedCall, Publication};
 use super::{
     Divergence, End, InterruptStage, ReplayMiss, ReplayTape, Running, ScriptRunInputs, ScriptRunner,
 };
 use crate::agent::{BudgetScope, CancelSignal};
 use crate::events::{BudgetKind, NodeFailure};
-use crate::script::HostKind;
 use admissions::{CallAdmissions, PendingCalls};
+pub(in crate::execution::script_run) use replay::ReplayCursor;
 use settlements::Settlements;
 
 /// The mutable state of one run: queue, running tasks, counters.
@@ -62,17 +60,8 @@ pub(in crate::execution::script_run) struct Driver<'a> {
     recorded_budget_cause: bool,
     pub(in crate::execution::script_run) failed: Vec<String>,
     pub(in crate::execution::script_run) refused_worktrees: HashSet<String>,
-    pub(in crate::execution::script_run) replay: Option<ReplayTape>,
-    pub(in crate::execution::script_run) managed_vm_replay: bool,
-    pub(in crate::execution::script_run) publications: VecDeque<Publication>,
-    pub(in crate::execution::script_run) ordered_calls: HashMap<String, OrderedCall>,
-    /// Recorded run events publish with the ordered schedule.
-    pub(in crate::execution::script_run) publishes_run_events: bool,
-    /// Set only through `diverge`; trailing shutdown events need it unset.
-    diverged: Option<Divergence>,
-    legacy_cutoffs: Vec<(usize, Running, Box<CallLine>)>,
-    ordinary_call_names: HashMap<String, HostKind>,
-    refused_call_names: HashSet<String>,
+    /// Present only when replaying or resuming a recording.
+    pub(in crate::execution::script_run) replay: Option<ReplayCursor>,
 }
 
 impl<'a> Driver<'a> {
@@ -108,10 +97,7 @@ impl<'a> Driver<'a> {
             None,
         );
         let env = Self::call_env(runner, inputs, &budget);
-        let mut replay = inputs.tape.replay.clone();
-        let publications = replay
-            .as_mut()
-            .map_or_else(VecDeque::new, ReplayTape::take_publications);
+        let replay = inputs.tape.replay.clone().map(ReplayCursor::new);
         let deadline_at = inputs.started_at + Duration::from_secs(limits.timeout_secs);
         let settlements = Settlements::new(Arc::clone(&budget), deadline_at);
         Self {
@@ -143,37 +129,25 @@ impl<'a> Driver<'a> {
             failed: Vec::new(),
             refused_worktrees: HashSet::new(),
             replay,
-            managed_vm_replay: false,
-            publications,
-            ordered_calls: HashMap::new(),
-            publishes_run_events: false,
-            diverged: None,
-            legacy_cutoffs: Vec::new(),
-            ordinary_call_names: HashMap::new(),
-            refused_call_names: HashSet::new(),
         }
     }
 
     /// Record that the published run left the recording; the first reason is kept.
-    pub(in crate::execution::script_run) fn diverge(&mut self, why: Divergence) {
-        if self.diverged.is_none() {
-            tracing::debug!(
-                target: "orno_core::execution::script_run",
-                divergence = ?why,
-                "replay left the recorded timeline"
-            );
-            self.diverged = Some(why);
+    fn diverge(&mut self, why: Divergence) {
+        if let Some(replay) = &mut self.replay {
+            replay.diverge(why);
         }
     }
 
     fn deadline_end(&mut self, cancel: Option<&CancelSignal>) -> End {
+        let managed_vm_replay = self.is_managed_vm_replay();
         self.diverge(Divergence::StoppedLocally);
-        if self.managed_vm_replay && cancel.is_some_and(CancelSignal::is_cancelled) {
+        if managed_vm_replay && cancel.is_some_and(CancelSignal::is_cancelled) {
             return End::Interrupted(InterruptStage::DuringScript);
         }
         self.wall_clock_at = Some(Instant::now());
         // An outstanding reply cannot establish that the VM is waiting for that reply.
-        if !self.managed_vm_replay && self.waiting_on_unresolved_replay_evidence() {
+        if !managed_vm_replay && self.waiting_on_unresolved_replay_evidence() {
             return End::ReplayMiss(ReplayMiss {
                 node_id: "<run>".to_owned(),
                 reason: ReplayTape::UNRESOLVED_FRONTIER.to_owned(),
@@ -182,37 +156,42 @@ impl<'a> Driver<'a> {
         End::Breach(BudgetKind::WallClock)
     }
 
-    fn is_offline_replay(&self) -> bool {
-        self.replay.as_ref().is_some_and(ReplayTape::is_offline)
+    pub(in crate::execution::script_run) fn is_offline_replay(&self) -> bool {
+        self.replay.as_ref().is_some_and(ReplayCursor::is_offline)
     }
 
-    pub(in crate::execution::script_run) fn replays_during_script_interruption(&self) -> bool {
+    fn is_managed_vm_replay(&self) -> bool {
         self.replay
             .as_ref()
-            .is_some_and(ReplayTape::is_during_script_interruption)
+            .is_some_and(ReplayCursor::is_managed_vm)
+    }
+
+    fn replays_during_script_interruption(&self) -> bool {
+        self.replay
+            .as_ref()
+            .is_some_and(ReplayCursor::is_during_script_interruption)
+    }
+
+    fn live_queues_empty(&self) -> bool {
+        self.tasks.is_empty()
+            && self.pending_publications.is_empty()
+            && self.settlements.pending.is_empty()
+            && self.pending.is_empty()
     }
 
     fn waiting_on_unresolved_replay_evidence(&self) -> bool {
-        self.replay.as_ref().is_some_and(|tape| {
-            tape.has_after_script_queue()
-                && (tape.unused() > 0
-                    || tape.next_queued_call().is_some()
-                    || (!self.publications.is_empty() && !self.ordered_cutoff_pending()))
-        }) && self.tasks.is_empty()
-            && self.pending_publications.is_empty()
-            && self.settlements.pending.is_empty()
-            && self.pending.is_empty()
+        self.replay
+            .as_ref()
+            .is_some_and(ReplayCursor::has_unresolved_evidence)
+            && self.live_queues_empty()
     }
 
     fn replay_idle(&self) -> bool {
-        self.replay.as_ref().is_some_and(|tape| tape.unused() == 0)
-            && self.publications.is_empty()
-            && self.ordered_calls.is_empty()
-            && self.pending.is_empty()
+        self.replay
+            .as_ref()
+            .is_some_and(ReplayCursor::is_exhausted_idle)
             && self.running.is_empty()
-            && self.tasks.is_empty()
-            && self.pending_publications.is_empty()
-            && self.settlements.pending.is_empty()
+            && self.live_queues_empty()
     }
 
     fn interrupted_replay_exhausted(&self) -> bool {
@@ -222,24 +201,15 @@ impl<'a> Driver<'a> {
     fn wall_clock_replay_exhausted(&self) -> bool {
         self.replay
             .as_ref()
-            .is_some_and(ReplayTape::is_wall_clock_breach)
+            .is_some_and(ReplayCursor::is_wall_clock_breach)
             && self.replay_idle()
     }
 
     /// The replay stopped where the recording ended, so nothing remains
     /// that the recorded trailing shutdown events could have preceded.
     pub(in crate::execution::script_run) fn reached_recorded_end(&self, end: &End) -> bool {
-        self.replay.as_ref().is_some_and(|tape| {
-            tape.is_offline() && tape.unused() == 0 && tape.next_queued_call().is_none()
-        }) && self.diverged.is_none()
-            && self.publications.is_empty()
-            && self.ordered_calls.is_empty()
-            && !matches!(
-                end,
-                End::ReplayMiss(_)
-                    | End::Internal(_)
-                    | End::DispatchFailed(_)
-                    | End::StartupDeadline
-            )
+        self.replay
+            .as_ref()
+            .is_some_and(|replay| replay.reached_recorded_end(end))
     }
 }

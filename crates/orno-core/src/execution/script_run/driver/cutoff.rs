@@ -8,7 +8,7 @@ use tokio::time::Instant;
 use super::super::call::{self, CallEnv, CallOutput, custom_panic_failure};
 use super::super::custom_timing::{CompletedCall, CustomCompletion};
 use super::super::tape::{CallResult, CallUsage};
-use super::super::{Divergence, End, ReplayTape, Running, TerminalOutcome, custom_tape_key};
+use super::super::{Divergence, End, Running, TerminalOutcome, custom_tape_key};
 use super::Driver;
 use crate::events::{BudgetKind, NodeFailure};
 use crate::script::{HostKind, SettlementNotice};
@@ -22,12 +22,6 @@ impl Driver<'_> {
             self.wall_clock_at.get_or_insert_with(Instant::now);
         }
         let reason = end.reason();
-        let replay_unsettled = self.replay.as_ref().is_none_or(|tape| {
-            !tape.has_after_script_queue()
-                || (matches!(end, End::Script(..))
-                    && tape.reached_after_script_queue()
-                    && tape.next_queued_call().is_none())
-        });
         self.settlements.gate.close();
         self.drain_settlements(end).await;
         if let Some(undispatched) = self.undispatched.take() {
@@ -43,16 +37,7 @@ impl Driver<'_> {
             )
             .await;
         }
-        // The interruption marker alone does not prove the recorded cutoff.
-        let cutoff_proven = replay_unsettled
-            && (matches!(end, End::ProtocolFailure(_) | End::Breach(_))
-                || self
-                    .replay
-                    .as_ref()
-                    .is_some_and(ReplayTape::has_after_script_queue));
-        self.cancel_ordered(&reason, replay_unsettled, cutoff_proven)
-            .await;
-        self.cancel_legacy_cutoffs(&reason, replay_unsettled).await;
+        self.cancel_replay(&reason, end).await;
         self.agent_cutoff.send_replace(Some(reason.clone()));
         for task in self
             .running
@@ -71,40 +56,8 @@ impl Driver<'_> {
         while let Some(joined) = self.pending_publications.join_next_with_id().await {
             self.finish_task_at_cutoff(joined, end).await;
         }
-        if matches!(end, End::Interrupted(_))
-            && self.replay.as_ref().is_none_or(|tape| !tape.is_offline())
-        {
+        if matches!(end, End::Interrupted(_)) && !self.is_offline_replay() {
             self.finish_queued_at_cutoff(&reason).await;
-        }
-    }
-
-    async fn cancel_legacy_cutoffs(&mut self, reason: &str, replay_unsettled: bool) {
-        if self.legacy_cutoffs.is_empty() {
-            return;
-        }
-        let failure = NodeFailure::Cancelled {
-            reason: reason.to_string(),
-        };
-        let mut cutoffs = std::mem::take(&mut self.legacy_cutoffs);
-        cutoffs.sort_by_key(|(order, _, _)| *order);
-        for (_, running, line) in cutoffs {
-            if replay_unsettled {
-                let entry = &line.entry;
-                self.env.replay(entry).await;
-                self.finish_unsettled(
-                    &running,
-                    TerminalOutcome {
-                        failure: entry.failure.as_ref(),
-                        succeeded_before_refusal: line.terminal_succeeded,
-                    },
-                    entry.result.clone(),
-                    entry.usage,
-                )
-                .await;
-            } else {
-                self.diverge(Divergence::Synthesized);
-                self.finish_node(&running, Some(&failure), false).await;
-            }
         }
     }
 

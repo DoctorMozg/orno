@@ -4,8 +4,9 @@ use rstest::rstest;
 use serde_json::json;
 use tokio::time::Instant;
 
+use super::super::driver::Driver;
 use super::super::tests::{CONTACT_CANARY, budget, email_pii, fixture_id, spec_json};
-use super::super::{Driver, RunnerConfig, ScriptRunInputs, ScriptRunner, ScriptTape};
+use super::super::{RunnerConfig, ScriptRunInputs, ScriptRunner, ScriptTape};
 use super::*;
 use crate::events::{CallMetadata, InMemorySink};
 use crate::script::CallRequest;

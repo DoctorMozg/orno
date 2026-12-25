@@ -3,6 +3,7 @@
 
 use serde_json::{Value, json};
 
+use super::driver::Driver;
 use super::tests::{budget, fixture_id, spec_json};
 use super::*;
 use crate::events::InMemorySink;

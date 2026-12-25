@@ -22,6 +22,7 @@ mod strict_fifo;
 mod timeline;
 mod usage;
 
+use super::driver::Driver;
 use super::observer::DeadlineSource;
 use super::tests::fixture_id;
 use std::path::{Path, PathBuf};

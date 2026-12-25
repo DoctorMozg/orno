@@ -8,7 +8,7 @@ use tokio::task::{Id, JoinError};
 use super::super::call::{CallOutput, custom_panic_failure};
 use super::super::custom_timing::CompletedCall;
 use super::super::tape::{CallResult, CallUsage};
-use super::super::{End, ReplayTape, Running, TerminalOutcome, attach_node_id};
+use super::super::{End, Running, TerminalOutcome, attach_node_id};
 use super::Driver;
 use super::settlements::PendingSettlement;
 use crate::events::NodeFailure;
@@ -140,7 +140,7 @@ impl Driver<'_> {
     }
 
     fn rechecks_custom_output(&self, call: &HostCall) -> bool {
-        call.kind == HostKind::Custom && !self.replay.as_ref().is_some_and(ReplayTape::is_offline)
+        call.kind == HostKind::Custom && !self.is_offline_replay()
     }
 
     fn immediate_settlement_limit(

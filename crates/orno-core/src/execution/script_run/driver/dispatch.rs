@@ -1,17 +1,15 @@
-//! Ready-call dispatch, custom resume checks, call-block replay, and task spawning.
+//! Ready-call dispatch and live task spawning.
 
 use std::sync::Arc;
 
 use tokio::time::Instant;
 
-use super::super::call::{self, AdmittedInput, AgentCancellation, AgentDispatch, CallOutput};
+use super::super::call::{AdmittedInput, AgentCancellation, AgentDispatch, CallOutput};
 use super::super::custom_timing::{CompletedCall, CustomCompletion, CustomTiming};
-use super::super::tape::{CallLine, CallResult, Decision};
-use super::super::{
-    Divergence, End, InterruptStage, ReplayTape, Running, TerminalOutcome, custom_tape_key,
-};
-use super::Driver;
+use super::super::tape::Decision;
+use super::super::{Divergence, End, InterruptStage, Running};
 use super::admissions::PendingCall;
+use super::{Driver, ReplayCursor};
 use crate::agent::{AgentPublications, CancelSignal};
 use crate::events::NodeFailure;
 use crate::middleware::ResolvedMiddleware;
@@ -23,9 +21,9 @@ macro_rules! script_run_debug {
     };
 }
 
-pub(in crate::execution::script_run) struct CallStart {
-    pub(in crate::execution::script_run) running: Running,
-    pub(in crate::execution::script_run) decision: Decision,
+pub(super) struct CallStart {
+    pub(super) running: Running,
+    pub(super) decision: Decision,
     pub(super) policy: ResolvedMiddleware,
     pub(super) prepared_input: Option<Result<AdmittedInput, NodeFailure>>,
     pub(super) identity_blocked: bool,
@@ -42,10 +40,12 @@ impl Driver<'_> {
         while self.tasks.len() + self.settlements.pending.len() < self.max_parallel
             && let Some((_, call)) = self.pending.by_id.pop_first()
         {
-            match self.commit_replay_queue(&call.call, &call.admission) {
-                Ok(true) => continue,
-                Err(miss) => return Some(End::ReplayMiss(miss)),
-                Ok(false) => {},
+            if let Some(replay) = &mut self.replay {
+                match replay.commit_replay_queue(&self.env, &call.call, &call.admission) {
+                    Ok(true) => continue,
+                    Err(miss) => return Some(End::ReplayMiss(miss)),
+                    Ok(false) => {},
+                }
             }
             if let Some(end) = self.start_call(call).await {
                 return Some(end);
@@ -59,7 +59,7 @@ impl Driver<'_> {
         let pending = if self
             .replay
             .as_ref()
-            .is_some_and(ReplayTape::has_after_script_queue)
+            .is_some_and(ReplayCursor::has_after_script_queue)
         {
             Some(pending)
         } else {
@@ -86,7 +86,9 @@ impl Driver<'_> {
             self.retain_refused_worktree(&call, Some(&NodeFailure::PrivacyBlocked));
         }
         self.start_node(&start.running).await;
-        self.match_custom_resume(&call, &mut start);
+        if let Some(replay) = &mut self.replay {
+            replay.match_custom_resume(&self.env, &call, &mut start);
+        }
         if let Some(end) = self.live_dispatch_cutoff() {
             self.stage_undispatched(start, &end);
             return Some(end);
@@ -98,23 +100,27 @@ impl Driver<'_> {
                 .as_ref()
                 .is_some_and(CancelSignal::is_cancelled)
         {
-            script_run_debug!(node.id = %start.running.node_id, "agent call cancelled before dispatch");
-            let output = if start.identity_blocked {
-                CallOutput::rejected(NodeFailure::PrivacyBlocked)
-            } else {
-                let rejected = CallOutput::rejected(NodeFailure::Cancelled {
-                    reason: "cancelled by the embedder".to_string(),
-                });
-                self.env.protect_settlement(&call, rejected, &start.policy)
-            };
-            self.diverge(Divergence::Synthesized);
-            return self.settle(&start.running, call, output, false).await;
+            return self.cancel_before_dispatch(call, &start).await;
         }
         if let Decision::Replay(line) = &start.decision {
             return self.replay_call_block(call, &start, line).await;
         }
         self.spawn_call(call, start);
         None
+    }
+
+    async fn cancel_before_dispatch(&mut self, call: HostCall, start: &CallStart) -> Option<End> {
+        script_run_debug!(node.id = %start.running.node_id, "agent call cancelled before dispatch");
+        let output = if start.identity_blocked {
+            CallOutput::rejected(NodeFailure::PrivacyBlocked)
+        } else {
+            let rejected = CallOutput::rejected(NodeFailure::Cancelled {
+                reason: "cancelled by the embedder".to_string(),
+            });
+            self.env.protect_settlement(&call, rejected, &start.policy)
+        };
+        self.diverge(Divergence::Synthesized);
+        self.settle(&start.running, call, output, false).await
     }
 
     fn stage_undispatched(&mut self, start: CallStart, end: &End) {
@@ -133,116 +139,10 @@ impl Driver<'_> {
             self.diverge(Divergence::StoppedLocally);
             return Some(End::Interrupted(InterruptStage::DuringScript));
         }
-        if !self.replay.as_ref().is_some_and(ReplayTape::is_offline)
-            && Instant::now() >= self.deadline_at
-        {
+        if !self.is_offline_replay() && Instant::now() >= self.deadline_at {
             return Some(self.deadline_end(None));
         }
         None
-    }
-
-    fn match_custom_resume(&mut self, call: &HostCall, start: &mut CallStart) {
-        if call.kind != HostKind::Custom || start.identity_blocked {
-            return;
-        }
-        let Some(tape) = self.replay.as_mut().filter(|tape| tape.resumes_calls()) else {
-            return;
-        };
-        let running = &mut start.running;
-        // Publishing the start can let other calls register secrets.
-        let key = self
-            .env
-            .admit_custom_input(call, &start.policy)
-            .ok()
-            .map(|input| {
-                custom_tape_key(&running.request_hash, call::custom_input_hash_of(&input))
-            });
-        start.decision = tape.decide_custom(
-            &running.node_id,
-            &running.request_hash,
-            key.as_deref(),
-            None,
-        );
-        if let Decision::Replay(line) = &start.decision {
-            running.request_hash.clone_from(&line.entry.request_hash);
-        }
-        script_run_debug!(
-            node.id = %running.node_id,
-            replayed = matches!(start.decision, Decision::Replay(_)),
-            "checked custom resume"
-        );
-    }
-
-    async fn replay_call_block(
-        &mut self,
-        call: HostCall,
-        start: &CallStart,
-        line: &CallLine,
-    ) -> Option<End> {
-        let entry = &line.entry;
-        if matches!(entry.result, CallResult::Unsettled)
-            && self
-                .replay
-                .as_ref()
-                .is_some_and(ReplayTape::is_legacy_single_reply_queue)
-        {
-            self.legacy_cutoffs.push((
-                start.legacy_line_order.unwrap_or(usize::MAX),
-                start.running.clone(),
-                Box::new(line.clone()),
-            ));
-            return None;
-        }
-        if matches!(
-            entry.result,
-            CallResult::Unsettled
-                | CallResult::BudgetExceeded { .. }
-                | CallResult::ProtocolFailure { .. }
-        ) {
-            self.env.replay(entry).await;
-            self.finish_unsettled(
-                &start.running,
-                TerminalOutcome {
-                    failure: entry.failure.as_ref(),
-                    succeeded_before_refusal: line.terminal_succeeded,
-                },
-                entry.result.clone(),
-                entry.usage,
-            )
-            .await;
-            return self.unsettled_replay_end(&entry.result);
-        }
-        let prepared = if call.kind == HostKind::Custom
-            && !start.identity_blocked
-            && self.replay.as_ref().is_some_and(|tape| !tape.is_offline())
-        {
-            self.env.resume_custom(&call, entry, &start.policy)
-        } else {
-            CallOutput::from_entry(entry).map(|output| (output, true))
-        };
-        let Some((output, replay_events)) = prepared else {
-            return Some(End::Internal(
-                "call-block replay has no recorded reply".into(),
-            ));
-        };
-        if replay_events {
-            self.env.replay(entry).await;
-        } else {
-            self.env.replay_charge(output.usage);
-        }
-        self.settle(&start.running, call, output, line.terminal_succeeded)
-            .await
-    }
-
-    fn unsettled_replay_end(&self, result: &CallResult) -> Option<End> {
-        if self.replays_during_script_interruption() {
-            return None;
-        }
-        match result {
-            CallResult::BudgetExceeded { budget_kind } => Some(End::Breach(*budget_kind)),
-            CallResult::ProtocolFailure { message } => Some(End::ProtocolFailure(message.clone())),
-            _ => None,
-        }
     }
 
     #[expect(

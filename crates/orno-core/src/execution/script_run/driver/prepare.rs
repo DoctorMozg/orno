@@ -5,10 +5,10 @@ use std::sync::Arc;
 
 use super::super::call::CallAdmission;
 use super::super::tape::Decision;
-use super::super::{ReplayMiss, ReplayTape, Running};
-use super::Driver;
+use super::super::{ReplayMiss, Running};
 use super::dispatch::CallStart;
-use super::strict_match::{StrictRequest, unstable_matcher};
+use super::replay::{StartTarget, StrictDecision};
+use super::{Driver, ReplayCursor};
 use crate::agent::BudgetScope;
 use crate::events::{CallMetadata, Event};
 use crate::middleware::ResolvedMiddleware;
@@ -21,7 +21,7 @@ macro_rules! script_run_debug {
 }
 
 impl<'a> Driver<'a> {
-    pub(in crate::execution::script_run) fn prepare_call(
+    pub(super) fn prepare_call(
         &mut self,
         call: &HostCall,
         mut admission: CallAdmission,
@@ -30,7 +30,7 @@ impl<'a> Driver<'a> {
         if self
             .replay
             .as_ref()
-            .is_some_and(ReplayTape::has_after_script_queue)
+            .is_some_and(ReplayCursor::has_after_script_queue)
         {
             return self.prepare_strict_start(call, admission, Some(ordered_node));
         }
@@ -54,7 +54,7 @@ impl<'a> Driver<'a> {
         if self
             .replay
             .as_ref()
-            .is_some_and(ReplayTape::has_after_script_queue)
+            .is_some_and(ReplayCursor::has_after_script_queue)
         {
             return self.prepare_strict_start(call, admission, ordered_node);
         }
@@ -68,11 +68,24 @@ impl<'a> Driver<'a> {
         };
         let defer_custom_resume = call.kind == HostKind::Custom
             && !admission.identity_blocked
-            && self.replay.as_ref().is_some_and(ReplayTape::resumes_calls);
+            && self
+                .replay
+                .as_ref()
+                .is_some_and(ReplayCursor::resumes_calls);
         let (offline, decision) = if defer_custom_resume {
             (false, Decision::Live)
+        } else if let Some(replay) = &mut self.replay {
+            replay.decide_start(
+                &self.env,
+                call,
+                StartTarget {
+                    node_id: &admission.node_id,
+                    request_hash: &request_hash,
+                    ordered_node,
+                },
+            )?
         } else {
-            self.decide_replay(call, &admission, &request_hash, ordered_node)?
+            (false, Decision::Live)
         };
         let CallAdmission {
             policy,
@@ -101,39 +114,17 @@ impl<'a> Driver<'a> {
         admission: CallAdmission,
         ordered_node: Option<&str>,
     ) -> Result<CallStart, ReplayMiss> {
-        let env = Arc::clone(&self.env);
-        let (node_id, request_hash, identity_blocked, legacy_line_order, decision) = env
-            .redactor
-            .with_stable_matcher(
-                || StrictRequest::prepare(&env, call, &admission.policy),
-                |request, secrets| {
-                    let tape = self.replay.as_ref().expect("strict replay");
-                    let slot = self.strict_started_slot(tape, &request, ordered_node, secrets)?;
-                    let legacy_line_order = tape
-                        .is_legacy_single_reply_queue()
-                        .then(|| tape.line_order(&slot.node_id))
-                        .flatten();
-                    let node_id = slot.node_id;
-                    let request_hash = slot.hash.to_owned();
-                    let identity_blocked = slot.refused;
-                    let tape = self.replay.as_mut().expect("strict replay");
-                    let decision = if call.kind == HostKind::Custom {
-                        tape.decide_custom(&node_id, &request_hash, None, ordered_node)
-                    } else {
-                        tape.decide(&node_id, &request_hash, ordered_node)
-                    };
-                    debug_assert!(matches!(decision, Decision::Replay(_)));
-                    Ok((
-                        node_id,
-                        request_hash,
-                        identity_blocked,
-                        legacy_line_order,
-                        decision,
-                    ))
-                },
-            )
-            .unwrap_or_else(|| Err(unstable_matcher()))?;
-        self.note_strict_identity(call, identity_blocked);
+        let StrictDecision {
+            node_id,
+            request_hash,
+            identity_blocked,
+            legacy_line_order,
+            decision,
+        } = self
+            .replay
+            .as_mut()
+            .expect("strict replay")
+            .prepare_strict_decision(&self.env, call, &admission.policy, ordered_node)?;
         let policy = admission.policy;
         let running = self.build_running(
             call,
@@ -149,15 +140,6 @@ impl<'a> Driver<'a> {
             identity_blocked,
             legacy_line_order,
         })
-    }
-
-    pub(super) fn note_strict_identity(&mut self, call: &HostCall, refused: bool) {
-        if refused {
-            self.refused_call_names.insert(call.name.clone());
-        } else {
-            self.ordinary_call_names
-                .insert(call.name.clone(), call.kind);
-        }
     }
 
     fn build_running(
@@ -203,43 +185,7 @@ impl<'a> Driver<'a> {
         }
     }
 
-    fn decide_replay(
-        &mut self,
-        call: &HostCall,
-        admission: &CallAdmission,
-        request_hash: &str,
-        ordered_node: Option<&str>,
-    ) -> Result<(bool, Decision), ReplayMiss> {
-        let Some(tape) = self.replay.as_mut() else {
-            return Ok((false, Decision::Live));
-        };
-        let node_id = admission.node_id.as_str();
-        let offline = tape.is_offline();
-        let decision = if offline && call.kind == HostKind::Custom {
-            tape.decide_custom(node_id, request_hash, None, ordered_node)
-        } else {
-            tape.decide(node_id, request_hash, ordered_node)
-        };
-        if let Decision::Miss(reason) = decision {
-            return Err(ReplayMiss {
-                node_id: node_id.to_owned(),
-                reason,
-            });
-        }
-        if offline
-            && call.kind == HostKind::Custom
-            && let Decision::Replay(line) = &decision
-            && let Err(failure) = self.env.check_custom_replay_size(call, &line.entry)
-        {
-            return Err(ReplayMiss {
-                node_id: node_id.to_owned(),
-                reason: failure.message(),
-            });
-        }
-        Ok((offline, decision))
-    }
-
-    pub(in crate::execution::script_run) fn start_node(
+    pub(super) fn start_node(
         &self,
         running: &Running,
     ) -> impl Future<Output = ()> + Send + use<'a> {

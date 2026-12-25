@@ -34,9 +34,7 @@ use crate::events::{
 use crate::node::NodeRegistry;
 use crate::pipeline::PipelineSpec;
 use crate::script::{HostCall, RunParams, Thrown};
-use call::CallOutput;
 use custom_timing::CustomTiming;
-use driver::Driver;
 use observer::DriverObserver;
 pub use tape::{
     CallEntry, CallResult, CallUsage, InterruptStage, OnMiss, RecordedCall, ReplayTape, ScriptRef,
