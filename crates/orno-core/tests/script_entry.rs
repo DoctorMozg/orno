@@ -76,6 +76,19 @@ where
     }
 }
 
+/// Windows refuses to open a directory at all; Unix opens it and checks the type.
+const DIRECTORY_REFUSAL: &str = if cfg!(windows) {
+    "os error 5"
+} else {
+    "not a regular file"
+};
+
+fn assert_read_fails(entry: &Path, reason: &str) {
+    let error = ScriptEntry::read(entry).expect_err("the entry must be refused");
+    let source = std::error::Error::source(&error).expect("the reason for the refusal");
+    assert!(source.to_string().contains(reason), "{source}");
+}
+
 #[test]
 fn read_bounded_regular_file_accepts_max_and_rejects_over_max() {
     let dir = TempDir::new().expect("tempdir");
@@ -86,10 +99,8 @@ fn read_bounded_regular_file_accepts_max_and_rejects_over_max() {
 
     let over = dir.path().join("over.bin");
     std::fs::write(&over, vec![b'a'; MAX_FILE_BYTES + 1]).expect("write over");
-    assert!(
-        read_bounded_regular_file(&over).is_err(),
-        "MAX_FILE_BYTES + 1 must fail"
-    );
+    let error = read_bounded_regular_file(&over).expect_err("one byte over the limit");
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData, "{error}");
 }
 
 #[test]
@@ -108,10 +119,7 @@ fn script_entry_read_accepts_max_and_rejects_over_max() {
 
     let over = dir.path().join("over.js");
     std::fs::write(&over, padded_js(prefix, MAX_FILE_BYTES + 1)).expect("write over");
-    assert!(
-        ScriptEntry::read(&over).is_err(),
-        "entry larger than MAX_FILE_BYTES must fail"
-    );
+    assert_read_fails(&over, &format!("{MAX_FILE_BYTES}-byte limit"));
 }
 
 #[test]
@@ -119,17 +127,12 @@ fn directories_fail_for_bounded_reader_and_entry_read() {
     let dir = TempDir::new().expect("tempdir");
     let sub = dir.path().join("subdir");
     std::fs::create_dir(&sub).expect("mkdir subdir");
-    assert!(
-        read_bounded_regular_file(&sub).is_err(),
-        "read_bounded_regular_file must reject directories"
-    );
+    let error = read_bounded_regular_file(&sub).expect_err("a directory");
+    assert!(error.to_string().contains(DIRECTORY_REFUSAL), "{error}");
 
     let dir_js = dir.path().join("dir.js");
     std::fs::create_dir(&dir_js).expect("mkdir dir.js");
-    assert!(
-        ScriptEntry::read(&dir_js).is_err(),
-        "ScriptEntry::read must reject a directory named dir.js"
-    );
+    assert_read_fails(&dir_js, DIRECTORY_REFUSAL);
 }
 
 #[cfg(unix)]
@@ -139,19 +142,16 @@ fn writerless_fifo_fails_promptly_for_bounded_reader_and_entry_read() {
     let raw_fifo = dir.path().join("raw.fifo");
     make_fifo(&raw_fifo);
     let raw_arg = raw_fifo.clone();
-    assert!(
-        run_bounded_on_fifo(&raw_fifo, move || read_bounded_regular_file(&raw_arg)
-            .is_err()),
-        "read_bounded_regular_file must reject writerless FIFO promptly"
-    );
+    let error = run_bounded_on_fifo(&raw_fifo, move || read_bounded_regular_file(&raw_arg))
+        .expect_err("a FIFO");
+    assert_eq!(error.to_string(), "not a regular file");
 
     let js_fifo = dir.path().join("entry.js");
     make_fifo(&js_fifo);
     let js_arg = js_fifo.clone();
-    assert!(
-        run_bounded_on_fifo(&js_fifo, move || ScriptEntry::read(&js_arg).is_err()),
-        "ScriptEntry::read must reject writerless FIFO promptly"
-    );
+    run_bounded_on_fifo(&js_fifo, move || {
+        assert_read_fails(&js_arg, "not a regular file");
+    });
 }
 
 #[rstest]

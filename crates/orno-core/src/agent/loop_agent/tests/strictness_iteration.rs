@@ -37,11 +37,12 @@ async fn single_iteration_with_text_response_succeeds() {
     let mut req = request();
     req.policy.max_iterations = 1;
 
-    agent
+    let output = agent
         .run("run_test", "n", req)
         .await
         .result
         .expect("single iteration with text response should succeed");
+    assert_eq!(output.content, "[dummy] model=gpt-5 prompt=\"say hi\"");
 }
 
 #[tokio::test]

@@ -18,13 +18,22 @@ fn file_inside_the_directory_is_read() {
 
 #[test]
 fn parent_escape_and_absolute_paths_are_refused() {
-    let (_dir, jail) = jail();
-    let escape = jail.read_text("../../etc/passwd").expect_err("escape");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let outside = dir.path().join("outside.txt");
+    std::fs::write(&outside, "s").expect("write");
+    let inside = dir.path().join("pipeline");
+    std::fs::create_dir(&inside).expect("mkdir");
+    std::fs::write(inside.join("p.js"), "").expect("write");
+    let (jail, _) = PipelineDir::of_file(&inside.join("p.js")).expect("jail");
+
+    let escape = jail.read_text("../outside.txt").expect_err("escape");
     assert!(
-        escape.contains("outside") || escape.contains("cannot resolve"),
+        escape.contains("outside the pipeline directory"),
         "{escape}"
     );
-    let absolute = jail.read_text("/etc/passwd").expect_err("absolute");
+    let absolute = jail
+        .read_text(outside.to_str().expect("UTF-8 path"))
+        .expect_err("absolute");
     assert!(absolute.contains("relative"), "{absolute}");
 }
 
@@ -44,11 +53,14 @@ fn symlink_out_of_the_directory_is_refused() {
 fn directory_and_oversize_file_are_refused() {
     let (dir, jail) = jail();
     std::fs::create_dir(dir.path().join("d")).expect("mkdir");
-    assert!(
-        jail.read_text("d")
-            .expect_err("dir")
-            .contains("regular file")
-    );
+    let refusal = jail.read_text("d").expect_err("dir");
+    // Windows refuses to open a directory at all.
+    let reason = if cfg!(windows) {
+        "os error 5"
+    } else {
+        "regular file"
+    };
+    assert!(refusal.contains(reason), "{refusal}");
     let big = std::fs::File::create(dir.path().join("big")).expect("create");
     big.set_len(MAX_FILE_BYTES + 1).expect("set_len");
     assert!(jail.read_text("big").expect_err("big").contains("limit"));

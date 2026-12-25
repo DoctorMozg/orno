@@ -2157,7 +2157,7 @@ async fn unsandboxed_bash_does_not_quote_a_secret_root_in_its_denial_or_warning(
             Err(ToolError::Denied {
                 code: ToolDenialCode::ReadOnlyRoot,
                 ..
-            } | ToolError::PrivacyBlocked { .. })
+            })
         ),
         "the Bash invocation must be refused"
     );

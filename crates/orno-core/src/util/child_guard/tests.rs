@@ -36,7 +36,7 @@ async fn truncation_lands_on_a_char_boundary(#[case] cap: usize, #[case] expecte
 #[tokio::test]
 async fn stray_continuation_bytes_are_not_eaten() {
     let got = capture(&[0x80; 16], 8).await;
-    assert_eq!(got.bytes.len(), 8);
+    assert_eq!(got.bytes, [0x80; 8]);
 }
 
 #[cfg(unix)]

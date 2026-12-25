@@ -8,7 +8,10 @@ fn accepts_path_inside_root() {
     fs::write(&inner, b"x").expect("seed file");
 
     let resolved = resolve_in_root(tmp.path(), inner.to_str().unwrap()).expect("jail accepts");
-    assert!(resolved.starts_with(tmp.path().canonicalize().unwrap()));
+    assert_eq!(
+        resolved,
+        tmp.path().canonicalize().unwrap().join("file.txt")
+    );
 }
 
 #[test]
@@ -18,7 +21,7 @@ fn accepts_not_yet_existing_path_inside_root() {
 
     let resolved = resolve_in_root(tmp.path(), target.to_str().unwrap())
         .expect("jail accepts not-yet-existing target");
-    assert!(resolved.starts_with(tmp.path().canonicalize().unwrap()));
+    assert_eq!(resolved, tmp.path().canonicalize().unwrap().join("new.txt"));
 }
 
 #[test]

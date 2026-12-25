@@ -1994,8 +1994,50 @@ mod jail_isolation {
 
 mod bounded_reads {
     use super::*;
+    use crate::script::jail::PipelineDir;
 
     const MAX_FILE_BYTES: usize = 4 * 1024 * 1024;
+
+    /// Windows refuses to open a directory at all; Unix opens it and checks the type.
+    const DIRECTORY_REFUSAL: &str = if cfg!(windows) {
+        "os error 5"
+    } else {
+        "not a regular file"
+    };
+
+    fn assert_load_fails(entry: &Path, reason: &str) {
+        let Err(error) = ScriptVm::load(entry, &short_limits()) else {
+            panic!("`{}` loaded", entry.display());
+        };
+        let source = std::error::Error::source(&error).map(ToString::to_string);
+        let message = source.unwrap_or_else(|| error.to_string());
+        assert!(message.contains(reason), "{message}");
+    }
+
+    /// `QuickJS` cuts exception text at 255 bytes, so a long temp path leaves only its start.
+    fn assert_import_fails(dir: &Path, module: &str, reason: &str) {
+        write(
+            dir,
+            "pipeline.js",
+            &format!("import \"./{module}\";\nexport function plan() {{ return {{}}; }}\n"),
+        );
+        let entry = dir.join("pipeline.js");
+        let (jail, _) = PipelineDir::of_file(&entry).expect("jail");
+        let path = dir.canonicalize().expect("canonical dir").join(module);
+        let refusal = jail.read_module(&path).expect_err("module must be refused");
+        assert!(refusal.contains(reason), "{refusal}");
+
+        let Err(ScriptError::Exception { message, .. }) = ScriptVm::load(&entry, &short_limits())
+        else {
+            panic!("importing `{module}` must throw");
+        };
+        let full = format!("Error loading module '{}': {refusal}", path.display());
+        assert!(
+            message.len() == full.len() || message.len() >= 250,
+            "{message}"
+        );
+        assert!(full.starts_with(&message), "{message}");
+    }
 
     fn padded_js(prefix: &str, total_bytes: usize) -> Vec<u8> {
         let mut bytes = Vec::with_capacity(total_bytes);
@@ -2113,10 +2155,7 @@ mod bounded_reads {
             ),
         )
         .expect("write oversize entry");
-        assert!(
-            ScriptVm::load(&entry_path, &ScriptLimits::default()).is_err(),
-            "entry file larger than MAX_FILE_BYTES must fail"
-        );
+        assert_load_fails(&entry_path, &format!("{MAX_FILE_BYTES}-byte limit"));
     }
 
     #[test]
@@ -2127,14 +2166,10 @@ mod bounded_reads {
             padded_js("export const x = 1;\n// ", MAX_FILE_BYTES + 1),
         )
         .expect("write oversize helper");
-        write(
+        assert_import_fails(
             dir.path(),
-            "pipeline.js",
-            "import { x } from \"./oversize.js\";\nexport function plan() { return { x }; }\n",
-        );
-        assert!(
-            ScriptVm::load(&dir.path().join("pipeline.js"), &ScriptLimits::default()).is_err(),
-            "imported module larger than MAX_FILE_BYTES must fail"
+            "oversize.js",
+            &format!("{MAX_FILE_BYTES}-byte limit"),
         );
     }
 
@@ -2153,20 +2188,8 @@ mod bounded_reads {
         let dir = TempDir::new().expect("tempdir");
         let dir_js = dir.path().join("dir.js");
         std::fs::create_dir(&dir_js).expect("mkdir dir.js");
-        assert!(
-            ScriptVm::load(&dir_js, &short_limits()).is_err(),
-            "loading a directory named dir.js must fail"
-        );
-
-        let import_err = load_in(
-            &dir,
-            "import \"./dir.js\";\nexport function plan() { return {}; }\n",
-        )
-        .err();
-        assert!(
-            import_err.is_some(),
-            "importing a directory named dir.js must fail"
-        );
+        assert_load_fails(&dir_js, DIRECTORY_REFUSAL);
+        assert_import_fails(dir.path(), "dir.js", DIRECTORY_REFUSAL);
 
         let vm = load_in(&dir, &pipeline_js("return { s: file(\"dir.js\") };")).expect("loads");
         assert!(matches!(vm.plan(env()), Err(ScriptError::Exception { .. })));
@@ -2179,10 +2202,9 @@ mod bounded_reads {
         let fifo = dir.path().join("fifo.js");
         make_fifo(&fifo);
         let fifo_arg = fifo.clone();
-        let outcome = run_bounded_on_fifo(&fifo, move || {
-            ScriptVm::load(&fifo_arg, &short_limits()).is_err()
+        run_bounded_on_fifo(&fifo, move || {
+            assert_load_fails(&fifo_arg, "not a regular file");
         });
-        assert!(outcome, "loading a writerless FIFO must fail promptly");
     }
 
     #[cfg(unix)]
@@ -2191,16 +2213,10 @@ mod bounded_reads {
         let dir = TempDir::new().expect("tempdir");
         let fifo = dir.path().join("fifo.js");
         make_fifo(&fifo);
-        write(
-            dir.path(),
-            "pipeline.js",
-            "import \"./fifo.js\";\nexport function plan() { return {}; }\n",
-        );
-        let entry = dir.path().join("pipeline.js");
-        let outcome = run_bounded_on_fifo(&fifo, move || {
-            ScriptVm::load(&entry, &short_limits()).is_err()
+        let root = dir.path().to_path_buf();
+        run_bounded_on_fifo(&fifo, move || {
+            assert_import_fails(&root, "fifo.js", "not a regular file");
         });
-        assert!(outcome, "importing a writerless FIFO must fail promptly");
     }
 
     #[cfg(unix)]

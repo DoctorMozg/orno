@@ -659,8 +659,10 @@ fn noop_when_no_secrets() {
     // Default redactor holds no patterns; redaction must short-circuit
     // on the borrowed path so callers pay no allocation cost.
     let r = Redactor::default();
-    let result = r.redact("");
-    assert!(matches!(result, Cow::Borrowed(_)));
+    assert!(matches!(
+        r.redact("plain text"),
+        Cow::Borrowed("plain text")
+    ));
     assert!(r.is_noop());
 }
 
