@@ -5,48 +5,41 @@ With --check, reports drift without writing any files.
 """
 
 import argparse
-import ast
 import json
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TypeAlias
 
-ROOT = Path(__file__).resolve().parent.parent
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from _schema_codegen import (  # noqa: E402
+    INIT_OUT,
+    ROOT,
+    SCALARS,
+    Literals,
+    Schema,
+    Struct,
+    UnsupportedSchema,
+    load_schema,
+    obj,
+    pascal,
+    py_alias,
+    py_literal,
+    struct,
+    sync_init,
+    sync_outputs,
+    tag_of,
+    text,
+    ts_doc,
+)
+
 SCHEMA = ROOT / "schemas" / "events.schema.json"
 PYTHON_OUT = ROOT / "python" / "src" / "orno" / "_events.py"
 TS_OUT = ROOT / "npm" / "orno" / "src" / "events.ts"
-INIT_OUT = PYTHON_OUT.with_name("__init__.py")
 HEADER = "Generated from schemas/events.schema.json by scripts/generate_event_types.py."
-
-Json: TypeAlias = "dict[str, Json] | list[Json] | str | int | float | bool | None"
-Schema: TypeAlias = dict[str, Json]
-
-
-class UnsupportedSchema(ValueError):
-    """The schema uses a construct this generator does not translate."""
-
-
-@dataclass(frozen=True)
-class Field:
-    name: str
-    schema: Schema
-    required: bool
-
-
-@dataclass(frozen=True)
-class Struct:
-    name: str
-    doc: str
-    fields: list[Field]
-
-
-@dataclass(frozen=True)
-class Literals:
-    name: str
-    doc: str
-    values: list[str]
 
 
 @dataclass(frozen=True)
@@ -62,43 +55,6 @@ class Model:
     structs: list[Struct]
     unions: list[Union]
     events: list[Struct]
-
-
-def pascal(snake: str) -> str:
-    return "".join(part.capitalize() for part in snake.split("_"))
-
-
-def obj(value: Json, where: str) -> Schema:
-    if not isinstance(value, dict):
-        raise UnsupportedSchema(f"{where}: expected an object, got {value!r}")
-    return value
-
-
-def text(schema: Schema) -> str:
-    doc = schema.get("description", "")
-    return doc if isinstance(doc, str) else ""
-
-
-def struct(name: str, schema: Schema, tag: str | None = None) -> Struct:
-    properties = obj(schema.get("properties", {}), name)
-    required = schema.get("required", [])
-    if not isinstance(required, list):
-        raise UnsupportedSchema(f"{name}: required is not a list")
-    fields = [
-        Field(key, obj(value, f"{name}.{key}"), key in required)
-        for key, value in properties.items()
-    ]
-    # Wire order puts the discriminator first, then the declared fields.
-    fields.sort(key=lambda f: (f.name != tag, f.name))
-    return Struct(name, text(schema), fields)
-
-
-def tag_of(variant: Schema, tag: str, where: str) -> str:
-    properties = obj(variant.get("properties"), where)
-    const = obj(properties.get(tag), where).get("const")
-    if not isinstance(const, str):
-        raise UnsupportedSchema(f"{where}: variant has no {tag} const")
-    return const
 
 
 def build_model(schema: Schema) -> Model:
@@ -166,26 +122,14 @@ class Lang:
 
 
 PY = Lang(
-    {
-        "string": "str",
-        "integer": "int",
-        "number": "float",
-        "boolean": "bool",
-        "null": "None",
-    },
+    SCALARS["py"],
     lambda value: f"Literal[{json.dumps(value)}]",
     lambda item: f"list[{item}]",
     # Quoted: _types imports this module, so JsonValue exists only for checkers.
     '"JsonValue"',
 )
 TS = Lang(
-    {
-        "string": "string",
-        "integer": "number",
-        "number": "number",
-        "boolean": "boolean",
-        "null": "null",
-    },
+    SCALARS["ts"],
     json.dumps,
     lambda item: (
         f"readonly ({item})[]"
@@ -219,38 +163,6 @@ def py_struct(item: Struct) -> list[str]:
     if out[-1] == "":
         out.pop()
     return out
-
-
-def py_alias(name: str, members: list[str]) -> list[str]:
-    joined = " | ".join(members)
-    one_line = f"{name}: TypeAlias = {joined}"
-    if len(one_line) <= 88:
-        return ["", "", one_line]
-    return [
-        "",
-        "",
-        f"{name}: TypeAlias = (",
-        *(
-            [f"    {joined}"]
-            if len(joined) <= 84
-            else [f"    {m}" if i == 0 else f"    | {m}" for i, m in enumerate(members)]
-        ),
-        ")",
-    ]
-
-
-def py_literal(item: Literals) -> list[str]:
-    values = [f'"{v}"' for v in item.values]
-    one_line = f"{item.name}: TypeAlias = Literal[{', '.join(values)}]"
-    if len(one_line) <= 88:
-        return ["", "", one_line]
-    return [
-        "",
-        "",
-        f"{item.name}: TypeAlias = Literal[",
-        *[f"    {v}," for v in values],
-        "]",
-    ]
 
 
 def py_overload(event: Struct) -> list[str]:
@@ -329,19 +241,6 @@ def render_python(model: Model) -> str:
     return "\n".join(out) + "\n"
 
 
-def ts_doc(doc: str, indent: str) -> list[str]:
-    if not doc:
-        return []
-    lines = doc.replace("*/", "*\\/").splitlines()
-    if len(lines) == 1:
-        return [f"{indent}/** {lines[0]} */"]
-    return [
-        f"{indent}/**",
-        *[f"{indent} * {line}".rstrip() for line in lines],
-        f"{indent} */",
-    ]
-
-
 def ts_struct(item: Struct) -> list[str]:
     out = ["", *ts_doc(item.doc, ""), f"export interface {item.name} {{"]
     for field in item.fields:
@@ -400,58 +299,13 @@ def render_typescript(model: Model) -> str:
     return "\n".join(out) + "\n"
 
 
-def replace_section(
-    source: str, section: str, body: str, comment: str, *, gap: str = ""
-) -> str:
-    begin = f"{comment} BEGIN GENERATED {section}\n"
-    end = f"{comment} END GENERATED {section}\n"
-    before, sep, remainder = source.partition(begin)
-    _, close, after = remainder.partition(end)
-    if not sep or not close or begin in after or end in before:
-        raise ValueError(f"missing or duplicate markers for {section}")
-    return f"{before}{begin}{body.rstrip()}\n{gap}{end}{after}"
-
-
-def sync_init(source: str, module: str, names: list[str]) -> str:
-    imports = "\n".join(
-        [f"from .{module} import (", *[f"    {n}," for n in names], ")"]
-    )
-    source = replace_section(source, f"{module} imports", imports, "#", gap="\n")
-    exported = {
-        alias.asname or alias.name
-        for node in ast.parse(source).body
-        if isinstance(node, ast.ImportFrom) and node.level == 1
-        for alias in node.names
-    }
-    exported.discard("sdk_version")
-    exports = "\n".join(
-        ["__all__ = [", *[f'    "{n}",' for n in sorted(exported)], "]"]
-    )
-    return replace_section(source, "public exports", exports, "#")
-
-
-def sync_outputs(outputs: dict[Path, str], check: bool, generator: str) -> int:
-    stale = [
-        path
-        for path, content in outputs.items()
-        if not path.exists() or path.read_bytes() != content.encode()
-    ]
-    if check:
-        for path in stale:
-            print(f"{path} is stale; run {generator}", file=sys.stderr)
-        return int(bool(stale))
-    for path in stale:
-        path.write_bytes(outputs[path].encode())
-    return 0
-
-
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--check", action="store_true", help="fail on drift instead of writing"
     )
     args = parser.parse_args()
-    model = build_model(obj(json.loads(SCHEMA.read_text()), str(SCHEMA)))
+    model = build_model(load_schema(SCHEMA))
     outputs = {
         PYTHON_OUT: render_python(model),
         TS_OUT: render_typescript(model),
