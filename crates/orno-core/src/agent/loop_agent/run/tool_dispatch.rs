@@ -97,7 +97,7 @@ impl LoopAgent {
             .find_handler(tool_name)
             .map_or(0, |h| h.reserved_tool_calls());
         // Not charged, so the calls it would have taken stay free for answers.
-        if allowed && st.kept_for_answers(held) {
+        if allowed && st.turn_budget().kept_for_answers(st.iteration, held) {
             run_info!(tool.name = %tool_name, "tool call not run: the calls left are kept for answers");
             let mut call = tool_call.clone();
             self.guard

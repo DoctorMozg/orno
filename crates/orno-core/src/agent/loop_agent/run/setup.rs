@@ -17,6 +17,7 @@ use super::super::policy::ArgumentValidators;
 use super::super::turns::check_seeded_history;
 use super::super::{LoopAgent, check_tool_alias, wire_name};
 use super::state::RunState;
+use super::usage::UsageCharger;
 
 impl LoopAgent {
     pub(super) fn validate_request<'a>(
@@ -111,6 +112,15 @@ impl LoopAgent {
             })
             .collect();
         declared_tools.extend(output.as_ref().map(OutputContract::tool));
+        // Linked to the parent scope so child spend counts against
+        // every ancestor's limits.
+        let budget = BudgetScope::new(
+            req.policy.max_total_tokens,
+            req.policy.max_cost_usd,
+            req.policy.max_tool_calls,
+            req.parent_budget.clone(),
+        );
+        let charger = UsageCharger::for_request(Arc::clone(&budget), req);
         let mut st = RunState {
             run_id,
             node_id,
@@ -122,14 +132,8 @@ impl LoopAgent {
             seeded_prefix_len: 0,
             transcript: Vec::new(),
             context: ContextFit::default(),
-            // Linked to the parent scope so child spend counts against
-            // every ancestor's limits.
-            budget: BudgetScope::new(
-                req.policy.max_total_tokens,
-                req.policy.max_cost_usd,
-                req.policy.max_tool_calls,
-                req.parent_budget.clone(),
-            ),
+            budget,
+            charger,
             parse_retries_used: 0,
             output,
             iteration: 0,

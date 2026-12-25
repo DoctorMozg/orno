@@ -173,7 +173,7 @@ impl LoopAgent {
         observed.reasoning =
             self.guard
                 .transcript_reasoning(middleware, st.node_id, &response.reasoning);
-        observed.usage = Self::event_usage(st.req, response);
+        observed.usage = st.charger.event_usage(response);
         let ctx = st.hook_context();
         let answer = self.hooks.after_llm_call(&ctx, kind.call_kind(), &observed);
         await_hook(st, "after_llm_call", answer).await?;

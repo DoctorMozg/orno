@@ -7,25 +7,21 @@ use serde_json::Value;
 
 use crate::agent::{AgentPublications, AgentRequest, BudgetScope};
 use crate::error::{AgentError, ToolError};
-use crate::llm::output_schema::{OutputContract, final_turn_notice};
+use crate::llm::output_schema::OutputContract;
 use crate::llm::{EffortResolution, OrnoChatMessage, OrnoChatTool};
 use crate::middleware::budget::ContextFit;
-use crate::pipeline::OnIterationLimit;
 use crate::tool::CallbackFailure;
 
 use super::super::history::History;
 use super::super::hooks::{HookContext, LlmCallKind};
 use super::super::policy::ArgumentValidators;
+use super::usage::{TurnBudget, UsageCharger};
 
 macro_rules! run_info {
     ($($tt:tt)*) => {
         tracing::event!(target: "orno_core::agent::loop_agent::run", tracing::Level::INFO, $($tt)*)
     };
 }
-
-/// Appended to the last tool result before the final turn under `wrap_up`.
-const WRAP_UP_NOTICE: &str = "This is your last turn: calling a tool on it fails the task. \
-     Answer now in plain text with what you have and say what is left unfinished.";
 
 /// Per-call cap on tool output appended to the history when the policy
 /// sets none.
@@ -72,6 +68,7 @@ pub(in crate::agent::loop_agent) struct RunState<'a> {
     /// Calibration and eviction cut for `context_budget`, kept across turns.
     pub(in crate::agent::loop_agent) context: ContextFit,
     pub(super) budget: Arc<BudgetScope>,
+    pub(super) charger: UsageCharger,
     /// Spent `max_parse_retries` allowance: counted per run, not per turn.
     pub(super) parse_retries_used: u8,
     /// `Some` when the request carries an `output_schema`.
@@ -154,46 +151,7 @@ impl RunState<'_> {
             .unwrap_or(DEFAULT_MAX_TOOL_OUTPUT_BYTES)
     }
 
-    /// Under `output_schema` the last iteration and the last tool call are
-    /// kept for `Respond`, so a run that explored too long still answers.
-    fn respond_only_at(&self, iteration: u32) -> bool {
-        self.output.is_some()
-            && (iteration.saturating_add(1) >= self.req.policy.max_iterations
-                || self.budget.tool_calls_free(false) == Some(0))
-    }
-
-    /// Whether `iteration` is the last one and `on_iteration_limit` asks the
-    /// model to answer on it instead of calling more tools.
-    fn wraps_up_at(&self, iteration: u32) -> bool {
-        self.req.policy.on_iteration_limit == OnIterationLimit::WrapUp
-            && iteration.saturating_add(1) == self.req.policy.max_iterations
-    }
-
-    /// The notice for the turn before `next` when `next` is the last one.
-    pub(super) fn last_turn_notice(&self, next: u32) -> Option<String> {
-        if self.respond_only_at(next) {
-            Some(final_turn_notice())
-        } else if self.wraps_up_at(next) {
-            Some(WRAP_UP_NOTICE.to_owned())
-        } else {
-            None
-        }
-    }
-
-    /// Whether a call that would itself hold back `held` calls must not run,
-    /// so every loop on the chain keeps a call for its answer. A call the
-    /// plain budget cannot fit still fails with `BudgetExceeded`.
-    pub(super) fn kept_for_answers(&self, held: u32) -> bool {
-        if self.respond_only_at(self.iteration) {
-            return true;
-        }
-        let fits = self
-            .budget
-            .tool_calls_remaining()
-            .is_none_or(|left| left > 0);
-        fits && self
-            .budget
-            .tool_calls_free(false)
-            .is_some_and(|free| free <= held)
+    pub(in crate::agent::loop_agent) fn turn_budget(&self) -> TurnBudget<'_> {
+        TurnBudget::new(&self.budget, &self.req.policy, self.output.is_some())
     }
 }

@@ -4,7 +4,6 @@ use std::sync::Arc;
 
 use crate::agent::AgentRequest;
 use crate::error::AgentError;
-use crate::events::BudgetKind;
 use crate::llm::LlmRequest;
 use crate::middleware::budget::{self, ContextBudgetError};
 use crate::middleware::compress;
@@ -12,48 +11,9 @@ use crate::middleware::compress;
 use super::super::{LoopAgent, wire_name};
 use super::state::{RequestKind, RunState};
 
-/// Largest remaining token budget sent as `max_tokens`; providers reject caps
-/// above a model's output limit, which multi-million run budgets exceed.
-const MAX_BUDGET_DERIVED_CAP: u32 = 16_384;
-
 impl LoopAgent {
-    /// Completion cap for the next call: what is left on the tightest limit
-    /// up the chain, lowered to `ceiling` when one is given. A spent budget
-    /// fails here, before an uncapped, billable call.
-    pub(in crate::agent::loop_agent) fn completion_cap(
-        st: &RunState<'_>,
-        ceiling: Option<u32>,
-    ) -> Result<Option<u32>, AgentError> {
-        let remaining = match st.budget.tokens_remaining() {
-            None => None,
-            Some(0) => {
-                return Err(AgentError::BudgetExceeded {
-                    kind: BudgetKind::Tokens,
-                });
-            },
-            Some(remaining) => Some(u32::try_from(remaining).unwrap_or(u32::MAX)),
-        };
-        if st.budget.cost_exhausted() {
-            return Err(AgentError::BudgetExceeded {
-                kind: BudgetKind::Cost,
-            });
-        }
-        Ok(match (remaining, ceiling) {
-            (Some(r), Some(c)) => Some(r.min(c)),
-            (r, c) => r.or(c),
-        })
-    }
-
     pub(super) fn build_llm_request(st: &RunState<'_>) -> Result<LlmRequest, AgentError> {
-        let max_output_tokens = st.req.policy.max_output_tokens;
-        let cap = Self::completion_cap(st, max_output_tokens)?;
-        // Without an explicit cap a large budget is left to the provider's default
-        // output limit; `charge_usage` still enforces it after the response.
-        let max_tokens = if max_output_tokens.is_some() {
-            cap
-        } else {
-            cap.filter(|cap| *cap <= MAX_BUDGET_DERIVED_CAP)
-        };
+        let max_tokens = st.turn_budget().turn_max_tokens()?;
         Ok(LlmRequest {
             provider: Arc::clone(&st.req.provider),
             model: Arc::clone(&st.req.model),
