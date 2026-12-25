@@ -18,8 +18,8 @@ pub use crate::vocab::{
     BlockReason, Boundary, Decision, Disposition, EntityType, Payload, RuleCount,
 };
 pub(crate) use api::{
-    ReadSpan, apply_pii, check_read_replacement, evaluate_json, evaluate_read_text, evaluate_text,
-    evaluate_text_with_snapshot,
+    ReadSpan, apply_pii, check_identity, check_read_replacement, evaluate_json, evaluate_read_text,
+    evaluate_text, evaluate_text_with_snapshot,
 };
 #[cfg(test)]
 use engine::MAX_MATCHES;

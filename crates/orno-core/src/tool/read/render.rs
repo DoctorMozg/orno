@@ -62,10 +62,10 @@ fn render_configured(
     policy: &crate::middleware::ResolvedMiddleware,
     secrets: Option<&RedactionSnapshot<'_>>,
 ) -> Result<String, ToolError> {
-    let (mut decision, spans) = privacy::evaluate_read_text(text, policy, secrets);
-    if matches!(decision.disposition, Disposition::Blocked(_)) {
-        return Err(ToolError::PrivacyBlocked { decision });
-    }
+    let (decision, spans) = privacy::evaluate_read_text(text, policy, secrets);
+    let mut decision = decision
+        .into_result()
+        .map_err(|decision| ToolError::PrivacyBlocked { decision })?;
     let spans = merge_read_spans(spans.unwrap_or_default());
     let lines = || protected_lines(text, 0..text.len(), &spans, secrets);
     if !spans.is_empty() {

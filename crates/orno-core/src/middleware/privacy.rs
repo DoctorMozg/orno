@@ -43,6 +43,15 @@ pub(crate) fn evaluate_text(
     crate::privacy::evaluate_text(text, boundary, policy.pii.as_ref(), secrets)
 }
 
+/// Check a standalone identity string against PII rules and secret redaction.
+pub(crate) fn check_identity(
+    value: &str,
+    policy: Option<&ResolvedMiddleware>,
+    secrets: Option<&Redactor>,
+) -> Result<(), Decision> {
+    crate::privacy::check_identity(value, policy.and_then(|p| p.pii.as_ref()), secrets)
+}
+
 /// Observe both logical lines and contiguous content under one decision budget.
 pub(crate) fn evaluate_read_text(
     text: &str,

@@ -44,7 +44,6 @@ pub use edit::EditHandler;
 pub use glob::GlobHandler;
 pub use grep::GrepHandler;
 pub use handler::{ToolHandler, ToolOutput};
-use invocation::protect_jail_diagnostic;
 pub use invocation::{StateHandle, ToolInvocation};
 pub(crate) use invocation::{deadline_expired, request_timed_out};
 pub use mcp_handler::{McpToolHandler, McpToolHandlerConfig};

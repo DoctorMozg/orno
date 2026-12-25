@@ -62,6 +62,26 @@ pub(crate) fn evaluate_text(
     evaluate(pii, secrets, |_, eval| apply_text(text, boundary, eval))
 }
 
+/// Check a standalone identity string (path, command, target URL) against PII rules
+/// and secret redaction. Blocks when PII blocks or would rewrite the value, or when
+/// an active secret redactor matches it with PII disabled.
+pub(crate) fn check_identity(
+    value: &str,
+    pii: Option<&PiiSettings>,
+    secrets: Option<&Redactor>,
+) -> Result<(), Decision> {
+    if pii.is_some() {
+        return evaluate_text(value, Boundary::Identity, pii, secrets)
+            .0
+            .into_result()
+            .map(|_| ());
+    }
+    if secrets.is_some_and(|redactor| !redactor.is_noop() && redactor.redact(value) != value) {
+        return Err(decision(Disposition::Blocked(BlockReason::Identity)));
+    }
+    Ok(())
+}
+
 /// [`evaluate_text`] using an already-held redaction snapshot without re-entering [`Redactor`].
 pub(crate) fn evaluate_text_with_snapshot(
     text: &str,

@@ -63,22 +63,21 @@ impl SubagentHandler {
                 decision.disposition = Disposition::Blocked(BlockReason::Schema);
             }
         }
-        if matches!(decision.disposition, Disposition::Blocked(_)) {
-            return Err(ToolError::PrivacyBlocked { decision });
-        }
+        decision
+            .into_result()
+            .map_err(|decision| ToolError::PrivacyBlocked { decision })?;
 
         let mut content = value.to_string();
         // A recognizer can also match the serialized form. A text rewrite
         // at this point could change the shape or invalidate the schema.
-        let decision = privacy::apply(
+        privacy::apply(
             Payload::Text(&mut content),
             Boundary::Identity,
             middleware,
             inv.redactor,
-        );
-        if matches!(decision.disposition, Disposition::Blocked(_)) {
-            return Err(ToolError::PrivacyBlocked { decision });
-        }
+        )
+        .into_result()
+        .map_err(|decision| ToolError::PrivacyBlocked { decision })?;
         if content.len() > model_cap {
             return Err(ToolError::PrivacyBlocked {
                 decision: Decision {
@@ -126,23 +125,23 @@ impl SubagentHandler {
             _ => render_error_chain(err),
         };
         // This event belongs to the caller, including when the child opts out.
-        if let Some(middleware) = inv.middleware {
-            let decision = privacy::apply(
+        if let Some(middleware) = inv.middleware
+            && let Err(decision) = privacy::apply(
                 Payload::Text(&mut rendered),
                 Boundary::Content,
                 middleware,
                 inv.redactor,
+            )
+            .into_result()
+        {
+            tracing::event!(
+                target: "orno_core::agent::subagent",
+                tracing::Level::WARN,
+                privacy.reason = ?decision.disposition,
+                privacy.rule_count = decision.rules.len(),
+                "child diagnostic blocked by parent privacy policy"
             );
-            if matches!(decision.disposition, Disposition::Blocked(_)) {
-                tracing::event!(
-                    target: "orno_core::agent::subagent",
-                    tracing::Level::WARN,
-                    privacy.reason = ?decision.disposition,
-                    privacy.rule_count = decision.rules.len(),
-                    "child diagnostic blocked by parent privacy policy"
-                );
-                rendered.clear();
-            }
+            rendered.clear();
         }
         if let Some(redactor) = inv.redactor {
             redactor.redact_bounded(&rendered, SUBAGENT_DIAGNOSTIC_BYTES, Keep::Head)

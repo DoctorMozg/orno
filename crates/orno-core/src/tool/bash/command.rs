@@ -66,7 +66,8 @@ impl BashHandler {
         let spec = spec.clone();
         let roots = inv.roots.to_vec();
         let bound = read_only_workspace(inv, &spec);
-        let check_paths = inv.has_identity_protection();
+        let privacy = inv.privacy();
+        let check_paths = privacy.has_identity_protection();
         let args = ["-c".to_string(), script.to_string()];
         let prepared = run_blocking("Bash", move || {
             with_default(NoSubscriber::default(), || {
@@ -108,7 +109,7 @@ impl BashHandler {
                 args,
             } => {
                 for path in spec.ro.iter().chain(&spec.rw).chain(&resolved) {
-                    inv.check_effect_identity(&path.to_string_lossy())?;
+                    privacy.check_identity(&path.to_string_lossy())?;
                 }
                 // Only the handler borrows the live redactor, so check resolved paths before wrapping.
                 run_blocking("Bash", move || {
@@ -198,8 +199,9 @@ fn check_workdir_identity(
     requested: Option<&str>,
     resolved: &Path,
 ) -> Result<(), ToolError> {
+    let privacy = inv.privacy();
     let resolved_text = resolved.to_string_lossy();
-    if inv.pii_policy().is_none()
+    if privacy.pii_policy().is_none()
         && inv.sandbox.is_none()
         && let (Some(requested), Some(root), Some(redactor)) =
             (requested, inv.roots.first(), inv.redactor)
@@ -214,7 +216,7 @@ fn check_workdir_identity(
             return Ok(());
         }
     }
-    inv.check_effect_identity(&resolved_text)
+    privacy.check_identity(&resolved_text)
 }
 
 async fn bash_workdir(
@@ -225,7 +227,7 @@ async fn bash_workdir(
     // overrides must stay within that root, which serves as the path jail.
     let root = inv.roots.first();
     let Some(dir) = cwd else {
-        if inv.has_identity_protection() {
+        if inv.privacy().has_identity_protection() {
             // Check the same resolved directory the child will receive.
             let resolved = if let Some(root) = root {
                 tokio::fs::canonicalize(root.path())

@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 
 use tokio::sync::oneshot;
 
+use super::ToolInvocation;
 use super::path_guard::{Access, check_writable, denied, ensure_regular_file, resolve_in_roots};
-use super::{ToolInvocation, protect_jail_diagnostic};
 use crate::error::ToolError;
 use crate::events::ToolDenialCode;
 
@@ -163,16 +163,17 @@ pub(super) async fn mutate_file(
         })?;
         Ok(path)
     });
+    let privacy = inv.privacy();
     let check_identity = async {
         if let Ok(candidate) = candidate.await {
-            inv.check_effect_identity(&candidate.to_string_lossy())?;
+            privacy.check_identity(&candidate.to_string_lossy())?;
             let _ = approve.send(());
         }
         Ok(())
     };
     tokio::try_join!(worker, check_identity)
         .map(|(path, ())| path)
-        .map_err(|e| protect_jail_diagnostic(inv, e))
+        .map_err(|e| privacy.protect_jail_diagnostic(e))
 }
 
 #[derive(Clone, Copy)]

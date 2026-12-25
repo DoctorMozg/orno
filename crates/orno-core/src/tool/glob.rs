@@ -10,9 +10,10 @@ use serde::Deserialize;
 use serde_json::Value;
 use tracing::{debug, instrument};
 
+use super::invocation::ToolPrivacy;
 use super::path_guard::{Access, jail_path};
 use super::search_util::{PathMatcher, display_path, push_skipped_line, run_search, visit_files};
-use super::{ToolEffect, ToolHandler, ToolInvocation, protect_jail_diagnostic};
+use super::{ToolEffect, ToolHandler, ToolInvocation};
 use crate::error::ToolError;
 use crate::middleware::privacy::{BlockReason, Decision, Disposition};
 
@@ -60,7 +61,8 @@ impl ToolHandler for GlobHandler {
 
     #[instrument(skip(self, args), fields(tool.name = "Glob", tool.call_id = %inv.call_id))]
     async fn invoke(&self, inv: ToolInvocation<'_>, args: Value) -> Result<String, ToolError> {
-        let protected = inv.has_identity_protection();
+        let privacy = inv.privacy();
+        let protected = privacy.has_identity_protection();
         let GlobArgs { pattern, path } =
             serde_json::from_value(args).map_err(|e| ToolError::InvalidArgs {
                 name: "Glob".to_string(),
@@ -83,7 +85,7 @@ impl ToolHandler for GlobHandler {
         })?;
         let safe_error = |error| {
             if protected {
-                protect_jail_diagnostic(&inv, error)
+                privacy.protect_jail_diagnostic(error)
             } else {
                 error
             }
@@ -93,7 +95,7 @@ impl ToolHandler for GlobHandler {
             .await
             .map_err(safe_error)?;
         if protected {
-            check_path_identity(&inv, &search_root)?;
+            check_path_identity(privacy, &search_root)?;
         } else {
             debug!(search.root = %search_root.display(), "glob started");
         }
@@ -128,9 +130,9 @@ impl ToolHandler for GlobHandler {
             .into_iter()
             .map(|(shown, file)| {
                 if protected {
-                    check_path_identity(&inv, &file)?;
+                    check_path_identity(privacy, &file)?;
                     if file.as_os_str() != shown.as_str() {
-                        inv.check_effect_identity(&shown)?;
+                        privacy.check_identity(&shown)?;
                     }
                 }
                 Ok(shown)
@@ -142,14 +144,14 @@ impl ToolHandler for GlobHandler {
     }
 }
 
-fn check_path_identity(inv: &ToolInvocation<'_>, path: &Path) -> Result<(), ToolError> {
+fn check_path_identity(privacy: ToolPrivacy<'_>, path: &Path) -> Result<(), ToolError> {
     let text = path.to_str().ok_or_else(|| ToolError::PrivacyBlocked {
         decision: Decision {
             disposition: Disposition::Blocked(BlockReason::Malformed),
             rules: Vec::new(),
         },
     })?;
-    inv.check_effect_identity(text)
+    privacy.check_identity(text)
 }
 
 fn retain_path(paths: &mut BinaryHeap<(String, PathBuf)>, path: (String, PathBuf)) {
