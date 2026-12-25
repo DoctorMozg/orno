@@ -8,7 +8,8 @@ use anyhow::{Context, Result, bail};
 use tokio::sync::oneshot;
 
 use super::super::shared::{STDOUT_DRAIN_GRACE, STREAM_WRITE_FAILED};
-use super::{Drain, SdkOut};
+use super::queue::SdkOut;
+use super::writer::Drain;
 use crate::commands::{Interrupted, ShutdownRequest};
 
 macro_rules! sdk_out_debug {

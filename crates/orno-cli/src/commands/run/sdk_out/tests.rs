@@ -10,8 +10,12 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use tokio::sync::OwnedSemaphorePermit;
+
+use super::writer::{EVENT_CAPACITY, SDK_OUT_MAX_QUEUED_BYTES};
 use super::*;
-use crate::commands::run::stdout_frame::FrameGate;
+use crate::commands::run::shared::STDOUT_DRAIN_GRACE;
+use crate::commands::run::stdout_frame::{FrameGate, StdoutFrame};
 
 pub(in crate::commands::run) fn queue_is_locked(out: &SdkOut) -> bool {
     match out.0.lines.try_lock() {

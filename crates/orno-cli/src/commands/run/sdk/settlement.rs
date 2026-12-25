@@ -2,11 +2,12 @@
 
 use std::io;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use orno_core::error::ScriptError;
 use orno_core::events::{Event, EventEnvelope, RedactionSnapshot, Redactor};
+use orno_core::execution::sdk_host::{DiagnosticPolicy, EncodedWireReply, encode_settlement_reply};
 use orno_core::execution::{CallResult, RecordedCall};
-use orno_core::script::{ExternalReply, ExternalSettlement, SettlementDisposition};
+use orno_core::script::ExternalSettlement;
 use tokio::sync::oneshot;
 use tokio::time::{Instant, timeout_at};
 
@@ -14,7 +15,7 @@ use super::super::sdk_out::{SdkOut, SettlementAdmission, SettlementFrames};
 use super::super::stdout_frame::{FrameGate, StdoutFrame};
 use super::channels::ReplyReceiver;
 use super::in_flight::{BridgeWrite, CommitError, InFlight, PendingCall, ReplyWindow};
-use super::session::{DiagnosticPolicy, Session};
+use super::session::Session;
 use super::sink::{SdkEventSink, SettlementSlot, reserve_settlement};
 use super::{CANCEL_SETTLE_GRACE, protocol_error, stdout_stopped};
 
@@ -22,16 +23,6 @@ macro_rules! sdk_warn {
     ($($tt:tt)*) => {
         tracing::event!(target: "orno::commands::run::sdk", tracing::Level::WARN, $($tt)*)
     };
-}
-
-pub(super) struct EncodedSettlement {
-    pub(super) disposition: SettlementDisposition,
-    pub(super) outcome: EncodedReply,
-}
-
-pub(super) enum EncodedReply {
-    Wire { line: Vec<u8>, reply: ExternalReply },
-    ProtocolFailure { message: String },
 }
 
 struct SettlementSnapshot<'a> {
@@ -64,11 +55,11 @@ pub(super) async fn await_cutoff(cutoff: &mut Option<oneshot::Receiver<()>>) {
 fn prepare_settlement_frames(
     envelope: &EventEnvelope,
     tail: Option<StdoutFrame>,
-    outcome: EncodedReply,
+    outcome: std::result::Result<EncodedWireReply, String>,
 ) -> serde_json::Result<(SettlementFrames, CallResult, Option<String>)> {
     let event = SdkEventSink::encode_event(envelope)?;
     let (tail, reply, recorded_result, protocol_failure) = match outcome {
-        EncodedReply::Wire { line, mut reply } => {
+        Ok(EncodedWireReply { line, mut reply }) => {
             let result = if reply.ok {
                 CallResult::Resolved(reply.value)
             } else {
@@ -84,7 +75,7 @@ fn prepare_settlement_frames(
                 None,
             )
         },
-        EncodedReply::ProtocolFailure { message } => (
+        Err(message) => (
             None,
             None,
             CallResult::ProtocolFailure {
@@ -193,9 +184,10 @@ impl InFlight {
             permit,
         } = slot;
         let (deltas_safe, tail) = tail.map_err(CommitError::Other)?;
-        let encoded = call
-            .encode_settlement_reply(snapshot, diag, &candidate, deltas_safe)
-            .map_err(CommitError::Other)?;
+        let encoded =
+            encode_settlement_reply(call.reply_target(), snapshot, diag, &candidate, deltas_safe)
+                .context("encoding SDK frame")
+                .map_err(CommitError::Other)?;
         let mut event = candidate.node_finished(encoded.disposition);
         ExternalSettlement::protect_terminal_fields(&mut event, snapshot);
         let envelope = EventEnvelope::new(*seq + 1, event);

@@ -5,9 +5,14 @@ use std::io;
 use std::num::NonZeroU64;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use anyhow::Context;
 use orno_core::agent::CancelHandle;
 use orno_core::error::ScriptError;
 use orno_core::events::Redactor;
+use orno_core::execution::sdk_host::{
+    DiagnosticPolicy, ReplyTarget, StructuredReply, encode_original_reply, encode_privacy_failure,
+    protect_protocol_failure,
+};
 use orno_core::script::{ExternalReply, ExternalSettlement, HostKind};
 use orno_core::tool::{CallbackCall, CallbackHub};
 use tokio::sync::oneshot;
@@ -18,8 +23,6 @@ use super::super::sdk_out::SdkOut;
 use super::super::stdout_frame::{FrameGate, StdoutFrame};
 use super::channels::{BridgeReply, ReplyReceiver};
 use super::deltas::{SdkDeltas, callback_frame};
-use super::reply_privacy::{StructuredReply, protect_protocol_failure};
-use super::session::DiagnosticPolicy;
 use super::{protocol_error, stdout_stopped, wait_for_flush};
 
 macro_rules! sdk_debug {
@@ -50,6 +53,15 @@ pub(super) struct PendingCall {
     pub(super) node_id: Arc<str>,
     pub(super) structured_reply: Option<Arc<StructuredReply>>,
     pub(super) agent: Option<AgentCall>,
+}
+
+impl PendingCall {
+    pub(super) fn reply_target(&self) -> ReplyTarget<'_> {
+        ReplyTarget {
+            kind: self.kind,
+            structured_reply: self.structured_reply.as_deref(),
+        }
+    }
 }
 
 pub(super) struct AgentCall {
@@ -177,16 +189,17 @@ impl InFlight {
         deltas_safe: bool,
     ) -> Result<StdoutFrame, CommitError> {
         redactor.with_snapshot(|snapshot| {
-            let line = match call
-                .encode_original_reply(snapshot, &mut reply, deltas_safe, true)
+            let target = call.reply_target();
+            let line = match encode_original_reply(target, snapshot, &mut reply, deltas_safe, true)
+                .context("encoding SDK frame")
                 .map_err(CommitError::Other)?
             {
                 Some(line) => line,
-                None => match call
-                    .encode_privacy_failure(snapshot, reply, &call.node_id)
+                None => match encode_privacy_failure(target, snapshot, reply, &call.node_id)
+                    .context("encoding SDK privacy failure")
                     .map_err(CommitError::Other)?
                 {
-                    Some((line, _)) => line,
+                    Some(wire) => wire.line,
                     None => {
                         return Err(CommitError::ProtocolFailure(protect_protocol_failure(
                             diag,

@@ -4,18 +4,18 @@ use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::ops::Range;
 
-use anyhow::{Context, Result};
-use orno_core::events::RedactionSnapshot;
-use orno_core::execution::sdk_protocol::EngineFrame;
-use orno_core::middleware::privacy::Boundary;
-use orno_core::script::ExternalReply;
 use serde::Serialize;
 use serde_json::Value;
+
+use crate::events::RedactionSnapshot;
+use crate::execution::sdk_protocol::EngineFrame;
+use crate::middleware::privacy::Boundary;
+use crate::script::ExternalReply;
 
 pub(super) fn encode_reply(
     snapshot: &RedactionSnapshot<'_>,
     reply: &ExternalReply,
-) -> Result<Option<Vec<u8>>> {
+) -> Result<Option<Vec<u8>>, serde_json::Error> {
     encode_frame(
         snapshot,
         &EngineFrame::reply(reply.id, reply.ok, &reply.value),
@@ -24,12 +24,12 @@ pub(super) fn encode_reply(
 }
 
 /// Screen the actual NDJSON line while registration is ordered behind its admission.
-pub(super) fn encode_frame(
+pub fn encode_frame(
     snapshot: &RedactionSnapshot<'_>,
     frame: &impl Serialize,
     fixed_metadata: &[&str],
-) -> Result<Option<Vec<u8>>> {
-    let mut line = serde_json::to_vec(frame).context("encoding SDK frame")?;
+) -> Result<Option<Vec<u8>>, serde_json::Error> {
+    let mut line = serde_json::to_vec(frame)?;
     line.push(b'\n');
     if snapshot.has_wire_match(&line, 0..line.len()) {
         // Fixed ASCII metadata appears verbatim in the canonical JSON.

@@ -1,14 +1,13 @@
 //! SDK bridge, settlement engine, reply privacy, and wire repair.
 
 mod bridge;
+mod calls;
 mod channels;
 mod deltas;
 mod in_flight;
-mod reply_privacy;
 mod session;
 mod settlement;
 mod sink;
-mod wire_repair;
 
 use std::future::Future;
 use std::io;
@@ -16,16 +15,16 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use orno_core::error::ScriptError;
+use orno_core::execution::ScriptRunOutcome;
+use orno_core::execution::sdk_host::runner_config_from_start;
 use orno_core::execution::sdk_protocol::{EngineFrame, StartRequest};
-use orno_core::execution::{RunnerConfig, ScriptRunOutcome};
 use serde::Serialize;
-use serde_json::Number;
 use tokio::sync::oneshot;
 
+use super::RunFlags;
 use super::sdk_out::SdkOut;
 #[cfg(test)]
 use super::stdout_frame::{FrameGate, StdoutFrame, open_stdout};
-use super::{RunFlags, max_parallel_calls};
 pub(super) use bridge::BridgeHandle;
 pub(super) use session::{Session, SessionOpen, SessionOpenError};
 pub(super) use sink::SdkEventSink;
@@ -39,42 +38,13 @@ const STDOUT_STOPPED: &str = "SDK host stopped reading stdout";
 
 /// Match the limits and defaults of the corresponding CLI flags.
 pub(super) fn run_flags(request: &StartRequest) -> Result<RunFlags> {
-    let defaults = RunnerConfig::default();
-    let max_parallel_calls = match option_count("max_parallel", request.max_parallel.as_ref())? {
-        Some(value) => max_parallel_calls(value)
-            .map_err(|reason| anyhow!("SDK option `max_parallel` {reason}"))?,
-        None => defaults.max_parallel_calls,
-    };
+    let config = runner_config_from_start(request).map_err(|msg| anyhow!(msg))?;
     Ok(RunFlags {
-        max_output_bytes: option_bytes("excerpt_bytes", request.excerpt_bytes.as_ref())?
-            .unwrap_or(defaults.max_output_bytes),
-        max_node_output_bytes: option_bytes(
-            "max_node_output_bytes",
-            request.max_node_output_bytes.as_ref(),
-        )?
-        .unwrap_or(defaults.max_node_output_bytes),
-        max_parallel_calls,
+        max_output_bytes: config.max_output_bytes,
+        max_node_output_bytes: config.max_node_output_bytes,
+        max_parallel_calls: config.max_parallel_calls,
         ..RunFlags::default()
     })
-}
-
-fn option_count(option: &str, value: Option<&Number>) -> Result<Option<u64>> {
-    value
-        .map(|number| {
-            number.as_u64().with_context(|| {
-                format!("SDK option `{option}` must be a non-negative integer, got {number}")
-            })
-        })
-        .transpose()
-}
-
-fn option_bytes(option: &str, value: Option<&Number>) -> Result<Option<usize>> {
-    option_count(option, value)?
-        .map(|bytes| {
-            usize::try_from(bytes)
-                .with_context(|| format!("SDK option `{option}` is too large, got {bytes}"))
-        })
-        .transpose()
 }
 
 fn protocol_error(err: &anyhow::Error) -> ScriptError {

@@ -10,9 +10,10 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, bail};
 
 use orno_core::events::{Redactor, StreamingSink};
+use orno_core::execution::sdk_host::check_policy_digest;
 use orno_core::execution::{OnMiss, ReplayTape, RunnerConfig, ScriptRunner, TapeHeader, TapeHost};
 use orno_core::node::NodeRegistry;
 use orno_core::pipeline::PipelineSpec;
@@ -60,10 +61,8 @@ async fn prepare(tape: ReplayTape, recording: &Path, script: Option<&Path>) -> R
     }
     let loaded = load_script_recorded(entry, &header.env).await?;
     tape.check_playback(TapeHost::Cli, loaded.spec.workflow.as_deref())?;
-    ensure!(
-        header.policy_digest == TapeHeader::policy_digest(&loaded.spec),
-        "recording middleware policy does not match the pipeline"
-    );
+    check_policy_digest(&tape, TapeHeader::policy_digest(&loaded.spec).as_deref())
+        .map_err(anyhow::Error::msg)?;
     let plan_value = loaded
         .spec
         .to_plan_value()

@@ -19,9 +19,8 @@ use orno_core::tool::CallbackHub;
 use super::super::file_output::FileOutput;
 use super::super::mcp::{check_startup_output, report_startup_interrupt};
 use super::super::sdk_out::SdkOut;
-use super::super::shared::STREAM_WRITE_FAILED;
+use super::super::shared::{STREAM_WRITE_FAILED, finish_script_run};
 use super::super::{RunFlags, sdk};
-use super::finish_script_run;
 use super::sdk_replay::{ManagedBridgeSlots, finish_sdk_outcome};
 use super::tape::{
     AdmittedTape, PreflightMeta, RecorderRequest, SdkPreflightFailure, SdkTapeRequest,
@@ -116,11 +115,12 @@ impl<'a> RunHost<'a> {
         if let Some(tape) = resume {
             return (tape.header().run_id.clone(), tape.header().clock_ms);
         }
+        let run_id = match self {
+            Self::Sdk(sdk) => sdk.session.run_id.clone(),
+            Self::File { .. } => new_run_id(),
+        };
         let clock_ms = clock_ms.unwrap_or_else(clock_now_ms);
-        match self {
-            Self::Sdk(sdk) => (sdk.session.run_id.clone(), clock_ms),
-            Self::File { .. } => (new_run_id(), clock_ms),
-        }
+        (run_id, clock_ms)
     }
 
     pub(super) fn activate(

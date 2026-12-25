@@ -31,7 +31,7 @@ use std::path::PathBuf;
 use orno_core::execution::RunnerConfig;
 
 pub use js::{run_script, run_sdk};
-pub(crate) use js_tape::check_tape_env;
+pub(crate) use orno_core::execution::sdk_host::max_parallel_calls;
 pub(in crate::commands) use shared::replay_run_inputs;
 
 /// Parsed CLI flags for `orno sdk-run`.
@@ -86,16 +86,6 @@ pub struct RunFlags {
     pub resume: Option<PathBuf>,
     /// Render progress on stderr.
     pub progress: bool,
-}
-
-/// Checks a parallel-call limit against the range `--max-parallel` and the
-/// SDK `max_parallel` option share, so both refuse the same values.
-pub(crate) fn max_parallel_calls(value: u64) -> Result<usize, String> {
-    let max = u64::from(u32::MAX);
-    if !(1..=max).contains(&value) {
-        return Err(format!("must be from 1 to {max}, got {value}"));
-    }
-    usize::try_from(value).map_err(|_| format!("{value} does not fit this platform"))
 }
 
 fn runner_config(flags: &RunFlags) -> RunnerConfig {
