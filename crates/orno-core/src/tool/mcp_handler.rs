@@ -944,6 +944,7 @@ mod tests {
     use crate::error::McpError;
     use crate::events::InMemorySink;
     use crate::mcp::{McpTool, McpToolCallResult};
+    use crate::middleware::privacy::{PiiSettings, PrivacyAction, Recognizer};
 
     #[rstest::rstest]
     #[case::copy_before_stalled_scan(true)]
@@ -1244,6 +1245,59 @@ mod tests {
             },
             other => panic!("expected McpToolCallSent, got {other:?}"),
         }
+    }
+
+    fn mcp_failure(kind: &str, text: &str) -> McpError {
+        let server = "fs".to_owned();
+        let tool = "read_file".to_owned();
+        let source = Box::new(std::io::Error::other(text.to_owned()));
+        match kind {
+            "spawn" => McpError::SpawnFailed { server, source },
+            "handshake" => McpError::HandshakeFailed { server, source },
+            "call" => McpError::CallFailed {
+                server,
+                tool,
+                source,
+            },
+            "timeout" => McpError::CallTimedOut {
+                server,
+                tool: text.to_owned(),
+                after_secs: 3,
+            },
+            other => panic!("no such MCP failure: {other}"),
+        }
+    }
+
+    /// A blocked text cannot be shown in part, so none of it is.
+    #[rstest::rstest]
+    fn every_mcp_failure_keeps_its_kind_and_loses_private_text(
+        #[values("spawn", "handshake", "call", "timeout")] kind: &str,
+        #[values(
+            (PrivacyAction::Redact, "refused [REDACTED:EMAIL]"),
+            (PrivacyAction::Block, "")
+        )]
+        (action, shown): (PrivacyAction, &str),
+    ) {
+        let (handler, _) = make_handler(Arc::new(ToolReportedErrClient));
+        let middleware = ResolvedMiddleware {
+            pii: Some(PiiSettings {
+                recognizers: vec![Recognizer::Email {
+                    id: "contact".into(),
+                    action,
+                }],
+                ..PiiSettings::default()
+            }),
+            ..ResolvedMiddleware::default()
+        };
+        let mut error = mcp_failure(kind, "refused someone@example.test");
+
+        let reason = handler
+            .protect_error(&mut error, &middleware)
+            .expect("a failure stays reportable");
+
+        let expected = mcp_failure(kind, shown);
+        assert_eq!(format!("{error:?}"), format!("{expected:?}"));
+        assert_eq!(reason, render_error_chain(&expected));
     }
 
     #[test]

@@ -332,6 +332,53 @@ async fn provider_api_error_preserves_safe_diagnostics(
     }
 }
 
+fn provider_failure(kind: &str, text: &str) -> LlmError {
+    let provider = text.to_owned();
+    match kind {
+        "rejected" => LlmError::Rejected(provider),
+        "auth_failed" => LlmError::AuthFailed { provider },
+        "rate_limited" => LlmError::RateLimited { provider },
+        "unknown_provider" => LlmError::ModelNotFound {
+            provider,
+            model: "gpt-5".into(),
+        },
+        "unknown_model" => LlmError::ModelNotFound {
+            provider: "openai".into(),
+            model: provider,
+        },
+        "transport" => LlmError::Transport(Box::new(std::io::Error::other(provider))),
+        "config" => LlmError::ConfigError(provider),
+        "parse" => LlmError::ParseError(provider),
+        other => panic!("no such provider failure: {other}"),
+    }
+}
+
+#[rstest::rstest]
+fn every_provider_failure_keeps_its_kind_and_loses_private_text(
+    #[values(
+        "rejected",
+        "auth_failed",
+        "rate_limited",
+        "unknown_provider",
+        "unknown_model",
+        "transport",
+        "config",
+        "parse"
+    )]
+    kind: &str,
+) {
+    let agent = LoopAgent::with_defaults(Arc::new(DummyTransport), Arc::new(InMemorySink::new()));
+    let raw = || provider_failure(kind, &format!("failed for {PROVIDER_BODY_CANARY}"));
+
+    let safe = agent.protect_llm_error(&response_privacy(PrivacyAction::Redact), raw());
+    let untouched = agent.protect_llm_error(&ResolvedMiddleware::default(), raw());
+
+    let expected = provider_failure(kind, "failed for [REDACTED:EMAIL]");
+    assert_eq!(safe.to_string(), expected.to_string());
+    assert_eq!(format!("{safe:?}"), format!("{expected:?}"));
+    assert_eq!(format!("{untouched:?}"), format!("{:?}", raw()));
+}
+
 const ECHOED_SECRET: &str = "sk-echoed-in-error-body";
 
 struct SecretEchoTransport;

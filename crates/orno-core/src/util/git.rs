@@ -157,7 +157,6 @@ pub(crate) async fn restore_detached(tree: &Tree, sha: &str) -> Result<(), Workt
 #[cfg(test)]
 pub(crate) mod test_repo {
     use std::path::Path;
-    use std::process::Command;
 
     use tempfile::TempDir;
 
@@ -178,8 +177,10 @@ pub(crate) mod test_repo {
     }
 
     /// Run git in `dir` and return trimmed stdout; panics on failure.
+    /// Under a git hook, an inherited `GIT_INDEX_FILE` would name the developer's own index.
     pub(crate) fn git(dir: &Path, args: &[&str]) -> String {
-        let out = Command::new("git")
+        let out = super::command()
+            .as_std_mut()
             .arg("-C")
             .arg(dir)
             .args(args)

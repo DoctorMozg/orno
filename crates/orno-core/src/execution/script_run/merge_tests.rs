@@ -592,6 +592,63 @@ async fn a_malformed_queue_is_rejected_before_anything_is_merged(
     assert_eq!(fx.git(&["branch", "--list", "orno/integrate"]), "");
 }
 
+/// The state of a fresh CI machine, where git has nobody to commit as.
+#[rstest::rstest]
+#[case::nobody_at_all(&[])]
+#[case::only_a_committer(&[("committer.name", "Someone")])]
+#[tokio::test]
+async fn a_missing_git_identity_rejects_the_merge_before_anything_is_committed(
+    #[case] known: &[(&str, &str)],
+) {
+    let fx = Fixture::new();
+    // Empty local names also hide the ones in the developer's own git config.
+    for key in ["user.name", "author.name", "committer.name"] {
+        fx.git(&["config", key, ""]);
+    }
+    for (key, value) in known {
+        fx.git(&["config", key, value]);
+    }
+    for (role, identified) in [
+        ("GIT_COMMITTER_IDENT", !known.is_empty()),
+        ("GIT_AUTHOR_IDENT", false),
+    ] {
+        let found = crate::util::git::attempt(&fx.path(), &["var", role]).await;
+        assert_eq!(found.expect("git runs").success, identified, "{role}");
+    }
+    let s = merge_script(
+        r#"const a = await mk("a"); await put(a, "fa.txt", "A");
+           let message = "merged";
+           try { await ctx.merge({ into, branches: [a] }); } catch (e) { message = e.message; }
+           const git = async (...args) => {
+             const done = await ctx.cmd.git(args, { workspace: a });
+             if (!done.ok) throw new Error(done.stderr);
+             return done.stdout.trim();
+           };
+           return {
+             message,
+             base: a.base_sha,
+             head: await git("rev-parse", "HEAD"),
+             pending: await git("status", "--porcelain", "--untracked-files=all"),
+             worktrees: await git("worktree", "list", "--porcelain"),
+           };"#,
+    );
+
+    let done = run(&fx, &s).await;
+
+    let result = output(&done);
+    let message = result["message"].as_str().expect("text");
+    assert!(
+        message.contains("git has no identity to commit with"),
+        "{message}"
+    );
+    assert_eq!(result["pending"], "?? fa.txt");
+    assert_eq!(result["head"], result["base"]);
+    // The end of the run removes staging, so only the script can see whether it was made.
+    let worktrees = result["worktrees"].as_str().expect("text");
+    assert!(!worktrees.contains(".merge-"), "{worktrees}");
+    assert_eq!(fx.git(&["branch", "--list", "orno/integrate"]), "");
+}
+
 #[tokio::test]
 async fn concurrent_merges_into_one_branch_run_one_after_the_other() {
     let fx = Fixture::new();
