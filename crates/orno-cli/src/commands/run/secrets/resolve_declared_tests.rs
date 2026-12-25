@@ -64,3 +64,50 @@ fn a_secret_on_the_command_line_is_refused() {
         .expect_err("argv must not carry a secret");
     assert!(format!("{err:#}").contains("--secrets-file"), "{err:#}");
 }
+
+#[test]
+fn resolve_declared_with_injects_env_and_applies_precedence() {
+    let env_file = write_secrets_file("FROM_ENV=from-file\nSECRET_KEY=from-env-file\n");
+    let sec_file = write_secrets_file("SECRET_KEY=from-secrets-file\n");
+    let flags = RunFlags {
+        env_files: vec![env_file.path().to_path_buf()],
+        secrets_files: vec![sec_file.path().to_path_buf()],
+        inline_env: vec!["FROM_INLINE=inline-val".to_string()],
+        ..RunFlags::default()
+    };
+    let inputs = resolve_declared_with(
+        &names(&["FROM_HOST", "FROM_ENV", "FROM_INLINE"]),
+        &names(&["SECRET_KEY", "HOST_SECRET"]),
+        &flags,
+        |name| match name {
+            "FROM_HOST" => Some("host-val".to_string()),
+            "FROM_ENV" => Some("host-shadowed".to_string()),
+            "FROM_INLINE" => Some("host-inline-shadowed".to_string()),
+            "HOST_SECRET" => Some("host-sec".to_string()),
+            "SECRET_KEY" => Some("host-sec-shadowed".to_string()),
+            _ => None,
+        },
+    )
+    .expect("injected env resolution succeeds");
+
+    assert_eq!(
+        inputs.env.get("FROM_HOST").map(String::as_str),
+        Some("host-val")
+    );
+    assert_eq!(
+        inputs.env.get("FROM_ENV").map(String::as_str),
+        Some("from-file")
+    );
+    assert_eq!(
+        inputs.env.get("FROM_INLINE").map(String::as_str),
+        Some("inline-val")
+    );
+    assert_eq!(
+        inputs.secrets.get("HOST_SECRET").map(String::as_str),
+        Some("host-sec")
+    );
+    assert_eq!(
+        inputs.secrets.get("SECRET_KEY").map(String::as_str),
+        Some("from-secrets-file")
+    );
+}

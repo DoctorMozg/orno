@@ -7,8 +7,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use tokio::sync::oneshot;
 
-use super::super::js::STREAM_WRITE_FAILED;
-use super::{Drain, STDOUT_DRAIN_GRACE, SdkOut};
+use super::super::shared::{STDOUT_DRAIN_GRACE, STREAM_WRITE_FAILED};
+use super::{Drain, SdkOut};
 use crate::commands::{Interrupted, ShutdownRequest};
 
 macro_rules! sdk_out_debug {

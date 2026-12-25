@@ -3,21 +3,25 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use anyhow::{Context, Result};
 use orno_core::error::ScriptError;
 use orno_core::events::Redactor;
-use orno_core::execution::sdk_protocol::ClientFrame as Incoming;
-use orno_core::script::ScriptEvent;
+use orno_core::execution::sdk_protocol::{ClientFrame as Incoming, EngineFrame};
+use orno_core::script::{ScriptEvent, ScriptRun};
 use orno_core::tool::CallbackReply;
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
-use super::channels::{ReplyReceiver, ReplySender};
+use super::super::sdk_out::SdkOut;
+use super::super::stdout_frame::{FrameGate, StdoutFrame};
+use super::channels::{ReplyChannels, ReplyReceiver, ReplySender};
 use super::deltas::prepare_call;
 use super::in_flight::InFlight;
 use super::session::Session;
-use super::sink::reserve_settlement;
-use super::{REPLY_BATCH, protocol_error, stdout_stopped};
+use super::settlement::{BridgeContext, SettleExit, await_cutoff};
+use super::sink::{SdkEventSink, reserve_settlement};
+use super::{CANCEL_SETTLE_GRACE, REPLY_BATCH, protocol_error, stdout_stopped};
 
 macro_rules! sdk_debug {
     ($($tt:tt)*) => {
@@ -25,10 +29,114 @@ macro_rules! sdk_debug {
     };
 }
 
-pub(super) struct BridgeContext<'a> {
-    pub(super) session: &'a mut Session,
-    pub(super) redactor: &'a Redactor,
-    pub(super) cutoff: Option<oneshot::Receiver<()>>,
+pub(in crate::commands::run) struct BridgeHandle {
+    pub(super) cutoff: Option<oneshot::Sender<()>>,
+    pub(super) task: tokio::task::JoinHandle<()>,
+    out: SdkOut,
+}
+
+impl BridgeHandle {
+    /// Signal bridge cutoff and await bounded drain (`min(now + CANCEL_SETTLE_GRACE, shutdown_deadline)`),
+    /// observing signal deadline updates immediately while waiting.
+    pub(in crate::commands::run) async fn drain(mut self) {
+        if let Some(cutoff) = self.cutoff.take() {
+            let _ = cutoff.send(());
+        }
+        let fallback = Instant::now() + CANCEL_SETTLE_GRACE;
+        let mut shutdown_rx = self.out.subscribe_shutdown_deadline();
+        loop {
+            let effective =
+                (*shutdown_rx.borrow_and_update()).map_or(fallback, |dl| fallback.min(dl));
+            tokio::select! {
+                biased;
+                res = &mut self.task => {
+                    drop(res);
+                    return;
+                },
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                },
+                () = tokio::time::sleep_until(effective) => {
+                    tracing::warn!(
+                        target: "orno::commands::run::sdk",
+                        "SDK bridge did not exit within cutoff drain grace; aborting"
+                    );
+                    self.task.abort();
+                    drop((&mut self.task).await);
+                    return;
+                },
+            }
+        }
+    }
+}
+
+impl Drop for BridgeHandle {
+    fn drop(&mut self) {
+        if let Some(cutoff) = self.cutoff.take() {
+            let _ = cutoff.send(());
+        }
+        if !self.task.is_finished() {
+            self.task.abort();
+        }
+    }
+}
+
+impl Session {
+    pub(in crate::commands::run) fn start_managed(
+        self,
+        redactor: Arc<Redactor>,
+        sink: Arc<SdkEventSink>,
+    ) -> Result<(ScriptRun, BridgeHandle)> {
+        let started = StdoutFrame::json(&EngineFrame::Started, FrameGate::None)?;
+        self.out
+            .enqueue_line(started)
+            .context("queuing the SDK started frame")?;
+        let out = self.out.clone();
+        let (events, receiver) = mpsc::unbounded_channel();
+        let (cutoff_tx, cutoff_rx) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            self.run_bridge_task(events, redactor, sink, cutoff_rx)
+                .await;
+        });
+        let handle = BridgeHandle {
+            cutoff: Some(cutoff_tx),
+            task,
+            out,
+        };
+        Ok((ScriptRun::external(receiver), handle))
+    }
+
+    async fn run_bridge_task(
+        mut self,
+        events: mpsc::UnboundedSender<ScriptEvent>,
+        redactor: Arc<Redactor>,
+        sink: Arc<SdkEventSink>,
+        cutoff: oneshot::Receiver<()>,
+    ) {
+        let ReplyChannels {
+            sender,
+            mut candidates,
+            mut immediate,
+        } = std::mem::take(&mut self.replies);
+        let channels = BridgeChannels {
+            events,
+            sender,
+            redactor: Arc::clone(&redactor),
+        };
+        let mut ctx = BridgeContext {
+            session: &mut self,
+            redactor: redactor.as_ref(),
+            cutoff: Some(cutoff),
+        };
+        let mut replies = ReplyReceiver {
+            sink: &sink,
+            candidates: &mut candidates,
+            immediate: &mut immediate,
+        };
+        run_bridge(&mut ctx, &channels, &mut replies).await;
+    }
 }
 
 pub(super) struct BridgeChannels {
@@ -45,21 +153,6 @@ enum BridgeExit {
 enum NextStep {
     Request(Incoming),
     Cutoff,
-}
-
-pub(super) enum SettleExit {
-    Done(Result<(), ScriptError>),
-    Cutoff,
-}
-
-pub(super) async fn await_cutoff(cutoff: &mut Option<oneshot::Receiver<()>>) {
-    match cutoff {
-        Some(rx) => {
-            let _ = rx.await;
-            *cutoff = None;
-        },
-        None => std::future::pending::<()>().await,
-    }
 }
 
 pub(super) async fn run_bridge(

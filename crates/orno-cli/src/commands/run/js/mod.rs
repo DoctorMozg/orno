@@ -14,12 +14,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Result, bail, ensure};
 use orno_core::agent::loop_agent::LoopHooks;
 use orno_core::events::{Redactor, StreamingSink};
-use orno_core::execution::sdk_protocol::RefusalKind;
 use orno_core::execution::{ReplayTape, ScriptRunOutcome, TapeHost, new_run_id};
 use orno_core::pipeline::PipelineSpec;
 use orno_core::script::ScriptVm;
 use orno_core::tool::CallbackHub;
 
+use super::shared::STREAM_WRITE_FAILED;
+#[cfg(test)]
+use super::shared::SdkRefusal;
 use super::{RunFlags, sdk, secrets};
 use crate::commands::{
     Interrupted, ShutdownSignals, emit_interrupted, progress::with_progress,
@@ -27,35 +29,6 @@ use crate::commands::{
 };
 use managed::run_prepared;
 pub use sdk_entry::run_sdk;
-
-/// The SDK and file runner both fail when their output stream loses frames.
-pub(super) const STREAM_WRITE_FAILED: &str =
-    "event stream write failed (downstream closed?); run output is incomplete";
-
-/// Typed pre-start refusal emitted as `EngineFrame::Refused` before `started`.
-#[derive(Debug)]
-pub(super) struct SdkRefusal {
-    pub kind: RefusalKind,
-    pub message: String,
-}
-
-impl std::fmt::Display for SdkRefusal {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.message)
-    }
-}
-
-impl std::error::Error for SdkRefusal {}
-
-fn sdk_refusal(kind: RefusalKind, message: impl Into<String>) -> anyhow::Error {
-    let message = message.into();
-    let message = if message.trim().is_empty() {
-        "***".to_owned()
-    } else {
-        message
-    };
-    anyhow::Error::new(SdkRefusal { kind, message })
-}
 
 fn clock_now_ms() -> f64 {
     let since_epoch = SystemTime::now()

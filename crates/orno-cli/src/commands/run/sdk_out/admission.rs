@@ -5,13 +5,15 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, PoisonError};
 
 use anyhow::{Context, Result, bail};
+use serde::Serialize;
 use tokio::sync::{OwnedSemaphorePermit, TryAcquireError, oneshot};
 use tokio::time::{Instant, sleep_until};
 
-use super::super::sdk::StdoutFrame;
+use super::super::shared::STDOUT_DRAIN_GRACE;
+use super::super::stdout_frame::{FrameGate, StdoutFrame, stdout_timeout};
 use super::{
-    QueuedFrame, QueuedFrames, STDOUT_DRAIN_GRACE, SdkOut, SettlementAdmission, SettlementFrames,
-    WriteReceipt, mark_broken_locked,
+    QueuedFrame, QueuedFrames, SdkOut, SettlementAdmission, SettlementFrames, WriteReceipt,
+    mark_broken_locked,
 };
 
 macro_rules! sdk_out_warn {
@@ -24,7 +26,15 @@ impl SdkOut {
     #[cfg(test)]
     pub(in crate::commands::run) fn enqueue(&self, mut line: Vec<u8>) {
         line.push(b'\n');
-        drop(self.enqueue_line(StdoutFrame::new(line, super::super::sdk::FrameGate::None)));
+        drop(self.enqueue_line(StdoutFrame::new(line, FrameGate::None)));
+    }
+
+    pub(in crate::commands::run) fn send_json(
+        &self,
+        message: &impl Serialize,
+    ) -> Result<WriteReceipt> {
+        let frame = StdoutFrame::json(message, FrameGate::None)?;
+        Ok(self.enqueue_frame(frame)?)
     }
 
     pub(in crate::commands::run) fn enqueue_line(&self, frame: StdoutFrame) -> io::Result<()> {
@@ -112,7 +122,7 @@ impl SdkOut {
                     return permit.map_err(|_| io::ErrorKind::BrokenPipe.into());
                 },
                 () = sleep_until(effective) => {
-                    let error = super::super::sdk::stdout_timeout();
+                    let error = stdout_timeout();
                     let marked = {
                         let mut queue = self.0.lines.lock().unwrap_or_else(PoisonError::into_inner);
                         !queue.closed_clean
@@ -129,7 +139,7 @@ impl SdkOut {
                 },
                 changed = shutdown_rx.changed() => {
                     if changed.is_err() {
-                        return Err(super::super::sdk::stdout_timeout());
+                        return Err(stdout_timeout());
                     }
                 },
             }

@@ -5,7 +5,7 @@ use super::*;
 #[tokio::test]
 async fn settlement_batch_enforces_existing_stdout_byte_cap() {
     const FULL: usize = b"first\nevent\ntail\nreply\n".len();
-    let frame = |line: &[u8]| StdoutFrame::new(line.to_vec(), sdk::FrameGate::None);
+    let frame = |line: &[u8]| StdoutFrame::new(line.to_vec(), FrameGate::None);
 
     for cap in [FULL, FULL - 1] {
         let (out, buffer, resume) = pause_writer_at_event_flush(cap, frame(b"first\n")).await;
@@ -76,7 +76,7 @@ async fn pause_writer_at_event_flush(
 /// A check made before the lock could go stale while the commit waits for its turn.
 #[tokio::test]
 async fn settlement_is_arbitrated_under_the_queue_lock() {
-    let frame = |line: &[u8]| StdoutFrame::new(line.to_vec(), sdk::FrameGate::None);
+    let frame = |line: &[u8]| StdoutFrame::new(line.to_vec(), FrameGate::None);
     // The writer is parked in its flush, so nobody else can hold the lock.
     let (out, _buffer, resume) = pause_writer_at_event_flush(1024, frame(b"first\n")).await;
     let admission = SettlementAdmission {

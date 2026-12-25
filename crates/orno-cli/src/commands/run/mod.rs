@@ -1,22 +1,29 @@
-//! `orno run <pipeline.js>`: load the script, resolve env and secrets, run it
-//! and stream every event as NDJSON on stdout.
+//! `orno run` and `orno sdk-run`: load pipelines, resolve env and secrets, and stream events.
 //!
 //! Sub-modules:
-//! - `js`        — the run itself: planning, wiring, the signal race
-//! - `js_tape`   — `--record` / `--resume` recordings
-//! - `mcp`       — MCP startup failure reporting
-//! - `sdk_hooks` — loop hooks answered by the SDK host
-//! - `sdk_out`   — ordered, bounded SDK stdout queue drained by one writer thread
-//! - `secrets`   — dotenv parsing, inline `-e` handling, `resolve_declared`
-//! - `transport` — `GenAiTransport` and the test transport escape hatch
+//! - `shared`       — leaf constants and refusal types shared across run modules
+//! - `stdout_frame` — serialized SDK stdout frame and non-blocking write loop
+//! - `file_output`  — isolated file-mode stdout sink with terminal flush grace
+//! - `js`           — live/resume/replay orchestration for file and SDK runs
+//! - `js_tape`      — `--record` / `--resume` recording setup and admission
+//! - `mcp`          — MCP startup failure and interrupt reporting
+//! - `sdk`          — SDK bridge, settlement engine, reply privacy, and wire repair
+//! - `sdk_hooks`    — loop hooks answered by the SDK host
+//! - `sdk_out`      — ordered, bounded SDK stdout queue drained by one writer thread
+//! - `secrets`      — dotenv parsing, inline `-e` handling, `resolve_declared`, and redaction
+//! - `transport`    — `GenAiTransport` and the test transport escape hatch
 
+mod file_output;
 pub(crate) mod js;
 mod js_tape;
 mod mcp;
 mod sdk;
 mod sdk_hooks;
 mod sdk_out;
+mod sdk_stdout;
 pub(crate) mod secrets;
+mod shared;
+mod stdout_frame;
 pub(super) mod transport;
 
 use std::path::PathBuf;

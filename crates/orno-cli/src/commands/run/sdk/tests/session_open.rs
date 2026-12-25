@@ -1,8 +1,6 @@
-//! Sessions that cannot open.
+//! In-process tests for `Session::open_with_reader` failure and handshake paths.
 
 use super::*;
-
-const SESSION_OPEN_CASE_ENV: &str = "ORNO_TEST_SDK_SESSION_OPEN_CASE";
 
 struct ReadySignalWriter {
     captured: CapturedFrames,
@@ -26,11 +24,14 @@ impl Write for ReadySignalWriter {
     }
 }
 
-struct BlockedReadyWriter(std::sync::mpsc::Receiver<()>);
+struct BlockedReadyWriter {
+    release: std::sync::mpsc::Receiver<()>,
+    _exited: std::sync::mpsc::Sender<()>,
+}
 
 impl Write for BlockedReadyWriter {
     fn write(&mut self, _bytes: &[u8]) -> io::Result<usize> {
-        let _ = self.0.recv();
+        let _ = self.release.recv();
         Err(io::ErrorKind::BrokenPipe.into())
     }
 
@@ -39,16 +40,64 @@ impl Write for BlockedReadyWriter {
     }
 }
 
+/// Holds stdin open until its paired sender drops, then reports EOF.
+struct HeldStdin {
+    release: std::sync::mpsc::Receiver<()>,
+    _exited: std::sync::mpsc::Sender<()>,
+}
+
+impl io::Read for HeldStdin {
+    fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+        let _ = self.release.recv();
+        Ok(0)
+    }
+}
+
+struct BlockingHandle {
+    release: Option<std::sync::mpsc::Sender<()>>,
+    exited: std::sync::mpsc::Receiver<()>,
+}
+
+impl BlockingHandle {
+    fn release_and_wait(mut self, label: &str) {
+        drop(self.release.take());
+        assert!(
+            matches!(
+                self.exited.recv_timeout(STEP_BOUND),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+            ),
+            "{label} thread did not exit after release"
+        );
+    }
+}
+
+impl Drop for BlockingHandle {
+    fn drop(&mut self) {
+        drop(self.release.take());
+    }
+}
+
 fn session_open_out(
     case: &str,
     captured: CapturedFrames,
     ready_tx: oneshot::Sender<()>,
-) -> (SdkOut, Option<std::sync::mpsc::Sender<()>>) {
+) -> (SdkOut, Option<BlockingHandle>) {
     if case == "broken_timeout" {
         let (release, wait) = std::sync::mpsc::channel();
-        let out = SdkOut::new(BlockedReadyWriter(wait), 4096).expect("writer");
+        let (exited_tx, exited_rx) = std::sync::mpsc::channel();
+        let writer = BlockedReadyWriter {
+            release: wait,
+            _exited: exited_tx,
+        };
+        let out = SdkOut::new(writer, 4096).expect("writer");
         out.set_deadline(tokio::time::Instant::now());
-        return (out, Some(release));
+        return (
+            out,
+            Some(BlockingHandle {
+                release: Some(release),
+                exited: exited_rx,
+            }),
+        );
     }
     let (cap, signaled, fail_all) = match case {
         "broken_before_ready" => (4096, None, true),
@@ -63,12 +112,12 @@ fn session_open_out(
     (SdkOut::new(writer, cap).expect("writer"), None)
 }
 
-async fn run_session_open_child(case: &str) {
+async fn run_session_open_case(case: &str, stdin_payload: Option<&str>) {
     let (hub, calls) = CallbackHub::new();
     let (cancel_handle, cancel_signal) = cancel_pair();
     let captured = CapturedFrames::default();
     let (ready_tx, ready_rx) = oneshot::channel();
-    let (out, release) = session_open_out(case, captured.clone(), ready_tx);
+    let (out, writer_handle) = session_open_out(case, captured.clone(), ready_tx);
     let ready_env = BTreeMap::from([("TARGET".to_owned(), "alpha".to_owned())]);
     let inputs = SessionOpen {
         out: out.clone(),
@@ -78,9 +127,27 @@ async fn run_session_open_child(case: &str) {
         run_id: "run_open_test".to_owned(),
         ready_env: Some(&ready_env),
     };
-    let mut open = Box::pin(Session::open_with(inputs));
+    let (reader, stdin_handle): (Box<dyn BufRead + Send>, Option<BlockingHandle>) =
+        if let Some(payload) = stdin_payload {
+            (Box::new(io::Cursor::new(payload.as_bytes().to_vec())), None)
+        } else {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (exited_tx, exited_rx) = std::sync::mpsc::channel();
+            let stdin = HeldStdin {
+                release: rx,
+                _exited: exited_tx,
+            };
+            (
+                Box::new(BufReader::new(stdin)),
+                Some(BlockingHandle {
+                    release: Some(tx),
+                    exited: exited_rx,
+                }),
+            )
+        };
+    let mut open = Box::pin(Session::open_with_reader(inputs, reader));
     if matches!(case, "interrupted" | "broken_after_ready") {
-        beside(open.as_mut(), "open_with", ready_rx)
+        beside(open.as_mut(), "open_with_reader", ready_rx)
             .await
             .expect("ready flushed");
         if case == "interrupted" {
@@ -91,9 +158,15 @@ async fn run_session_open_child(case: &str) {
     }
     let result = tokio::time::timeout(STEP_BOUND, open)
         .await
-        .expect("open_with completes");
+        .expect("open_with_reader completes");
     assert_session_open_result(case, result, &captured);
-    drop(release);
+    drop(out);
+    if let Some(handle) = stdin_handle {
+        handle.release_and_wait("stdin reader");
+    }
+    if let Some(handle) = writer_handle {
+        handle.release_and_wait("stdout writer");
+    }
 }
 
 fn assert_invalid_start_error(case: &str, inner: &anyhow::Error) {
@@ -148,62 +221,9 @@ fn assert_session_open_result(
     }
 }
 
-fn spawn_pipe_reader(
-    mut pipe: impl io::Read + Send + 'static,
-) -> std::sync::mpsc::Receiver<Vec<u8>> {
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        drop(pipe.read_to_end(&mut buf));
-        drop(tx.send(buf));
-    });
-    rx
-}
-
-fn run_session_open_case(test_name: &str, case: &str, stdin_payload: Option<&str>) {
-    let mut child = Command::new(std::env::current_exe().expect("test binary"))
-        .args(["--exact", test_name, "--nocapture"])
-        .env(SESSION_OPEN_CASE_ENV, case)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn session open child");
-    let mut stdin = child.stdin.take();
-    let stdout_rx = spawn_pipe_reader(child.stdout.take().expect("child stdout"));
-    let stderr_rx = spawn_pipe_reader(child.stderr.take().expect("child stderr"));
-    let mut guard = SdkTestChildGuard::new(child);
-    if let Some(payload) = stdin_payload {
-        if !payload.is_empty() {
-            writeln!(stdin.as_mut().expect("stdin"), "{payload}").expect("write stdin");
-        }
-        drop(stdin.take());
-    }
-    let status = guard.wait_bounded(STEP_BOUND);
-    drop(stdin);
-    let stdout = stdout_rx
-        .recv_timeout(STEP_BOUND)
-        .expect("bounded stdout read");
-    let stderr = stderr_rx
-        .recv_timeout(STEP_BOUND)
-        .expect("bounded stderr read");
-    let stdout = String::from_utf8_lossy(&stdout);
-    // libtest also succeeds when the name matches no test at all.
-    assert!(
-        status.success() && stdout.contains("test result: ok. 1 passed;"),
-        "case {case} failed:\n{stdout}\n{}",
-        String::from_utf8_lossy(&stderr)
-    );
-}
-
 #[tokio::test]
 async fn sdk_session_open_with_distinguishes_interrupted_disconnected_broken_output_and_invalid_start()
  {
-    if let Ok(case) = std::env::var(SESSION_OPEN_CASE_ENV) {
-        run_session_open_child(&case).await;
-        return;
-    }
-    let test_name = std::thread::current().name().expect("test name").to_owned();
     let cases: &[(&str, Option<&str>)] = &[
         ("interrupted", None),
         ("disconnected", Some("")),
@@ -213,11 +233,42 @@ async fn sdk_session_open_with_distinguishes_interrupted_disconnected_broken_out
         ("invalid_json", Some("{not json\n")),
         (
             "unknown_hook",
-            Some(r#"{"type":"start","plan":{},"env":{},"secrets":{},"hooks":["before_dinner"]}"#),
+            Some(
+                "{\"type\":\"start\",\"plan\":{},\"env\":{},\"secrets\":{},\"hooks\":[\"before_dinner\"]}\n",
+            ),
         ),
-        ("non_start", Some(r#"{"type":"finish"}"#)),
+        ("non_start", Some("{\"type\":\"finish\"}\n")),
     ];
     for (case, stdin_payload) in cases {
-        run_session_open_case(&test_name, case, *stdin_payload);
+        run_session_open_case(case, *stdin_payload).await;
     }
+}
+
+#[tokio::test]
+async fn sdk_session_open_with_reader_accepts_valid_start_in_process() {
+    let (hub, calls) = CallbackHub::new();
+    let (_cancel_handle, cancel_signal) = cancel_pair();
+    let captured = CapturedFrames::default();
+    let out = SdkOut::new(captured.clone(), 4096).expect("writer");
+    let inputs = SessionOpen {
+        out,
+        callbacks: hub,
+        callback_calls: calls,
+        cancel: &cancel_signal,
+        run_id: "run_valid_open".to_owned(),
+        ready_env: None,
+    };
+    let payload = concat!(
+        r#"{"type":"start","plan":{"budget":{"max_agent_calls":1,"timeout_secs":5}},"#,
+        r#""env":{"MODE":"ci"},"secrets":{}}"#,
+        "\n"
+    );
+    let (session, start) = Session::open_with_reader(inputs, io::Cursor::new(payload.as_bytes()))
+        .await
+        .expect("valid start must open session");
+    assert_eq!(session.run_id, "run_valid_open");
+    assert_eq!(start.env.get("MODE").map(String::as_str), Some("ci"));
+    let ready: Value = serde_json::from_slice(&captured.0.lock().unwrap()).expect("ready frame");
+    assert_eq!(ready["type"], "ready");
+    assert_eq!(ready["run_id"], "run_valid_open");
 }

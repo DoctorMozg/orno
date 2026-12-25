@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::commands::Interrupted;
+use crate::commands::run::sdk;
 
 #[test]
 fn enqueue_over_cap_during_shutdown_does_not_break_the_drain() {
@@ -170,8 +171,7 @@ async fn assert_signal_bounds_permit_exhaustion_and_drain_guard() {
         "reserve_event must park when all 256 permits are held"
     );
     let shutdown = ShutdownRequest::new();
-    shutdown.first.set(Some(ShutdownSignal::Terminate));
-    shutdown.handle.cancel();
+    shutdown.trigger(ShutdownSignal::Terminate);
     let signal_at = Instant::now();
     out.trigger_shutdown();
 

@@ -11,9 +11,9 @@ use orno_core::execution::{
     ScriptTape, new_run_id,
 };
 
-use super::super::mcp::{
-    FileOutput, check_startup_output, report_startup_failure, report_startup_interrupt,
-};
+use super::super::file_output::FileOutput;
+use super::super::mcp::{check_startup_output, report_startup_failure, report_startup_interrupt};
+use super::super::shared::STREAM_WRITE_FAILED;
 use super::super::transport::try_test_transport;
 use super::super::{RunFlags, runner_config, sdk};
 use super::sdk_replay::{ManagedBridgeSlots, finish_sdk_outcome};
@@ -21,9 +21,7 @@ use super::tape::{
     AdmittedTape, ManagedRecorderInputs, SdkPreflightFailure, admit_managed_tape,
     handle_sdk_preflight_failure, open_managed_recorder,
 };
-use super::{
-    Prepared, Runtime, STREAM_WRITE_FAILED, StartupAbort, clock_now_ms, finish_script_run,
-};
+use super::{Prepared, Runtime, StartupAbort, clock_now_ms, finish_script_run};
 use crate::commands::{ShutdownRequest, ShutdownSignals, progress::with_progress};
 
 pub(super) async fn run_prepared(
@@ -155,7 +153,7 @@ pub(super) async fn run_managed(
     };
 
     if has_pii {
-        crate::suppress_mcp_dependency_tracing();
+        crate::tracing_setup::suppress_mcp_dependency_tracing();
     }
     let started_at = tokio::time::Instant::now();
     if let Some(out) = &sdk_out {

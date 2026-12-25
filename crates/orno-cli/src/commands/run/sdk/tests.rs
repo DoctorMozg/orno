@@ -42,11 +42,11 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc::{self, UnboundedReceiver};
 use tokio::sync::oneshot;
 
-use super::bridge::{BridgeContext, SettleExit};
 use super::channels::{BridgeReply, ReplyChannels, ReplyReceiver, ReplySender};
 use super::deltas::{callback_frame, prepare_call};
 use super::in_flight::{AgentCall, BridgeWrite, InFlight, PendingCall, ReplyPhase, ReplyWindow};
 use super::session::DiagnosticPolicy;
+use super::settlement::{BridgeContext, SettleExit};
 use super::sink::{SettlementSlot, reserve_settlement};
 use super::{
     BridgeHandle, CANCEL_SETTLE_GRACE, FrameGate, STDOUT_STOPPED, ScriptRunOutcome, SdkEventSink,

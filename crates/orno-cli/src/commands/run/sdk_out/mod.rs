@@ -9,19 +9,19 @@ use std::io::{self, Write};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::thread;
+#[cfg(test)]
 use std::time::Duration;
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot, watch};
 use tokio::time::Instant;
 
-use super::sdk::{StdoutFrame, open_stdout};
+use super::shared::STDOUT_DRAIN_GRACE;
+use super::stdout_frame::{StdoutFrame, open_stdout};
 pub(super) use drain::DrainGuard;
 use writer::{WriterExitGuard, write_lines};
 
 /// Queued-but-unwritten byte cap for SDK stdout (64 MiB).
 pub(super) const SDK_OUT_MAX_QUEUED_BYTES: usize = 64 * 1024 * 1024;
-/// How long shutdown waits for the writer to drain (5 s).
-pub(super) const STDOUT_DRAIN_GRACE: Duration = Duration::from_secs(5);
 
 // Reserve event capacity separately so live bridge frames can join a busy FIFO.
 const EVENT_CAPACITY: usize = 256;

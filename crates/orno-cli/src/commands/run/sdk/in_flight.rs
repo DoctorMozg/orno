@@ -15,18 +15,22 @@ use tokio::time::Instant;
 
 use super::super::sdk_hooks::SdkHooks;
 use super::super::sdk_out::SdkOut;
+use super::super::stdout_frame::{FrameGate, StdoutFrame};
 use super::channels::{BridgeReply, ReplyReceiver};
 use super::deltas::{SdkDeltas, callback_frame};
-use super::frame::{FrameGate, StdoutFrame};
 use super::reply_privacy::{StructuredReply, protect_protocol_failure};
 use super::session::DiagnosticPolicy;
-use super::settlement::CommitError;
 use super::{protocol_error, stdout_stopped, wait_for_flush};
 
 macro_rules! sdk_debug {
     ($($tt:tt)*) => {
         tracing::event!(target: "orno::commands::run::sdk", tracing::Level::DEBUG, $($tt)*)
     };
+}
+
+pub(super) enum CommitError {
+    ProtocolFailure(String),
+    Other(anyhow::Error),
 }
 
 /// Calls whose replies have yet to be written, keyed by call id.

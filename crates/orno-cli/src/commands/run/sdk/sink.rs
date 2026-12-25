@@ -12,8 +12,9 @@ use orno_core::script::ExternalSettlement;
 use tokio::sync::OwnedSemaphorePermit;
 
 use super::super::sdk_out::SdkOut;
-use super::frame::{FrameGate, StdoutFrame};
+use super::super::stdout_frame::{FrameGate, StdoutFrame};
 use super::stdout_stopped;
+use crate::commands::INTERRUPTED_FAILED_NODE;
 
 pub(in crate::commands::run) struct SdkEventSink {
     pub(super) out: SdkOut,
@@ -118,12 +119,13 @@ impl EventSink for SdkEventSink {
             if terminal.finished {
                 return;
             }
-            let interrupted =
-                !*ok && error.is_none() && failed_nodes.iter().any(|id| id == "<interrupted>");
+            let interrupted = !*ok
+                && error.is_none()
+                && failed_nodes.iter().any(|id| id == INTERRUPTED_FAILED_NODE);
             failed_nodes.clone_from(&terminal.failed_nodes);
             if interrupted {
-                failed_nodes.retain(|id| id != "<interrupted>");
-                failed_nodes.push("<interrupted>".to_owned());
+                failed_nodes.retain(|id| id != INTERRUPTED_FAILED_NODE);
+                failed_nodes.push(INTERRUPTED_FAILED_NODE.to_owned());
             }
         }
         let result = async {
