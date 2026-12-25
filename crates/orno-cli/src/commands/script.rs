@@ -409,7 +409,11 @@ pub(in crate::commands) mod workspace_loader_tests {
     async fn check_file_loader(delegated: bool, git: bool) {
         if !in_loader_child() {
             let dir = tempfile::tempdir().expect("create an isolated process workspace");
-            loader_child(dir.path()).assert().success();
+            // libtest also succeeds when the name matches no test at all.
+            loader_child(dir.path())
+                .assert()
+                .success()
+                .stdout(predicates::str::contains("test result: ok. 1 passed;"));
             return;
         }
 

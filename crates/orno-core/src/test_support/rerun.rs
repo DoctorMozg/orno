@@ -2,7 +2,7 @@
 //! process environment: `std::env::set_var` is unsafe while other tests run.
 
 use std::ffi::OsStr;
-use std::process::Command;
+use std::process::{Command, Output};
 
 /// Tells a test that it is the rerun, so it does the checks instead of starting another.
 const RERUN: &str = "ORNO_TEST_RERUN";
@@ -31,12 +31,24 @@ pub(crate) fn is_rerun() -> bool {
 
 /// Run `test` alone in a new process with `env` added, and require that it ran and passed.
 pub(crate) fn with_env(test: &str, env: &[(&str, &OsStr)]) {
-    let out = Command::new(std::env::current_exe().expect("test binary"))
-        .args(["--exact", test, "--nocapture"])
+    let out = command(test)
         .envs(env.iter().copied())
-        .env(RERUN, "1")
         .output()
         .expect("start the test again");
+    assert_passed(test, &out);
+}
+
+/// The command that runs `test` alone, for callers that need a deadline or their own pipes.
+pub(crate) fn command(test: &str) -> Command {
+    let mut command = Command::new(std::env::current_exe().expect("test binary"));
+    command
+        .args(["--exact", test, "--nocapture"])
+        .env(RERUN, "1");
+    command
+}
+
+/// Require that a run of [`command`] found `test` and that it passed.
+pub(crate) fn assert_passed(test: &str, out: &Output) {
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     // libtest also succeeds when the name matches no test at all.
