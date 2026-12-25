@@ -13,7 +13,7 @@
 //!
 //! `mod.rs` owns the struct and constructors, `privacy.rs` and `messages.rs`
 //! provider-request and message privacy protection, `policy/` the effect gate
-//! and parse retry, `run.rs` the loop, `turns/` the seeded history and
+//! and parse retry, `run/` the loop, `turns/` the seeded history and
 //! transcript, `compaction/` history overflow, and `hooks.rs` the embedder hooks.
 
 mod compaction;
