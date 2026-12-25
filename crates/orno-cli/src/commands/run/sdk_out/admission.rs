@@ -11,8 +11,9 @@ use tokio::time::{Instant, sleep_until};
 
 use super::super::shared::STDOUT_DRAIN_GRACE;
 use super::super::stdout_frame::{FrameGate, StdoutFrame, stdout_timeout};
-use super::{
-    QueuedFrame, QueuedFrames, SdkOut, SettlementAdmission, SettlementFrames, WriteReceipt,
+use super::queue::SdkOut;
+use super::writer::{
+    QueuedFrame, QueuedFrames, SettlementAdmission, SettlementFrames, WriteReceipt,
     mark_broken_locked,
 };
 

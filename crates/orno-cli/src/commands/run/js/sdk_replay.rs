@@ -7,9 +7,10 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use orno_core::error::ScriptError;
 use orno_core::events::Redactor;
+use orno_core::execution::sdk_host;
 use orno_core::execution::sdk_protocol::{RefusalKind, StartRequest};
 use orno_core::execution::{
-    ReplayHooks, ReplayTape, ScriptRunInputs, ScriptRunOutcome, ScriptRunner, TapeHeader, TapeHost,
+    ReplayHooks, ReplayTape, ScriptRunInputs, ScriptRunOutcome, ScriptRunner, TapeHost,
     masked_secrets,
 };
 use orno_core::node::NodeRegistry;
@@ -18,10 +19,8 @@ use orno_core::script::ScriptRun;
 use serde_json::Value;
 
 use super::super::sdk_out::SdkOut;
-use super::super::shared::{replay_run_inputs, sdk_refusal};
+use super::super::shared::{check_run_outcome, replay_run_inputs, sdk_refusal};
 use super::super::{RunFlags, runner_config, sdk, secrets};
-use super::check_run_outcome;
-use super::tape::check_sdk_playback;
 use crate::commands::ShutdownRequest;
 
 pub(super) struct PreparedSdkReplay {
@@ -40,23 +39,8 @@ fn check_replay_admission(
     plan: &PipelineSpec,
     env: &BTreeMap<String, String>,
 ) -> Result<()> {
-    check_sdk_playback(tape, host, plan.workflow.as_deref())?;
-    if tape.header().policy_digest != TapeHeader::policy_digest(plan) {
-        return Err(sdk_refusal(
-            RefusalKind::TapeIdentity,
-            "recording middleware policy does not match the pipeline",
-        ));
-    }
-    if env != &tape.header().env {
-        return Err(sdk_refusal(
-            RefusalKind::TapeIdentity,
-            "recording environment does not match the start request",
-        ));
-    }
-    if let Some(refusal) = tape.header().refused.as_ref() {
-        return Err(sdk_refusal(refusal.kind, refusal.message.clone()));
-    }
-    Ok(())
+    sdk_host::check_replay_admission(tape, host, plan, env)
+        .map_err(|(kind, msg)| sdk_refusal(kind, msg))
 }
 
 pub(super) fn validate_sdk_plan(

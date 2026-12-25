@@ -11,16 +11,16 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Result, ensure};
 use orno_core::events::{Redactor, StreamingSink};
-use orno_core::execution::{ScriptRunOutcome, new_run_id};
+use orno_core::execution::new_run_id;
 use orno_core::pipeline::PipelineSpec;
 
 #[cfg(test)]
 use super::sdk;
-use super::shared::STREAM_WRITE_FAILED;
+pub(crate) use super::shared::finish_script_run;
 #[cfg(test)]
-use super::shared::SdkRefusal;
+use super::shared::{SdkRefusal, check_run_outcome};
 use super::{RunFlags, secrets};
 use crate::commands::{
     Interrupted, ShutdownSignals, emit_interrupted, progress::with_progress,
@@ -84,28 +84,6 @@ pub async fn run_script(path: &Path, flags: RunFlags) -> Result<()> {
     ))
     .await
     .map_err(|error| secrets::redacted_error(&setup_redactor.combined_with(&redactor), error))
-}
-
-/// A failed run exits 1 with the reason `run_finished` carries; a broken
-/// stdout is reported first because the stream is then incomplete.
-pub(crate) fn finish_script_run(
-    streaming_sink: &StreamingSink,
-    outcome: &ScriptRunOutcome,
-) -> Result<()> {
-    if streaming_sink.is_broken() {
-        bail!(STREAM_WRITE_FAILED);
-    }
-    check_run_outcome(outcome)
-}
-
-fn check_run_outcome(outcome: &ScriptRunOutcome) -> Result<()> {
-    if outcome.ok {
-        return Ok(());
-    }
-    match &outcome.error {
-        Some(error) => bail!("run failed: {error}"),
-        None => bail!("run failed"),
-    }
 }
 
 #[cfg(test)]

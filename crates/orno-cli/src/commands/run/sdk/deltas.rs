@@ -1,27 +1,20 @@
-//! Streaming text delta observer, callback frame shaping, and incoming call preparation.
+//! Streaming text delta observer and callback frame shaping.
 
-use std::collections::HashMap;
 use std::num::NonZeroU64;
 use std::sync::{Arc, Mutex};
 
-use anyhow::{Context, Result, ensure};
-use orno_core::agent::cancel_pair;
-use orno_core::events::{CallMetadata, DeltaRedactor, RedactionSnapshot, Redactor};
-use orno_core::execution::sdk_protocol::{Call, EngineFrame};
+use anyhow::{Context, Result};
+use orno_core::events::{DeltaRedactor, RedactionSnapshot, Redactor};
+use orno_core::execution::sdk_host::encode_frame;
+use orno_core::execution::sdk_protocol::EngineFrame;
 use orno_core::llm::{StreamDelta, StreamObserver};
 use orno_core::middleware::privacy::Boundary;
-use orno_core::node::CallControls;
-use orno_core::script::{CallRequest, HostCall, HostKind};
 use orno_core::tool::{CallbackCall, CallbackHub};
 use serde_json::Value;
 
 use super::super::sdk_out::SdkOut;
 use super::super::stdout_frame::{FrameGate, StdoutFrame};
 use super::STDOUT_STOPPED;
-use super::channels::ReplySender;
-use super::in_flight::{AgentCall, PendingCall};
-use super::session::Session;
-use super::wire_repair::encode_frame;
 
 macro_rules! sdk_debug {
     ($($tt:tt)*) => {
@@ -37,6 +30,20 @@ pub(super) struct SdkDeltas {
 }
 
 impl SdkDeltas {
+    pub(super) fn new(
+        id: NonZeroU64,
+        node_id: Arc<str>,
+        out: SdkOut,
+        redactor: Arc<Redactor>,
+    ) -> Self {
+        Self {
+            id,
+            node_id,
+            out,
+            redactor: Mutex::new(Some(DeltaRedactor::new(redactor))),
+        }
+    }
+
     fn send_text(&self, snapshot: &RedactionSnapshot<'_>, text: &str) -> Result<bool> {
         if text.is_empty() {
             return Ok(true);
@@ -61,7 +68,8 @@ impl SdkDeltas {
             snapshot,
             &EngineFrame::text_delta(self.id, &self.node_id, text),
             &["id", "kind", "text", "node_id", "type", "delta"],
-        )?;
+        )
+        .context("encoding SDK frame")?;
         Ok(line.map(|line| StdoutFrame::new(line, FrameGate::None)))
     }
 
@@ -137,93 +145,4 @@ pub(super) fn callback_frame(
         args: call.args,
         agent_node_id: call.agent_node_id,
     })
-}
-
-pub(super) fn prepare_call(
-    call: Call,
-    seq: &mut HashMap<String, u32>,
-    replies: ReplySender,
-    session: &Session,
-    redactor: &Arc<Redactor>,
-) -> Result<(HostCall, PendingCall)> {
-    let kind = HostKind::from(call.kind);
-    ensure!(
-        kind == HostKind::Agent || !call.stream,
-        "only agent calls stream"
-    );
-    ensure!(
-        kind == HostKind::Cmd || call.payload.is_object(),
-        "SDK call payload must be an object"
-    );
-    if matches!(kind, HostKind::Worktree | HostKind::Merge) {
-        ensure!(call.name == kind.as_str(), "invalid SDK operation name");
-    }
-    let ordinal = seq.entry(call.name.clone()).or_default();
-    *ordinal = ordinal
-        .checked_add(1)
-        .context("SDK call sequence exhausted")?;
-    let request = CallRequest {
-        kind,
-        name: call.name,
-        seq: *ordinal,
-        payload: call.payload,
-        metadata: CallMetadata {
-            phase: call.phase,
-            label: call.label,
-        },
-    };
-    let host_call = replies
-        .host_call(call.id, request)
-        .context("preparing SDK host call")?;
-    let mut pending = PendingCall {
-        kind,
-        node_id: Arc::from(host_call.node_id()),
-        structured_reply: (kind == HostKind::Agent)
-            .then(|| session.agent_structured_reply(&host_call.name))
-            .flatten(),
-        agent: None,
-    };
-    if kind != HostKind::Agent {
-        return Ok((host_call, pending));
-    }
-    let (controls, agent) = build_agent_controls(
-        call.id,
-        &pending.node_id,
-        call.stream,
-        &session.out,
-        redactor,
-    );
-    pending.agent = Some(agent);
-    Ok((host_call.with_controls(controls), pending))
-}
-
-fn build_agent_controls(
-    id: NonZeroU64,
-    node_id: &Arc<str>,
-    stream: bool,
-    out: &SdkOut,
-    redactor: &Arc<Redactor>,
-) -> (CallControls, AgentCall) {
-    let (handle, signal) = cancel_pair();
-    let deltas = stream.then(|| {
-        Arc::new(SdkDeltas {
-            id,
-            node_id: Arc::clone(node_id),
-            out: out.clone(),
-            redactor: Mutex::new(Some(DeltaRedactor::new(Arc::clone(redactor)))),
-        })
-    });
-    let controls = CallControls {
-        cancel: Some(signal),
-        stream: deltas
-            .clone()
-            .map(|deltas| -> Arc<dyn StreamObserver> { deltas }),
-    };
-    (
-        controls,
-        AgentCall {
-            cancel: handle,
-            deltas,
-        },
-    )
 }

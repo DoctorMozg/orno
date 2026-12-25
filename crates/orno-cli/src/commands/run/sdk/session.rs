@@ -8,11 +8,10 @@ use std::thread;
 
 use anyhow::{Context, Result, anyhow};
 use orno_core::agent::CancelSignal;
-use orno_core::execution::RunnerConfig;
+use orno_core::execution::sdk_host::{DiagnosticPolicy, StructuredReply};
 use orno_core::execution::sdk_protocol::{
     CAPABILITIES, ClientFrame as Incoming, EngineFrame, PROTOCOL, StartRequest,
 };
-use orno_core::middleware::ResolvedMiddleware;
 use orno_core::pipeline::PipelineSpec;
 use orno_core::tool::{CallbackCall, CallbackHub};
 use tokio::sync::{mpsc, oneshot};
@@ -20,7 +19,6 @@ use tokio::sync::{mpsc, oneshot};
 use super::super::sdk_hooks::SdkHooks;
 use super::super::sdk_out::SdkOut;
 use super::channels::ReplyChannels;
-use super::reply_privacy::StructuredReply;
 use super::{INPUT_QUEUE_CAPACITY, STDOUT_STOPPED, send};
 
 macro_rules! sdk_debug {
@@ -65,22 +63,6 @@ impl std::fmt::Debug for Session {
         f.debug_struct("Session")
             .field("run_id", &self.run_id)
             .finish_non_exhaustive()
-    }
-}
-
-pub(super) struct DiagnosticPolicy {
-    pub(super) default_middleware: ResolvedMiddleware,
-    pub(super) metadata_only: bool,
-    pub(super) max_output_bytes: usize,
-}
-
-impl Default for DiagnosticPolicy {
-    fn default() -> Self {
-        Self {
-            default_middleware: ResolvedMiddleware::default(),
-            metadata_only: false,
-            max_output_bytes: RunnerConfig::default().max_output_bytes,
-        }
     }
 }
 

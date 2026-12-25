@@ -4,19 +4,19 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::{Result, ensure};
-use orno_core::error::TapeError;
+use anyhow::Result;
 use orno_core::events::{EventSink, Redactor};
+use orno_core::execution::sdk_host::{
+    admit_workflow, check_playback_identity, check_policy_digest, check_tape_env,
+    scrub_preflight_message,
+};
 use orno_core::execution::sdk_protocol::{PreStartRefusal, RefusalKind};
 use orno_core::execution::{ReplayTape, TAPE_FORMAT_VERSION, TapeHeader, TapeHost, TapeRecorder};
 use orno_core::middleware::ResolvedMiddleware;
-use orno_core::middleware::privacy::{self, Boundary, Disposition, Payload};
 use orno_core::pipeline::PipelineSpec;
 use orno_core::script::ScriptVm;
 
-use super::super::js_tape::{
-    HeaderInputs, admit_workflow, check_tape_env, open_resume, start_recording, start_sdk_recording,
-};
+use super::super::js_tape::{HeaderInputs, open_resume, start_recording, start_sdk_recording};
 use super::super::shared::sdk_refusal;
 use super::super::{RunFlags, sdk};
 use crate::commands::ShutdownRequest;
@@ -26,11 +26,7 @@ pub(super) fn check_sdk_playback(
     host: TapeHost,
     workflow: Option<&str>,
 ) -> Result<()> {
-    tape.check_playback(host, workflow)
-        .map_err(|err| match err {
-            TapeError::Identity { reason, .. } => sdk_refusal(RefusalKind::TapeIdentity, reason),
-            other => sdk_refusal(RefusalKind::TapeIdentity, format!("{other:#}")),
-        })
+    check_playback_identity(tape, host, workflow).map_err(|(kind, msg)| sdk_refusal(kind, msg))
 }
 
 pub(super) struct AdmittedTape {
@@ -54,17 +50,15 @@ pub(super) async fn admit_file_tape(
         None
     };
     if let Some(tape) = &resume {
-        ensure!(
-            tape.header().policy_digest == policy_digest,
-            "recording middleware policy does not match the pipeline"
-        );
+        check_policy_digest(tape, policy_digest.as_deref()).map_err(anyhow::Error::msg)?;
     }
     let workflow = if flags.record.is_some() {
         admit_workflow(
             plan.workflow.as_deref(),
             &plan.default_middleware(),
             redactor,
-        )?
+        )
+        .map_err(anyhow::Error::msg)?
     } else {
         None
     };
@@ -101,17 +95,13 @@ pub(super) fn admit_sdk_tape(
     } else {
         None
     };
-    if let Some(tape) = &resume
-        && tape.header().policy_digest != policy_digest
-    {
-        return Err(sdk_refusal(
-            RefusalKind::TapeIdentity,
-            "recording middleware policy does not match the pipeline",
-        ));
+    if let Some(tape) = &resume {
+        check_policy_digest(tape, policy_digest.as_deref())
+            .map_err(|msg| sdk_refusal(RefusalKind::TapeIdentity, msg))?;
     }
     if has_record || resume.is_some() {
         check_tape_env(env, &plan.default_middleware(), redactor)
-            .map_err(|err| sdk_refusal(RefusalKind::TapePrivacy, format!("{err:#}")))?;
+            .map_err(|msg| sdk_refusal(RefusalKind::TapePrivacy, msg))?;
     }
     let workflow = if has_record {
         admit_workflow(
@@ -119,7 +109,7 @@ pub(super) fn admit_sdk_tape(
             &plan.default_middleware(),
             redactor,
         )
-        .map_err(|err| sdk_refusal(RefusalKind::TapePrivacy, format!("{err:#}")))?
+        .map_err(|msg| sdk_refusal(RefusalKind::TapePrivacy, msg))?
     } else {
         None
     };
@@ -147,43 +137,6 @@ pub(super) struct SdkPreflightFailure<'a> {
     pub(super) record: Option<PathBuf>,
     pub(super) host: Option<TapeHost>,
     pub(super) meta: PreflightMeta<'a>,
-}
-
-fn scrub_preflight_message(
-    raw_message: &str,
-    setup_redactor: &Redactor,
-    default_middleware: &ResolvedMiddleware,
-    has_pii: bool,
-) -> String {
-    let fallback = || {
-        let safe = setup_redactor.redact("preflight failed").into_owned();
-        if safe.trim().is_empty() {
-            "***".to_owned()
-        } else {
-            safe
-        }
-    };
-    if has_pii && default_middleware.pii.is_none() {
-        return fallback();
-    }
-    let mut text = setup_redactor.redact(raw_message).into_owned();
-    if default_middleware.pii.is_some() {
-        let decision = privacy::apply(
-            Payload::Text(&mut text),
-            Boundary::Content,
-            default_middleware,
-            Some(setup_redactor),
-        );
-        if matches!(decision.disposition, Disposition::Blocked(_)) {
-            return fallback();
-        }
-        text = setup_redactor.redact(&text).into_owned();
-    }
-    if text.trim().is_empty() {
-        fallback()
-    } else {
-        text
-    }
 }
 
 pub(super) async fn handle_sdk_preflight_failure(

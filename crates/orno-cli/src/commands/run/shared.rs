@@ -4,8 +4,10 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use anyhow::{Result, bail};
+use orno_core::events::StreamingSink;
 use orno_core::execution::sdk_protocol::RefusalKind;
-use orno_core::execution::{ReplayTape, ScriptRunInputs, ScriptTape};
+use orno_core::execution::{ReplayTape, ScriptRunInputs, ScriptRunOutcome, ScriptTape};
 use orno_core::pipeline::PipelineSpec;
 use serde_json::Value;
 use tokio::time::Instant;
@@ -58,6 +60,28 @@ impl std::error::Error for SdkRefusal {}
 
 pub(super) fn sdk_refusal(kind: RefusalKind, message: impl Into<String>) -> anyhow::Error {
     anyhow::Error::new(SdkRefusal::new(kind, message))
+}
+
+/// A failed run exits 1 with the reason `run_finished` carries; a broken
+/// stdout is reported first because the stream is then incomplete.
+pub(crate) fn finish_script_run(
+    streaming_sink: &StreamingSink,
+    outcome: &ScriptRunOutcome,
+) -> Result<()> {
+    if streaming_sink.is_broken() {
+        bail!(STREAM_WRITE_FAILED);
+    }
+    check_run_outcome(outcome)
+}
+
+pub(super) fn check_run_outcome(outcome: &ScriptRunOutcome) -> Result<()> {
+    if outcome.ok {
+        return Ok(());
+    }
+    match &outcome.error {
+        Some(error) => bail!("run failed: {error}"),
+        None => bail!("run failed"),
+    }
 }
 
 /// Build `ScriptRunInputs` for offline CLI and SDK replay from the loaded tape header.

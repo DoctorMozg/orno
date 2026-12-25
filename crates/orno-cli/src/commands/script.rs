@@ -31,7 +31,12 @@ impl LoadedScript {
     /// The tape must reproduce the exact inputs that selected the plan and
     /// will select its run branch. Check the environment in its header shape.
     pub fn check_tape_env(&self, redactor: &Redactor) -> Result<()> {
-        super::run::check_tape_env(&self.env, &self.spec.default_middleware(), redactor)
+        orno_core::execution::sdk_host::check_tape_env(
+            &self.env,
+            &self.spec.default_middleware(),
+            redactor,
+        )
+        .map_err(anyhow::Error::msg)
     }
 }
 

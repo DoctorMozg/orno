@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use orno_core::agent::loop_agent::LoopHooks;
-use orno_core::error::TapeError;
 use orno_core::events::Redactor;
+use orno_core::execution::sdk_host::map_stage1_tape_error;
 use orno_core::execution::sdk_protocol::{EngineFrame, RefusalKind, StartRequest};
 use orno_core::execution::{OnMiss, ReplayTape, TapeHost, new_run_id};
 use orno_core::pipeline::ValidationOptions;
@@ -146,7 +146,12 @@ async fn load_sdk_tape(
     tokio::select! {
         biased;
         () = shutdown.signal.cancelled() => Err(shutdown.interrupted().into()),
-        res = ReplayTape::load_async(path, on_miss) => res.map_err(map_stage1_tape_error),
+        res = ReplayTape::load_async(path, on_miss) => {
+            res.map_err(|err| {
+                let (kind, msg) = map_stage1_tape_error(&err);
+                sdk_refusal(kind, msg)
+            })
+        },
     }
 }
 
@@ -166,25 +171,6 @@ async fn prepare_sdk_stage1(args: SdkRunArgs, shutdown: &ShutdownRequest) -> Res
         _ => unreachable!("checked conflicting tape flags above"),
     };
     Ok(SdkStage1 { host, mode })
-}
-
-fn map_stage1_tape_error(error: TapeError) -> anyhow::Error {
-    match error {
-        TapeError::Io { .. } => sdk_refusal(RefusalKind::TapeIo, "failed to read recording file"),
-        TapeError::CorruptBody { .. } => {
-            sdk_refusal(RefusalKind::TapeFormat, "recording body is malformed")
-        },
-        TapeError::DuplicateCall { .. } => sdk_refusal(
-            RefusalKind::TapeFormat,
-            "recording contains a duplicate call entry",
-        ),
-        TapeError::Header { reason, .. } => sdk_refusal(RefusalKind::TapeFormat, reason),
-        TapeError::Timeline { fault, .. } => {
-            sdk_refusal(RefusalKind::TapeFormat, fault.to_string())
-        },
-        TapeError::Identity { reason, .. } => sdk_refusal(RefusalKind::TapeIdentity, reason),
-        _ => sdk_refusal(RefusalKind::TapeFormat, "recording cannot be loaded"),
-    }
 }
 
 async fn open_sdk_session(
