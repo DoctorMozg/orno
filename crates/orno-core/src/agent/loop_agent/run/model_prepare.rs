@@ -9,31 +9,32 @@ use crate::middleware::budget::{self, ContextBudgetError};
 use crate::middleware::compress;
 
 use super::super::{LoopAgent, wire_name};
-use super::state::{RequestKind, RunState};
+use super::state::{RequestKind, RunCtx, RunState};
 
 impl LoopAgent {
     pub(super) fn build_llm_request(st: &RunState<'_>) -> Result<LlmRequest, AgentError> {
         let max_tokens = st.turn_budget().turn_max_tokens()?;
+        let req = st.ctx.req;
         Ok(LlmRequest {
-            provider: Arc::clone(&st.req.provider),
-            model: Arc::clone(&st.req.model),
-            effort: st.req.effort,
+            provider: Arc::clone(&req.provider),
+            model: Arc::clone(&req.model),
+            effort: req.effort,
             // A seeded run carries its prompt as the last history message.
-            prompt: if st.req.history.is_empty() {
-                Arc::clone(&st.req.initial_prompt)
+            prompt: if req.history.is_empty() {
+                Arc::clone(&req.initial_prompt)
             } else {
                 Arc::from("")
             },
-            system: st.req.system.clone(),
+            system: req.system.clone(),
             temperature: None,
             max_tokens,
-            messages: st.history.snapshot(),
-            tools: Arc::clone(&st.declared_tools),
-            prompt_cache: st.req.middleware.prompt_cache,
-            endpoint: st.req.endpoint.clone(),
-            retry: st.req.retry,
-            deadline: st.req.deadline,
-            cache_telemetry: st.req.middleware.cache_telemetry.is_some(),
+            messages: st.conversation.history.snapshot(),
+            tools: Arc::clone(&st.ctx.declared_tools),
+            prompt_cache: req.middleware.prompt_cache,
+            endpoint: req.endpoint.clone(),
+            retry: req.retry,
+            deadline: req.deadline,
+            cache_telemetry: req.middleware.cache_telemetry.is_some(),
         })
     }
 
@@ -44,7 +45,7 @@ impl LoopAgent {
         mut llm_req: LlmRequest,
         kind: RequestKind,
     ) -> Result<(LlmRequest, Option<u32>), AgentError> {
-        let req = st.req;
+        let req = st.ctx.req;
         let require_respond = kind.require_respond();
         let middleware = &req.middleware;
         if let Some(settings) = &middleware.context_budget {
@@ -53,9 +54,12 @@ impl LoopAgent {
                     .map_err(AgentError::ContextOverflow)?;
         }
         if middleware.compression.is_some() {
-            compress::apply_to_history(&mut llm_req, 0, st.seeded_prefix_len, |name, seeded| {
-                self.verbatim_tool_output(st, name, seeded)
-            });
+            compress::apply_to_history(
+                &mut llm_req,
+                0,
+                st.conversation.seeded_prefix_len,
+                |name, seeded| self.verbatim_tool_output(&st.ctx, name, seeded),
+            );
         }
         self.guard
             .protect_provider_request(middleware, &mut llm_req)?;
@@ -69,21 +73,22 @@ impl LoopAgent {
         let transport = &self.config.transport;
         let input_bytes = |request: &LlmRequest| transport.estimate_input_bytes(request);
         llm_req = match kind {
-            RequestKind::Turn { .. } => st.context.fit_turn(
+            RequestKind::Turn { .. } => st.conversation.context.fit_turn(
                 &llm_req,
                 settings,
                 allowed,
                 require_respond,
-                (history_len, st.history.pinned()),
+                (history_len, st.conversation.history.pinned()),
                 &input_bytes,
             ),
             RequestKind::Summary => st
+                .conversation
                 .context
                 .fit_once(&llm_req, settings, allowed, require_respond, &input_bytes)
                 .map_err(AgentError::ContextOverflow),
         }?;
         // Fitting only drops whole messages and schemas from the protected copy, so it stays protected.
-        let estimated_input_tokens = st.context.estimate(&llm_req, &input_bytes);
+        let estimated_input_tokens = st.conversation.context.estimate(&llm_req, &input_bytes);
         let available_input_tokens = settings.window_tokens - settings.completion_reserve;
         if estimated_input_tokens > available_input_tokens {
             return Err(AgentError::ContextOverflow(
@@ -99,12 +104,12 @@ impl LoopAgent {
 
     pub(in crate::agent::loop_agent) fn verbatim_tool_output(
         &self,
-        st: &RunState<'_>,
+        ctx: &RunCtx<'_>,
         name: &str,
         seeded: bool,
     ) -> bool {
         if !seeded {
-            let declared = st.wire_to_declared.get(name).copied().unwrap_or(name);
+            let declared = ctx.wire_to_declared.get(name).copied().unwrap_or(name);
             return self
                 .find_handler(declared)
                 .is_some_and(|handler| handler.skip_output_compression());

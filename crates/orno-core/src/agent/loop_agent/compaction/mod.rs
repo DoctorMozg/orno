@@ -45,40 +45,32 @@ const BYTES_PER_TOKEN: usize = 4;
 impl LoopAgent {
     /// Applies `on_history_overflow` when the history is over the cap.
     pub(super) async fn compact_history(&self, st: &mut RunState<'_>) -> Result<(), AgentError> {
-        let Some(cap) = st.req.policy.max_message_history_bytes else {
+        let Some(cap) = st.ctx.req.policy.max_message_history_bytes else {
             return Ok(());
         };
-        let bytes_before = st.history.bytes();
+        let bytes_before = st.conversation.history.bytes();
         if bytes_before <= cap {
             return Ok(());
         }
-        // Eviction skips the pinned task even when its range includes later live turns.
-        let seeded = st.seeded_prefix_len;
-        let seeded_pin = st.history.pinned().is_some_and(|pin| pin < seeded);
-        let unpinned_seeded = seeded - usize::from(seeded_pin);
-        let strategy = st.req.policy.on_history_overflow;
-        let evicted = match strategy {
-            OnHistoryOverflow::Truncate => st.history.evict_to(cap),
+        let strategy = st.ctx.req.policy.on_history_overflow;
+        let target = match strategy {
+            OnHistoryOverflow::Truncate => cap,
             // Half the cap leaves room for the summary and for several
             // turns before the next summary call.
-            OnHistoryOverflow::Summarize => st.history.evict_to(cap / 2),
+            OnHistoryOverflow::Summarize => cap / 2,
         };
-        if evicted.is_empty() {
+        let Some((evicted, evicted_seeded)) = st.conversation.evict_to(target) else {
             return Ok(());
-        }
-        // The history lost its head, so the context cut no longer points at a turn boundary.
-        st.context.reset_cut();
-        let evicted_seeded = evicted.len().min(unpinned_seeded);
-        st.seeded_prefix_len -= evicted_seeded;
+        };
         if strategy == OnHistoryOverflow::Summarize {
             self.summarize(st, &evicted, (cap / 8, evicted_seeded))
                 .await?;
         }
 
-        let bytes_after = st.history.bytes();
+        let bytes_after = st.conversation.history.bytes();
         match strategy {
             OnHistoryOverflow::Truncate => warn!(
-                node.id = %st.node_id,
+                node.id = %st.ctx.node_id,
                 cap_bytes = cap,
                 bytes_before,
                 bytes_after,
@@ -86,7 +78,7 @@ impl LoopAgent {
                 "message history truncated to stay within cap",
             ),
             OnHistoryOverflow::Summarize => info!(
-                node.id = %st.node_id,
+                node.id = %st.ctx.node_id,
                 cap_bytes = cap,
                 bytes_before,
                 bytes_after,
@@ -97,8 +89,8 @@ impl LoopAgent {
         self.config
             .sink
             .record(Event::HistoryCompacted {
-                run_id: st.run_id.to_string(),
-                node_id: st.node_id.to_string(),
+                run_id: st.ctx.run_id.to_string(),
+                node_id: st.ctx.node_id.to_string(),
                 strategy: strategy.as_str().to_string(),
                 evicted_messages: evicted.len() as u64,
                 bytes_before: bytes_before as u64,
@@ -117,18 +109,18 @@ impl LoopAgent {
         evicted: &[OrnoChatMessage],
         (max_bytes, seeded_prefix_len): (usize, usize),
     ) -> Result<(), AgentError> {
+        let req = st.ctx.req;
         let ceiling = u32::try_from((max_bytes / BYTES_PER_TOKEN).max(1)).unwrap_or(u32::MAX);
-        let ceiling = st
-            .req
+        let ceiling = req
             .policy
             .max_output_tokens
             .map_or(ceiling, |max| max.min(ceiling));
-        let middleware = &st.req.middleware;
-        let task = self.summary_task(middleware, &st.req.initial_prompt)?;
+        let middleware = &req.middleware;
+        let task = self.summary_task(middleware, &req.initial_prompt)?;
         let mut llm_req = LlmRequest {
-            provider: Arc::clone(&st.req.provider),
-            model: Arc::clone(&st.req.model),
-            effort: st.req.effort,
+            provider: Arc::clone(&req.provider),
+            model: Arc::clone(&req.model),
+            effort: req.effort,
             prompt: Arc::from(""),
             system: Some(Arc::from(SUMMARIZER_SYSTEM)),
             temperature: None,
@@ -137,9 +129,9 @@ impl LoopAgent {
             tools: Arc::new(Vec::new()),
             // A one-off summary has no later request to reuse its prefix.
             prompt_cache: None,
-            endpoint: st.req.endpoint.clone(),
-            retry: st.req.retry,
-            deadline: st.req.deadline,
+            endpoint: req.endpoint.clone(),
+            retry: req.retry,
+            deadline: req.deadline,
             cache_telemetry: middleware.cache_telemetry.is_some(),
         };
         let compressed;
@@ -147,7 +139,7 @@ impl LoopAgent {
             // Compress the structured turns while the result still has its matching tool call.
             llm_req.messages = Arc::new(evicted.to_vec());
             compress::apply_to_history(&mut llm_req, 0, seeded_prefix_len, |name, seeded| {
-                self.verbatim_tool_output(st, name, seeded)
+                self.verbatim_tool_output(&st.ctx, name, seeded)
             });
             compressed = std::mem::take(&mut llm_req.messages);
             compressed.as_slice()
@@ -164,10 +156,10 @@ impl LoopAgent {
             .config
             .redactor
             .redact_bounded(&response.content, max_bytes, Keep::Head);
-        st.seeded_prefix_len += 1;
-        st.history.push_front(OrnoChatMessage::user(format!(
-            "{SUMMARY_HEADER}\n\n{summary}"
-        )));
+        st.conversation
+            .prepend_summary(OrnoChatMessage::user(format!(
+                "{SUMMARY_HEADER}\n\n{summary}"
+            )));
         Ok(())
     }
 
@@ -198,7 +190,7 @@ impl LoopAgent {
         task: &str,
         evicted: &[OrnoChatMessage],
     ) -> Result<String, AgentError> {
-        let middleware = &st.req.middleware;
+        let middleware = &st.ctx.req.middleware;
         let head = prompt_head(task);
         let mut room = SummaryRoom::new(self, st, frame, &head)?;
         let mut kept = Vec::new();
@@ -218,7 +210,7 @@ impl LoopAgent {
         }
         if kept.len() < units.len() {
             warn!(
-                node.id = %st.node_id,
+                node.id = %st.ctx.node_id,
                 summarized_units = kept.len(),
                 dropped_units = units.len() - kept.len(),
                 "older evicted turns do not fit the summary request and are left out",

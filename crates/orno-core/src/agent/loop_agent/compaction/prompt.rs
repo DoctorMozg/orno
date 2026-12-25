@@ -42,15 +42,16 @@ impl<'a> SummaryRoom<'a> {
         head: &str,
     ) -> Result<Self, AgentError> {
         let transport = agent.config.transport.as_ref();
-        let context = &st.context;
+        let context = &st.conversation.context;
         let fixed = head.len() + PROMPT_TAIL.len();
         // The joined prompt is protected as one text, which privacy refuses past its cap.
-        let byte_cap = if st.req.middleware.pii.is_some() {
+        let byte_cap = if st.ctx.req.middleware.pii.is_some() {
             MAX_PAYLOAD_BYTES
         } else {
             usize::MAX
         };
         let window = st
+            .ctx
             .req
             .middleware
             .context_budget

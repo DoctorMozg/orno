@@ -9,14 +9,12 @@ use crate::agent::{AgentRequest, BudgetScope};
 use crate::error::AgentError;
 use crate::llm::OrnoChatTool;
 use crate::llm::output_schema::{OutputContract, OutputSchema};
-use crate::middleware::budget::ContextFit;
 use crate::pipeline::DEFAULT_OUTPUT_CORRECTIONS;
 
-use super::super::history::History;
 use super::super::policy::ArgumentValidators;
 use super::super::turns::check_seeded_history;
 use super::super::{LoopAgent, check_tool_alias, wire_name};
-use super::state::RunState;
+use super::state::{Conversation, RunCtx, RunProgress, RunState};
 use super::usage::UsageCharger;
 
 impl LoopAgent {
@@ -121,27 +119,25 @@ impl LoopAgent {
             req.parent_budget.clone(),
         );
         let charger = UsageCharger::for_request(Arc::clone(&budget), req);
-        let mut st = RunState {
-            run_id,
-            node_id,
-            req,
-            state_buffer,
-            declared_tools: Arc::new(declared_tools),
-            wire_to_declared,
-            history: History::new(),
-            seeded_prefix_len: 0,
-            transcript: Vec::new(),
-            context: ContextFit::default(),
-            budget,
-            charger,
-            parse_retries_used: 0,
-            output,
-            iteration: 0,
-            last_effort: Mutex::new(None),
-            validators: ArgumentValidators::default(),
-        };
-        st.open_conversation();
-        st.seeded_prefix_len = st.history.snapshot().len();
-        Ok(st)
+        Ok(RunState {
+            ctx: RunCtx {
+                run_id,
+                node_id,
+                req,
+                state_buffer,
+                declared_tools: Arc::new(declared_tools),
+                wire_to_declared,
+                budget,
+                charger,
+                validators: ArgumentValidators::default(),
+            },
+            conversation: Conversation::open(node_id, req),
+            progress: RunProgress {
+                parse_retries_used: 0,
+                output,
+                iteration: 0,
+                last_effort: None,
+            },
+        })
     }
 }

@@ -1,4 +1,4 @@
-//! Per-run state, request classification, cancellation, and turn-limit helpers.
+//! Per-run immutable context, conversation state, turn progress, and cancellation helpers.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -52,70 +52,55 @@ impl RequestKind {
     }
 }
 
-/// Inputs fixed for the whole `run` plus the history that grows with it.
-pub(in crate::agent::loop_agent) struct RunState<'a> {
+/// Inputs fixed for the whole `run`, shared immutably across turns and calls.
+pub(in crate::agent::loop_agent) struct RunCtx<'a> {
     pub(in crate::agent::loop_agent) run_id: &'a str,
     pub(in crate::agent::loop_agent) node_id: &'a str,
     pub(in crate::agent::loop_agent) req: &'a AgentRequest,
     pub(super) state_buffer: &'a Mutex<Value>,
     pub(super) declared_tools: Arc<Vec<OrnoChatTool>>,
     pub(super) wire_to_declared: HashMap<String, &'a str>,
-    pub(in crate::agent::loop_agent) history: History,
-    /// Seeded messages precede new calls, whose tool names come from this run's schemas.
-    pub(in crate::agent::loop_agent) seeded_prefix_len: usize,
-    /// Messages this call added to the conversation; compaction never touches it.
-    pub(in crate::agent::loop_agent) transcript: Vec<OrnoChatMessage>,
-    /// Calibration and eviction cut for `context_budget`, kept across turns.
-    pub(in crate::agent::loop_agent) context: ContextFit,
     pub(super) budget: Arc<BudgetScope>,
     pub(super) charger: UsageCharger,
-    /// Spent `max_parse_retries` allowance: counted per run, not per turn.
-    pub(super) parse_retries_used: u8,
-    /// `Some` when the request carries an `output_schema`.
-    pub(super) output: Option<OutputContract>,
-    /// Zero-based index of the iteration in progress.
-    pub(super) iteration: u32,
-    /// The effort the last conversation turn resolved to; `send_llm` only borrows the state.
-    pub(super) last_effort: Mutex<Option<EffortResolution>>,
     pub(super) validators: ArgumentValidators,
 }
 
-impl RunState<'_> {
-    pub(super) fn hook_context(&self) -> HookContext<'_> {
+impl RunCtx<'_> {
+    fn hook_context(&self, iteration: u32) -> HookContext<'_> {
         HookContext {
             run_id: self.run_id,
             node_id: self.node_id,
             agent_name: &self.req.agent_name,
             depth: self.req.depth,
-            iteration: self.iteration,
+            iteration,
         }
     }
 
     /// Every checkpoint returns this error at once, so the cancel is logged once per call.
-    pub(super) fn cancelled(&self) -> AgentError {
+    pub(super) fn cancelled(&self, iteration: u32) -> AgentError {
         run_info!(
             node.id = %self.node_id,
-            agent.iteration = self.iteration,
+            agent.iteration = iteration,
             "agent call cancelled by the embedder",
         );
         AgentError::Cancelled
     }
 
-    pub(super) fn check_cancel(&self) -> Result<(), AgentError> {
+    fn check_cancel(&self, iteration: u32) -> Result<(), AgentError> {
         if AgentPublications::cancel_requested(self.req.cancel.as_ref()) {
-            return Err(self.cancelled());
+            return Err(self.cancelled(iteration));
         }
         Ok(())
     }
 
-    pub(super) fn tool_failure(&self, error: AgentError) -> AgentError {
+    pub(super) fn tool_failure(&self, iteration: u32, error: AgentError) -> AgentError {
         match error {
-            AgentError::Cancelled => self.cancelled(),
+            AgentError::Cancelled => self.cancelled(iteration),
             AgentError::Tool {
                 source: ToolError::HookAborted { hook, reason },
                 ..
             } => self
-                .check_cancel()
+                .check_cancel(iteration)
                 .err()
                 .unwrap_or(AgentError::HookAborted { hook, reason }),
             AgentError::Tool {
@@ -126,7 +111,7 @@ impl RunState<'_> {
                 Some(AgentError::Cancelled)
             ) =>
             {
-                self.cancelled()
+                self.cancelled(iteration)
             },
             // The hub can retire a callback, directly or below a subagent, after the select
             // polled the signal.
@@ -138,7 +123,7 @@ impl RunState<'_> {
                 Some(CallbackFailure::Retired)
             ) =>
             {
-                self.check_cancel().err().unwrap_or(error)
+                self.check_cancel(iteration).err().unwrap_or(error)
             },
             other => other,
         }
@@ -151,7 +136,55 @@ impl RunState<'_> {
             .unwrap_or(DEFAULT_MAX_TOOL_OUTPUT_BYTES)
     }
 
+    fn turn_budget(&self, has_output_contract: bool) -> TurnBudget<'_> {
+        TurnBudget::new(&self.budget, &self.req.policy, has_output_contract)
+    }
+}
+
+/// Conversation messages and context-window state accumulated across turns.
+pub(in crate::agent::loop_agent) struct Conversation {
+    pub(in crate::agent::loop_agent) history: History,
+    /// Seeded messages precede new calls, whose tool names come from this run's schemas.
+    pub(in crate::agent::loop_agent) seeded_prefix_len: usize,
+    /// Messages this call added to the conversation; compaction never touches it.
+    pub(in crate::agent::loop_agent) transcript: Vec<OrnoChatMessage>,
+    /// Calibration and eviction cut for `context_budget`, kept across turns.
+    pub(in crate::agent::loop_agent) context: ContextFit,
+}
+
+/// Mutable per-turn counters and active contract for one run.
+pub(super) struct RunProgress {
+    /// Spent `max_parse_retries` allowance: counted per run, not per turn.
+    pub(super) parse_retries_used: u8,
+    /// `Some` when the request carries an `output_schema`.
+    pub(super) output: Option<OutputContract>,
+    /// Zero-based index of the iteration in progress.
+    pub(super) iteration: u32,
+    /// The effort the last conversation turn resolved to.
+    pub(super) last_effort: Option<EffortResolution>,
+}
+
+/// Disjoint immutable context, conversation state, and turn progress for one run.
+pub(in crate::agent::loop_agent) struct RunState<'a> {
+    pub(in crate::agent::loop_agent) ctx: RunCtx<'a>,
+    pub(in crate::agent::loop_agent) conversation: Conversation,
+    pub(super) progress: RunProgress,
+}
+
+impl RunState<'_> {
+    pub(super) fn hook_context(&self) -> HookContext<'_> {
+        self.ctx.hook_context(self.progress.iteration)
+    }
+
+    pub(super) fn cancelled(&self) -> AgentError {
+        self.ctx.cancelled(self.progress.iteration)
+    }
+
+    pub(super) fn check_cancel(&self) -> Result<(), AgentError> {
+        self.ctx.check_cancel(self.progress.iteration)
+    }
+
     pub(in crate::agent::loop_agent) fn turn_budget(&self) -> TurnBudget<'_> {
-        TurnBudget::new(&self.budget, &self.req.policy, self.output.is_some())
+        self.ctx.turn_budget(self.progress.output.is_some())
     }
 }
