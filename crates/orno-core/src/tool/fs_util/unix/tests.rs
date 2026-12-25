@@ -82,7 +82,7 @@ fn directory_revalidation_preserves_io_kind_with_safe_diagnostic(
                 source.downcast_ref::<io::Error>().unwrap().kind(),
                 io::ErrorKind::PermissionDenied
             );
-            let diagnostic = crate::execution::render_error_chain(source.as_ref());
+            let diagnostic = crate::util::render_error_chain(source.as_ref());
             assert_eq!(diagnostic.contains(PRIVATE_LABEL), !pii && !credentials);
         },
         other => panic!("expected an I/O invocation failure, got {other:?}"),

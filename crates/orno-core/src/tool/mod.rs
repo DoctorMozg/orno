@@ -31,12 +31,12 @@ use serde_json::Value;
 use crate::agent::{BudgetScope, CancelSignal};
 use crate::error::ToolError;
 use crate::events::Redactor;
-use crate::execution::render_error_chain;
 use crate::llm::ImagePart;
 use crate::middleware::ResolvedMiddleware;
 use crate::middleware::privacy::{self, BlockReason, Boundary, Decision, Disposition, Payload};
 use crate::pipeline::{AgentPolicy, BashEnv, Root, SearchPolicy};
 use crate::sandbox::{SandboxBackend, SandboxSpec};
+use crate::util::render_error_chain;
 
 pub use bash::BashHandler;
 pub(crate) use callback::CallbackFailure;

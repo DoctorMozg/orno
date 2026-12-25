@@ -20,11 +20,11 @@ use crate::agent::BudgetScope;
 use crate::error::ScriptError;
 use crate::events::redactor::RedactionSnapshot;
 use crate::events::{CallMetadata, Event, NodeFailure};
-use crate::execution::CallUsage;
 use crate::middleware::privacy::Boundary;
 use crate::node::{CallControls, CustomNodeRequest};
 
 use super::Request;
+use super::usage::CallUsage;
 
 /// What a host call targets. All calls share one namespace of node IDs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -652,7 +652,7 @@ fn prepare_external_input(payload: &mut Value) -> Result<Option<AgentInput>, Scr
         prompt: text.to_string(),
         json: input.to_string(),
         inspectable: true,
-        tag: format!("untrusted-{}", crate::execution::new_run_id()),
+        tag: format!("untrusted-{}", crate::util::ids::new_run_id()),
     };
     // Keep the structured input for field rules and the rendered prompt for ordinary calls.
     *prompt = Value::String(input.fence(&input.prompt, &input.json));

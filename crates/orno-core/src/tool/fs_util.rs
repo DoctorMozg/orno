@@ -421,7 +421,7 @@ mod unix {
 
     impl<'a> Staged<'a> {
         fn new(dir: &'a OwnedFd) -> rustix::io::Result<Self> {
-            let name = format!(".orno-{}", ulid::Ulid::generate());
+            let name = crate::util::ids::temp_file_name();
             let fd = fs::openat(
                 dir,
                 name.as_str(),

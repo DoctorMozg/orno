@@ -23,7 +23,6 @@ pub use run_builder::{
 };
 
 pub use config::{DEFAULT_MAX_PARALLEL_CALLS, RunnerConfig};
-pub(crate) use failure::render_error_chain;
 #[cfg(feature = "script")]
 pub(crate) use failure::typed_agent_failure;
 #[cfg(feature = "script")]
@@ -35,22 +34,7 @@ pub use script_run::{
 #[cfg(feature = "script")]
 pub use sdk_protocol::{PreStartRefusal, RefusalKind};
 
+pub use crate::util::ids::new_run_id;
 #[cfg(feature = "script")]
 #[doc(hidden)]
 pub use crate::util::tape::TapeIoHooks;
-
-/// Generate a fresh run identifier in the form `run_<ULID>`.
-///
-/// The `run_` prefix makes the id self-describing in logs, replay
-/// filenames, and grep output; the ULID payload is 26 Crockford
-/// base32 characters whose first 48 bits are ms-since-epoch, so
-/// lexicographic sort is chronological sort. That matches what the
-/// record/replay infrastructure needs as a primary key without the
-/// human-hostility of raw nanosecond timestamps.
-///
-/// Embedders that want to pin a specific id (tests, replay drivers)
-/// skip this helper and pass their own string to `ScriptRunner::run`.
-#[must_use]
-pub fn new_run_id() -> String {
-    format!("run_{}", ulid::Ulid::generate())
-}

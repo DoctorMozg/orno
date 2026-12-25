@@ -40,11 +40,11 @@ use crate::agent::{
 use crate::error::{AgentError, ToolError};
 use crate::events::redactor::Keep;
 use crate::events::{Event, EventSink, truncate_excerpt};
-use crate::execution::render_error_chain;
 use crate::middleware::ResolvedMiddleware;
 use crate::middleware::privacy::{self, BlockReason, Boundary, Decision, Disposition, Payload};
 use crate::pipeline::{AgentConfig, AgentPolicy, RetryPolicy, Root, RootMode};
 use crate::sandbox::overlaps_ro_root;
+use crate::util::render_error_chain;
 
 const SUBAGENT_DIAGNOSTIC_BYTES: usize = 2048;
 
