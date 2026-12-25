@@ -20,6 +20,19 @@ pub(crate) use tape::read_tape;
 /// Default cap on diagnostic excerpts in failure logs and event-stream excerpt fields (2 KiB).
 pub(crate) const DEFAULT_MAX_OUTPUT_BYTES: usize = 2048;
 
+/// Parse the MCP namespace before discovery. Runtime expansion recognizes
+/// `mcp.<server>.*`; dots in concrete tool names belong to the tool, not the server.
+pub(crate) fn mcp_tool_parts(tool: &str) -> Option<(&str, &str)> {
+    let (server, name) = tool.strip_prefix("mcp.")?.split_once('.')?;
+    if server.is_empty() || server.contains('*') {
+        return None;
+    }
+    if name == "*" || (!name.contains('*') && name.split('.').all(|part| !part.is_empty())) {
+        return Some((server, name));
+    }
+    None
+}
+
 /// Render an error with its full `source()` chain. `thiserror`'s `Display`
 /// only emits the top-level variant, so a `NodeError::Execution` wrapping
 /// `AgentError::BudgetExceeded` would read as `node `digest` failed` and hide

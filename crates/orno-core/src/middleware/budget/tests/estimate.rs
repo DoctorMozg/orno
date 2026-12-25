@@ -1,5 +1,7 @@
 //! The token estimate of a request.
 
+use crate::llm::ReasoningPart;
+
 use super::*;
 
 #[test]

@@ -32,11 +32,11 @@ use tracing::{Dispatch, instrument};
 
 use crate::error::{AgentError, LlmError};
 use crate::llm::providers::{CacheMarkers, LegacySuffixes};
+use crate::llm::size::wire_input_bytes;
 use crate::llm::{
     DestinationPolicy, KNOWN_PROVIDERS, ProviderDescriptor, ProviderProtocol, header_credentials,
     provider_api_key_env,
 };
-use crate::middleware::budget::wire_input_bytes;
 use crate::vocab::CacheTtl;
 #[cfg(test)]
 use crate::vocab::RetryPolicy;

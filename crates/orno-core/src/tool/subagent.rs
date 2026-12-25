@@ -33,13 +33,13 @@ use super::CutOffCause;
 use super::callback::CutOffCause;
 use super::fs_util::run_blocking;
 use super::{CallbackFailure, ToolEffect, ToolEffects, ToolHandler, ToolInvocation, ToolOutput};
-use crate::agent::output_schema::OutputSchema;
 use crate::agent::{
     Agent, AgentOutput, AgentPublications, AgentRequest, CancelSignal, finish_delegation,
 };
 use crate::error::{AgentError, ToolError};
 use crate::events::redactor::Keep;
 use crate::events::{Event, EventSink, truncate_excerpt};
+use crate::llm::output_schema::OutputSchema;
 use crate::middleware::ResolvedMiddleware;
 use crate::middleware::privacy::{self, BlockReason, Boundary, Decision, Disposition, Payload};
 use crate::pipeline::{AgentConfig, AgentPolicy, RetryPolicy, Root, RootMode};

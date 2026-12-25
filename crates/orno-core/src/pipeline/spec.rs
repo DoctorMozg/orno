@@ -696,7 +696,7 @@ impl PipelineSpec {
         self.agents
             .values()
             .flat_map(|agent| &agent.allowed_tools)
-            .filter_map(|tool| checks::mcp_tool_parts(tool))
+            .filter_map(|tool| crate::util::mcp_tool_parts(tool))
             .map(|(server, _)| server)
             .filter(|server| self.mcp_servers.contains_key(*server))
             .collect()
