@@ -30,11 +30,10 @@ use crate::node::{
     AgentNodeRequest, CustomNodeRequest, MergeBranch, MergeNodeRequest, NodeExecutor, NodeRegistry,
     NodeRequest, NodeResponse, ShellNodeRequest, ShellOutput, WorktreeNodeRequest,
 };
-use crate::pipeline::checks::mcp_tool_parts;
 use crate::pipeline::{CommandSpec, PipelineSpec};
 use crate::script::{HostCall, HostKind};
 use crate::tool::{CutOffCause, CutoffPublication};
-use crate::util::{canonical_json, render_error_chain};
+use crate::util::{canonical_json, mcp_tool_parts, render_error_chain};
 
 use super::tape::{CallEntry, CallResult, CallUsage, FinishedCall, TapeRecorder};
 use super::{DriverObserver, Running, TerminalOutcome};

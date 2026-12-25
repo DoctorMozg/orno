@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
-use crate::agent::LlmCallKind;
+use crate::llm::wire::LlmCallKind;
 use crate::llm::{LlmRequest, LlmResponse, OrnoChatMessage};
 
 /// A stage an embedder adds to every model call of a `LoopAgent`, summaries included.

@@ -6,14 +6,13 @@ use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 
-use crate::agent::loop_agent::wire_name;
-use crate::agent::output_schema::RESPOND_TOOL;
 use crate::error::AgentError;
-use crate::llm::{ImagePart, LlmRequest, OrnoChatMessage, OrnoChatTool, RawBlock, ReasoningPart};
-use crate::pipeline::checks::mcp_tool_parts;
-pub(crate) use crate::util::json_bytes::byte_len as json_bytes;
+use crate::llm::output_schema::RESPOND_TOOL;
+pub use crate::llm::size::wire_input_bytes;
+use crate::llm::wire::wire_name;
+use crate::llm::{LlmRequest, OrnoChatMessage, OrnoChatTool};
+use crate::util::mcp_tool_parts;
 
 /// A per-request context window and the capacity reserved for completion.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -482,91 +481,6 @@ fn scaled_tokens(bytes: usize, scale_milli: u32) -> u32 {
         .div_ceil(BYTES_PER_TOKEN);
     let scaled = (raw * u64::from(scale_milli)).div_ceil(u64::from(UNSCALED));
     u32::try_from(scaled).unwrap_or(u32::MAX)
-}
-
-/// Generic `OpenAI`-compatible wire estimate: the `LlmTransport::estimate_input_bytes`
-/// default. Ollama and custom transports are sized with this shape too.
-#[must_use]
-pub fn wire_input_bytes(request: &LlmRequest) -> usize {
-    let mut bytes = r#"{"messages":[]}"#.len() + text_message_bytes("user", &request.prompt);
-    if let Some(system) = &request.system {
-        bytes += text_message_bytes("system", system) + 1;
-    }
-    bytes += request
-        .messages
-        .iter()
-        .map(|message| message_bytes(message) + 1)
-        .sum::<usize>();
-    if !request.tools.is_empty() {
-        bytes += r#","tools":[]"#.len() + request.tools.len() - 1;
-        bytes += request
-            .tools
-            .iter()
-            .map(|tool| {
-                json_bytes(&json!({"type": "function", "function": {
-                    "name": tool.name, "description": tool.description, "parameters": tool.schema, "strict": false
-                }}))
-            })
-            .sum::<usize>();
-    }
-    bytes
-}
-
-pub(crate) fn text_message_bytes(role: &str, content: &str) -> usize {
-    json_bytes(&json!({"role": role, "content": content}))
-}
-
-/// One history message in the generic shape.
-pub(crate) fn message_bytes(message: &OrnoChatMessage) -> usize {
-    match message {
-        OrnoChatMessage::User { content, images } => {
-            text_message_bytes("user", content) + images_bytes(images)
-        },
-        OrnoChatMessage::Assistant {
-            content,
-            reasoning,
-            raw,
-        } => text_message_bytes("assistant", content) + reasoning_bytes(reasoning) + raw_bytes(raw),
-        OrnoChatMessage::ToolCalls {
-            calls,
-            content,
-            reasoning,
-            raw,
-        } => {
-            let calls: Vec<_> = calls
-                .iter()
-                .map(|call| {
-                    json!({"type": "function", "id": call.call_id, "function": {
-                        "name": call.fn_name, "arguments": call.fn_arguments.to_string()
-                    }})
-                })
-                .collect();
-            reasoning_bytes(reasoning)
-                + raw_bytes(raw)
-                + json_bytes(&json!({"role": "assistant", "content": content, "tool_calls": calls}))
-        },
-        OrnoChatMessage::ToolResult {
-            call_id,
-            content,
-            images,
-        } => {
-            json_bytes(&json!({"role": "tool", "tool_call_id": call_id, "content": content}))
-                + images_bytes(images)
-        },
-    }
-}
-
-/// Base64 length only: the wrapping JSON is small next to the data it carries.
-pub(crate) fn images_bytes(images: &[ImagePart]) -> usize {
-    images.iter().map(ImagePart::byte_len).sum()
-}
-
-pub(crate) fn raw_bytes(raw: &[RawBlock]) -> usize {
-    raw.iter().map(RawBlock::byte_len).sum()
-}
-
-pub(crate) fn reasoning_bytes(reasoning: &[ReasoningPart]) -> usize {
-    reasoning.iter().map(ReasoningPart::byte_len).sum()
 }
 
 /// Oldest-first history units with their start index, shared with byte-based

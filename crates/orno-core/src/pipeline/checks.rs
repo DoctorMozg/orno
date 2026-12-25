@@ -7,15 +7,15 @@ use std::io::ErrorKind;
 use std::net::IpAddr;
 use std::path::{Component, Path, PathBuf};
 
-use crate::agent::loop_agent::check_tool_alias;
-use crate::agent::output_schema::OutputSchema;
 use crate::error::PipelineError;
+use crate::llm::output_schema::OutputSchema;
+use crate::llm::wire::check_tool_alias;
 use crate::llm::{KNOWN_PROVIDERS, ProviderDescriptor, has_legacy_effort_suffix};
 use crate::sandbox::{canonical_or_absolute, overlaps_ro_root};
 use crate::tool::command::command_root_violations;
 use crate::tool::net_guard::{is_blocked_ip, literal_ip};
 use crate::tool::{ToolDescriptor, ToolEffect, ToolEffects, builtin_descriptor};
-use crate::util::git;
+use crate::util::{git, mcp_tool_parts};
 
 use super::schema::{
     AgentConfig, AgentPolicy, MAX_RECOVERY_RETRIES, McpAuthConfig, McpDefaults, McpServerConfig,
@@ -852,19 +852,6 @@ pub(crate) fn validate_callback_tools(
             errors.push(format!("{at}.timeout_secs must be greater than zero"));
         }
     }
-}
-
-/// Parse the MCP namespace before discovery. Runtime expansion recognizes
-/// `mcp.<server>.*`; dots in concrete tool names belong to the tool, not the server.
-pub(crate) fn mcp_tool_parts(tool: &str) -> Option<(&str, &str)> {
-    let (server, name) = tool.strip_prefix("mcp.")?.split_once('.')?;
-    if server.is_empty() || server.contains('*') {
-        return None;
-    }
-    if name == "*" || (!name.contains('*') && name.split('.').all(|part| !part.is_empty())) {
-        return Some((server, name));
-    }
-    None
 }
 
 fn is_mcp_selector(tool: &str) -> bool {
