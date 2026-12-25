@@ -21,7 +21,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tracing::instrument::WithSubscriber as _;
-use wiremock::matchers::{method, path};
+use wiremock::matchers::{body_partial_json, method, path};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 const WAIT: Duration = Duration::from_secs(5);
@@ -149,6 +149,25 @@ impl Fake {
         })
         .await
         .expect("provider received a renewal request");
+    }
+
+    /// The first request of an MCP session with this HTTP method, once it arrives.
+    /// `OAuth` discovery also probes the endpoint, without a session.
+    async fn session_request(&self, verb: &str) -> Request {
+        tokio::time::timeout(WAIT, async {
+            loop {
+                let requests = self.server.received_requests().await.expect("recorded");
+                let found = requests.into_iter().find(|req| {
+                    req.method.as_str() == verb && req.headers.contains_key("mcp-session-id")
+                });
+                if let Some(request) = found {
+                    return request;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the client never sent {verb} /mcp"))
     }
 
     /// The `Authorization` header of each MCP POST with this JSON-RPC method.
@@ -461,6 +480,41 @@ async fn client_secret_token_is_sent_on_every_mcp_request() {
         1,
         "one exchange for a long-lived token"
     );
+}
+
+/// A session also has an event stream to open and an end to announce, outside the usual POSTs.
+#[tokio::test]
+async fn session_requests_carry_the_token_too() {
+    let fake = Fake::start(Verify::Secret(SECRET), 3600).await;
+    // Protocol 2026-07-28 removed sessions, so the server settles on the one before it.
+    let handshake = json!({ "jsonrpc": "2.0", "id": 0, "result": {
+        "protocolVersion": "2025-11-25",
+        "capabilities": { "tools": {} },
+        "serverInfo": { "name": "fake", "version": "1" },
+    }});
+    Mock::given(method("POST"))
+        .and(path("/mcp"))
+        .and(body_partial_json(json!({ "method": "initialize" })))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("mcp-session-id", "session-1")
+                .set_body_json(handshake),
+        )
+        .with_priority(1)
+        .mount(&fake.server)
+        .await;
+    let mcp = client(fake.url(), secret_auth(SECRET));
+
+    mcp.initialize().await.expect("handshake succeeds");
+    let stream = fake.session_request("GET").await;
+    mcp.shutdown().await.expect("shutdown");
+    let end = fake.session_request("DELETE").await;
+
+    for request in [stream, end] {
+        assert_eq!(request.headers["authorization"], "Bearer tok-1");
+        assert_eq!(request.headers["mcp-session-id"], "session-1");
+        assert_eq!(request.url.path(), "/mcp");
+    }
 }
 
 #[rstest]

@@ -592,6 +592,37 @@ async fn a_malformed_queue_is_rejected_before_anything_is_merged(
     assert_eq!(fx.git(&["branch", "--list", "orno/integrate"]), "");
 }
 
+/// The state of a fresh CI machine, where git has nobody to commit as.
+#[rstest::rstest]
+#[case::nobody_at_all(&[])]
+#[case::only_a_committer(&[("committer.name", "Someone")])]
+#[tokio::test]
+async fn a_missing_git_identity_rejects_the_merge_before_anything_is_committed(
+    #[case] known: &[(&str, &str)],
+) {
+    let fx = Fixture::new();
+    // An empty local name also hides the name in the developer's own git config.
+    fx.git(&["config", "user.name", ""]);
+    for (key, value) in known {
+        fx.git(&["config", key, value]);
+    }
+    let s = merge_script(
+        r#"const a = await mk("a"); await put(a, "fa.txt", "A");
+           let message = "merged";
+           try { await ctx.merge({ into, branches: [a] }); } catch (e) { message = e.message; }
+           const pending = await ctx.cmd.git(["status", "--porcelain"], { workspace: a });
+           return { message, pending: pending.stdout.trim() };"#,
+    );
+
+    let done = run(&fx, &s).await;
+
+    let result = output(&done);
+    let message = result["message"].as_str().expect("text");
+    assert!(message.contains("empty ident name"), "{message}");
+    assert_eq!(result["pending"], "?? fa.txt");
+    assert_eq!(fx.git(&["branch", "--list", "orno/integrate"]), "");
+}
+
 #[tokio::test]
 async fn concurrent_merges_into_one_branch_run_one_after_the_other() {
     let fx = Fixture::new();

@@ -7844,6 +7844,8 @@ mod positions {
     use super::*;
     use crate::agent::{CancelHandle, CancelSignal, cancel_pair};
 
+    mod ending_tests;
+
     const ONE: &str = "return (await ctx.cmd.echo([\"a\"])).stdout;";
     const TWO: &str = "const a = await ctx.cmd.echo([\"a\"]);\n\
         const b = await ctx.cmd.echo([\"b\"]);\n\

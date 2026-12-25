@@ -1089,6 +1089,23 @@ exec git "$@"
         );
     }
 
+    /// Keeping a worktree nobody needs is cheap. Deleting one git could not check loses work.
+    #[tokio::test]
+    async fn a_worktree_git_cannot_check_is_kept() {
+        let repo = test_repo::init();
+        let exec = executor(repo.path());
+        let made = exec.create("run_x", "t", "HEAD").await.expect("created");
+        let index = test_repo::git(Path::new(&made.path), &["rev-parse", "--git-path", "index"]);
+        std::fs::write(&index, "not an index").expect("damage the index");
+
+        let kept = exec.end_run("run_x", true).await;
+
+        assert_eq!(kept, [made.path.clone()]);
+        assert!(Path::new(&made.path).join("a.txt").exists());
+        let branch = test_repo::git(repo.path(), &["branch", "--list", "orno/run_x/t"]);
+        assert!(!branch.is_empty(), "the branch went away");
+    }
+
     #[tokio::test]
     async fn base_that_looks_like_an_option_is_refused_before_git_runs() {
         let repo = test_repo::init();
