@@ -7,7 +7,6 @@ use jsonschema::Validator;
 use serde_json::Value;
 
 use crate::error::{AgentError, ToolError};
-use crate::middleware::ResolvedMiddleware;
 use crate::middleware::privacy::{BlockReason, Boundary, Decision, Disposition, Payload};
 use crate::tool::ToolHandler;
 
@@ -117,20 +116,6 @@ fn privacy_refusal(reason: BlockReason) -> AgentError {
 }
 
 impl LoopAgent {
-    pub(in crate::agent::loop_agent) fn protect_denied_arguments(
-        &self,
-        middleware: &ResolvedMiddleware,
-        args: &mut Value,
-    ) {
-        if self
-            .apply_privacy(middleware, Payload::Json(args), Boundary::Content)
-            .is_err()
-        {
-            *args = Value::Object(serde_json::Map::new());
-        }
-        self.config.redactor.redact_json(args);
-    }
-
     pub(super) fn prepare_arguments(
         &self,
         call: &ToolCall<'_>,
@@ -163,7 +148,7 @@ impl LoopAgent {
         let is_valid = |value: &Value| validator.is_valid(value);
         if pii {
             let pointers = protected.iter().map(String::as_str).collect::<Vec<_>>();
-            self.apply_privacy(
+            self.guard.apply_privacy(
                 call.middleware,
                 Payload::Json(args),
                 Boundary::Structured {

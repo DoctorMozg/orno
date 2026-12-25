@@ -255,8 +255,12 @@ fn every_provider_failure_keeps_its_kind_and_loses_private_text(
     let agent = LoopAgent::with_defaults(Arc::new(DummyTransport), Arc::new(InMemorySink::new()));
     let raw = || provider_failure(kind, &format!("failed for {PROVIDER_BODY_CANARY}"));
 
-    let safe = agent.protect_llm_error(&response_privacy(PrivacyAction::Redact), raw());
-    let untouched = agent.protect_llm_error(&ResolvedMiddleware::default(), raw());
+    let safe = agent
+        .guard
+        .protect_llm_error(&response_privacy(PrivacyAction::Redact), raw());
+    let untouched = agent
+        .guard
+        .protect_llm_error(&ResolvedMiddleware::default(), raw());
 
     let expected = provider_failure(kind, "failed for [REDACTED:EMAIL]");
     assert_eq!(safe.to_string(), expected.to_string());

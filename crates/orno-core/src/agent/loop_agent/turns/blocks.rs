@@ -25,7 +25,7 @@ const RAW_BLOCK_NAMESPACE: &str = "raw_block";
 
 /// A reasoning block's non-opaque, non-empty entries nested under `reasoning`, or `None` for an
 /// opaque or non-object block. The namespace keeps field rules written for tool arguments off it.
-pub(super) fn block_text(data: &Value) -> Option<Value> {
+pub(in crate::agent::loop_agent) fn block_text(data: &Value) -> Option<Value> {
     let fields = data.as_object()?;
     let projection: Map<String, Value> = fields
         .iter()
@@ -101,6 +101,6 @@ fn namespaced(namespace: &str, projection: Value) -> Value {
     Value::Object(wrapper)
 }
 
-pub(super) fn is_text_block(part: &ReasoningPart) -> bool {
+pub(in crate::agent::loop_agent) fn is_text_block(part: &ReasoningPart) -> bool {
     matches!(part, ReasoningPart::Block { data } if block_text(data).is_some())
 }

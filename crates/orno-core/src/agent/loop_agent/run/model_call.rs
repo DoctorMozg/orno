@@ -90,7 +90,9 @@ impl LoopAgent {
         }
         // A received reply can be billable even when privacy blocks its payload.
         let charged = Self::charge_reply(st, meter, &response);
-        let protection = self.protect_llm_response(&req.middleware, &mut response);
+        let protection = self
+            .guard
+            .protect_llm_response(&req.middleware, &mut response);
         self.record_llm_response(st, &response, protection.is_ok())
             .await;
         protection?;
@@ -233,7 +235,7 @@ impl LoopAgent {
 
     async fn report_llm_error(&self, st: &RunState<'_>, error: LlmError) -> AgentError {
         let req = st.req;
-        let error = self.protect_llm_error(&req.middleware, error);
+        let error = self.guard.protect_llm_error(&req.middleware, error);
         let failure = LlmFailure::from_llm_error(
             &error,
             &self.config.redactor,

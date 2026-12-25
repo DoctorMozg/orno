@@ -1,4 +1,8 @@
-//! Provider request, header, diagnostic, and error privacy protection for [`LoopAgent`].
+//! Privacy guard for [`LoopAgent`](super::LoopAgent): provider requests,
+//! messages, headers, errors, tool feedback, and transcript reasoning.
+
+mod messages;
+mod payloads;
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -7,24 +11,32 @@ use reqwest::header::HeaderValue;
 use serde_json::{Value, json};
 
 use crate::error::{AgentError, LlmError};
+use crate::events::Redactor;
 use crate::llm::{LlmRequest, OrnoChatMessage, is_credential_header};
 use crate::middleware::ResolvedMiddleware;
 use crate::middleware::privacy::{self, Boundary, Decision, Disposition, Payload, PiiSettings};
 
-use super::LoopAgent;
+/// Applies privacy and redaction rules using only the run's [`Redactor`].
+pub(super) struct PrivacyGuard {
+    redactor: Arc<Redactor>,
+}
 
-impl LoopAgent {
+impl PrivacyGuard {
+    pub(super) fn new(redactor: Arc<Redactor>) -> Self {
+        Self { redactor }
+    }
+
     pub(super) fn apply_privacy(
         &self,
         middleware: &ResolvedMiddleware,
         payload: Payload<'_>,
         boundary: Boundary<'_>,
     ) -> Result<Decision, AgentError> {
-        let decision = privacy::apply(payload, boundary, middleware, Some(&self.config.redactor));
+        let decision = privacy::apply(payload, boundary, middleware, Some(&self.redactor));
         Self::check_privacy_decision(decision)
     }
 
-    pub(super) fn check_privacy_decision(decision: Decision) -> Result<Decision, AgentError> {
+    fn check_privacy_decision(decision: Decision) -> Result<Decision, AgentError> {
         match decision.disposition {
             Disposition::Blocked(reason) => {
                 tracing::event!(
@@ -62,7 +74,7 @@ impl LoopAgent {
     pub(super) fn safe_diagnostic(&self, middleware: &ResolvedMiddleware, text: &str) -> String {
         let mut safe = text.to_owned();
         if self.protect_text(middleware, &mut safe).is_ok() {
-            self.config.redactor.redact(&safe).into_owned()
+            self.redactor.redact(&safe).into_owned()
         } else {
             String::new()
         }
@@ -204,27 +216,27 @@ impl LoopAgent {
     }
 
     /// The redacted form of `text`, or `None` when the policy leaves it unchanged.
-    pub(super) fn protected_text(
+    fn protected_text(
         &self,
         middleware: &ResolvedMiddleware,
         text: &str,
         boundary: Boundary<'_>,
     ) -> Result<Option<String>, AgentError> {
         let (decision, protected) =
-            privacy::evaluate_text(text, boundary, middleware, Some(&self.config.redactor));
+            privacy::evaluate_text(text, boundary, middleware, Some(&self.redactor));
         Self::check_privacy_decision(decision)?;
         Ok(protected)
     }
 
     /// The redacted form of `value`, or `None` when the policy leaves it unchanged.
-    pub(super) fn protected_json(
+    fn protected_json(
         &self,
         middleware: &ResolvedMiddleware,
         value: &Value,
         boundary: Boundary<'_>,
     ) -> Result<Option<Value>, AgentError> {
         let (decision, protected) =
-            privacy::evaluate_json(value, boundary, middleware, Some(&self.config.redactor));
+            privacy::evaluate_json(value, boundary, middleware, Some(&self.redactor));
         Self::check_privacy_decision(decision)?;
         Ok(protected)
     }
@@ -285,3 +297,6 @@ fn canonical_header_policy(middleware: &ResolvedMiddleware) -> Cow<'_, ResolvedM
         None => Cow::Borrowed(middleware),
     }
 }
+
+#[cfg(test)]
+mod tests;
