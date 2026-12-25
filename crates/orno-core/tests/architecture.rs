@@ -117,6 +117,8 @@ fn modules_import_only_lower_layers() {
     for source in production_sources("orno-core") {
         let from = source.top_module();
         if from == "lib" {
+            let inline = inline_modules(&source);
+            assert!(inline.is_empty(), "move {inline:?} out of lib.rs");
             continue;
         }
         let from_layer = layer(&from);
@@ -313,6 +315,16 @@ fn declared_module(line: &str) -> Option<&str> {
         None => line.strip_prefix("mod ")?,
     };
     item.strip_suffix(';').or_else(|| item.strip_suffix(" {"))
+}
+
+/// Modules with their body in this file. In `lib.rs` they would escape the layer check.
+fn inline_modules(source: &Source) -> Vec<&str> {
+    source
+        .lines
+        .iter()
+        .filter(|line| line.ends_with('{'))
+        .filter_map(|line| declared_module(line))
+        .collect()
 }
 
 /// Other top-level modules this file names, except in a `pub use` that keeps an old path alive.
