@@ -1,5 +1,5 @@
 ---
-source: crates/orno-core/src/execution/script_run/tests.rs
+source: crates/orno-core/src/execution/script_run/tests/run_end.rs
 expression: with_redacted_orno_version(&done.events)
 ---
 - event:
