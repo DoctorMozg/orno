@@ -493,3 +493,148 @@ fn resolve_skips_git_discovery_for_unrelated_agents_and_filesystem_root_ro() {
         );
     }
 }
+
+#[test]
+fn validate_retry_and_output_cap_error_paths() {
+    use crate::pipeline::schema::{AgentPolicy, RetryPolicy};
+
+    let mut errors = Vec::new();
+    super::budgets::validate_retry(
+        "retry",
+        &RetryPolicy {
+            max_attempts: 0,
+            base_delay_ms: 0,
+            max_delay_ms: 0,
+        },
+        &mut errors,
+    );
+    super::budgets::validate_retry(
+        "retry",
+        &RetryPolicy {
+            max_attempts: 2,
+            base_delay_ms: 100,
+            max_delay_ms: 50,
+        },
+        &mut errors,
+    );
+    assert!(
+        errors.iter().any(|e| e.contains("max_attempts")),
+        "{errors:?}"
+    );
+    assert!(
+        errors.iter().any(|e| e.contains("base_delay_ms")),
+        "{errors:?}"
+    );
+    assert!(
+        errors.iter().any(|e| e.contains("max_delay_ms")),
+        "{errors:?}"
+    );
+
+    let mut policy = AgentPolicy::new(3, 1000, 0, 0);
+    policy.max_output_tokens = Some(0);
+    let mut cap_errors = Vec::new();
+    super::budgets::validate_output_cap("a", &policy, Some(100), &mut cap_errors);
+    policy.max_output_tokens = Some(100);
+    super::budgets::validate_output_cap("a", &policy, Some(100), &mut cap_errors);
+    assert_eq!(cap_errors.len(), 2, "{cap_errors:?}");
+}
+
+#[test]
+fn validate_budgets_and_cost_error_paths() {
+    use crate::pipeline::schema::{
+        AgentConfig, AgentPolicy, OnHistoryOverflow, OnIterationLimit, Price,
+    };
+
+    let mut bad_policy = AgentPolicy::new(0, 0, 0, 0);
+    bad_policy.max_parse_retries = 99;
+    bad_policy.max_output_corrections = Some(99);
+    bad_policy.on_iteration_limit = OnIterationLimit::WrapUp;
+    bad_policy.on_history_overflow = OnHistoryOverflow::Summarize;
+    bad_policy.max_message_history_bytes = None;
+    bad_policy.max_cost_usd = Some(-1.0);
+    let mut cfg = AgentConfig::new("m", "openai", bad_policy);
+    cfg.allowed_tools = vec!["Read".into()];
+    cfg.price = Some(Price {
+        input_usd_per_mtok: -1.0,
+        output_usd_per_mtok: f64::NAN,
+        cache_read_usd_per_mtok: Some(f64::INFINITY),
+        cache_write_usd_per_mtok: Some(-0.5),
+        cache_write_1h_usd_per_mtok: Some(-0.1),
+    });
+
+    let mut errors = Vec::new();
+    super::budgets::validate_budgets("a", &cfg, &mut errors);
+    super::budgets::validate_cost("a", &cfg, &mut errors);
+    for expected in [
+        "max_iterations must be > 0",
+        "max_total_tokens must be > 0",
+        "max_tool_calls is 0 but agent has allowed_tools",
+        "max_parse_retries must be at most",
+        "max_output_corrections must be at most",
+        "max_output_corrections needs an output_schema",
+        "needs max_iterations >= 2",
+        "on_history_overflow is `summarize`",
+        "max_cost_usd must be a finite number greater than zero",
+        "price.input_usd_per_mtok",
+        "price.output_usd_per_mtok",
+        "price.cache_read_usd_per_mtok",
+        "price.cache_write_usd_per_mtok",
+        "price.cache_write_1h_usd_per_mtok",
+    ] {
+        assert!(
+            errors.iter().any(|e| e.contains(expected)),
+            "missing `{expected}` in {errors:?}"
+        );
+    }
+    assert_eq!(errors.len(), 14, "{errors:?}");
+}
+
+#[test]
+fn validate_output_schema_and_cost_coverage_error_paths() {
+    use crate::pipeline::schema::{AgentConfig, AgentPolicy, OnIterationLimit};
+    use crate::pipeline::spec::SpecBudget;
+
+    let mut policy = AgentPolicy::new(2, 1000, 0, 0);
+    policy.on_iteration_limit = OnIterationLimit::WrapUp;
+    let mut cfg = AgentConfig::new("m", "openai", policy);
+    cfg.output_schema = Some(json!({"type": "not-a-valid-json-schema-type"}));
+
+    let mut wrap_up_errors = Vec::new();
+    super::budgets::validate_budgets("a", &cfg, &mut wrap_up_errors);
+    assert!(
+        wrap_up_errors
+            .iter()
+            .any(|e| e.contains("conflicts with output_schema")),
+        "{wrap_up_errors:?}"
+    );
+
+    let mut schema_errors = Vec::new();
+    super::budgets::validate_output_schema("a", &cfg, &mut schema_errors);
+    assert_eq!(schema_errors.len(), 2, "{schema_errors:?}");
+    assert!(
+        schema_errors
+            .iter()
+            .any(|e| e.contains("output_schema is set but max_tool_calls is 0")),
+        "{schema_errors:?}"
+    );
+    assert!(
+        schema_errors.iter().any(|e| e.contains("Respond")),
+        "{schema_errors:?}"
+    );
+
+    let mut spec = PipelineSpec::new(SpecBudget::new(2, 60));
+    let mut root_policy = AgentPolicy::new(3, 1000, 1, 1);
+    root_policy.max_cost_usd = Some(1.0);
+    let mut root_cfg = AgentConfig::new("m", "openai", root_policy);
+    root_cfg.allowed_tools = vec!["subagent.child".into()];
+    spec.agents.insert("root".into(), root_cfg);
+    spec.agents.insert(
+        "child".into(),
+        AgentConfig::new("m", "openai", AgentPolicy::new(3, 1000, 0, 0)),
+    );
+    let mut cost_errors = Vec::new();
+    super::budgets::validate_cost_coverage(&spec, &mut cost_errors);
+    assert_eq!(cost_errors.len(), 2, "{cost_errors:?}");
+    assert!(cost_errors.iter().any(|e| e.contains("agent `root`")));
+    assert!(cost_errors.iter().any(|e| e.contains("agent `child`")));
+}

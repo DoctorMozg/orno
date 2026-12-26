@@ -186,6 +186,21 @@ impl InstalledCredentials {
         *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(token);
     }
 
+    #[cfg(test)]
+    pub(super) fn install_for_test(
+        &self,
+        bearer: &str,
+        lifetime: Option<Duration>,
+        lease: Arc<()>,
+    ) {
+        self.install(InstalledToken {
+            bearer: bearer.to_owned(),
+            received_at: tokio::time::Instant::now(),
+            lifetime,
+            lease,
+        });
+    }
+
     pub(super) fn current(&self) -> Result<(String, Arc<()>), HttpError> {
         let guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let token = guard
@@ -201,3 +216,6 @@ impl InstalledCredentials {
         Ok((token.bearer.clone(), Arc::clone(&token.lease)))
     }
 }
+
+#[cfg(test)]
+mod tests;

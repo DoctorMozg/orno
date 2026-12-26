@@ -48,6 +48,17 @@ fn types_prints_the_orno_module_declarations() {
 }
 
 #[test]
+fn completions_generates_shell_scripts() {
+    for shell in ["bash", "zsh"] {
+        orno()
+            .args(["completions", shell])
+            .assert()
+            .success()
+            .stdout(contains("orno"));
+    }
+}
+
+#[test]
 fn middleware_declarations_are_published_in_schema_and_types() {
     let schema = orno().arg("schema").assert().success();
     let schema: Value = serde_json::from_slice(&schema.get_output().stdout).unwrap();

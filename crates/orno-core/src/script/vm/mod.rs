@@ -4,6 +4,8 @@
 mod bootstrap;
 mod execute;
 mod guards;
+#[cfg(test)]
+mod guards_tests;
 mod load;
 mod plan;
 mod realm;

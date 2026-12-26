@@ -200,3 +200,156 @@ fn tool_denial_code_all_lists_every_variant() {
     listed.sort();
     assert_eq!(listed, declared, "ToolDenialCode::ALL is out of date");
 }
+
+#[test]
+fn node_failure_message_covers_payload_and_executor_variants() {
+    let cases = [
+        (
+            NodeFailure::NoExecutorRegistered {
+                node_kind: "custom".into(),
+            },
+            "no executor is registered for `custom`",
+        ),
+        (
+            NodeFailure::ExecutorError {
+                error: "boom".into(),
+            },
+            "boom",
+        ),
+        (
+            NodeFailure::NodePayloadFailure {
+                exit_code: Some(2),
+                signal: None,
+                stderr_tail: Some("err".into()),
+            },
+            "exited with code 2: err",
+        ),
+        (
+            NodeFailure::NodePayloadFailure {
+                exit_code: None,
+                signal: Some(9),
+                stderr_tail: Some(String::new()),
+            },
+            "was killed by signal 9",
+        ),
+        (
+            NodeFailure::NodePayloadFailure {
+                exit_code: None,
+                signal: None,
+                stderr_tail: None,
+            },
+            "failed",
+        ),
+    ];
+    for (failure, expected) in cases {
+        assert_eq!(failure.message(), expected);
+    }
+}
+
+#[test]
+fn node_failure_message_covers_agent_and_lifecycle_variants() {
+    let cases = [
+        (
+            NodeFailure::IterationLimitExceeded { max_iterations: 4 },
+            "the agent used all 4 iterations without finishing",
+        ),
+        (
+            NodeFailure::BudgetExceeded {
+                budget_kind: BudgetKind::Tokens,
+            },
+            "the tokens budget was exceeded",
+        ),
+        (
+            NodeFailure::ToolDenied {
+                tool_name: "Read".into(),
+                reason: "outside".into(),
+                reason_code: ToolDenialCode::OutsideRoots,
+            },
+            "tool `Read` was denied: outside",
+        ),
+        (
+            NodeFailure::OutputSchemaViolation {
+                errors: vec!["a".into(), "b".into()],
+            },
+            "the answer did not match output_schema: a; b",
+        ),
+        (
+            NodeFailure::PrivacyBlocked,
+            "agent blocked by privacy policy",
+        ),
+        (
+            NodeFailure::ContextOverflow {
+                reason: "too big".into(),
+            },
+            "too big",
+        ),
+        (
+            NodeFailure::TimedOut {
+                limit_secs: 5,
+                stderr_tail: None,
+            },
+            "timed out after 5s",
+        ),
+        (
+            NodeFailure::Cancelled {
+                reason: "aborted".into(),
+            },
+            "cancelled: aborted",
+        ),
+    ];
+    for (failure, expected) in cases {
+        assert_eq!(failure.message(), expected);
+    }
+}
+
+#[test]
+fn run_failure_display_covers_every_variant() {
+    let run_cases = [
+        (
+            RunFailure::Exception {
+                message: "boom".into(),
+                stack_tail: String::new(),
+            },
+            "run() threw: boom",
+        ),
+        (
+            RunFailure::BudgetExceeded {
+                budget_kind: BudgetKind::Cost,
+            },
+            "the run budget was exceeded (cost)",
+        ),
+        (
+            RunFailure::InvalidOutput {
+                reason: "NaN".into(),
+            },
+            "run() returned an unusable value: NaN",
+        ),
+        (
+            RunFailure::MemoryLimit { limit_bytes: 1024 },
+            "the script exceeded the 1024-byte memory limit",
+        ),
+        (
+            RunFailure::Internal {
+                message: "vm died".into(),
+            },
+            "vm died",
+        ),
+        (
+            RunFailure::ReplayMiss {
+                node_id: "a#1".into(),
+                reason: "missing".into(),
+            },
+            "replay cannot answer call `a#1`: missing",
+        ),
+        (
+            RunFailure::McpServerFailed {
+                server: "srv".into(),
+                reason: "exit 1".into(),
+            },
+            "MCP server `srv` failed to start: exit 1",
+        ),
+    ];
+    for (failure, expected) in run_cases {
+        assert_eq!(failure.to_string(), expected);
+    }
+}

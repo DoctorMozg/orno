@@ -101,3 +101,56 @@ fn a_tool_denied_failure_serializes_its_reason_code() {
         })
     );
 }
+
+#[test]
+fn remaining_agent_strictness_errors_map_to_typed_failures() {
+    let secrets = std::collections::BTreeMap::from([("S".to_string(), "tok-secret".to_string())]);
+    let redactor = Redactor::new(&secrets);
+
+    let iter_err = NodeError::Execution {
+        id: "n".into(),
+        source: Box::new(AgentError::IterationLimitExceeded { max: 3 }),
+    };
+    assert!(matches!(
+        typed_agent_failure(&iter_err, &redactor, 100),
+        Some(NodeFailure::IterationLimitExceeded { max_iterations: 3 })
+    ));
+
+    let privacy_err = NodeError::Execution {
+        id: "n".into(),
+        source: Box::new(AgentError::PrivacyBlocked {
+            decision: crate::vocab::Decision {
+                disposition: crate::vocab::Disposition::Blocked(crate::vocab::BlockReason::Rule),
+                rules: Vec::new(),
+            },
+        }),
+    };
+    assert!(matches!(
+        typed_agent_failure(&privacy_err, &redactor, 100),
+        Some(NodeFailure::PrivacyBlocked)
+    ));
+
+    let overflow_err = NodeError::Execution {
+        id: "n".into(),
+        source: Box::new(AgentError::ContextOverflow(
+            crate::vocab::ContextBudgetError::NoCompletionCapacity,
+        )),
+    };
+    assert!(matches!(
+        typed_agent_failure(&overflow_err, &redactor, 100),
+        Some(NodeFailure::ContextOverflow { .. })
+    ));
+
+    let schema_err = NodeError::Execution {
+        id: "n".into(),
+        source: Box::new(AgentError::OutputSchemaViolation {
+            errors: vec!["bad tok-secret".into()],
+        }),
+    };
+    match typed_agent_failure(&schema_err, &redactor, 100) {
+        Some(NodeFailure::OutputSchemaViolation { errors }) => {
+            assert_eq!(errors, vec!["bad ***"]);
+        },
+        other => panic!("expected OutputSchemaViolation, got {other:?}"),
+    }
+}

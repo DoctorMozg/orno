@@ -66,3 +66,47 @@ fn directory_and_oversize_file_are_refused() {
     big.set_len(MAX_FILE_BYTES + 1).expect("set_len");
     assert!(jail.read_text("big").expect_err("big").contains("limit"));
 }
+
+#[cfg(unix)]
+#[test]
+fn anchor_handles_edge_paths_symlink_loops_and_identity_mismatches() {
+    use std::ffi::OsStr;
+    use std::path::Path;
+
+    use super::anchor::{
+        extract_parent_and_name, inspect_expected_root, open_verified_root, resolve_entry_link,
+        verify_parent_identity,
+    };
+
+    assert!(extract_parent_and_name(Path::new("/")).is_err());
+    let (parent, name) = extract_parent_and_name(Path::new("pipeline.js")).expect("bare");
+    assert_eq!(parent, Path::new("."));
+    assert_eq!(name, OsStr::new("pipeline.js"));
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let real = dir.path().join("real.js");
+    std::fs::write(&real, "export default 1;").expect("write");
+    let link = dir.path().join("link.js");
+    std::os::unix::fs::symlink("real.js", &link).expect("symlink");
+    assert_eq!(resolve_entry_link(&link).expect("resolve"), real);
+
+    let loop_a = dir.path().join("loop_a");
+    let loop_b = dir.path().join("loop_b");
+    std::os::unix::fs::symlink(&loop_b, &loop_a).expect("loop a");
+    std::os::unix::fs::symlink(&loop_a, &loop_b).expect("loop b");
+    assert!(resolve_entry_link(&loop_a).is_err());
+
+    assert!(inspect_expected_root(&real).is_err());
+
+    let other_dir = tempfile::tempdir().expect("other dir");
+    let (_, other_stat) = inspect_expected_root(other_dir.path()).expect("other root");
+    assert!(verify_parent_identity(dir.path(), &other_stat).is_err());
+
+    let (root_path, root_stat) = inspect_expected_root(dir.path()).expect("root");
+    assert!(
+        open_verified_root(&root_path, OsStr::new("real.js"), &other_stat, &other_stat).is_err()
+    );
+    assert!(
+        open_verified_root(&root_path, OsStr::new("real.js"), &root_stat, &other_stat).is_err()
+    );
+}

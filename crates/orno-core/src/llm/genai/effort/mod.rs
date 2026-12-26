@@ -181,3 +181,6 @@ impl EffortResolver {
         options
     }
 }
+
+#[cfg(test)]
+mod documented_tests;

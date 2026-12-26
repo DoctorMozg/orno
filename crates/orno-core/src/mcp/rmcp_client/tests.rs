@@ -223,3 +223,168 @@ async fn expired_run_deadline_refuses_call_without_sending() {
         "expired call must never be written to the transport"
     );
 }
+
+#[test]
+fn config_helpers_cover_variants_and_bounds() {
+    use std::collections::BTreeMap;
+
+    use rmcp::model::ContentBlock;
+
+    use super::config::{
+        call_timeout, content_text, expose_all, json_kind, non_zero, startup_timeout,
+        whole_secs_rounded_up,
+    };
+    use crate::pipeline::schema::McpDefaults;
+    use crate::pipeline::secret::SecretString;
+
+    assert_eq!(json_kind(&Value::Null), "null");
+    assert_eq!(json_kind(&json!(true)), "a boolean");
+    assert_eq!(json_kind(&json!(1)), "a number");
+    assert_eq!(json_kind(&json!("a")), "a string");
+    assert_eq!(json_kind(&json!([])), "an array");
+    assert_eq!(json_kind(&json!({})), "an object");
+
+    assert_eq!(content_text(ContentBlock::text("hi")), "hi");
+    assert_eq!(
+        content_text(ContentBlock::image("AA==", "image/png")),
+        "[image content omitted]"
+    );
+    assert_eq!(
+        content_text(ContentBlock::audio("AA==", "audio/wav")),
+        "[audio content omitted]"
+    );
+
+    assert_eq!(whole_secs_rounded_up(Duration::from_millis(1)), 1);
+    assert_eq!(whole_secs_rounded_up(Duration::from_secs(2)), 2);
+    assert!(non_zero(Some(Duration::ZERO), "call_timeout").is_err());
+    assert_eq!(
+        non_zero(Some(Duration::from_secs(3)), "call_timeout").expect("ok"),
+        Some(Duration::from_secs(3))
+    );
+    assert_eq!(non_zero(None, "call_timeout").expect("none"), None);
+    let defaults = McpDefaults {
+        call_timeout_secs: Some(12),
+    };
+    assert_eq!(call_timeout(None, Some(&defaults)), Duration::from_secs(12));
+    assert_eq!(startup_timeout(Some(7)), Duration::from_secs(7));
+
+    let unresolved = BTreeMap::from([("K".into(), SecretString::secret("MISSING"))]);
+    assert!(matches!(
+        expose_all("srv", &unresolved),
+        Err(McpError::HandshakeFailed { .. })
+    ));
+}
+
+#[tokio::test]
+async fn stdio_builder_validation_paths() {
+    use std::collections::BTreeMap;
+
+    use crate::events::Redactor;
+    use crate::pipeline::schema::{DeclaredEffect, McpStdioConfig};
+
+    let stdio = RmcpClient::new_stdio(
+        "s".into(),
+        &McpStdioConfig {
+            command: vec![],
+            env: BTreeMap::new(),
+            startup_timeout_secs: Some(2),
+            call_timeout_secs: Some(3),
+            effect: DeclaredEffect::default(),
+        },
+        None,
+    )
+    .expect("stdio")
+    .with_stderr_policy(Arc::new(Redactor::default()), true)
+    .with_metadata_only_tracing(true)
+    .with_call_timeout(None)
+    .expect("off")
+    .with_startup_timeout(None)
+    .expect("off");
+    let dbg = format!("{stdio:?}");
+    assert!(dbg.contains("stdio") && dbg.contains("off"), "{dbg}");
+    assert!(matches!(
+        stdio.initialize().await,
+        Err(McpError::SpawnFailed { .. })
+    ));
+
+    let missing_bin = RmcpClient::new_stdio(
+        "missing".into(),
+        &McpStdioConfig {
+            command: vec!["/definitely-missing-orno-mcp-binary-xyz".into()],
+            env: BTreeMap::new(),
+            startup_timeout_secs: Some(2),
+            call_timeout_secs: None,
+            effect: DeclaredEffect::default(),
+        },
+        None,
+    )
+    .expect("stdio");
+    assert!(matches!(
+        missing_bin.initialize().await,
+        Err(McpError::SpawnFailed { .. })
+    ));
+}
+
+fn assert_handshake_contains(err: McpError, expected: &str) {
+    match err {
+        McpError::HandshakeFailed { source, .. } => {
+            assert!(source.to_string().contains(expected), "{source}");
+        },
+        other => panic!("expected HandshakeFailed, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn http_builder_validation_paths() {
+    use std::collections::BTreeMap;
+
+    use crate::events::Redactor;
+    use crate::pipeline::schema::{DeclaredEffect, McpAuthConfig, McpHttpConfig};
+    use crate::pipeline::secret::SecretString;
+
+    let bad_hdr = RmcpClient::new_http(
+        "h".into(),
+        &McpHttpConfig {
+            url: "http://127.0.0.1:1/mcp".into(),
+            headers: BTreeMap::from([("bad header".into(), SecretString::Literal("v".into()))]),
+            auth: Some(McpAuthConfig::Bearer {
+                token: SecretString::Literal("tok".into()),
+            }),
+            startup_timeout_secs: Some(2),
+            call_timeout_secs: None,
+            effect: DeclaredEffect::default(),
+        },
+        None,
+    )
+    .expect("http")
+    .with_redactor(Arc::new(Redactor::default()));
+    assert!(format!("{bad_hdr:?}").contains("http"));
+    assert_handshake_contains(
+        bad_hdr.initialize().await.expect_err("invalid header name"),
+        "invalid http header name",
+    );
+
+    let bad_val = RmcpClient::new_http(
+        "h2".into(),
+        &McpHttpConfig {
+            url: "http://127.0.0.1:1/mcp".into(),
+            headers: BTreeMap::from([("x-ok".into(), SecretString::Literal("bad\r\nval".into()))]),
+            auth: Some(McpAuthConfig::Basic {
+                user: "u".into(),
+                password: SecretString::Literal("p".into()),
+            }),
+            startup_timeout_secs: Some(2),
+            call_timeout_secs: None,
+            effect: DeclaredEffect::default(),
+        },
+        None,
+    )
+    .expect("http");
+    assert_handshake_contains(
+        bad_val
+            .initialize()
+            .await
+            .expect_err("invalid header value"),
+        "invalid http header value",
+    );
+}

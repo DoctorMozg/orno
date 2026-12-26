@@ -26,4 +26,6 @@ use engine::MAX_MATCHES;
 pub use settings::{CompiledRules, FieldRule, PiiSettings, PrivacyAction, Recognizer};
 
 #[cfg(test)]
+mod mcp_json_tests;
+#[cfg(test)]
 mod tests;
