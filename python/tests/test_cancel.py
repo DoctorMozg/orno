@@ -20,7 +20,8 @@ from orno import (
 )
 from orno._binary import binary_path
 from orno._protocol import EngineFrame, Reply, decode_frame, encode_frame
-from orno._run import _Worker
+from orno._run import _run_with_timeouts
+from orno._worker import WorkerTransport, _Worker
 from orno.testing import FakeLlm
 
 # Records a summary of every frame it reads, announces each call with a node_started
@@ -536,94 +537,20 @@ class TerminalBatch:
         self.reply_released = False
         self.cancel_replies: list[Reply] = []
         self.wire: list[tuple[str, str | int]] = []
-        send_nowait, write, read = _Worker.send_nowait, _Worker.write, _Worker.read
-        enqueue = _Worker.enqueue
-
-        async def observe_diagnostics(
-            worker: _Worker, stderr: asyncio.StreamReader
-        ) -> None:
-            async for line in stderr:
-                worker._stderr_tail = (worker._stderr_tail + line)[-8192:]
-                if b'"message":"callback dispatch closed"' in line:
-                    self.dispatch_closed.set()
-                # Logged when the closed hub refuses a callback the agent asked for.
-                if (
-                    b'"message":"callback host is gone"' in line
-                    and b'"tool.name":"callback.lookup"' in line
-                ):
-                    self.callback_attempted.set()
-
-        def hold_cancel(worker: _Worker, frame: Mapping[str, object]) -> None:
-            if frame["type"] == "cancel":
-                self.cancels.append(encode_frame(frame))
-            else:
-                send_nowait(worker, frame)
-
-        def record_calls(worker: _Worker, data: bytes) -> None:
-            enqueue(worker, data)
-            for line in data.splitlines():
-                frame = cast(dict[str, JsonValue], json.loads(line))
-                if frame["type"] == "call":
-                    name, call_id = frame["name"], frame["id"]
-                    assert isinstance(name, str) and isinstance(call_id, int)
-                    self.call_ids[name] = call_id
-                    self.sent(name).set()
-
-        async def batch_terminal(worker: _Worker, data: bytes) -> None:
-            frame = cast(dict[str, JsonValue], json.loads(data))
-            if frame["type"] in ("finish", "fail"):
-                await write(worker, b"".join(self.cancels) + data)
-                self.terminal_written = True
-                async with asyncio.timeout(WAIT_SECS):
-                    await self.dispatch_closed.wait()
-                try:
-                    async with asyncio.timeout(WAIT_SECS):
-                        held = await asyncio.shield(self.held_reply)
-                except TimeoutError as error:
-                    raise AssertionError(
-                        "The selected worker did not hold its cancel reply. "
-                        "Point ORNO_STREAMING_BINARY at a worker from this checkout."
-                    ) from error
-                async with asyncio.timeout(WAIT_SECS):
-                    self.provider.release.set()
-                    await self.callback_attempted.wait()
-                # Watch for premature output while the acknowledged refusal is gated.
-                await asyncio.wait([self.premature], timeout=0.25)
-                self.reply_released = True
-                held.write(b"1")
-                await held.drain()
-                return
-            await write(worker, data)
-
-        async def record_order(worker: _Worker) -> EngineFrame | None:
-            frame = await read(worker)
-            if frame is None:
-                return None
-            early = frame["type"] == "tool_call"
-            if frame["type"] == "reply":
-                self.wire.append(("reply", frame["id"]))
-                early = frame["id"] == self.call_ids.get("slow")
-                if early:
-                    self.cancel_replies.append(frame)
-            elif frame["type"] == "event":
-                event = frame["event"]["event"]
-                node_id = event.get("node_id")
-                if event["type"] == "node_finished" and isinstance(node_id, str):
-                    self.wire.append(("node_finished", node_id))
-                early = node_id == "helper#1" and event["type"] in (
-                    "node_finished",
-                    "node_timed_out",
-                )
-            if early and not self.reply_released and not self.premature.done():
-                self.premature.set_result(frame)
-            return frame
-
-        monkeypatch.setattr(_Worker, "send_nowait", hold_cancel)
-        monkeypatch.setattr(_Worker, "enqueue", record_calls)
-        monkeypatch.setattr(_Worker, "write", batch_terminal)
-        monkeypatch.setattr(_Worker, "read", record_order)
-        monkeypatch.setattr(_Worker, "_read_diagnostics", observe_diagnostics)
         monkeypatch.setenv("RUST_LOG", "orno_core::tool::callback=debug")
+
+    def on_stderr_line(self, line: bytes) -> None:
+        if b'"message":"callback dispatch closed"' in line:
+            self.dispatch_closed.set()
+        # Logged when the closed hub refuses a callback the agent asked for.
+        if (
+            b'"message":"callback host is gone"' in line
+            and b'"tool.name":"callback.lookup"' in line
+        ):
+            self.callback_attempted.set()
+
+    def wrap(self, worker: _Worker) -> WorkerTransport:
+        return _TerminalBatchTransport(self, worker)
 
     def hold_reply(
         self, _reader: asyncio.StreamReader, writer: asyncio.StreamWriter
@@ -637,6 +564,101 @@ class TerminalBatch:
         matches = [i for i, seen in enumerate(self.wire) if seen == entry]
         assert len(matches) == 1, f"expected one {entry} on the wire: {self.wire}"
         return matches[0]
+
+
+class _TerminalBatchTransport:
+    """Delegating WorkerTransport that batches a cancel frame with the terminal frame."""
+
+    def __init__(self, batch: TerminalBatch, worker: _Worker) -> None:
+        self._batch = batch
+        self._worker = worker
+
+    def elapsed(self) -> float:
+        return self._worker.elapsed()
+
+    async def read(self) -> EngineFrame | None:
+        frame = await self._worker.read()
+        if frame is None:
+            return None
+        early = frame["type"] == "tool_call"
+        if frame["type"] == "reply":
+            self._batch.wire.append(("reply", frame["id"]))
+            early = frame["id"] == self._batch.call_ids.get("slow")
+            if early:
+                self._batch.cancel_replies.append(frame)
+        elif frame["type"] == "event":
+            event = frame["event"]["event"]
+            node_id = event.get("node_id")
+            if event["type"] == "node_finished" and isinstance(node_id, str):
+                self._batch.wire.append(("node_finished", node_id))
+            early = node_id == "helper#1" and event["type"] in (
+                "node_finished",
+                "node_timed_out",
+            )
+        if (
+            early
+            and not self._batch.reply_released
+            and not self._batch.premature.done()
+        ):
+            self._batch.premature.set_result(frame)
+        return frame
+
+    async def send(self, frame: Mapping[str, object]) -> None:
+        await self.write(encode_frame(frame))
+
+    def send_nowait(self, frame: Mapping[str, object]) -> None:
+        if frame["type"] == "cancel":
+            self._batch.cancels.append(encode_frame(frame))
+        else:
+            self._worker.send_nowait(frame)
+
+    def enqueue(self, data: bytes) -> None:
+        self._worker.enqueue(data)
+        for line in data.splitlines():
+            frame = cast(dict[str, JsonValue], json.loads(line))
+            if frame["type"] == "call":
+                name, call_id = frame["name"], frame["id"]
+                assert isinstance(name, str) and isinstance(call_id, int)
+                self._batch.call_ids[name] = call_id
+                self._batch.sent(name).set()
+
+    async def drain(self) -> None:
+        await self._worker.drain()
+
+    async def write(self, data: bytes) -> None:
+        frame = cast(dict[str, JsonValue], json.loads(data))
+        if frame["type"] in ("finish", "fail"):
+            await self._worker.write(b"".join(self._batch.cancels) + data)
+            self._batch.terminal_written = True
+            async with asyncio.timeout(WAIT_SECS):
+                await self._batch.dispatch_closed.wait()
+            try:
+                async with asyncio.timeout(WAIT_SECS):
+                    held = await asyncio.shield(self._batch.held_reply)
+            except TimeoutError as error:
+                raise AssertionError(
+                    "The selected worker did not hold its cancel reply. "
+                    "Point ORNO_STREAMING_BINARY at a worker from this checkout."
+                ) from error
+            async with asyncio.timeout(WAIT_SECS):
+                self._batch.provider.release.set()
+                await self._batch.callback_attempted.wait()
+            # Watch for premature output while the acknowledged refusal is gated.
+            await asyncio.wait([self._batch.premature], timeout=0.25)
+            self._batch.reply_released = True
+            held.write(b"1")
+            await held.drain()
+            return
+        await self._worker.write(data)
+
+    def disconnect(self) -> None:
+        self._worker.disconnect()
+
+    async def close(self) -> int | None:
+        return await self._worker.close()
+
+    def failure_message(self, status: int | None) -> str:
+        return self._worker.failure_message(status)
 
 
 def terminal_overlap_plan(base_url: str) -> PlanSpec:
@@ -698,7 +720,7 @@ def test_real_worker_sends_no_tool_call_after_the_terminal_frame(
                     tool_calls=[{"name": "callback_lookup", "input": {"q": "ada"}}]
                 )
                 provider.reply(text="done")
-                result = await run(
+                result = await _run_with_timeouts(
                     lambda _: terminal_overlap_plan(provider.base_url),
                     callback,
                     cwd=tmp_path,
@@ -706,6 +728,8 @@ def test_real_worker_sends_no_tool_call_after_the_terminal_frame(
                     tools={"lookup": lookup},
                     on_event=events.append,
                     timeout_secs=WAIT_SECS * 3,
+                    on_stderr_line=batch.on_stderr_line,
+                    wrap_worker=batch.wrap,
                 )
             finally:
                 provider.release.set()
