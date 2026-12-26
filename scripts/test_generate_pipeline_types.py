@@ -8,26 +8,21 @@ from pathlib import Path
 
 import pytest
 
+from _schema_codegen import INIT_OUT, ROOT, Schema, load_schema, struct, sync_init
 from generate_event_types import (
-    INIT_OUT,
     PY,
     PYTHON_OUT,
-    ROOT,
     SCHEMA as EVENTS_SCHEMA,
-    Schema,
     TS,
     TS_OUT,
     build_model,
     field_type,
     public_names,
-    struct,
-    sync_init,
 )
 from generate_pipeline_types import (
     PIPELINE_SCHEMA,
     PY_OUT,
     TS_OUT as PIPELINE_TS,
-    load_schema,
     pipeline_types,
     schema_type,
 )
@@ -106,6 +101,7 @@ def test_check_rejects_drift_without_writing(
     tmp_path: Path, generator: str, candidate: Path, before: str, after: str
 ) -> None:
     for path in (
+        ROOT / "scripts/_schema_codegen.py",
         ROOT / "scripts/generate_pipeline_types.py",
         ROOT / "scripts/generate_event_types.py",
         PIPELINE_SCHEMA,
