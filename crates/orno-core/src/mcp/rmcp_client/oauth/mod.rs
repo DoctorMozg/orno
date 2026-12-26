@@ -269,3 +269,6 @@ fn quiet<F: Future>(future: F) -> impl Future<Output = F::Output> {
     // Upstream diagnostics can include provider bodies, URLs or credentials.
     future.with_subscriber(tracing::Dispatch::none())
 }
+
+#[cfg(test)]
+mod tests;

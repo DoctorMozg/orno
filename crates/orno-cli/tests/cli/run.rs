@@ -36,6 +36,57 @@ fn run_emits_lifecycle_events() {
     );
 }
 
+#[cfg(feature = "test-transport")]
+#[test]
+fn scripted_transport_env_reports_missing_and_invalid_tapes() {
+    require_test_transport();
+    let spec =
+        json!({ "budget": budget(), "agents": { "a": agent("openrouter", &strict_policy()) } });
+    let (dir, path) = write_script(&[], &spec, "return (await ctx.agent.a(\"hi\")).text;");
+
+    // Missing ORNO_TEST_SCRIPTED_TAPE reports the required variable name.
+    orno()
+        .env("ORNO_TEST_LLM_TRANSPORT", "scripted")
+        .env_remove("ORNO_TEST_SCRIPTED_TAPE")
+        .args(["run", &path])
+        .assert()
+        .failure()
+        .stderr(contains("ORNO_TEST_SCRIPTED_TAPE"));
+
+    // Unreadable tape path surfaces a contextual read error.
+    let missing_tape = dir.path().join("missing.json");
+    orno_with_scripted_transport(&missing_tape)
+        .args(["run", &path])
+        .assert()
+        .failure()
+        .stderr(contains("reading scripted tape"));
+
+    // Malformed tape JSON surfaces a contextual parse error.
+    let bad_tape = dir.path().join("bad.json");
+    std::fs::write(&bad_tape, "not-json").expect("write bad tape");
+    orno_with_scripted_transport(&bad_tape)
+        .args(["run", &path])
+        .assert()
+        .failure()
+        .stderr(contains("parsing scripted tape"));
+
+    // Valid tape with request sink records requests cleanly.
+    let good_tape = dir.path().join("good.json");
+    let req_sink = dir.path().join("requests.ndjson");
+    std::fs::write(
+        &good_tape,
+        json!([{"content": "ok", "finish_reason": "stop", "usage": null, "tool_calls": []}])
+            .to_string(),
+    )
+    .expect("write good tape");
+    orno_with_scripted_transport(&good_tape)
+        .env("ORNO_TEST_SCRIPTED_REQUESTS", &req_sink)
+        .args(["run", &path])
+        .assert()
+        .success();
+    assert!(req_sink.exists());
+}
+
 #[test]
 fn a_failing_command_resolves_with_ok_false_and_the_run_continues() {
     let spec = json!({

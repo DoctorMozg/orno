@@ -103,3 +103,88 @@ fn directory_revalidation_refuses_mismatch_and_accepts_matching_identity() {
     ));
     verify_dir_with(Mutation::Write, path, || Ok(true)).unwrap();
 }
+
+#[test]
+fn open_absolute_dir_and_require_regular_enforce_unix_path_rules() {
+    let relative = open_absolute_dir(Path::new("relative/dir")).unwrap_err();
+    assert_eq!(relative.kind(), io::ErrorKind::InvalidInput);
+
+    let dotdot = open_absolute_dir(Path::new("/tmp/../tmp")).unwrap_err();
+    assert_eq!(dotdot.kind(), io::ErrorKind::InvalidInput);
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().canonicalize().expect("canonical tempdir");
+    let sub = root.join("sub");
+    std::fs::create_dir(&sub).expect("mkdir");
+    let link = root.join("link");
+    std::os::unix::fs::symlink(&sub, &link).expect("symlink");
+
+    let root_fd = open_absolute_dir(&root).expect("open root");
+    let dir_stat = stat_leaf(&root_fd, OsStr::new("sub"))
+        .expect("stat")
+        .expect("exists");
+    assert!(matches!(
+        require_regular(&sub, &dir_stat),
+        Err(ToolError::Denied {
+            code: ToolDenialCode::InvalidPath,
+            ..
+        })
+    ));
+
+    let link_stat = stat_leaf(&root_fd, OsStr::new("link"))
+        .expect("stat")
+        .expect("exists");
+    assert!(matches!(
+        require_regular(&link, &link_stat),
+        Err(ToolError::Denied {
+            code: ToolDenialCode::Symlink,
+            ..
+        })
+    ));
+    assert!(matches!(
+        open_dir(&root_fd, OsStr::new("link")),
+        Err(Errno::LOOP)
+    ));
+}
+
+#[test]
+fn staged_file_cleans_up_on_drop_and_detects_stale_replacement() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().canonicalize().expect("canonical tempdir");
+    let root_fd = open_absolute_dir(&root).expect("open root");
+
+    // Dropping an unpersisted Staged removes its temporary file.
+    let staged = Staged::new(&root_fd).expect("staged");
+    let staged_path = root.join(&staged.name);
+    assert!(staged_path.exists());
+    drop(staged);
+    assert!(!staged_path.exists());
+
+    // If the staged name is replaced externally, persist refuses with ESTALE and drop leaves the replacement.
+    let staged = Staged::new(&root_fd).expect("staged");
+    let staged_path = root.join(&staged.name);
+    std::fs::remove_file(&staged_path).expect("unlink");
+    std::fs::write(&staged_path, b"outsider").expect("replace");
+    assert_eq!(staged.persist(OsStr::new("out.txt")), Err(Errno::STALE));
+    assert_eq!(std::fs::read(&staged_path).expect("kept"), b"outsider");
+
+    // Target::commit with Mutation::Edit reads the anchored file and atomically updates it.
+    let file = root.join("note.txt");
+    std::fs::write(&file, b"before").expect("write");
+    let target = Target::prepare(&root, &file, Mutation::Edit).expect("prepare edit");
+    target
+        .commit(
+            CommitIdentity::Observed,
+            |input, _| {
+                let mut text = String::new();
+                io::Read::read_to_string(&mut input.expect("edit input"), &mut text).expect("read");
+                Ok(format!("{text}+after").into_bytes())
+            },
+            |_| Ok(()),
+        )
+        .expect("commit edit");
+    assert_eq!(
+        std::fs::read_to_string(&file).expect("read"),
+        "before+after"
+    );
+}

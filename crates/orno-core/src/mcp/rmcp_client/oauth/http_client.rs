@@ -223,3 +223,6 @@ pub(super) fn http_client() -> reqwest::Client {
         .build()
         .expect("static reqwest client config is valid")
 }
+
+#[cfg(test)]
+mod tests;

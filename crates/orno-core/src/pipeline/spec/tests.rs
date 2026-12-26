@@ -51,3 +51,47 @@ fn with_agents(agents: Value) -> Value {
     value["agents"] = agents;
     value
 }
+
+#[test]
+fn spec_constructors_and_workflow_validation() {
+    let budget = SpecBudget::new(4, 120);
+    assert_eq!((budget.max_agent_calls, budget.timeout_secs), (4, 120));
+    assert!(budget.max_cmd_calls.is_none());
+    assert!(budget.max_total_tokens.is_none());
+    assert!(budget.max_cost_usd.is_none());
+
+    let spec = PipelineSpec::new(budget);
+    assert!(spec.agents.is_empty());
+    assert!(spec.mcp_servers.is_empty());
+    assert!(spec.commands.is_empty());
+    assert!(spec.callback_tools.is_empty());
+    assert!(spec.git.is_none());
+    assert!(spec.middleware.is_empty());
+    assert!(spec.retry.is_none());
+    assert!(spec.mcp_defaults.is_none());
+    assert!(spec.workflow.is_none());
+
+    let cmd = CommandSpec::new(vec!["echo".into()]);
+    assert_eq!(cmd.argv, vec!["echo"]);
+    assert!(cmd.env.is_empty() && cmd.timeout_secs.is_none() && cmd.sandbox.is_none());
+    assert!(cmd.tool.is_none());
+
+    let cmd_tool = CommandTool::new("print");
+    assert_eq!(cmd_tool.description, "print");
+    assert_eq!(cmd_tool.effect, DeclaredEffect::default());
+    assert!(!cmd_tool.allow_args);
+
+    let cb = CallbackToolSpec::new(
+        "lookup",
+        json!({"type": "object"}),
+        DeclaredEffect::ReadOnly,
+    );
+    assert_eq!(cb.description, "lookup");
+    assert_eq!(cb.effect, DeclaredEffect::ReadOnly);
+    assert!(cb.timeout_secs.is_none());
+
+    assert!(is_valid_workflow("team/ci:build_1.0-rc"));
+    assert!(!is_valid_workflow(""));
+    assert!(!is_valid_workflow("bad name"));
+    assert!(!is_valid_workflow(&"a".repeat(129)));
+}

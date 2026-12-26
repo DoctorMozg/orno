@@ -20,7 +20,15 @@ from orno import (
 from orno._deadline import _RunDeadline
 from orno._options import parse_options
 from orno._protocol import EngineFrame, decode_frame, encode_frame
-from orno._results import chat_message
+from orno._results import (
+    chat_message,
+    decode_agent_result,
+    decode_command_result,
+    decode_merge_result,
+    decode_worktree,
+    effort,
+    transcript,
+)
 from orno._session import _Session
 
 
@@ -334,3 +342,120 @@ def test_chat_message_characterizes_transcript_strictness() -> None:
     assert tool_calls["role"] == "tool_calls"
     calls = cast(list[dict[str, object]], cast(dict[str, object], tool_calls)["calls"])
     assert calls[0]["extra_key"] is True
+
+
+def test_decode_worktree_and_merge_result_paths() -> None:
+    wt = decode_worktree(
+        {
+            "name": "worker",
+            "path": "/tmp/wt",
+            "branch": "orno/worker",
+            "base": "HEAD",
+            "base_sha": "abc123",
+        }
+    )
+    assert (wt.name, wt.path, wt.branch, wt.base, wt.base_sha) == (
+        "worker",
+        "/tmp/wt",
+        "orno/worker",
+        "HEAD",
+        "abc123",
+    )
+
+    merged = decode_merge_result(
+        {
+            "into": "main",
+            "head_sha": "def456",
+            "results": [
+                {"name": "worker", "status": "merged", "sha": "def456"},
+                {
+                    "name": "other",
+                    "status": "verify_failed",
+                    "stderr_tail": "test failed",
+                },
+            ],
+        }
+    )
+    assert merged.into == "main"
+    assert merged.head_sha == "def456"
+    assert len(merged.results) == 2
+    assert merged.results[0].status == "merged"
+    assert merged.results[0].sha == "def456"
+    assert merged.results[1].status == "verify_failed"
+    assert merged.results[1].stderr_tail == "test failed"
+
+    with pytest.raises(OrnoError, match="invalid merge results"):
+        decode_merge_result({"into": "main", "head_sha": "abc", "results": "bad"})
+    with pytest.raises(OrnoError, match="invalid merge status"):
+        decode_merge_result(
+            {
+                "into": "main",
+                "head_sha": "abc",
+                "results": [{"name": "w", "status": "unknown"}],
+            }
+        )
+
+
+def test_decode_results_validation_errors() -> None:
+    cmd = decode_command_result(
+        {
+            "ok": True,
+            "exit_code": 0,
+            "signal": None,
+            "timed_out": False,
+            "stdout": "hi",
+            "stderr": "",
+        }
+    )
+    assert cmd.ok and cmd.stdout == "hi"
+
+    assert transcript(None) == ()
+    assert effort(None) is None
+    assert effort({"requested": "HIGH", "resolved": "high"}) == {
+        "requested": "HIGH",
+        "resolved": "high",
+    }
+
+    with pytest.raises(OrnoError, match="transcript that is not a list"):
+        transcript("bad")
+    with pytest.raises(OrnoError, match="invalid effort"):
+        effort({"requested": "bogus", "resolved": None})
+    with pytest.raises(OrnoError, match="invalid cost"):
+        decode_agent_result(
+            {
+                "text": "ok",
+                "state": {},
+                "usage": {"input_tokens": 1, "output_tokens": 2, "cost_usd": True},
+            }
+        )
+    with pytest.raises(OrnoError, match="unknown role"):
+        chat_message({"role": "system", "content": "nope"}, "transcript[0]")
+    with pytest.raises(OrnoError, match="without a 'calls' list"):
+        chat_message({"role": "tool_calls", "calls": "bad"}, "transcript[0]")
+    with pytest.raises(OrnoError, match="without 'fn_arguments'"):
+        chat_message(
+            {
+                "role": "tool_calls",
+                "calls": [{"call_id": "1", "fn_name": "read"}],
+            },
+            "transcript[0]",
+        )
+    with pytest.raises(OrnoError, match="'reasoning' is not a list"):
+        chat_message(
+            {"role": "assistant", "content": "hi", "reasoning": "bad"},
+            "transcript[0]",
+        )
+    with pytest.raises(OrnoError, match="'raw' is not a list"):
+        chat_message(
+            {"role": "assistant", "content": "hi", "raw": "bad"},
+            "transcript[0]",
+        )
+    with pytest.raises(OrnoError, match="without 'data'"):
+        chat_message(
+            {
+                "role": "assistant",
+                "content": "hi",
+                "raw": [{"provider": "openai", "model": "m"}],
+            },
+            "transcript[0]",
+        )

@@ -562,3 +562,71 @@ fn auth_header_is_renamed_so_it_replaces_the_key_header(
         vec![(sent.to_string(), "v".to_string())]
     );
 }
+
+#[test]
+fn error_mapping_covers_non_sse_http_and_redacted_variants() {
+    use reqwest::StatusCode;
+    use reqwest::header::{HeaderMap, HeaderValue, RETRY_AFTER};
+
+    let redactor =
+        crate::events::Redactor::new(&BTreeMap::from([("S".into(), "secret-val".into())]));
+
+    // HttpError with x-should-retry: false is non-transient; retry-after parses float & date & rejects garbage.
+    let mut forbid = HeaderMap::new();
+    forbid.insert("x-should-retry", HeaderValue::from_static("FALSE"));
+    forbid.insert(RETRY_AFTER, HeaderValue::from_static("not-a-date"));
+    let http_err = genai::Error::HttpError {
+        status: StatusCode::SERVICE_UNAVAILABLE,
+        canonical_reason: String::new(),
+        body: "secret-val down".into(),
+        headers: Box::new(forbid),
+    };
+    assert!(!is_transient_genai_error(&http_err));
+    assert!(retry_after(&http_err).is_none());
+
+    let mapped = map_genai_error_redacted("openai", "m", http_err, &redactor);
+    assert!(matches!(mapped, LlmError::ApiError { status: 503, body, .. } if body == "*** down"));
+
+    // StreamResponseNotSse: 200 drops body, 429 spend-limit is non-transient, 503 is transient.
+    let ok_not_sse = genai::Error::StreamResponseNotSse {
+        status: StatusCode::OK,
+        content_type: "text/html secret-val".into(),
+        body: "<html>secret-val</html>".into(),
+    };
+    assert!(!is_transient_genai_error(&ok_not_sse));
+    let mapped_ok = map_genai_error_redacted("openai", "m", ok_not_sse, &redactor);
+    assert!(
+        matches!(mapped_ok, LlmError::Transport(e) if e.to_string().contains("***") && !e.to_string().contains("html>"))
+    );
+
+    let spend_429 = genai::Error::StreamResponseNotSse {
+        status: StatusCode::TOO_MANY_REQUESTS,
+        content_type: "application/json".into(),
+        body: r#"{"error":{"error_code":"enforced_spend_limit_reached"}}"#.into(),
+    };
+    assert!(!is_transient_genai_error(&spend_429));
+
+    let cut_503 = genai::Error::StreamResponseNotSse {
+        status: StatusCode::SERVICE_UNAVAILABLE,
+        content_type: "text/plain".into(),
+        body: "err secret-val\n[truncated]".into(),
+    };
+    assert!(is_transient_genai_error(&cut_503));
+    let mapped_cut = map_genai_error_redacted("openai", "m", cut_503, &redactor);
+    assert!(
+        matches!(mapped_cut, LlmError::ApiError { status: 503, body, .. } if !body.contains("secret-val"))
+    );
+
+    // Missing API key hint for unknown provider falls back to generic guidance.
+    assert!(matches!(
+        missing_api_key("custom-unknown", None),
+        LlmError::ConfigError(msg) if msg.contains("provide credentials for it")
+    ));
+
+    // SerdeJson and NoChatResponse map to ParseError.
+    let json_err = serde_json::from_str::<serde_json::Value>("{").unwrap_err();
+    assert!(matches!(
+        map_genai_error("openai", "m", genai::Error::SerdeJson(json_err)),
+        LlmError::ParseError(_)
+    ));
+}

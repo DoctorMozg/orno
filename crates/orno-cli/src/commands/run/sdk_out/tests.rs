@@ -147,3 +147,53 @@ fn shutdown_within(out: &SdkOut, grace: Duration) -> Drain {
 fn plain_frame(line: &[u8]) -> StdoutFrame {
     StdoutFrame::new(line.to_vec(), FrameGate::None)
 }
+
+struct FailWriter;
+
+impl Write for FailWriter {
+    fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+        Err(io::Error::new(io::ErrorKind::BrokenPipe, "closed"))
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn queue_deadline_shutdown_and_close_paths() {
+    let out = SdkOut::new(Vec::<u8>::new(), BIG_CAP).expect("sdk out");
+    let now = tokio::time::Instant::now();
+    let soon = now + Duration::from_secs(1);
+    let later = now + Duration::from_secs(5);
+
+    assert!(!out.is_shutdown_triggered());
+    assert!(!out.is_broken());
+    assert_eq!(out.effective_deadline(None, later), later);
+    assert_eq!(out.effective_deadline(Some(soon), later), soon);
+
+    let rx = out.subscribe_shutdown_deadline();
+    assert!(rx.borrow().is_none());
+    out.trigger_shutdown();
+    assert!(out.is_shutdown_triggered());
+    let first = *rx.borrow();
+    assert!(first.is_some());
+    // Calling trigger_shutdown again with a non-earlier target leaves it unchanged.
+    out.trigger_shutdown();
+    assert_eq!(*rx.borrow(), first);
+
+    out.set_deadline(soon);
+    assert_eq!(out.effective_deadline(None, later), soon);
+    assert_eq!(out.effective_deadline(Some(later), later), soon);
+    out.trigger_shutdown();
+    assert!(out.remaining_drain_grace() <= Duration::from_secs(1));
+
+    out.close_clean_nonblocking();
+    assert!(!out.is_broken());
+
+    let broken_out = SdkOut::new(FailWriter, BIG_CAP).expect("broken out");
+    drop(broken_out.enqueue_line(plain_frame(b"{\"type\":\"ping\"}\n")));
+    tokio::time::timeout(Duration::from_secs(2), broken_out.broken())
+        .await
+        .expect("broken latch fires");
+    assert!(broken_out.is_broken());
+}

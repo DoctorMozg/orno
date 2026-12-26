@@ -69,3 +69,21 @@ fn legacy_agent_output_without_budget_tokens_reads_as_zero() {
 
     assert_eq!((back.total_tokens, back.budget_tokens), (15, 0));
 }
+
+struct NoopStream;
+
+impl crate::llm::StreamObserver for NoopStream {
+    fn on_delta(&self, _delta: &crate::llm::StreamDelta) {}
+}
+
+#[test]
+fn agent_request_debug_reports_stream_presence() {
+    let mut req = crate::test_support::agent::request();
+    let without_stream = format!("{req:?}");
+    assert!(without_stream.contains("AgentRequest"), "{without_stream}");
+    assert!(without_stream.contains("stream: false"), "{without_stream}");
+
+    req.stream = Some(std::sync::Arc::new(NoopStream));
+    let with_stream = format!("{req:?}");
+    assert!(with_stream.contains("stream: true"), "{with_stream}");
+}

@@ -648,3 +648,43 @@ impl Drop for SdkTestChildGuard {
         }
     }
 }
+
+#[test]
+fn reply_window_and_in_flight_cancel_edge_paths() {
+    let window = ReplyWindow::default();
+    assert!(window.is_open());
+    // Retiring before grace starts leaves Live open.
+    window.retire_grace();
+    assert!(window.is_open());
+
+    let future = tokio::time::Instant::now() + Duration::from_secs(10);
+    window.begin_grace(future);
+    assert!(window.is_open());
+    window.retire_grace();
+    assert!(!window.is_open());
+
+    // Dropping InFlight retires an active grace window cleanly.
+    let mut in_flight = InFlight::with_diagnostic_policy(Arc::new(DiagnosticPolicy::default()));
+    let shared_window = Arc::clone(&in_flight.reply_window);
+    shared_window.begin_grace(future);
+    assert!(shared_window.is_open());
+
+    // Cancelling an unknown call or a non-agent call is a safe no-op.
+    let (hub, _rx) = CallbackHub::new();
+    let id1 = NonZeroU64::new(1).expect("nz");
+    in_flight.cancel(id1, &hub, None);
+    in_flight.calls.insert(
+        id1,
+        PendingCall {
+            kind: HostKind::Cmd,
+            node_id: Arc::from("cmd#1"),
+            structured_reply: None,
+            agent: None,
+        },
+    );
+    in_flight.cancel(id1, &hub, None);
+    assert!(in_flight.cancelled.is_empty());
+
+    drop(in_flight);
+    assert!(!shared_window.is_open());
+}

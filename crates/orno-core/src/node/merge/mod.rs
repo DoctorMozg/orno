@@ -241,4 +241,6 @@ impl NodeExecutor for MergeExecutor {
 }
 
 #[cfg(all(test, unix))]
+mod index_lock_tests;
+#[cfg(all(test, unix))]
 mod tests;
