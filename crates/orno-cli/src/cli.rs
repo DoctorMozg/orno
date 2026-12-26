@@ -187,7 +187,7 @@ pub enum Command {
 
 fn parse_max_parallel(raw: &str) -> Result<usize, String> {
     let value = raw.parse::<u64>().map_err(|err| err.to_string())?;
-    crate::commands::run::max_parallel_calls(value)
+    orno_core::execution::sdk_host::max_parallel_calls(value)
 }
 
 #[cfg(test)]

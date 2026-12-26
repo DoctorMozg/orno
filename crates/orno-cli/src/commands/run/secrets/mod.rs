@@ -10,7 +10,7 @@ use serde_json::Value;
 use orno_core::events::Redactor;
 use orno_core::pipeline::PipelineSpec;
 
-use super::RunFlags;
+use super::flags::RunFlags;
 use super::shared::SdkRefusal;
 use dotenv::{DotenvSource, read_dotenv};
 

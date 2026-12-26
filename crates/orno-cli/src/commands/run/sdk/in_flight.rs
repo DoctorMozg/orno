@@ -22,8 +22,8 @@ use super::super::sdk_hooks::SdkHooks;
 use super::super::sdk_out::SdkOut;
 use super::super::stdout_frame::{FrameGate, StdoutFrame};
 use super::channels::{BridgeReply, ReplyReceiver};
+use super::common::{protocol_error, stdout_stopped, wait_for_flush};
 use super::deltas::{SdkDeltas, callback_frame};
-use super::{protocol_error, stdout_stopped, wait_for_flush};
 
 macro_rules! sdk_debug {
     ($($tt:tt)*) => {

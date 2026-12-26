@@ -18,7 +18,7 @@ use orno_core::script::ScriptVm;
 
 use super::super::js_tape::{HeaderInputs, open_resume, start_recording, start_sdk_recording};
 use super::super::shared::sdk_refusal;
-use super::super::{RunFlags, sdk};
+use super::super::{flags::RunFlags, sdk};
 use crate::commands::ShutdownRequest;
 
 pub(super) fn check_sdk_playback(

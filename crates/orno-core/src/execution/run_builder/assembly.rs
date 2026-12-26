@@ -61,8 +61,7 @@ pub(super) fn assemble_builtin_tools(
     Ok(tools)
 }
 
-/// Inputs for [`build_agent_executor`]. Grouped to keep the call site
-/// under the four-parameter threshold (CLAUDE.md convention).
+/// Inputs for [`build_agent_executor`], grouped to keep the call site compact.
 pub(in crate::execution) struct BuildLoopAgentArgs<'a> {
     pub(in crate::execution) transport: Arc<dyn LlmTransport>,
     pub(in crate::execution) builtin_tools: Vec<Arc<dyn ToolHandler>>,

@@ -3,7 +3,7 @@ use std::path::Path;
 use anyhow::Result;
 use orno_core::events::Redactor;
 
-use super::run::RunFlags;
+use super::run::flags::RunFlags;
 use super::script;
 
 /// Evaluates `plan()` and runs the full semantic validation in `orno-core`,

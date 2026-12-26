@@ -15,9 +15,9 @@ use orno_core::execution::{
 use orno_core::pipeline::PipelineSpec;
 use orno_core::tool::CallbackHub;
 
+use super::super::flags::{RunFlags, runner_config};
 use super::super::mcp::{report_startup_failure, report_startup_interrupt};
 use super::super::transport::try_test_transport;
-use super::super::{RunFlags, runner_config};
 use super::host::{ActiveHost, RunHost};
 use super::tape::{PreflightMeta, RecorderRequest};
 use crate::commands::{ShutdownRequest, ShutdownSignals};

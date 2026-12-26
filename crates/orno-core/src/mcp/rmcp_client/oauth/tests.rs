@@ -313,8 +313,27 @@ fn assert_auth_phase(err: McpError, expected_phase: &str) {
     }
 }
 
+fn text_reply(text: &str) -> McpToolReply {
+    McpToolReply {
+        ok: true,
+        text_blocks: vec![text.into()],
+        structured_content: None,
+    }
+}
+
+fn secret_cfg(url: &str) -> ClientCredentialsConfig {
+    ClientCredentialsConfig::ClientSecret {
+        client_id: "cid".into(),
+        client_secret: "csec".into(),
+        scopes: vec![],
+        resource: Some(url.to_owned()),
+    }
+}
+
 #[tokio::test]
 async fn authorize_driver_acquires_renews_and_stops_cleanly() {
+    use std::mem::ManuallyDrop;
+
     let token_hits = Arc::new(AtomicUsize::new(0));
     let allow_renewal = Arc::new(Notify::new());
     let renewed_sent = Arc::new(Notify::new());
@@ -324,25 +343,27 @@ async fn authorize_driver_acquires_renews_and_stops_cleanly() {
         Arc::clone(&allow_renewal),
         Arc::clone(&renewed_sent),
     );
-    let mut guard = OauthGuard::none();
+    // Avoid blocking on RenewalTask::drop's synchronous thread join if a timeout panics.
+    let mut guard = ManuallyDrop::new(OauthGuard::none());
     assert!(guard.protect_tools(vec![], "srv").is_ok());
-    let unchanged = guard.call_guard().protect_reply(McpToolReply {
-        ok: true,
-        text_blocks: vec!["plain".into()],
-        structured_content: None,
-    });
-    assert_eq!(unchanged.text_blocks, vec!["plain"]);
+    assert_eq!(
+        guard
+            .call_guard()
+            .protect_reply(text_reply("plain"))
+            .text_blocks,
+        vec!["plain"]
+    );
 
-    let cfg = ClientCredentialsConfig::ClientSecret {
-        client_id: "cid".into(),
-        client_secret: "csec".into(),
-        scopes: vec![],
-        resource: Some(format!("{base}/mcp")),
-    };
     let url = format!("{base}/mcp");
     let client = tokio::time::timeout(
         Duration::from_secs(5),
-        authorize("srv", &url, cfg, Arc::new(Redactor::default()), &mut guard),
+        authorize(
+            "srv",
+            &url,
+            secret_cfg(&url),
+            Arc::new(Redactor::default()),
+            &mut guard,
+        ),
     )
     .await
     .expect("authorize timeout")
@@ -363,49 +384,49 @@ async fn authorize_driver_acquires_renews_and_stops_cleanly() {
         .current()
         .map_or(true, |(tok, _)| tok != "oauth-second-token-44556677")
     {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "renewal install timed out"
-        );
+        assert!(tokio::time::Instant::now() < deadline, "renewal timed out");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 
-    let redacted = guard.call_guard().protect_reply(McpToolReply {
-        ok: true,
-        text_blocks: vec!["tok oauth-second-token-44556677".into()],
-        structured_content: None,
-    });
+    let redacted = guard
+        .call_guard()
+        .protect_reply(text_reply("tok oauth-second-token-44556677"));
     assert!(!redacted.text_blocks[0].contains("oauth-second-token-44556677"));
-    let _history = guard.stop_protecting_history().await;
+    let _history = tokio::time::timeout(Duration::from_secs(5), guard.stop_protecting_history())
+        .await
+        .expect("stop_protecting_history timed out");
+    drop(ManuallyDrop::into_inner(guard));
     srv_task.abort();
 }
 
 #[tokio::test]
 async fn authorize_rejects_missing_metadata_and_non_bearer_tokens() {
-    let make_cfg = |url: &str| ClientCredentialsConfig::ClientSecret {
-        client_id: "cid".into(),
-        client_secret: "csec".into(),
-        scopes: vec![],
-        resource: Some(url.to_owned()),
-    };
+    use std::mem::ManuallyDrop;
+
     let (no_meta_base, t1) = spawn_http_server(|_| {
         "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into()
     });
     let no_meta_url = format!("{no_meta_base}/mcp");
-    let mut guard = OauthGuard::none();
-    let Err(err) = authorize(
-        "srv",
-        &no_meta_url,
-        make_cfg(&no_meta_url),
-        Arc::new(Redactor::default()),
-        &mut guard,
+    let mut guard = ManuallyDrop::new(OauthGuard::none());
+    let Err(err) = tokio::time::timeout(
+        Duration::from_secs(5),
+        authorize(
+            "srv",
+            &no_meta_url,
+            secret_cfg(&no_meta_url),
+            Arc::new(Redactor::default()),
+            &mut guard,
+        ),
     )
     .await
-    else {
+    .expect("discovery failure timeout") else {
         panic!("missing metadata fails");
     };
     assert_auth_phase(err, "discovery");
-    guard.stop().await;
+    tokio::time::timeout(Duration::from_secs(5), guard.stop())
+        .await
+        .expect("guard.stop timed out");
+    drop(ManuallyDrop::into_inner(guard));
     t1.abort();
 
     let hits = Arc::new(AtomicUsize::new(0));
@@ -416,20 +437,26 @@ async fn authorize_rejects_missing_metadata_and_non_bearer_tokens() {
         Arc::new(Notify::new()),
     );
     let bad_tok_url = format!("{bad_tok_base}/mcp");
-    let mut guard2 = OauthGuard::none();
-    let Err(err2) = authorize(
-        "srv",
-        &bad_tok_url,
-        make_cfg(&bad_tok_url),
-        Arc::new(Redactor::default()),
-        &mut guard2,
+    let mut guard2 = ManuallyDrop::new(OauthGuard::none());
+    let Err(err2) = tokio::time::timeout(
+        Duration::from_secs(5),
+        authorize(
+            "srv",
+            &bad_tok_url,
+            secret_cfg(&bad_tok_url),
+            Arc::new(Redactor::default()),
+            &mut guard2,
+        ),
     )
     .await
-    else {
+    .expect("non-bearer failure timeout") else {
         panic!("non-bearer token fails");
     };
     assert_eq!(hits.load(Ordering::SeqCst), 1);
     assert_auth_phase(err2, "token exchange");
-    drop(guard2);
+    tokio::time::timeout(Duration::from_secs(5), guard2.stop())
+        .await
+        .expect("guard2.stop timed out");
+    drop(ManuallyDrop::into_inner(guard2));
     t2.abort();
 }

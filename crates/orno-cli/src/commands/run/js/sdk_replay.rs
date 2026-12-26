@@ -20,7 +20,10 @@ use serde_json::Value;
 
 use super::super::sdk_out::SdkOut;
 use super::super::shared::{check_run_outcome, replay_run_inputs, sdk_refusal};
-use super::super::{RunFlags, runner_config, sdk, secrets};
+use super::super::{
+    flags::{RunFlags, runner_config},
+    sdk, secrets,
+};
 use crate::commands::ShutdownRequest;
 
 pub(super) struct PreparedSdkReplay {

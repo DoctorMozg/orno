@@ -14,7 +14,7 @@ use serde_json::Value;
 
 use super::super::sdk_out::SdkOut;
 use super::super::stdout_frame::{FrameGate, StdoutFrame};
-use super::STDOUT_STOPPED;
+use super::common::STDOUT_STOPPED;
 
 macro_rules! sdk_debug {
     ($($tt:tt)*) => {

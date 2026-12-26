@@ -20,8 +20,7 @@ use orno_core::pipeline::PipelineSpec;
 use orno_core::script::ScriptEntry;
 use serde_json::Value;
 
-use super::run::js::finish_script_run;
-use super::run::replay_run_inputs;
+use super::run::shared::{finish_script_run, replay_run_inputs};
 use super::script::{LoadedScript, load_script_recorded};
 use super::{Interrupted, ShutdownRequest, emit_interrupted, progress::with_progress};
 

@@ -12,7 +12,7 @@ use orno_core::pipeline::{PipelineSpec, ValidationOptions};
 use orno_core::script::{ScriptEntry, ScriptLimits, ScriptVm};
 use tokio::sync::oneshot;
 
-use super::run::RunFlags;
+use super::run::flags::RunFlags;
 use super::run::secrets::{host_env, resolve_declared};
 
 /// A script loaded and planned: the VM that still holds `run()`, the spec

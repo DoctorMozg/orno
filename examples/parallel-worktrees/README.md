@@ -69,10 +69,10 @@ The run id is in the `run_started` event and in the output's `into`. orno never 
 
 ## Run without a key
 
-The integration test `crates/orno-cli/tests/worktree.rs` runs this exact file against a scratch repository with a scripted model that writes one file per task. It needs a build with `--features test-transport`:
+The integration test `crates/orno-cli/tests/integration/worktree.rs` runs this exact file against a scratch repository with a scripted model that writes one file per task. It needs a build with `--features test-transport`:
 
 ```bash
-cargo test -p orno --features test-transport --test worktree parallel_worktrees_example
+cargo test -p orno --features test-transport --test integration worktree::parallel_worktrees_example
 ```
 
 To check the pipeline without running it:
