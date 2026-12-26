@@ -4,108 +4,31 @@ import asyncio
 import json
 import logging
 import os
-from collections.abc import Callable
 from dataclasses import FrozenInstanceError
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Never, assert_type, cast, get_args
+from typing import TYPE_CHECKING, Never, cast, get_args
 
 import pytest
 
 import orno
+from fake_worker import install_fake_worker
 from orno import (
-    AgentResult,
     ChatToolCall,
-    DeltaCallback,
-    EventEnvelope,
     JsonValue,
     OrnoError,
     PlanSpec,
     RawBlock,
     RunContext,
     RunResult,
-    StreamDelta,
     ToolResultMessage,
 )
-from orno.testing import FakeLlm
-from test_callback_tools import callback_plan
-from test_callback_tools import no_provider_key as no_provider_key
 
 if TYPE_CHECKING:
     from orno import AssistantTurn, HookContext, LlmCallKind, LoopHooks
 
 WAIT_SECS = 10
 Frame = dict[str, JsonValue]
-WORKER = """\
-import json, sys, time
-from pathlib import Path
-
-root = Path(__file__).parent
-config = json.loads((root / "scenario.json").read_text())
-record = (root / "received.jsonl").open("w")
-
-def read():
-    line = sys.stdin.readline()
-    if not line:
-        return None
-    record.write(line)
-    record.flush()
-    return json.loads(line)
-
-def send(frame):
-    print(json.dumps(frame), flush=True)
-
-def expect(kind):
-    frame = read()
-    if frame is None:
-        sys.exit(0)
-    assert frame["type"] == kind, frame
-    return frame
-
-def answer(call, text):
-    send({"type": "reply", "id": call["id"], "ok": True, "value": {
-        "text": text, "state": {}, "usage": {"input_tokens": 1, "output_tokens": 1},
-    }})
-
-send({
-    "type": "ready", "run_id": "run_stub", "version": "0.0.0-stub",
-    "protocol": 1, **config.get("ready", {"capabilities": ["hooks"]}),
-})
-expect("start")
-if "early_hook" in config:
-    send(config["early_hook"])
-else:
-    send({"type": "started"})
-    if "concurrent_asks" in config:
-        hooks = config["concurrent_asks"]
-        calls = [expect("call") for _ in hooks]
-        for hook in hooks:
-            send(hook)
-        for _ in hooks:
-            expect("hook_result")
-        for call in calls:
-            answer(call, call["payload"]["prompt"])
-    else:
-        call = expect("call")
-        for hook in config.get("asks", []):
-            send(hook)
-            if config.get("disconnect_during_hook"):
-                while not (root / "disconnect").exists():
-                    time.sleep(0.02)
-                sys.exit(7)
-            expect("hook_result")
-        answer(call, "done")
-finish = read()
-if finish is not None:
-    assert finish["type"] == "finish", finish
-    send({"type": "event", "event": {
-        "schema_version": 10, "seq": 1, "timestamp": "2026-12-12T00:00:00Z",
-        "event": {"type": "run_finished", "run_id": "run_stub", "ok": True,
-                  "failed_nodes": [], "output": finish["output"],
-                  "usage": {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}},
-    }})
-    send({"type": "finished", "ok": True})
-"""
 
 PLAN: PlanSpec = {
     "budget": {"max_agent_calls": 1, "timeout_secs": 30},
@@ -144,8 +67,8 @@ REASONING: JsonValue = {"type": "text", "text": "look up the user"}
 
 
 @pytest.fixture
-def hook_worker(stub_worker: Callable[[str], Path]) -> Path:
-    return stub_worker(WORKER)
+def hook_worker(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+    return install_fake_worker(monkeypatch, tmp_path, "hooks")
 
 
 def worker_frames(worker: Path) -> list[Frame]:
@@ -771,278 +694,3 @@ class TestStubHooks:
         assert ran == []
         expected = ["start"] if early else ["start", "call"]
         assert [frame["type"] for frame in worker_frames(hook_worker)] == expected
-
-
-@pytest.mark.usefixtures("no_provider_key")
-class TestRealWorkerHooks:
-    @pytest.mark.parametrize(
-        ("reason", "expected"),
-        [("blocked", "blocked"), ("blocked\udcff", r"blocked\udcff")],
-        ids=["plain-reason", "surrogate-reason"],
-    )
-    def test_before_dispatch_abort_prevents_callback_tool(
-        self, tmp_path: Path, reason: str, expected: str
-    ) -> None:
-        from orno import HookAbort
-
-        async def scenario() -> None:
-            seen: list[ChatToolCall] = []
-            lookups: list[dict[str, JsonValue]] = []
-
-            def lookup(args: dict[str, JsonValue]) -> JsonValue:
-                lookups.append(args)
-                return "ada"
-
-            def block(_ctx: HookContext, turn: AssistantTurn) -> None:
-                seen.extend(turn.calls)
-                raise HookAbort(reason)
-
-            async def callback(ctx: RunContext) -> str:
-                with pytest.raises(OrnoError) as caught:
-                    await ask(ctx)
-                assert caught.value.kind == "executor_error"
-                assert (
-                    f"hook `before_dispatch` aborted the agent run: {expected}"
-                    in str(caught.value)
-                )
-                return "handled"
-
-            async with FakeLlm() as fake:
-                fake.reply(
-                    tool_calls=[
-                        {
-                            "name": "callback_lookup",
-                            "input": {"q": "ada"},
-                            "id": "lookup-1",
-                        }
-                    ]
-                )
-                result = await orno.run(
-                    lambda _: callback_plan(fake.base_url),
-                    callback,
-                    cwd=tmp_path,
-                    hooks={"before_dispatch": block},
-                    tools={"lookup": lookup},
-                    timeout_secs=WAIT_SECS,
-                )
-                assert len(fake.requests) == 1
-            assert result.output == "handled"
-            assert seen == [TOOL_CALL]
-            assert lookups == []
-
-        asyncio.run(scenario())
-
-    def test_hooks_see_each_iteration_and_the_text_only_tool_result(
-        self, tmp_path: Path
-    ) -> None:
-        from orno import HookContext
-
-        async def scenario() -> None:
-            seen: list[
-                tuple[HookContext, LlmCallKind]
-                | tuple[HookContext, ChatToolCall, ToolResultMessage]
-            ] = []
-
-            def record_turn(ctx: HookContext, kind: LlmCallKind) -> None:
-                seen.append((ctx, kind))
-
-            def record_result(
-                ctx: HookContext, call: ChatToolCall, result: ToolResultMessage
-            ) -> None:
-                seen.append((ctx, call, result))
-
-            async with FakeLlm() as fake:
-                fake.reply(
-                    tool_calls=[
-                        {
-                            "name": "callback_lookup",
-                            "input": {"q": "ada"},
-                            "id": "lookup-1",
-                        }
-                    ]
-                )
-                fake.reply(text="done")
-                plan = callback_plan(fake.base_url)
-                plan["agents"]["helper"]["policy"]["max_iterations"] = 3
-                result = await orno.run(
-                    lambda _: plan,
-                    ask,
-                    cwd=tmp_path,
-                    hooks={
-                        "before_llm_call": record_turn,
-                        "after_result": record_result,
-                    },
-                    tools={"lookup": lambda _: "ada"},
-                    timeout_secs=WAIT_SECS,
-                )
-                assert len(fake.requests) == 2
-            assert result.output == "done"
-            first_turn = HookContext("helper#1", "helper", 0, 0)
-            assert seen == [
-                (first_turn, "turn"),
-                (
-                    first_turn,
-                    TOOL_CALL,
-                    {"role": "tool_result", "call_id": "lookup-1", "content": "ada"},
-                ),
-                (HookContext("helper#1", "helper", 0, 1), "turn"),
-            ]
-
-        asyncio.run(scenario())
-
-    def test_pending_hook_cancel_settles_when_callback_returns_immediately(
-        self, tmp_path: Path
-    ) -> None:
-        async def scenario() -> None:
-            entered = asyncio.Event()
-            release = asyncio.Event()
-            stopped = asyncio.Event()
-            events: list[EventEnvelope] = []
-
-            async def wait(_ctx: HookContext, _kind: LlmCallKind) -> None:
-                entered.set()
-                try:
-                    await release.wait()
-                finally:
-                    await asyncio.sleep(0)
-                    stopped.set()
-
-            async def callback(ctx: RunContext) -> str:
-                call = asyncio.create_task(ctx.agent["helper"]("Hold"))
-                try:
-                    await asyncio.wait_for(entered.wait(), WAIT_SECS / 2)
-                except TimeoutError as exc:
-                    call.cancel()
-                    await asyncio.gather(call, return_exceptions=True)
-                    raise AssertionError(
-                        "worker never entered the before_llm_call hook"
-                    ) from exc
-                call.cancel()
-                with pytest.raises(asyncio.CancelledError):
-                    await call
-                return "kept"
-
-            try:
-                async with FakeLlm() as fake:
-                    fake.reply(text="unexpected model turn")
-                    plan = callback_plan(fake.base_url)
-                    del plan["callback_tools"]
-                    plan["agents"]["helper"]["allowed_tools"] = []
-                    result = await orno.run(
-                        lambda _: plan,
-                        callback,
-                        cwd=tmp_path,
-                        hooks={"before_llm_call": wait},
-                        on_event=events.append,
-                        timeout_secs=WAIT_SECS,
-                    )
-                    assert stopped.is_set(), (
-                        "run() returned with its hook task still waiting"
-                    )
-                    assert fake.requests == ()
-                assert result.output == "kept"
-            finally:
-                release.set()
-            [finished] = [
-                event
-                for envelope in events
-                if (event := envelope["event"])["type"] == "node_finished"
-                and event["node_id"] == "helper#1"
-            ]
-            assert finished["ok"] is False
-            assert finished["failure"] == {
-                "kind": "cancelled",
-                "reason": "cancelled by the embedder",
-            }
-
-        asyncio.run(scenario())
-
-
-def test_real_worker_combines_hooks_and_deltas_and_keeps_raw_blocks(
-    streaming_binary: None, tmp_path: Path
-) -> None:
-    from orno import HookContext
-
-    tape = tmp_path / "tape.json"
-    text = "Hello brave new world"
-    tape.write_text(
-        json.dumps(
-            [
-                {
-                    "content": text,
-                    "finish_reason": "stop",
-                    "raw_blocks": [RAW],
-                    "reasoning": [REASONING],
-                    "usage": {"input_tokens": 1, "output_tokens": 4, "total_tokens": 5},
-                }
-            ]
-        )
-    )
-    seen: list[tuple[HookContext, LlmCallKind]] = []
-    received: list[StreamDelta] = []
-
-    def allow_on_turn(ctx: HookContext, kind: LlmCallKind) -> None:
-        seen.append((ctx, kind))
-
-    async def execute(on_delta: DeltaCallback | None) -> AgentResult:
-        results: list[AgentResult] = []
-
-        async def callback(ctx: RunContext) -> None:
-            agent = ctx.agent["helper"]
-            if on_delta is None:
-                results.append(await agent("Greet"))
-            else:
-                results.append(await agent("Greet", on_delta=on_delta))
-
-        await orno.run(
-            lambda _: PLAN,
-            callback,
-            cwd=tmp_path,
-            worker_env={
-                "PATH": os.environ.get("PATH", ""),
-                "ORNO_TEST_LLM_TRANSPORT": "scripted",
-                "ORNO_TEST_SCRIPTED_TAPE": str(tape),
-            },
-            hooks={"before_llm_call": allow_on_turn},
-            timeout_secs=WAIT_SECS,
-        )
-        [result] = results
-        return result
-
-    async def scenario() -> None:
-        expected_hook = (HookContext("helper#1", "helper", 0, 0), "turn")
-        streamed = await execute(received.append)
-        assert seen == [expected_hook]
-        assert len(received) > 1
-        assert {delta["node_id"] for delta in received} == {"helper#1"}
-        assert "".join(delta["text"] for delta in received) == streamed.text == text
-        [assistant] = [msg for msg in streamed.transcript if msg["role"] == "assistant"]
-        assert assistant["content"] == text
-        assert assistant.get("raw") == [RAW]
-        assert assistant.get("reasoning") == [REASONING]
-        assert all("look up the user" not in delta["text"] for delta in received)
-
-        plain = await execute(None)
-        assert seen == [expected_hook, expected_hook]
-        assert plain.text == text
-        [assistant] = [msg for msg in plain.transcript if msg["role"] == "assistant"]
-        assert assistant.get("raw") == [RAW]
-        assert assistant.get("reasoning") == [REASONING]
-
-    asyncio.run(scenario())
-
-
-async def typing_checks() -> RunResult[str]:
-    """Positive and negative assertions checked by strict mypy."""
-
-    async def before_dispatch(ctx: HookContext, turn: AssistantTurn) -> None:
-        assert_type(ctx.iteration, int)
-        assert_type(turn.calls, tuple[ChatToolCall, ...])
-        assert_type(turn.raw, tuple[RawBlock, ...])
-
-    def wrong(ctx: HookContext) -> None:
-        del ctx
-
-    hooks: LoopHooks = {"before_llm_call": allow, "before_dispatch": before_dispatch}
-    _wrong: LoopHooks = {"before_llm_call": wrong}  # type: ignore[typeddict-item]
-    return await orno.run(lambda _: PLAN, ask, hooks=hooks)

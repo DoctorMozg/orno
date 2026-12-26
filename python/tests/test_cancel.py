@@ -9,6 +9,7 @@ from typing import TypedDict, TypeVar, Unpack, cast
 
 import pytest
 
+from fake_worker import install_fake_worker
 from orno import (
     AgentResult,
     EventEnvelope,
@@ -23,65 +24,6 @@ from orno._protocol import EngineFrame, Reply, decode_frame, encode_frame
 from orno._run import _run_with_timeouts
 from orno._worker import WorkerTransport, _Worker
 from orno.testing import FakeLlm
-
-# Records a summary of every frame it reads, announces each call with a node_started
-# event, answers a `cancel` with a `cancelled` reply and any other open call on finish.
-CANCEL_WORKER = """\
-import json, os, sys, time
-def send(message):
-    sys.stdout.write(json.dumps(message) + "\\n")
-    sys.stdout.flush()
-seq = [0]
-def event(body):
-    seq[0] += 1
-    send({"type": "event", "event": {
-        "schema_version": 10, "seq": seq[0],
-        "timestamp": "2026-12-11T00:00:00Z", "event": body,
-    }})
-ready = {"type": "ready", "run_id": "run_stub", "version": "0.0.0", "protocol": 1}
-if os.environ.get("ORNO_TEST_CAPABILITIES") != "absent":
-    ready["capabilities"] = ["cancel"]
-send(ready)
-record = open(os.environ["ORNO_TEST_FRAMES"], "a")
-def note(frame):
-    keys = ("type", "id", "kind", "name")
-    record.write(json.dumps({k: frame[k] for k in keys if k in frame}) + "\\n")
-    record.flush()
-note(json.loads(sys.stdin.readline()))
-send({"type": "started"})
-# Not reading stdin keeps the host's call write stuck in drain() until the test says go.
-go = os.environ.get("ORNO_TEST_GO_FILE")
-if go:
-    deadline = time.monotonic() + 10
-    while not os.path.exists(go) and time.monotonic() < deadline:
-        time.sleep(0.01)
-counts = {}
-open_calls = {}
-for line in sys.stdin:
-    frame = json.loads(line)
-    note(frame)
-    if frame["type"] == "call":
-        counts[frame["name"]] = counts.get(frame["name"], 0) + 1
-        node = f"{frame['name']}#{counts[frame['name']]}"
-        open_calls[frame["id"]] = node
-        event({"type": "node_started", "node_id": node})
-    elif frame["type"] == "cancel" and frame["id"] in open_calls:
-        node = open_calls.pop(frame["id"])
-        send({"type": "reply", "id": frame["id"], "ok": False, "value": {
-            "kind": "cancelled", "message": "cancelled by the embedder",
-            "node_id": node,
-        }})
-    elif frame["type"] in ("finish", "fail"):
-        for call_id in open_calls:
-            send({"type": "reply", "id": call_id, "ok": True, "value": {}})
-        event({
-            "type": "run_finished", "run_id": "run_stub", "ok": True,
-            "failed_nodes": [], "output": None,
-            "usage": {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
-        })
-        send({"type": "finished", "ok": True})
-        break
-"""
 
 STUB_PLAN = cast(
     PlanSpec,
@@ -161,10 +103,8 @@ class CancelStub:
 
 
 @pytest.fixture
-def cancel_stub(
-    stub_worker: Callable[[str], Path], monkeypatch: pytest.MonkeyPatch
-) -> CancelStub:
-    workdir = stub_worker(CANCEL_WORKER)
+def cancel_stub(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> CancelStub:
+    workdir = install_fake_worker(monkeypatch, tmp_path, "cancel")
     monkeypatch.setenv("ORNO_TEST_FRAMES", str(workdir / "frames.jsonl"))
     return CancelStub(workdir)
 

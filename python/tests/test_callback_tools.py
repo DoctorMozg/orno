@@ -2,7 +2,6 @@ import asyncio
 import logging
 import os
 import re
-import sys
 import time
 from collections.abc import Mapping
 from dataclasses import FrozenInstanceError
@@ -11,6 +10,7 @@ from typing import TYPE_CHECKING, cast
 
 import pytest
 
+from fake_worker import ScriptedWorker
 from orno import AgentResult, CallbackToolContext, JsonValue, PlanSpec, RunContext, run
 from orno.testing import FakeLlm
 
@@ -19,16 +19,6 @@ if TYPE_CHECKING:
 
 MODEL = "claude-test"
 ROLE = {"q": "ada"}
-
-# Answers `ready`, records a `start` frame if one arrives, then exits.
-STUB_WORKER = """
-import json, os, sys
-print(json.dumps({"type": "ready", "run_id": "run_stub", "version": "0.0.0", "protocol": 1}), flush=True)
-line = sys.stdin.readline()
-if line:
-    with open(os.environ["ORNO_TEST_START_FILE"], "w") as record:
-        record.write(line)
-"""
 
 
 def callback_plan(base_url: str, *, timeout_secs: int | None = None) -> PlanSpec:
@@ -241,11 +231,10 @@ def test_callback_tool_past_its_timeout_gives_the_model_a_timeout(
 @pytest.fixture
 def start_file(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     """Point ORNO_BINARY at a stub worker that records a `start` frame at the returned path."""
-    script = tmp_path / "stub-worker"
-    script.write_text(f"#!{sys.executable}\n{STUB_WORKER}")
-    script.chmod(0o700)
+    ScriptedWorker().ready(version="0.0.0").read(
+        save_env="ORNO_TEST_START_FILE"
+    ).install(monkeypatch, tmp_path)
     frame = tmp_path / "start.json"
-    monkeypatch.setenv("ORNO_BINARY", str(script))
     monkeypatch.setenv("ORNO_TEST_START_FILE", str(frame))
     return frame
 
