@@ -317,12 +317,8 @@ USAGE: dict[str, JsonValue] = {
 
 
 @pytest.fixture
-def streaming_worker(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
-    """Point ORNO_BINARY at a test-transport build; returns a scratch directory."""
-    binary = os.environ.get("ORNO_STREAMING_BINARY")
-    if not binary:
-        pytest.skip("ORNO_STREAMING_BINARY names no test-transport worker")
-    monkeypatch.setenv("ORNO_BINARY", binary)
+def streaming_worker(streaming_binary: None, tmp_path: Path) -> Path:
+    """Run the test-transport build; returns a scratch directory."""
     return tmp_path
 
 

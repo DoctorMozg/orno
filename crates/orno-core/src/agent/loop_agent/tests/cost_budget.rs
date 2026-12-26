@@ -1,13 +1,13 @@
-use super::helpers::{
-    EchoTool, RecordingScriptedTransport, agent_with_tools, request, text_response,
-    tool_calls_response,
-};
 use super::subagent::{agent_with_subagents, child_agent_config};
 use crate::agent::Agent;
 use crate::error::AgentError;
 use crate::events::{BudgetKind, Event, InMemorySink};
 use crate::llm::{LlmResponse, Usage};
 use crate::pipeline::Price;
+use crate::test_support::agent::{
+    EchoTool, RecordingScriptedTransport, agent_with_tools, request, text_response,
+    tool_calls_response,
+};
 use crate::tool::ToolEffect;
 use std::sync::Arc;
 

@@ -5,6 +5,7 @@
 //! the same trait.
 
 pub(crate) mod agent;
+pub(crate) mod command_tool;
 mod merge;
 pub mod registry;
 pub(crate) mod shell;
@@ -31,9 +32,7 @@ use crate::agent::{BudgetScope, CancelSignal};
 use crate::error::{NodeError, PipelineError};
 use crate::llm::{Effort, EndpointOverride, OrnoChatMessage, StreamObserver};
 use crate::pipeline::schema::{AgentConfig, AgentPolicy, Price, Root};
-#[cfg(test)]
-use crate::sandbox::probe_test::Probe;
-use crate::sandbox::{SandboxSpec, canonical_or_absolute, probe_fs};
+use crate::sandbox::{Probe, SandboxSpec, canonical_or_absolute, observe_at};
 
 /// Input to a node. `#[non_exhaustive]` so the variant list can grow.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -209,7 +208,7 @@ impl AgentNodeRequest {
 
 /// Rebase a command sandbox from the process directory into its worktree.
 pub(crate) fn move_sandbox_from_current_dir(sandbox: &mut SandboxSpec, dir: &Path) {
-    let here = probe_fs!(Probe::RebaseCurrentDir, at dir, std::env::current_dir()).ok();
+    let here = observe_at(Probe::RebaseCurrentDir, dir, std::env::current_dir).ok();
     move_sandbox_into(sandbox, here.as_deref(), dir);
 }
 
@@ -221,7 +220,7 @@ pub(crate) fn move_sandbox_into(sandbox: &mut SandboxSpec, old_root: Option<&Pat
     let read_only = sandbox.rw.is_empty();
     // Match the canonical identity Bash uses when it derives policy-root binds.
     let canonical_dir = if read_only {
-        probe_fs!(Probe::RebaseWorkspace, at dir, dir.canonicalize()).ok()
+        observe_at(Probe::RebaseWorkspace, dir, || dir.canonicalize()).ok()
     } else {
         None
     };
@@ -230,7 +229,7 @@ pub(crate) fn move_sandbox_into(sandbox: &mut SandboxSpec, old_root: Option<&Pat
         // Mounts were canonicalized at run start; a root may still be relative.
         let old_root = canonical_or_absolute(
             old_root,
-            probe_fs!(Probe::RebaseOldRoot, at dir, old_root.canonicalize()),
+            observe_at(Probe::RebaseOldRoot, dir, || old_root.canonicalize()),
         );
         sandbox.rw = rebase_mounts(&sandbox.rw, &old_root, dir);
         sandbox.ro = rebase_mounts(&sandbox.ro, &old_root, dir);
@@ -254,7 +253,7 @@ fn rebase_mounts(mounts: &[PathBuf], old_root: &Path, dir: &Path) -> Vec<PathBuf
         .filter_map(|path| match path.strip_prefix(old_root) {
             Ok(rel) if rel.as_os_str().is_empty() => Some(dir.to_path_buf()),
             Ok(rel) => Some(dir.join(rel))
-                .filter(|moved| probe_fs!(Probe::RebaseMount, at moved, moved.exists())),
+                .filter(|moved| observe_at(Probe::RebaseMount, moved, || moved.exists())),
             Err(_) => Some(path.clone()),
         })
         .collect()
@@ -362,51 +361,4 @@ pub trait NodeExecutor: Send + Sync {
 }
 
 #[cfg(test)]
-mod tests {
-    use serde_json::json;
-
-    use super::*;
-
-    fn agent_request() -> AgentNodeRequest {
-        let cfg: AgentConfig = serde_json::from_value(json!({
-            "model": "gpt-5",
-            "provider": "openai",
-            "policy": {
-                "max_iterations": 1,
-                "max_total_tokens": 1000,
-                "max_tool_calls": 0,
-                "max_subagent_depth": 0,
-                "allow_mutations": false,
-                "allow_network": false,
-                "max_parse_retries": 0,
-            },
-        }))
-        .expect("a minimal agent config deserializes");
-        AgentNodeRequest::for_call("coder", "go".into(), &cfg, None).expect("no secret headers")
-    }
-
-    #[test]
-    fn agent_request_for_call_is_not_bound_to_a_workspace() {
-        assert_eq!(agent_request().workspace, None);
-    }
-
-    #[test]
-    fn bind_workspace_records_the_worktree_on_the_agent_request() {
-        let mut request = agent_request();
-
-        request.bind_workspace(Path::new("/wt/a"));
-
-        assert_eq!(request.workspace, Some(PathBuf::from("/wt/a")));
-    }
-
-    // Request hashes and recordings are built from the serialized request.
-    #[test]
-    fn bound_workspace_stays_out_of_the_serialized_agent_request() {
-        let mut request = agent_request();
-
-        request.bind_workspace(Path::new("/wt/a"));
-
-        let value = serde_json::to_value(&request).expect("request serializes");
-        assert!(value.get("workspace").is_none(), "{value}");
-    }
-}
+mod tests;

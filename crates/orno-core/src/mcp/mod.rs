@@ -9,21 +9,18 @@
 
 #[cfg(feature = "mcp")]
 mod rmcp_client;
-#[cfg(feature = "mcp")]
-mod session_pool;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 #[cfg(feature = "mcp")]
-pub use rmcp_client::RmcpClient;
+pub use crate::execution::mcp_pool::{McpSessionConfig, McpSessionPool, McpSessionStartError};
 #[cfg(feature = "mcp")]
-pub use session_pool::{McpSessionConfig, McpSessionPool, McpSessionStartError};
-#[cfg(all(feature = "script", feature = "mcp"))]
-pub(crate) use session_pool::{McpStartupCancel, SHUTDOWN_GRACE};
+pub use rmcp_client::RmcpClient;
 
 use crate::error::McpError;
+use crate::util::json_scan::{matches_structured_copy, scan_json_documents};
 
 /// A zero limit passed to an [`RmcpClient`] timeout setter. Zero is not a
 /// usable limit; pass `None` to switch that timeout off.
@@ -139,4 +136,39 @@ pub trait McpClient: Send + Sync + std::fmt::Debug {
 
     /// Close the session and release resources it owns. Idempotent.
     async fn shutdown(&self) -> Result<(), McpError>;
+}
+
+pub(crate) fn append_structured(content: &mut String, serialized: &str, has_text: bool) {
+    if has_text {
+        content.push('\n');
+    }
+    content.push_str(serialized);
+}
+
+pub(crate) fn flatten_reply(reply: McpToolReply) -> McpToolCallResult {
+    let mut content = reply.text_blocks.join("\n");
+    if let Some(value) = reply.structured_content
+        && !reply
+            .text_blocks
+            .iter()
+            .any(|block| contains_structured_copy(block, &value))
+        && !(reply.text_blocks.len() > 1 && contains_structured_copy(&content, &value))
+    {
+        append_structured(
+            &mut content,
+            &value.to_string(),
+            !reply.text_blocks.is_empty(),
+        );
+    }
+    McpToolCallResult {
+        ok: reply.ok,
+        content,
+    }
+}
+
+fn contains_structured_copy(text: &str, structured: &Value) -> bool {
+    scan_json_documents(text, false, |document| {
+        matches_structured_copy(&text[document.range], structured)
+    })
+    .unwrap_or(false)
 }

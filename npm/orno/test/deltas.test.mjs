@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { after, describe, test } from "node:test";
 import { OrnoError, run } from "../dist/index.js";
+import { skipStreaming, streamingBinary } from "./streaming-worker.mjs";
 
 const mockBinary = fileURLToPath(new URL("./mock-engine.mjs", import.meta.url));
 const oldBinary = process.env.ORNO_BINARY;
@@ -519,10 +520,6 @@ describe("onDelta against the mock worker", () => {
   });
 });
 
-// The real worker streams only through the scripted transport, which SDK CI builds without.
-const streamingBinary = process.env.ORNO_STREAMING_BINARY;
-const skipReal = streamingBinary ? false : "set ORNO_STREAMING_BINARY to a worker built with --features test-transport";
-
 const realReasoning = [
   { type: "text", text: "weigh the greeting first" },
   { type: "signature", signature: "sig-greeting" },
@@ -570,7 +567,7 @@ async function streamOnRealWorker(t, plan, response, secrets = {}) {
 }
 
 describe("onDelta against the real worker", () => {
-  test("a plain single turn streams redacted deltas that join to the result text", { skip: skipReal, timeout: 30_000 },
+  test("a plain single turn streams redacted deltas that join to the result text", { skip: skipStreaming, timeout: 30_000 },
     async (t) => {
       const secret = "s3cr3t-token-value";
       const response = {
@@ -599,7 +596,7 @@ describe("onDelta against the real worker", () => {
       assert.equal(joined, "Hello brave new world, the key is *** and nothing else");
     });
 
-  test("structured output streams the model text while the result is the JSON answer", { skip: skipReal, timeout: 30_000 },
+  test("structured output streams the model text while the result is the JSON answer", { skip: skipStreaming, timeout: 30_000 },
     async (t) => {
       const plan = realPlan({
         outputSchema: { type: "object", properties: { answer: { type: "string" } }, required: ["answer"] },
@@ -665,7 +662,7 @@ describe("onDelta cancellation against the real worker", () => {
   // The gate holds after the first chunk "πλζ" (6 bytes). The secret "~" gives the redactor a 3-byte
   // window, so only "π" is visible before the gate and "λζ" is flushed before the cancelled reply.
   test("a handler that aborts its held call on the first delta sees no flushed delta, and a concurrent call completes",
-    { skip: skipReal, timeout: 30_000 }, async (t) => {
+    { skip: skipStreaming, timeout: 30_000 }, async (t) => {
       const gate = await openGate(t);
       const seen = [];
       let concurrentText;
@@ -697,7 +694,7 @@ describe("onDelta cancellation against the real worker", () => {
     });
 
   test("a structural signal stops deltas as soon as it reports aborted, before listener notification",
-    { skip: skipReal, timeout: 30_000 }, async (t) => {
+    { skip: skipStreaming, timeout: 30_000 }, async (t) => {
       const warnings = captureWarnings(t);
       const seen = [];
       const listeners = new Set();

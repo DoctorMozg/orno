@@ -9,7 +9,7 @@ use std::process::Output;
 
 use serde_json::{Value, json};
 
-use crate::{INPUT_PII, INPUT_SAFE};
+use super::{INPUT_PII, INPUT_SAFE};
 
 pub(super) use metrics::{print_inapplicable, print_row, summarize};
 

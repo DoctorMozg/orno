@@ -1,13 +1,15 @@
-use super::helpers::{
-    EchoTool, LongOutputTool, RecordingScriptedTransport, agent_with_tools, request, text_response,
-};
 use crate::agent::loop_agent::{LoopAgent, LoopAgentConfig};
 use crate::agent::{Agent, BudgetScope};
 use crate::error::AgentError;
 use crate::events::{BudgetKind, Event, InMemorySink, Redactor};
 use crate::llm::{LlmResponse, OrnoChatMessage, OrnoChatToolCall, Usage, dummy::ScriptedTransport};
+use crate::test_support::agent::{
+    EchoTool, LongOutputTool, RecordingScriptedTransport, agent_with_tools, request, text_response,
+};
+use crate::test_support::trace_capture::{
+    TRACE_CAPTURE_LOCK, capture_drain, install_global_capture,
+};
 use crate::tool::ToolEffect;
-use crate::util::trace_capture::{TRACE_CAPTURE_LOCK, capture_drain, install_global_capture};
 use rstest::rstest;
 use std::sync::Arc;
 

@@ -2,6 +2,10 @@
 //! never a shell, with the scrubbed environment and process-group
 //! supervision commands get.
 
+#[cfg(unix)]
+use std::ffi::OsStr;
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use tokio::process::Command;
@@ -61,13 +65,60 @@ pub(crate) struct Tree {
     pub(crate) admin: PathBuf,
 }
 
+/// A `git` command without the caller's credentials. `GIT_DIR` and friends
+/// from an outer hook would redirect git, so they are dropped too.
+pub(crate) fn command() -> Command {
+    let mut cmd = Command::new("git");
+    child_env::scrub_in_place(&mut cmd);
+    cmd
+}
+
+/// Confirmed `.git` directory of a canonical standard checkout containing `repo`,
+/// or `None` for linked worktrees, bare repositories, redirected git dirs, or non-repos.
+pub(crate) fn standard_dir(repo: &Path) -> Option<PathBuf> {
+    let repo = repo.canonicalize().ok()?;
+    let common = rev_parse_path(&repo, "--git-common-dir")?;
+    if !common.symlink_metadata().ok()?.is_dir()
+        || !repo.ancestors().any(|dir| dir.join(".git") == common)
+    {
+        return None;
+    }
+    let git_dir = rev_parse_path(&repo, "--git-dir")?;
+    let bare = rev_parse_raw(&repo, "--is-bare-repository")?;
+    (git_dir == common && bare == b"false").then_some(common)
+}
+
+fn rev_parse_raw(repo: &Path, flag: &str) -> Option<Vec<u8>> {
+    // Query one flag at a time and strip only Git's trailing line terminator so
+    // checkouts with trailing whitespace, newlines, or non-UTF-8 bytes survive.
+    let mut cmd = command();
+    cmd.arg("-C").arg(repo).args(["rev-parse", flag]);
+    let output = cmd.into_std().output().ok()?;
+    output.status.success().then_some(())?;
+    let bytes = output
+        .stdout
+        .strip_suffix(b"\r\n")
+        .or_else(|| output.stdout.strip_suffix(b"\n"))
+        .unwrap_or(&output.stdout);
+    Some(bytes.to_vec())
+}
+
+fn rev_parse_path(repo: &Path, flag: &str) -> Option<PathBuf> {
+    let bytes = rev_parse_raw(repo, flag)?;
+    #[cfg(unix)]
+    let path = Path::new(OsStr::from_bytes(&bytes));
+    #[cfg(not(unix))]
+    let path = Path::new(std::str::from_utf8(&bytes).ok()?);
+    repo.join(path).canonicalize().ok()
+}
+
 /// Run git at `at` to completion.
 ///
 /// A non-zero exit is not an error here; the caller decides what it means.
 ///
 /// Errors: `std::io::Error` when `git` cannot be started or supervised.
 pub(crate) async fn run(at: impl Into<At<'_>>, args: &[&str]) -> std::io::Result<GitOutput> {
-    let mut cmd = Command::new("git");
+    let mut cmd = command();
     let at = at.into();
     match at {
         At::Repo(dir) => {
@@ -92,8 +143,6 @@ pub(crate) async fn run(at: impl Into<At<'_>>, args: &[&str]) -> std::io::Result
         .args(["-c", "core.fsmonitor=false"])
         .args(["-c", "diff.ignoreSubmodules=dirty"])
         .args(args);
-    // `GIT_DIR` and friends from an outer hook would redirect git.
-    child_env::scrub(&mut cmd, false);
     if let At::TreeWithIndex(_, index) = at {
         cmd.env("GIT_INDEX_FILE", index);
     }
@@ -149,83 +198,7 @@ pub(crate) async fn restore_detached(tree: &Tree, sha: &str) -> Result<(), Workt
 
 /// A scratch repository with one commit, for tests that run real git.
 #[cfg(test)]
-pub(crate) mod test_repo {
-    use std::path::Path;
-    use std::process::Command;
-
-    use tempfile::TempDir;
-
-    /// `git init` with a local identity and one commit on `main`.
-    pub(crate) fn init() -> TempDir {
-        let dir = TempDir::new().expect("tempdir");
-        git(dir.path(), &["init", "-q", "-b", "main"]);
-        git(dir.path(), &["config", "user.name", "orno test"]);
-        git(
-            dir.path(),
-            &["config", "user.email", "orno@example.invalid"],
-        );
-        git(dir.path(), &["config", "commit.gpgsign", "false"]);
-        std::fs::write(dir.path().join("a.txt"), "one\n").expect("write");
-        git(dir.path(), &["add", "a.txt"]);
-        git(dir.path(), &["commit", "-q", "-m", "first"]);
-        dir
-    }
-
-    /// Run git in `dir` and return trimmed stdout; panics on failure.
-    pub(crate) fn git(dir: &Path, args: &[&str]) -> String {
-        let out = Command::new("git")
-            .arg("-C")
-            .arg(dir)
-            .args(args)
-            .output()
-            .expect("git runs");
-        assert!(
-            out.status.success(),
-            "git {args:?}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8_lossy(&out.stdout).trim().to_string()
-    }
-}
+pub(crate) mod test_repo;
 
 #[cfg(all(test, unix))]
-mod tests {
-    use std::os::unix::fs::PermissionsExt;
-
-    use super::test_repo;
-
-    #[tokio::test]
-    async fn hooks_from_the_work_tree_never_run() {
-        let repo = test_repo::init();
-        let marker = repo.path().join("hook-ran");
-        let hooks = repo.path().join(".hooks");
-        std::fs::create_dir(&hooks).expect("mkdir");
-        let hook = hooks.join("pre-commit");
-        std::fs::write(&hook, format!("#!/bin/sh\ntouch '{}'\n", marker.display()))
-            .expect("write hook");
-        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-        test_repo::git(repo.path(), &["config", "core.hooksPath", ".hooks"]);
-        std::fs::write(repo.path().join("b.txt"), "two\n").expect("write");
-
-        super::checked(repo.path(), &["add", "-A"])
-            .await
-            .expect("add");
-        super::checked(repo.path(), &["commit", "-q", "-m", "second"])
-            .await
-            .expect("commit");
-
-        test_repo::git(
-            repo.path(),
-            &["commit", "-q", "--allow-empty", "-m", "control"],
-        );
-        assert!(marker.exists(), "control: plain git runs the hook");
-        std::fs::remove_file(&marker).expect("rm");
-        super::checked(
-            repo.path(),
-            &["commit", "-q", "--allow-empty", "-m", "third"],
-        )
-        .await
-        .expect("commit");
-        assert!(!marker.exists(), "orno's git must not run work-tree hooks");
-    }
-}
+mod tests;

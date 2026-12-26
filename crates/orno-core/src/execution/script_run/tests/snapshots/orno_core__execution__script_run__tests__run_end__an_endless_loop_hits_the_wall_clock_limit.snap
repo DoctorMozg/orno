@@ -1,0 +1,26 @@
+---
+source: crates/orno-core/src/execution/script_run/tests/run_end.rs
+expression: with_redacted_orno_version(&done.events)
+---
+- event:
+    orno_version: "[orno_version]"
+    run_id: run_test
+    type: run_started
+  schema_version: 10
+  seq: 1
+  timestamp: "<timestamp>"
+- event:
+    error:
+      budget_kind: wall_clock
+      kind: budget_exceeded
+    failed_nodes: []
+    ok: false
+    run_id: run_test
+    type: run_finished
+    usage:
+      input_tokens: 0
+      output_tokens: 0
+      total_tokens: 0
+  schema_version: 10
+  seq: 2
+  timestamp: "<timestamp>"

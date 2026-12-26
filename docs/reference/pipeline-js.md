@@ -188,7 +188,7 @@ The [hello example](../../examples/hello/) requests `NONE` for a short reply. Th
 
 ##### Capability probe
 
-An agent with `effort` set and provider `anthropic`, `openrouter` or `ollama` makes one metadata request per model before its first completion. Orno reads the model's supported effort levels from the response (`crates/orno-core/src/llm/genai/effort.rs`, `MetadataProbe::plan`).
+An agent with `effort` set and provider `anthropic`, `openrouter` or `ollama` makes one metadata request per model before its first completion. Orno reads the model's supported effort levels from the response (`crates/orno-core/src/llm/genai/effort/probe.rs`, `MetadataProbe::plan`).
 
 | Provider     | Request                                  | Auth headers                                   |
 | ------------ | ---------------------------------------- | ---------------------------------------------- |
@@ -202,7 +202,7 @@ Any failure (bad status, timeout, oversize or unparsable body) falls back to the
 
 The probe URL goes through the same [privacy and network checks](middleware.md#privacy-limits) as the completion URL, before any send (`crates/orno-core/src/llm/genai/routes.rs`, `prepare_routes`).
 
-Completions send `anthropic-version: 2023-06-01` because `2026-10-21` removes `temperature`, `top_p` and `top_k` and answers a request that sends them with 400 ([API versions](https://platform.claude.com/docs/en/api/versioning)). The two values are `ANTHROPIC_API_VERSION` (`routes.rs`) and `ANTHROPIC_MODELS_API_VERSION` (`effort.rs`). The probe sends the newer version because the [Models API reference](https://platform.claude.com/docs/en/api/models/retrieve) documents `capabilities.effort` and `capabilities.thinking.types` under it, and the probe sends no completion parameters. An `anthropic-version` header in the agent's `headers` overrides both.
+Completions send `anthropic-version: 2023-06-01` because `2026-10-21` removes `temperature`, `top_p` and `top_k` and answers a request that sends them with 400 ([API versions](https://platform.claude.com/docs/en/api/versioning)). The two values are `ANTHROPIC_API_VERSION` (`routes.rs`) and `ANTHROPIC_MODELS_API_VERSION` (`effort/probe.rs`). The probe sends the newer version because the [Models API reference](https://platform.claude.com/docs/en/api/models/retrieve) documents `capabilities.effort` and `capabilities.thinking.types` under it, and the probe sends no completion parameters. An `anthropic-version` header in the agent's `headers` overrides both.
 
 #### allowed_tools
 
@@ -265,7 +265,7 @@ Two warnings print to stderr and do not fail validation: domain lists with `allo
 
 #### output_schema
 
-A JSON Schema whose root has `"type": "object"`. The agent finishes by calling a synthetic `Respond` tool whose parameters are the schema, and the validated value comes back as `result.json`. An invalid `Respond` call or a plain-text finish gets corrective feedback, twice at most unless `max_output_corrections` says otherwise. The next failure ends the call with `output_schema_violation`. The last iteration and the last tool call are kept for `Respond`: on them any other tool call is answered with "not run" and is not charged, and the tool result before that turn tells the model so. An agent that explores too long still answers instead of failing with `budget_exceeded`. In a subagent tree every agent with an `output_schema` holds its call back on each limit it shares with its ancestors: a child's calls stop while the parent still needs its own, a subagent call whose child has a schema runs only when one more call is free for the child's `Respond`, and a child without a schema is told to reply with what it has. Orno sends no `tool_choice`. Anthropic returns 400 for a forced one (`{"type":"any"}` or `{"type":"tool"}`) under manual extended thinking, and on Claude Opus 5.5, Sonnet 5.5 and the Fable and Mythos 5.x models whatever the thinking setting ([Define tools](https://platform.claude.com/docs/en/agents-and-tools/tool-use/define-tools#forcing-tool-use)). The correction loop (`crates/orno-core/src/agent/output_schema.rs`) drives the model to `Respond`. Remote `$ref`s are not resolved. Validation rejects a schema that does not compile and `max_tool_calls: 0`.
+A JSON Schema whose root has `"type": "object"`. The agent finishes by calling a synthetic `Respond` tool whose parameters are the schema, and the validated value comes back as `result.json`. An invalid `Respond` call or a plain-text finish gets corrective feedback, twice at most unless `max_output_corrections` says otherwise. The next failure ends the call with `output_schema_violation`. The last iteration and the last tool call are kept for `Respond`: on them any other tool call is answered with "not run" and is not charged, and the tool result before that turn tells the model so. An agent that explores too long still answers instead of failing with `budget_exceeded`. In a subagent tree every agent with an `output_schema` holds its call back on each limit it shares with its ancestors: a child's calls stop while the parent still needs its own, a subagent call whose child has a schema runs only when one more call is free for the child's `Respond`, and a child without a schema is told to reply with what it has. Orno sends no `tool_choice`. Anthropic returns 400 for a forced one (`{"type":"any"}` or `{"type":"tool"}`) under manual extended thinking, and on Claude Opus 5.5, Sonnet 5.5 and the Fable and Mythos 5.x models whatever the thinking setting ([Define tools](https://platform.claude.com/docs/en/agents-and-tools/tool-use/define-tools#forcing-tool-use)). The correction loop (`crates/orno-core/src/llm/output_schema.rs`) drives the model to `Respond`. Remote `$ref`s are not resolved. Validation rejects a schema that does not compile and `max_tool_calls: 0`.
 
 ```js
 output_schema: {
@@ -301,7 +301,7 @@ Object fields and array items can also use raw JSON Schema fragments. `orno plan
 
 ##### JSON Schema
 
-Orno compiles and validates `output_schema` with the `jsonschema` crate, pinned to 0.64.1 with default features off (`Cargo.toml`, `crates/orno-core/src/agent/output_schema.rs`).
+Orno compiles and validates `output_schema` with the `jsonschema` crate, pinned to 0.64.1 with default features off (`Cargo.toml`, `crates/orno-core/src/llm/output_schema.rs`).
 
 - A schema without `$schema` is Draft 2020-12. A `$schema` naming Draft 4, 6, 7 or 2019-09 selects that draft.
 - `format` is an annotation and is not enforced.
@@ -773,7 +773,8 @@ Script behavior depends on its declared inputs, local modules and data files, an
 | Aspect          | Behavior                                                                                         |
 | --------------- | ------------------------------------------------------------------------------------------------ |
 | Missing globals | No `fetch`, `setTimeout`, `setInterval`, `process`, `require` or filesystem. Use `ctx.cmd` for I/O. |
-| `Date`          | `Date.now()` and `new Date()` return a fixed instant: the epoch in `plan()`, the run's start time in `run()`. Dates built from arguments work normally. |
+| `Date`          | `Date.now()`, `Date()` and `new Date()` return a fixed instant: the epoch in `plan()`, the run's start time in `run()`. Dates built from arguments work normally. Local-time methods (including `Date()` and `getHours()`) still use the host's time zone; use UTC methods (`toISOString()`, `getUTC*()`) for cross-timezone replay determinism. |
+| `performance`   | Reads the same fixed instant: `performance.timeOrigin` is the fixed timestamp and `performance.now()` is always 0, so it can't measure elapsed time. |
 | `Math.random`   | A seeded generator: a constant in `plan()`, derived from the run id in `run()`.                  |
 | `console.*`     | `log`, `info`, `warn`, `error`, `debug` go to the stderr tracing stream with a `js.level` field. Never stdout. |
 | Heap            | 64 MiB. Exceeding it ends the run with `memory_limit`. In `plan()` it is a load error.           |

@@ -11,42 +11,21 @@
 #![allow(clippy::unnecessary_literal_bound)] // dynamic ToolHandler::name() lifetime bound
 
 pub mod agent;
+pub(crate) mod control;
 pub mod error;
 pub mod events;
-#[cfg_attr(
-    feature = "script",
-    expect(
-        irrefutable_let_patterns,
-        reason = "unowned script_run callers still match removed NodeError::NotImplemented"
-    )
-)]
 pub mod execution;
 pub mod llm;
 pub mod mcp;
 pub mod middleware;
-#[cfg_attr(
-    test,
-    expect(
-        unreachable_patterns,
-        reason = "unowned node tests still match removed NodeError::NotImplemented"
-    )
-)]
 pub mod node;
 pub mod pipeline;
-#[cfg_attr(
-    all(test, feature = "sandbox", target_os = "linux"),
-    expect(
-        irrefutable_let_patterns,
-        reason = "unowned sandbox tests still match removed NodeError::NotImplemented"
-    )
-)]
+pub(crate) mod privacy;
 pub mod sandbox;
 #[cfg(feature = "script")]
 pub mod script;
-#[expect(
-    unreachable_patterns,
-    reason = "unowned tool::command still matches removed NodeError::NotImplemented"
-)]
+#[cfg(test)]
+mod test_support;
 pub mod tool;
 #[cfg_attr(
     not(feature = "script"),
@@ -57,6 +36,8 @@ pub mod tool;
     )
 )]
 pub(crate) mod util;
+pub(crate) mod validate;
+pub(crate) mod vocab;
 
 pub use error::{
     AgentError, LlmError, McpAuthFailure, McpError, McpStartupTimeout, MergeError, NodeError,

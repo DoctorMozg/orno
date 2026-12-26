@@ -3,25 +3,32 @@
 import argparse
 import json
 import keyword
-from collections.abc import Iterator
+import sys
 from dataclasses import dataclass
 from graphlib import TopologicalSorter
 from pathlib import Path
-from typing import Literal
 
-from generate_event_types import (
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from _schema_codegen import (  # noqa: E402
     INIT_OUT,
     ROOT,
-    SCHEMA as EVENTS_SCHEMA,
+    SCALARS,
     Field,
     Json,
+    Language,
     Literals,
     Schema,
     UnsupportedSchema,
+    load_schema,
     obj,
     pascal,
     py_alias,
     py_literal,
+    ref_name,
+    refs,
     replace_section,
     struct,
     sync_init,
@@ -31,11 +38,10 @@ from generate_event_types import (
     ts_doc,
 )
 
+EVENTS_SCHEMA = ROOT / "schemas" / "events.schema.json"
 PIPELINE_SCHEMA = ROOT / "schemas" / "pipeline.schema.json"
 TS_OUT = ROOT / "crates" / "orno-cli" / "src" / "orno.d.ts"
 PY_OUT = ROOT / "python" / "src" / "orno" / "_types.py"
-
-Language = Literal["py", "ts"]
 
 PUBLIC_NAMES = {"FieldRule": "PiiFieldRule", "Recognizer": "PiiRecognizer"}
 VARIANT_TAGS = {
@@ -49,22 +55,6 @@ MCP_AUTH_NAMES = {
     "none": "McpNoAuth",
     "oauth_client_secret": "McpOAuthClientSecretAuth",
     "oauth_private_key_jwt": "McpOAuthPrivateKeyJwtAuth",
-}
-SCALARS = {
-    "py": {
-        "string": "str",
-        "integer": "int",
-        "number": "float",
-        "boolean": "bool",
-        "null": "None",
-    },
-    "ts": {
-        "string": "string",
-        "integer": "number",
-        "number": "number",
-        "boolean": "boolean",
-        "null": "null",
-    },
 }
 
 
@@ -80,23 +70,6 @@ def name_for(name: str, lang: Language) -> str:
     if lang == "ts" and name == "CallbackToolSpec":
         return "CallbackTool"
     return PUBLIC_NAMES.get(name, name)
-
-
-def ref_name(ref: Json) -> str:
-    if not isinstance(ref, str) or not ref.startswith("#/$defs/"):
-        raise UnsupportedSchema(f"unsupported reference {ref!r}")
-    return ref.removeprefix("#/$defs/")
-
-
-def refs(schema: Json) -> Iterator[str]:
-    if isinstance(schema, dict):
-        if "$ref" in schema:
-            yield ref_name(schema["$ref"])
-        for value in schema.values():
-            yield from refs(value)
-    if isinstance(schema, list):
-        for value in schema:
-            yield from refs(value)
 
 
 def scalar_literal(value: Json, lang: Language) -> str:
@@ -397,10 +370,6 @@ def generate(
     names = sorted({d.name for d in python} - {"Effort"})
     init = sync_init(init, "_types", names)
     return {TS_OUT: ts, PY_OUT: py, INIT_OUT: init}
-
-
-def load_schema(path: Path) -> Schema:
-    return obj(json.loads(path.read_text()), str(path))
 
 
 def main() -> int:

@@ -1,0 +1,398 @@
+//! Run-scoped discovery, tool assembly and cleanup for configured MCP servers.
+
+mod connector;
+mod shutdown;
+
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::sync::watch;
+use tokio::time::Instant;
+use tracing::instrument;
+
+use crate::error::{McpAuthFailure, McpError, McpStartupTimeout};
+use crate::events::{Event, EventSink, Redactor};
+use crate::mcp::McpClient;
+use crate::pipeline::{McpServerConfig, PipelineSpec, expand_agent_wildcards};
+use crate::tool::{McpToolHandler, McpToolHandlerConfig, ToolEffect, ToolHandler};
+
+use connector::{ConnectRequest, DiscoveredServer, McpConnector, RmcpConnector};
+
+pub(crate) const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+
+/// Cancellation state watched during MCP startup and partial-pool teardown.
+/// A `Cancelled(None)` signal can later upgrade to `Cancelled(Some(deadline))`
+/// when run teardown assigns a shared shutdown deadline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum McpStartupCancel {
+    Active,
+    Cancelled(Option<Instant>),
+}
+
+enum StartAbort {
+    Cancelled(Option<Instant>),
+    Error(McpSessionStartError),
+}
+
+struct ServerFailure {
+    server: String,
+    reason: String,
+    source: Box<dyn std::error::Error + Send + Sync>,
+}
+
+/// Run context shared by all configured MCP servers.
+pub struct McpSessionConfig {
+    /// Run identifier added to lifecycle events.
+    pub run_id: String,
+    /// Start of the run budget, including MCP discovery.
+    pub started_at: Instant,
+    /// Receives MCP lifecycle and tool-call events.
+    pub sink: Arc<dyn EventSink>,
+    /// Protects declared credentials in diagnostics.
+    pub redactor: Arc<Redactor>,
+    /// Byte cap for tool call excerpts on events.
+    pub body_excerpt_max_bytes: usize,
+    /// Omit MCP payloads from pool diagnostics and inline transport startup tracing.
+    /// Hosts must also disable the `rmcp` tracing target and its descendants for spawned tasks.
+    pub metadata_only: bool,
+}
+
+/// A run could not finish starting its MCP sessions.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum McpSessionStartError {
+    /// The host cancelled startup. Previously initialized sessions have been drained.
+    #[error("MCP session startup cancelled")]
+    Cancelled,
+    /// A referenced server could not be initialized.
+    #[error("MCP server `{server}` failed to initialize")]
+    Server {
+        /// The configured server name.
+        server: String,
+        /// Redacted summary suitable for a run failure event.
+        reason: String,
+        /// Typed startup details with protected transport diagnostics.
+        #[source]
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
+}
+
+/// Live sessions and tool handlers for the MCP servers a plan references.
+pub struct McpSessionPool {
+    config: McpSessionConfig,
+    clients: Vec<Arc<dyn McpClient>>,
+    handlers: Vec<Arc<dyn ToolHandler>>,
+}
+
+impl McpSessionPool {
+    /// Start referenced servers, then expand wildcard allowlists in the plan.
+    /// On failure or cancellation, drain the sessions that already initialized.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`McpSessionStartError`] if a server fails or cancellation is signaled.
+    pub async fn start(
+        spec: &mut PipelineSpec,
+        config: McpSessionConfig,
+        cancelled: impl Future<Output = ()>,
+    ) -> Result<Self, McpSessionStartError> {
+        let (tx, rx) = watch::channel(McpStartupCancel::Active);
+        let work = Self::start_with_cancel_watch(spec, config, rx);
+        let forward = async move {
+            cancelled.await;
+            let _ = tx.send(McpStartupCancel::Cancelled(None));
+            std::future::pending::<()>().await;
+        };
+        tokio::select! {
+            biased;
+            () = forward => unreachable!(),
+            result = work => result,
+        }
+    }
+
+    /// Start referenced servers while watching a cancellation channel that can
+    /// upgrade from `Cancelled(None)` to `Cancelled(Some(deadline))` during teardown.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`McpSessionStartError`] if a server fails or cancellation is signaled.
+    pub(crate) async fn start_with_cancel_watch(
+        spec: &mut PipelineSpec,
+        config: McpSessionConfig,
+        cancel_rx: watch::Receiver<McpStartupCancel>,
+    ) -> Result<Self, McpSessionStartError> {
+        Self::start_with_connector(spec, config, cancel_rx, &RmcpConnector).await
+    }
+
+    async fn start_with_connector(
+        spec: &mut PipelineSpec,
+        config: McpSessionConfig,
+        mut cancel_rx: watch::Receiver<McpStartupCancel>,
+        connector: &dyn McpConnector,
+    ) -> Result<Self, McpSessionStartError> {
+        let startup_deadline = config.started_at + Duration::from_secs(spec.budget.timeout_secs);
+        let mut pool = Self {
+            config,
+            clients: Vec::new(),
+            handlers: Vec::new(),
+        };
+        let result = tokio::select! {
+            biased;
+            deadline = wait_startup_cancel(&mut cancel_rx) => Err(StartAbort::Cancelled(deadline)),
+            result = pool.initialize(spec, startup_deadline, connector) => {
+                result.map_err(StartAbort::Error)
+            },
+        };
+        match result {
+            Ok(names) => {
+                expand_agent_wildcards(&mut spec.agents, &names);
+                Ok(pool)
+            },
+            Err(StartAbort::Cancelled(deadline)) => {
+                pool.shutdown_observing_cancel(deadline, cancel_rx).await;
+                Err(McpSessionStartError::Cancelled)
+            },
+            Err(StartAbort::Error(McpSessionStartError::Cancelled)) => {
+                pool.shutdown_observing_cancel(None, cancel_rx).await;
+                Err(McpSessionStartError::Cancelled)
+            },
+            Err(StartAbort::Error(McpSessionStartError::Server {
+                server,
+                reason,
+                source,
+            })) => {
+                pool.finish_server_failure(
+                    ServerFailure {
+                        server,
+                        reason,
+                        source,
+                    },
+                    startup_deadline,
+                    cancel_rx,
+                )
+                .await
+            },
+        }
+    }
+
+    /// Construct a session pool directly from test clients for shutdown tests.
+    #[cfg(all(test, feature = "script"))]
+    pub(crate) fn from_test_clients(
+        config: McpSessionConfig,
+        clients: Vec<Arc<dyn McpClient>>,
+    ) -> Self {
+        Self {
+            config,
+            clients,
+            handlers: Vec::new(),
+        }
+    }
+
+    /// Transfer the assembled tool handlers to the caller's tool registry.
+    pub fn take_tool_handlers(&mut self) -> Vec<Arc<dyn ToolHandler>> {
+        std::mem::take(&mut self.handlers)
+    }
+
+    async fn initialize(
+        &mut self,
+        spec: &PipelineSpec,
+        deadline: Instant,
+        connector: &dyn McpConnector,
+    ) -> Result<BTreeMap<String, Vec<String>>, McpSessionStartError> {
+        let referenced = spec.referenced_mcp_servers();
+        let mut names = BTreeMap::new();
+        for (server, cfg) in &spec.mcp_servers {
+            if !referenced.contains(server.as_str()) {
+                tracing::info!(mcp.server = %server, "skipping MCP server no agent references");
+                continue;
+            }
+            let deadline_error = || run_deadline_error(server, spec.budget.timeout_secs);
+            let result = tokio::select! {
+                biased;
+                () = tokio::time::sleep_until(deadline) => Err(deadline_error()),
+                result = self.initialize_server(spec, (server, cfg), deadline, connector) => result,
+            };
+            let tool_names = result
+                .and_then(|names| {
+                    if Instant::now() < deadline {
+                        Ok(names)
+                    } else {
+                        Err(deadline_error())
+                    }
+                })
+                .map_err(|error| self.start_error(server, &error))?;
+            names.insert(server.clone(), tool_names);
+        }
+        Ok(names)
+    }
+
+    async fn initialize_server(
+        &mut self,
+        spec: &PipelineSpec,
+        (server, cfg): (&str, &McpServerConfig),
+        deadline: Instant,
+        connector: &dyn McpConnector,
+    ) -> Result<Vec<String>, McpError> {
+        let (client, tools) = self
+            .connect(spec, (server, cfg), deadline, connector)
+            .await?;
+        // Own the connected client before publishing anything that can await.
+        self.clients.push(Arc::clone(&client));
+        self.config
+            .sink
+            .record(Event::McpServerHandshaked {
+                run_id: self.config.run_id.clone(),
+                server: server.to_owned(),
+                tool_count: u32::try_from(tools.len()).unwrap_or(u32::MAX),
+            })
+            .await;
+        let effect = ToolEffect::from(cfg.effect());
+        tracing::debug!(mcp.server = %server, mcp.effect = ?effect, "binding MCP tools to the declared effect");
+        let mut tool_names = Vec::with_capacity(tools.len());
+        for tool in tools {
+            self.handlers.push(Arc::new(McpToolHandler::new(
+                McpToolHandlerConfig {
+                    tool_name: format!("mcp.{server}.{}", tool.name),
+                    server: server.to_owned(),
+                    tool: tool.name.clone(),
+                    description: tool.description,
+                    schema: tool.schema,
+                    body_excerpt_max_bytes: self.config.body_excerpt_max_bytes,
+                    redactor: Arc::clone(&self.config.redactor),
+                    effect,
+                },
+                Arc::clone(&client),
+                Arc::clone(&self.config.sink),
+            )));
+            tool_names.push(tool.name);
+        }
+        Ok(tool_names)
+    }
+
+    #[instrument(skip_all, fields(mcp.server = %server))]
+    async fn connect(
+        &self,
+        spec: &PipelineSpec,
+        (server, cfg): (&str, &McpServerConfig),
+        deadline: Instant,
+        connector: &dyn McpConnector,
+    ) -> Result<DiscoveredServer, McpError> {
+        let transport = match cfg {
+            McpServerConfig::Stdio(_) => "stdio",
+            McpServerConfig::Http(_) => "http",
+        };
+        self.config
+            .sink
+            .record(Event::McpServerStarting {
+                run_id: self.config.run_id.clone(),
+                server: server.to_owned(),
+                transport: transport.to_owned(),
+            })
+            .await;
+
+        if Instant::now() >= deadline {
+            return Err(run_deadline_error(server, spec.budget.timeout_secs));
+        }
+        connector
+            .connect(ConnectRequest {
+                spec,
+                config: &self.config,
+                server,
+                cfg,
+                deadline,
+            })
+            .await
+    }
+
+    fn start_error(&self, server: &str, error: &McpError) -> McpSessionStartError {
+        let server = self.config.redactor.redact(server).into_owned();
+        let underlying = std::error::Error::source(error);
+        let source = self.safe_start_source(underlying, &server);
+        let reason = if source.is::<McpStartupTimeout>() {
+            source.to_string()
+        } else {
+            self.config.redactor.redact(&error.to_string()).into_owned()
+        };
+        let source = if matches!(error, McpError::SpawnFailed { .. }) {
+            McpError::SpawnFailed {
+                server: server.clone(),
+                source,
+            }
+        } else {
+            McpError::HandshakeFailed {
+                server: server.clone(),
+                source,
+            }
+        };
+        McpSessionStartError::Server {
+            server,
+            reason,
+            source: Box::new(source),
+        }
+    }
+
+    fn safe_start_source(
+        &self,
+        source: Option<&(dyn std::error::Error + 'static)>,
+        server: &str,
+    ) -> Box<dyn std::error::Error + Send + Sync> {
+        if let Some(timeout) = source.and_then(|error| error.downcast_ref::<McpStartupTimeout>()) {
+            return Box::new(McpStartupTimeout {
+                server: server.to_owned(),
+                limit_secs: timeout.limit_secs,
+                limit: timeout.limit,
+            });
+        }
+        if let Some(auth) = source.and_then(|error| error.downcast_ref::<McpAuthFailure>()) {
+            return Box::new(McpAuthFailure {
+                phase: auth.phase,
+                detail: if self.config.metadata_only {
+                    "details omitted by privacy policy".to_owned()
+                } else {
+                    self.config.redactor.redact(&auth.detail).into_owned()
+                },
+            });
+        }
+        if let Some(io) = source.and_then(|error| error.downcast_ref::<std::io::Error>()) {
+            return Box::new(std::io::Error::from(io.kind()));
+        }
+        if !self.config.metadata_only
+            && let Some(protocol) = source.and_then(crate::mcp::protocol_error)
+        {
+            let message = self.config.redactor.redact(protocol.message).into_owned();
+            return Box::new(std::io::Error::other(message));
+        }
+        Box::new(std::io::Error::other("MCP transport details omitted"))
+    }
+}
+
+async fn wait_startup_cancel(cancel_rx: &mut watch::Receiver<McpStartupCancel>) -> Option<Instant> {
+    let outcome = cancel_rx
+        .wait_for(|state| !matches!(state, McpStartupCancel::Active))
+        .await
+        .ok()
+        .map(|guard| *guard);
+    match outcome {
+        Some(McpStartupCancel::Cancelled(deadline)) => deadline,
+        Some(McpStartupCancel::Active) => None,
+        None => std::future::pending().await,
+    }
+}
+
+fn run_deadline_error(server: &str, limit_secs: u64) -> McpError {
+    McpError::HandshakeFailed {
+        server: server.to_owned(),
+        source: Box::new(McpStartupTimeout {
+            server: server.to_owned(),
+            limit_secs,
+            limit: "budget.timeout_secs",
+        }),
+    }
+}
+
+#[cfg(test)]
+mod connector_tests;
+#[cfg(all(test, unix))]
+mod tests;

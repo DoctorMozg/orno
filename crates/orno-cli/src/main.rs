@@ -5,43 +5,27 @@
 
 mod cli;
 mod commands;
+mod tracing_setup;
 
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::Result;
 use clap::Parser;
-use time::format_description::well_known::Rfc3339;
-use tracing_subscriber::EnvFilter;
-use tracing_subscriber::filter::dynamic_filter_fn;
-use tracing_subscriber::fmt::time::UtcTime;
-use tracing_subscriber::prelude::*;
 
 use crate::cli::{Cli, Command};
 use crate::commands::Interrupted;
 use orno_core::execution::{DEFAULT_MAX_PARALLEL_CALLS, RunnerConfig};
 
 /// Default cap on captured stderr in failure WARNs when `--verbose`
-/// is passed without an explicit `--stderr-tail-bytes`. Verbose mode
-/// is opt-in for operators who already accept that tool output may
-/// surface; the higher cap matches the intent.
+/// is passed without an explicit `--stderr-tail-bytes`.
 const VERBOSE_DEFAULT_TAIL_BYTES: usize = 65_536;
-
-static SUPPRESS_MCP_DEPENDENCY_TRACING: AtomicBool = AtomicBool::new(false);
-
-fn suppress_mcp_dependency_tracing() {
-    // Keep the filter active until exit because background tasks can log during shutdown.
-    SUPPRESS_MCP_DEPENDENCY_TRACING.store(true, Ordering::Relaxed);
-}
 
 #[tokio::main(flavor = "multi_thread")]
 async fn main() -> ExitCode {
     let args = Cli::parse();
 
-    // Verbose flag is read once here so tracing init and the runner
-    // config see the same value. Other subcommands ignore it.
     let verbose = matches!(&args.command, Command::Run { verbose: true, .. });
-    init_tracing(verbose);
+    tracing_setup::init_tracing(verbose);
 
     match dispatch(args).await {
         Ok(()) => ExitCode::SUCCESS,
@@ -118,31 +102,4 @@ async fn dispatch(args: Cli) -> Result<()> {
         Command::Types => commands::types::run(),
         Command::Completions { shell } => commands::completions::run(shell),
     }
-}
-
-/// Tracing goes to stderr as JSON so users can pipe CI logs straight
-/// into their log pipeline. Pipeline output (event envelopes, schema)
-/// goes to stdout — keeping the two streams separable by design.
-/// Timestamps match the `EventEnvelope.timestamp` format (RFC 3339 UTC)
-/// so a run's stdout and stderr are trivially joinable on wall clock.
-///
-/// `verbose` bumps the default filter from `info` to `debug` so users
-/// get richer tracing without touching `RUST_LOG`. An explicit `RUST_LOG`
-/// sets the log levels within the run's privacy restrictions.
-fn init_tracing(verbose: bool) {
-    let default_level = if verbose { "debug" } else { "info" };
-    let filter =
-        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_level));
-    tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
-        .with_env_filter(filter)
-        .with_timer(UtcTime::new(Rfc3339))
-        .json()
-        .finish()
-        .with(dynamic_filter_fn(|metadata, _| {
-            let target = metadata.target();
-            !(SUPPRESS_MCP_DEPENDENCY_TRACING.load(Ordering::Relaxed)
-                && (target == "rmcp" || target.starts_with("rmcp::")))
-        }))
-        .init();
 }

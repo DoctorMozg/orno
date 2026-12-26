@@ -10,19 +10,17 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, bail};
 
 use orno_core::events::{Redactor, StreamingSink};
-use orno_core::execution::{
-    OnMiss, ReplayTape, RunnerConfig, ScriptRunInputs, ScriptRunner, ScriptTape, TapeHeader,
-    TapeHost,
-};
+use orno_core::execution::sdk_host::check_policy_digest;
+use orno_core::execution::{OnMiss, ReplayTape, RunnerConfig, ScriptRunner, TapeHeader, TapeHost};
 use orno_core::node::NodeRegistry;
 use orno_core::pipeline::PipelineSpec;
 use orno_core::script::ScriptEntry;
 use serde_json::Value;
 
-use super::run::js::finish_script_run;
+use super::run::shared::{finish_script_run, replay_run_inputs};
 use super::script::{LoadedScript, load_script_recorded};
 use super::{Interrupted, ShutdownRequest, emit_interrupted, progress::with_progress};
 
@@ -62,10 +60,8 @@ async fn prepare(tape: ReplayTape, recording: &Path, script: Option<&Path>) -> R
     }
     let loaded = load_script_recorded(entry, &header.env).await?;
     tape.check_playback(TapeHost::Cli, loaded.spec.workflow.as_deref())?;
-    ensure!(
-        header.policy_digest == TapeHeader::policy_digest(&loaded.spec),
-        "recording middleware policy does not match the pipeline"
-    );
+    check_policy_digest(&tape, TapeHeader::policy_digest(&loaded.spec).as_deref())
+        .map_err(anyhow::Error::msg)?;
     let plan_value = loaded
         .spec
         .to_plan_value()
@@ -125,18 +121,13 @@ pub async fn run(recording: &Path, script: Option<&Path>, progress: bool) -> Res
         redactor,
         RunnerConfig::default(),
     );
-    let inputs = ScriptRunInputs {
-        run_id: run_id.clone(),
-        spec: Arc::new(spec),
-        env: loaded.env,
-        clock_ms: tape.header().clock_ms,
+    let inputs = replay_run_inputs(
+        tape,
+        spec,
+        loaded.env,
         plan_value,
-        tape: ScriptTape {
-            recorder: None,
-            replay: Some(tape),
-        },
-        started_at: tokio::time::Instant::now(),
-    };
+        tokio::time::Instant::now(),
+    );
     let shutdown = ShutdownRequest::new();
     let replay = Box::pin(runner.run_replay(&loaded.vm, inputs, &shutdown.signal));
     signals

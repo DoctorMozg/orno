@@ -59,6 +59,8 @@ rustix = { workspace = true }
 
 [dev-dependencies]
 rstest = { workspace = true }
+# Virtual clock (`#[tokio::test(start_paused = true)]`) used in unit and integration tests.
+tokio = { workspace = true, features = ["test-util"] }
 # Event-stream snapshots of whole script runs.
 insta = { workspace = true }
 # Used in tests to capture and assert on `tracing::warn!` output from
@@ -69,5 +71,5 @@ tracing-subscriber = { workspace = true }
 # streamable-HTTP client without a live network dep.
 wiremock = { workspace = true }
 # Verifies the private_key_jwt assertions sent to the fake identity provider
-# in mcp_oauth.rs; test-only.
+# in tests/mcp_oauth/; test-only.
 jsonwebtoken = { workspace = true }

@@ -1,6 +1,7 @@
 //! Tunables of a script run.
 
 use crate::node::DEFAULT_MAX_NODE_OUTPUT_BYTES;
+use crate::util::DEFAULT_MAX_OUTPUT_BYTES;
 
 /// Default for [`RunnerConfig::max_parallel_calls`]: enough to fan out a
 /// handful of lenses without opening a flood of provider connections.
@@ -28,7 +29,7 @@ pub struct RunnerConfig {
 impl Default for RunnerConfig {
     fn default() -> Self {
         Self {
-            max_output_bytes: 2048,
+            max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
             max_node_output_bytes: DEFAULT_MAX_NODE_OUTPUT_BYTES,
             max_parallel_calls: DEFAULT_MAX_PARALLEL_CALLS,
         }

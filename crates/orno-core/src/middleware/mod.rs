@@ -12,7 +12,7 @@ pub use pipeline::{MiddlewareStage, StageOutcome, StageRequest, StageResponse};
 use std::borrow::Cow;
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use budget::ContextBudgetSettings;
@@ -78,14 +78,7 @@ impl JsonSchema for Disabled {
     }
 }
 
-/// Optional fields accept omission but reject an explicit null.
-pub(super) fn deserialize_present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
-where
-    D: Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    T::deserialize(deserializer).map(Some)
-}
+pub(super) use crate::vocab::deserialize_present;
 
 /// Registry of the built-in plugins accepted by pipeline and agent declarations.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

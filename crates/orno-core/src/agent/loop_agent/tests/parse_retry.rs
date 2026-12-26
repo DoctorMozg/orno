@@ -1,12 +1,12 @@
-use super::helpers::{
-    AlwaysInvalid, RecordingScriptedTransport, request, text_response, tool_calls_response,
-};
 use crate::agent::Agent;
 use crate::agent::loop_agent::{LoopAgent, LoopAgentConfig};
 use crate::error::AgentError;
 use crate::error::ToolError;
 use crate::events::{InMemorySink, Redactor};
 use crate::llm::{LlmResponse, OrnoChatToolCall, Usage, dummy::ScriptedTransport};
+use crate::test_support::agent::{
+    AlwaysInvalid, RecordingScriptedTransport, request, text_response, tool_calls_response,
+};
 use crate::tool::{ToolEffect, ToolHandler, ToolInvocation};
 use async_trait::async_trait;
 use std::sync::{Arc, Mutex};

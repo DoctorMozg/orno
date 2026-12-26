@@ -9,15 +9,14 @@
 //! that converts `NodeRequest::Agent` into [`AgentRequest`] and an
 //! [`AgentOutput`] back into `NodeResponse` JSON.
 
-pub mod budget;
-mod cancel;
+pub mod budget {
+    pub use crate::control::budget::BudgetScope;
+}
 pub mod loop_agent;
-pub(crate) mod output_schema;
+mod publications;
+pub(crate) mod subagent;
 
-use std::cell::RefCell;
-use std::future::Future;
 use std::path::PathBuf;
-use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -25,216 +24,18 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 use crate::error::AgentError;
-use crate::events::{Event, EventSink};
 use crate::llm::{
     Effort, EffortResolution, EndpointOverride, OrnoChatMessage, StreamObserver, Usage,
 };
 use crate::middleware::ResolvedMiddleware;
 use crate::pipeline::schema::{AgentPolicy, Price, RetryPolicy, Root};
 
-pub use budget::BudgetScope;
-pub use cancel::{CancelHandle, CancelSignal, cancel_pair};
+pub use crate::control::{BudgetScope, CancelHandle, CancelSignal, cancel_pair};
 pub use loop_agent::{
     AssistantTurn, HookAbort, HookContext, LlmCallKind, LoopAgent, LoopAgentConfig, LoopHooks,
     NoopHooks,
 };
-
-type PendingEvent = Pin<Box<dyn Future<Output = ()> + Send>>;
-
-tokio::task_local! {
-    static AGENT_PUBLICATIONS: RefCell<AgentPublications>;
-    static LOOP_CANCELLATION: Arc<LoopCancellation>;
-}
-
-struct LoopCancellation {
-    caller: CancelSignal,
-    runner: CancelSignal,
-    handle: CancelHandle,
-    signal: CancelSignal,
-    parent: Option<Arc<Self>>,
-}
-
-impl LoopCancellation {
-    fn relay(&self) -> bool {
-        if self.signal.is_cancelled() {
-            return true;
-        }
-        // A nested checkpoint can run before its parent's relay is polled again.
-        if self.caller.is_cancelled()
-            || self.runner.is_cancelled()
-            || self.parent.as_deref().is_some_and(Self::relay)
-        {
-            self.handle.cancel();
-            return true;
-        }
-        false
-    }
-}
-
-/// Keeps outstanding lifecycle writes in call order during cancellation.
-#[derive(Default)]
-pub(crate) struct AgentPublications {
-    pending: Vec<PendingEvent>,
-    runner_cancel: Option<CancelSignal>,
-    external_cancel: Option<CancelSignal>,
-}
-
-impl AgentPublications {
-    pub(crate) async fn scope<F: Future>(
-        runner_cancel: Option<CancelSignal>,
-        external_cancel: Option<CancelSignal>,
-        run: F,
-    ) -> (F::Output, Self) {
-        let scope = Self {
-            runner_cancel,
-            external_cancel,
-            ..Self::default()
-        };
-        let scoped = AGENT_PUBLICATIONS.scope(RefCell::new(scope), run);
-        tokio::pin!(scoped);
-        let result = scoped.as_mut().await;
-        let pending = scoped
-            .take_value()
-            .expect("agent publication scope")
-            .into_inner();
-        (result, pending)
-    }
-
-    pub(crate) fn runner_cancel() -> Option<CancelSignal> {
-        AGENT_PUBLICATIONS
-            .try_with(|scope| scope.borrow().runner_cancel.clone())
-            .ok()
-            .flatten()
-    }
-
-    pub(crate) async fn with_runner_cancel<F: Future>(
-        caller: Option<CancelSignal>,
-        run: impl FnOnce(Option<CancelSignal>) -> F,
-    ) -> F::Output {
-        let parent = LOOP_CANCELLATION.try_with(Arc::clone).ok();
-        let Some(runner) = parent
-            .as_ref()
-            .map(|parent| parent.signal.clone())
-            .or_else(Self::runner_cancel)
-        else {
-            return run(caller).await;
-        };
-        let Some(caller) = caller else {
-            return run(Some(runner)).await;
-        };
-        let (handle, merged) = cancel_pair();
-        let scope = Arc::new(LoopCancellation {
-            caller: caller.clone(),
-            runner: runner.clone(),
-            handle,
-            signal: merged.clone(),
-            parent,
-        });
-        LOOP_CANCELLATION
-            .scope(scope, async move {
-                let work = run(Some(merged));
-                tokio::pin!(work);
-                tokio::select! {
-                    biased;
-                    () = caller.cancelled() => {},
-                    () = runner.cancelled() => {},
-                    output = &mut work => return output,
-                }
-                LOOP_CANCELLATION.with(|scope| scope.relay());
-                work.await
-            })
-            .await
-    }
-
-    pub(crate) fn cancel_requested(cancel: Option<&CancelSignal>) -> bool {
-        // A policy or hook can signal cancellation before its current executor poll returns.
-        cancel.is_some_and(CancelSignal::is_cancelled)
-            || LOOP_CANCELLATION
-                .try_with(|scope| scope.relay())
-                .unwrap_or(false)
-            || AGENT_PUBLICATIONS
-                .try_with(|scope| {
-                    scope
-                        .borrow()
-                        .external_cancel
-                        .as_ref()
-                        .is_some_and(CancelSignal::is_cancelled)
-                })
-                .unwrap_or(false)
-    }
-
-    pub(crate) async fn run<F: Future>(run: F) -> F::Output {
-        if AGENT_PUBLICATIONS.try_with(|_| ()).is_ok() {
-            return run.await;
-        }
-        let (result, pending) = Self::scope(None, None, run).await;
-        // Direct embedding can return on cancellation while the embedder's sink is paused.
-        if !pending.is_empty() {
-            tokio::spawn(pending.settle());
-        }
-        result
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.pending.is_empty()
-    }
-
-    pub(crate) async fn settle(self) {
-        for publication in self.pending {
-            publication.await;
-        }
-    }
-
-    #[cfg(feature = "script")]
-    pub(crate) fn defer(sink: Arc<dyn EventSink>, event: Event) {
-        Self::enqueue(Box::pin(async move { sink.record(event).await }));
-    }
-
-    pub(crate) async fn record(
-        sink: &Arc<dyn EventSink>,
-        event: Event,
-        cancel: Option<&CancelSignal>,
-    ) {
-        let (Some(cancel), Ok(empty)) = (
-            cancel,
-            AGENT_PUBLICATIONS.try_with(|queue| queue.borrow().is_empty()),
-        ) else {
-            sink.record(event).await;
-            return;
-        };
-        let sink = Arc::clone(sink);
-        let mut publication: PendingEvent = Box::pin(async move { sink.record(event).await });
-        if empty {
-            tokio::select! {
-                biased;
-                () = &mut publication => return,
-                () = cancel.cancelled() => {},
-            }
-        }
-        // Keep the already-polled write. Retrying it can duplicate an observed event.
-        Self::enqueue(publication);
-    }
-
-    fn enqueue(publication: PendingEvent) {
-        AGENT_PUBLICATIONS.with(|queue| queue.borrow_mut().pending.push(publication));
-    }
-}
-
-/// Poll an already-running delegate first so cooperative descendants can close their events.
-pub(crate) async fn finish_delegation<F: Future>(
-    cancel: Option<&CancelSignal>,
-    work: F,
-) -> Option<F::Output> {
-    if let Some(cancel) = cancel {
-        tokio::select! {
-            biased;
-            output = work => Some(output),
-            () = cancel.cancelled() => None,
-        }
-    } else {
-        Some(work.await)
-    }
-}
+pub(crate) use publications::{AgentPublications, finish_delegation};
 
 /// Result of a tool call that was open when its run ended: seeded calls a
 /// previous run never answered, and calls a failed run never finished. Also stands
@@ -446,76 +247,4 @@ pub trait Agent: Send + Sync {
 }
 
 #[cfg(test)]
-mod tests {
-    use serde_json::json;
-
-    use super::AgentOutput;
-
-    fn output(cache_read_tokens: u64, cache_write_tokens: u64) -> AgentOutput {
-        AgentOutput {
-            content: "done".into(),
-            finish_reason: None,
-            usage: None,
-            iterations: 0,
-            total_tokens: 15,
-            budget_tokens: 15,
-            input_tokens: 10,
-            output_tokens: 5,
-            cache_read_tokens,
-            cache_write_tokens,
-            total_cost_usd: None,
-            effort: None,
-            state: None,
-            json: None,
-        }
-    }
-
-    #[test]
-    fn agent_request_retry_policy_leaves_the_wire_unchanged() {
-        let mut req = crate::agent::loop_agent::tests::helpers::request();
-        let before = serde_json::to_value(&req).expect("serializes");
-
-        req.retry = crate::pipeline::RetryPolicy {
-            max_attempts: 7,
-            base_delay_ms: 11,
-            max_delay_ms: 1_300,
-        };
-        let after = serde_json::to_value(&req).expect("serializes");
-
-        assert_eq!(after, before);
-        assert!(after.get("retry").is_none(), "{after}");
-    }
-
-    #[test]
-    fn agent_output_omits_zero_cache_counts() {
-        let wire = serde_json::to_value(output(0, 0)).expect("serializes");
-
-        assert!(wire.get("cache_read_tokens").is_none(), "{wire}");
-        assert!(wire.get("cache_write_tokens").is_none(), "{wire}");
-    }
-
-    #[test]
-    fn agent_output_keeps_nonzero_cache_counts() {
-        let wire = serde_json::to_value(output(4, 2)).expect("serializes");
-
-        assert_eq!(
-            (&wire["cache_read_tokens"], &wire["cache_write_tokens"]),
-            (&json!(4), &json!(2)),
-            "{wire}"
-        );
-        let back: AgentOutput = serde_json::from_value(wire).expect("round-trips");
-        assert_eq!((back.cache_read_tokens, back.cache_write_tokens), (4, 2));
-    }
-
-    #[test]
-    fn legacy_agent_output_without_budget_tokens_reads_as_zero() {
-        let legacy = json!({
-            "content": "done", "finish_reason": null, "usage": null,
-            "iterations": 0, "total_tokens": 15, "input_tokens": 10, "output_tokens": 5,
-        });
-
-        let back: AgentOutput = serde_json::from_value(legacy).expect("a legacy output reads");
-
-        assert_eq!((back.total_tokens, back.budget_tokens), (15, 0));
-    }
-}
+mod tests;

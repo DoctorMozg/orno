@@ -8,10 +8,6 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use rstest::rstest;
 
-use super::helpers::{
-    CapturingTransport, EchoTool, RecordingScriptedTransport, agent_with_tools, request,
-    text_response, tool_calls_response,
-};
 use crate::agent::Agent;
 use crate::error::AgentError;
 use crate::events::{Event, InMemorySink};
@@ -24,6 +20,10 @@ use crate::middleware::cache::CacheTelemetrySettings;
 use crate::middleware::privacy::{BlockReason, Disposition};
 use crate::middleware::{MiddlewareStage, ResolvedMiddleware, StageOutcome, StageRequest};
 use crate::pipeline::RetryPolicy;
+use crate::test_support::agent::{
+    CapturingTransport, EchoTool, RecordingScriptedTransport, agent_with_tools, request,
+    text_response, tool_calls_response,
+};
 use crate::tool::ToolEffect;
 
 /// Shared with the history-summary test, so both loop paths are held to the same policy.
@@ -262,7 +262,7 @@ async fn stages_preserve_the_loop_request_fields(
             tools: None,
         }),
         cache_telemetry: budgeted.then_some(CacheTelemetrySettings {}),
-        pii: super::helpers::resolved_pii(&[super::helpers::email_rule()])
+        pii: crate::test_support::agent::resolved_pii(&[crate::test_support::agent::email_rule()])
             .pii
             .clone(),
         ..ResolvedMiddleware::default()

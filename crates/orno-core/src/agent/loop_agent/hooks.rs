@@ -85,15 +85,7 @@ pub struct HookContext<'a> {
     pub iteration: u32,
 }
 
-/// What a model request is for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum LlmCallKind {
-    /// A conversation turn.
-    Turn,
-    /// The history-compaction summary request.
-    Summary,
-}
+pub use crate::llm::wire::LlmCallKind;
 
 /// An assistant turn that called tools, as the loop received it.
 #[derive(Debug, Clone, Copy)]

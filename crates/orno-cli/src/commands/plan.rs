@@ -2,7 +2,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 
-use super::run::{RunFlags, secrets::host_env};
+use super::run::{flags::RunFlags, secrets::host_env};
 use super::script;
 
 /// Prints the validated plan inspection as sorted, pretty JSON.

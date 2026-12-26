@@ -9,11 +9,11 @@ use orno_core::llm::{LlmRequest, LlmTransport};
 use orno_core::pipeline::PipelineSpec;
 use serde_json::json;
 
+use super::draft_load::load_draft_spec;
 use super::run::{
     secrets::{host_env, provider_key_values},
     transport::build_transport,
 };
-use super::script::load_draft_spec;
 use super::types::ORNO_D_TS;
 use super::{Interrupted, ShutdownSignals};
 
@@ -51,9 +51,7 @@ pub async fn run(goal: &str, provider: &str, model: &str, output: &Path) -> Resu
         .suffix(suffix)
         .tempfile_in(staging.path())?;
     let secrets = BTreeMap::new();
-    let known = provider_key_values(&secrets, [provider].into_iter(), |name| {
-        std::env::var(name).ok()
-    });
+    let known = provider_key_values(&secrets, [provider].into_iter(), host_env);
     let redactor = Redactor::new(&known);
     let transport = build_transport([provider], &secrets)
         .map_err(|err| anyhow!("{}", redactor.redact(&format!("{err:#}"))))?;

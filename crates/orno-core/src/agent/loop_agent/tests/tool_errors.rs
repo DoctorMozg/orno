@@ -6,15 +6,15 @@ use async_trait::async_trait;
 use rstest::rstest;
 use serde_json::json;
 
-use super::helpers::{
-    LongOutputTool, RecordingScriptedTransport, request, text_response, tool_calls_response,
-};
 use crate::agent::loop_agent::{LoopAgent, LoopAgentConfig};
 use crate::agent::{Agent, CancelHandle, cancel_pair};
 use crate::error::{AgentError, RecoverableKind, ToolError};
 use crate::events::{InMemorySink, Redactor};
 use crate::llm::{OrnoChatMessage, ReasoningPart};
 use crate::pipeline::Root;
+use crate::test_support::agent::{
+    LongOutputTool, RecordingScriptedTransport, request, text_response, tool_calls_response,
+};
 use crate::tool::{
     CallbackHub, CallbackToolHandler, ReadHandler, ToolEffect, ToolHandler, ToolInvocation,
 };

@@ -1,6 +1,6 @@
 # Middleware comparator fixtures
 
-`cargo test -p orno --all-features --locked --test middleware_compat` runs the
+`cargo test -p orno --all-features --locked --test integration middleware_compat` runs the
 credential-free contract. The existing workspace nextest job discovers the
 integration test. It uses Python 3.10+ and its standard library, the built
 Orno CLI, and a synthetic upstream bound to `127.0.0.1`.

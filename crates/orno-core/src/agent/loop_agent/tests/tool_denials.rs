@@ -8,16 +8,16 @@ use async_trait::async_trait;
 use rstest::rstest;
 use serde_json::{Value, json};
 
-use super::helpers::{
-    DottedEchoTool, DottedMutationTool, EchoTool, FixedResolver, RecordingScriptedTransport,
-    agent_with_tools, request, text_response, tool_calls_response,
-};
 use crate::agent::Agent;
 use crate::error::{AgentError, ToolError};
 use crate::events::{BudgetKind, Event, InMemorySink, ToolDenialCode};
 use crate::llm::OrnoChatMessage;
 use crate::llm::dummy::ScriptedTransport;
 use crate::pipeline::{AgentPolicy, DenialRecovery, Root};
+use crate::test_support::agent::{
+    DottedEchoTool, DottedMutationTool, EchoTool, FixedResolver, RecordingScriptedTransport,
+    agent_with_tools, request, text_response, tool_calls_response,
+};
 use crate::tool::net_guard::HostResolver;
 use crate::tool::{
     EditHandler, ReadHandler, ToolEffect, ToolHandler, ToolInvocation, WriteHandler,

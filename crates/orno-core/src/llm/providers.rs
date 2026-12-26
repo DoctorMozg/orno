@@ -82,6 +82,8 @@ struct Builtin {
     legacy: LegacySuffixes,
     /// Model ids name their vendor (`openai/gpt-5`).
     gateway: bool,
+    /// Accepts `reasoning_details` blocks on its default endpoint.
+    reasoning_details: bool,
 }
 
 /// One provider orno knows how to address. Built-ins come from a static
@@ -113,6 +115,7 @@ static BUILTINS: [ProviderDescriptor; 4] = [
             tool_result_images: false,
             legacy: LegacySuffixes::Max,
             gateway: false,
+            reasoning_details: false,
         },
     ),
     ProviderDescriptor::from_builtin(
@@ -127,6 +130,7 @@ static BUILTINS: [ProviderDescriptor; 4] = [
             tool_result_images: true,
             legacy: LegacySuffixes::Anthropic,
             gateway: false,
+            reasoning_details: false,
         },
     ),
     ProviderDescriptor::from_builtin(
@@ -141,6 +145,7 @@ static BUILTINS: [ProviderDescriptor; 4] = [
             tool_result_images: false,
             legacy: LegacySuffixes::None,
             gateway: false,
+            reasoning_details: false,
         },
     ),
     ProviderDescriptor::from_builtin(
@@ -155,6 +160,7 @@ static BUILTINS: [ProviderDescriptor; 4] = [
             tool_result_images: false,
             legacy: LegacySuffixes::Max,
             gateway: true,
+            reasoning_details: true,
         },
     ),
 ];
@@ -249,6 +255,12 @@ impl ProviderDescriptor {
 
     pub(crate) fn is_gateway(&self) -> bool {
         self.builtin.as_ref().is_some_and(|builtin| builtin.gateway)
+    }
+
+    pub(crate) fn accepts_reasoning_details(&self) -> bool {
+        self.builtin
+            .as_ref()
+            .is_some_and(|builtin| builtin.reasoning_details)
     }
 }
 
