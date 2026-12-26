@@ -1,6 +1,7 @@
 //! `orno run` and `orno sdk-run`: load pipelines, resolve env and secrets, and stream events.
 //!
 //! Sub-modules:
+//! - `flags`        — parsed CLI flags (`RunFlags`, `SdkRunArgs`) and `RunnerConfig` mapping
 //! - `shared`       — leaf constants and refusal types shared across run modules
 //! - `stdout_frame` — serialized SDK stdout frame and non-blocking write loop
 //! - `file_output`  — isolated file-mode stdout sink with terminal flush grace
@@ -14,6 +15,7 @@
 //! - `transport`    — `GenAiTransport` and the test transport escape hatch
 
 mod file_output;
+pub(in crate::commands) mod flags;
 pub(crate) mod js;
 mod js_tape;
 mod mcp;
@@ -22,76 +24,9 @@ mod sdk_hooks;
 mod sdk_out;
 mod sdk_stdout;
 pub(crate) mod secrets;
-mod shared;
+pub(in crate::commands) mod shared;
 mod stdout_frame;
 pub(super) mod transport;
 
-use std::path::PathBuf;
-
-use orno_core::execution::RunnerConfig;
-
+pub use flags::RunFlags;
 pub use js::{run_script, run_sdk};
-pub(crate) use orno_core::execution::sdk_host::max_parallel_calls;
-pub(in crate::commands) use shared::replay_run_inputs;
-
-/// Parsed CLI flags for `orno sdk-run`.
-#[derive(Debug, Default)]
-pub struct SdkRunArgs {
-    pub host: Option<String>,
-    pub record: Option<PathBuf>,
-    pub replay: Option<PathBuf>,
-    pub resume: Option<PathBuf>,
-}
-
-impl From<crate::cli::SdkRunCli> for SdkRunArgs {
-    fn from(cli: crate::cli::SdkRunCli) -> Self {
-        Self {
-            host: cli.host,
-            record: cli.record,
-            replay: cli.replay,
-            resume: cli.resume,
-        }
-    }
-}
-
-impl From<crate::cli::EnvArgs> for RunFlags {
-    /// Flags for `validate` / `plan`, which take only the env bindings.
-    fn from(args: crate::cli::EnvArgs) -> Self {
-        Self {
-            inline_env: args.env,
-            env_files: args.env_file,
-            ..Self::default()
-        }
-    }
-}
-
-/// Parsed CLI flags consumed by the env/secrets resolver and the runner.
-#[derive(Debug, Default)]
-pub struct RunFlags {
-    pub inline_env: Vec<String>,
-    pub env_files: Vec<PathBuf>,
-    pub secrets_files: Vec<PathBuf>,
-    /// Threaded into `RunnerConfig.max_output_bytes`. The CLI resolves the
-    /// default-vs-verbose policy before this struct is built.
-    pub max_output_bytes: usize,
-    /// Threaded into `RunnerConfig.max_node_output_bytes`. Caps a command's
-    /// captured stdout/stderr per stream. Default 8 MiB (resolved by the CLI
-    /// before this struct is built).
-    pub max_node_output_bytes: usize,
-    /// Threaded into `RunnerConfig.max_parallel_calls`.
-    pub max_parallel_calls: usize,
-    /// Where to write the call recording.
-    pub record: Option<PathBuf>,
-    /// The recording to answer calls from before going live.
-    pub resume: Option<PathBuf>,
-    /// Render progress on stderr.
-    pub progress: bool,
-}
-
-fn runner_config(flags: &RunFlags) -> RunnerConfig {
-    RunnerConfig {
-        max_output_bytes: flags.max_output_bytes,
-        max_node_output_bytes: flags.max_node_output_bytes,
-        max_parallel_calls: flags.max_parallel_calls,
-    }
-}

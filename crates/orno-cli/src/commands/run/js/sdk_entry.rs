@@ -17,7 +17,7 @@ use super::super::js_tape::paths_collide;
 use super::super::sdk_hooks::SdkHooks;
 use super::super::sdk_out::{DrainGuard, SdkOut};
 use super::super::shared::{SdkRefusal, sdk_refusal};
-use super::super::{SdkRunArgs, sdk, secrets};
+use super::super::{flags::SdkRunArgs, sdk, secrets};
 use super::host::{RunHost, SdkRuntime};
 use super::managed::{Prepared, run_managed};
 use super::sdk_replay::{prepare_sdk_replay, run_sdk_replay, validate_sdk_plan};

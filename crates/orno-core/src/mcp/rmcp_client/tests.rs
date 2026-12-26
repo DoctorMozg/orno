@@ -325,10 +325,10 @@ async fn stdio_builder_validation_paths() {
     ));
 }
 
-fn assert_handshake_contains(err: McpError, expected: &str) {
+fn assert_handshake_source_eq(err: McpError, expected: &str) {
     match err {
         McpError::HandshakeFailed { source, .. } => {
-            assert!(source.to_string().contains(expected), "{source}");
+            assert_eq!(source.to_string(), expected);
         },
         other => panic!("expected HandshakeFailed, got {other:?}"),
     }
@@ -359,9 +359,9 @@ async fn http_builder_validation_paths() {
     .expect("http")
     .with_redactor(Arc::new(Redactor::default()));
     assert!(format!("{bad_hdr:?}").contains("http"));
-    assert_handshake_contains(
+    assert_handshake_source_eq(
         bad_hdr.initialize().await.expect_err("invalid header name"),
-        "invalid http header name",
+        "invalid http header name `bad header`: invalid HTTP header name",
     );
 
     let bad_val = RmcpClient::new_http(
@@ -380,11 +380,11 @@ async fn http_builder_validation_paths() {
         None,
     )
     .expect("http");
-    assert_handshake_contains(
+    assert_handshake_source_eq(
         bad_val
             .initialize()
             .await
             .expect_err("invalid header value"),
-        "invalid http header value",
+        "invalid http header value for `x-ok`: failed to parse header value",
     );
 }

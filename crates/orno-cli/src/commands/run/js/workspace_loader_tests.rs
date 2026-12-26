@@ -1,6 +1,6 @@
 use serde_json::json;
 
-use super::super::SdkRunArgs;
+use super::super::flags::SdkRunArgs;
 use super::{Result, run_sdk};
 use crate::commands::script::workspace_loader_tests::{
     in_loader_child, loader_child, overlap_plan,

@@ -36,7 +36,7 @@ impl From<String> for ToolOutput {
 ///
 /// Handlers must not check policy themselves — `LoopAgent` pre-clears the
 /// call before invoking this. The `#[async_trait]` macro is required because
-/// `async fn` in traits is not dyn-compatible without it (CLAUDE.md rule).
+/// `async fn` in traits is not dyn-compatible without it.
 #[async_trait]
 pub trait ToolHandler: Send + Sync {
     /// Canonical tool name, used as the key in `AgentPolicy.allowed_tools`

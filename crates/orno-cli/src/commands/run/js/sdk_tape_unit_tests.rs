@@ -21,7 +21,7 @@ use orno_core::pipeline::PipelineSpec;
 use serde_json::{Value, json};
 use tokio::time::timeout;
 
-use super::super::SdkRunArgs;
+use super::super::flags::SdkRunArgs;
 use super::{SdkRefusal, run_sdk, sdk, secrets};
 use crate::commands::run::sdk::tests::{
     CapturedFrames, NotifyingFrames, drain_captured_frames, session_with_output,

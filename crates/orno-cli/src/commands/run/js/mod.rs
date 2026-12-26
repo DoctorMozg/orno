@@ -18,10 +18,9 @@ use orno_core::pipeline::PipelineSpec;
 
 #[cfg(test)]
 use super::sdk;
-pub(crate) use super::shared::finish_script_run;
 #[cfg(test)]
 use super::shared::{SdkRefusal, check_run_outcome};
-use super::{RunFlags, secrets};
+use super::{flags::RunFlags, secrets};
 use crate::commands::{
     Interrupted, ShutdownSignals, emit_interrupted, progress::with_progress,
     script::load_script_deferred,

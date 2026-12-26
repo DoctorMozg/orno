@@ -20,8 +20,8 @@ cargo fmt --all             # fix
 # Test
 cargo test --workspace --all-targets                # everything
 cargo test -p orno                              # single crate
-cargo test -p orno --test cli                   # single test binary
-cargo test -p orno run_emits_lifecycle_events   # single test by name
+cargo test -p orno --features test-transport --test integration cli::  # single test suite
+cargo test -p orno --features test-transport run_emits_lifecycle_events   # single test by name
 
 # Run locally
 cargo run -p orno -- run examples/hello/pipeline.js
@@ -127,7 +127,7 @@ Secrets are typed: `SecretString` (`pipeline/secret.rs`) is literal text or the 
 
 ### Schemas and generated types
 
-Regenerate `schemas/pipeline.schema.json` with `orno schema` when the spec changes and `schemas/events.schema.json` with `orno schema --events` when an event or one of its types changes. Add a sample for every new event variant in `crates/orno-core/tests/events_schema/schema.rs`. CLI tests compare both checked-in schemas with command output. The Rust type tests check declarations for pipeline properties, tool-denial codes and each `NodeFailure` variant.
+Regenerate `schemas/pipeline.schema.json` with `orno schema` when the spec changes and `schemas/events.schema.json` with `orno schema --events` when an event or one of its types changes. Add a sample for every new event variant in `crates/orno-core/tests/integration/events_schema/schema.rs`. CLI tests compare both checked-in schemas with command output. The Rust type tests check declarations for pipeline properties, tool-denial codes and each `NodeFailure` variant.
 
 The event type generator (`python3 scripts/generate_event_types.py`) reads the event schema and writes `python/src/orno/_events.py` and `npm/orno/src/events.ts`. The pipeline and failure generator (`python3 scripts/generate_pipeline_types.py`) reads the pipeline schema and the event schema's failure definitions and updates generated sections of `orno.d.ts` and `python/src/orno/_types.py`. CI runs both generators with `--check` to detect drift without rewriting the files. Keep runtime-only types in their hand-authored sections. The npm build projects `orno.d.ts` into the generated `pipeline-types.ts` it compiles with the SDK.
 
@@ -144,9 +144,9 @@ Deltas carry text. Provider raw blocks and reasoning travel in the returned tran
 ### CLI streams
 
 - **stdout** carries `EventEnvelope` NDJSON during `run` and `replay`.
-- **stderr** carries structured JSON tracing diagnostics. Opt-in `--progress` also writes plain-text progress and a phase summary to stderr. `crates/orno-cli/tests/progress.rs` checks replay, resume, consistent stdout events and metadata redaction.
+- **stderr** carries structured JSON tracing diagnostics. Opt-in `--progress` also writes plain-text progress and a phase summary to stderr. `crates/orno-cli/tests/integration/progress.rs` checks replay, resume, consistent stdout events and metadata redaction.
 
-`init_tracing` in `crates/orno-cli/src/main.rs` sets up the tracing stream. Events and tracing use RFC 3339 timestamps. SIGINT and SIGTERM end a started run with an unsuccessful `run_finished` envelope and exit 130 and 143 respectively.
+`init_tracing` in `crates/orno-cli/src/tracing_setup.rs` sets up the tracing stream. Events and tracing use RFC 3339 timestamps. SIGINT and SIGTERM end a started run with an unsuccessful `run_finished` envelope and exit 130 and 143 respectively.
 
 ## Dependency discipline
 
@@ -163,7 +163,7 @@ Pedantic clippy is `warn` for the whole workspace via `[workspace.lints.clippy]`
 
 ## Error conventions
 
-One `thiserror` enum per subsystem (`CoreError`, `PipelineError`, `ScriptError`, `SandboxError`, `TapeError`, `WorktreeError`, `MergeError`, `NodeError`, `AgentError`, `ToolError`, `LlmError`, `McpError`) in `orno-core/src/error.rs`. `#[from]` only when the conversion is unambiguous and the variant carries no extra context; otherwise use an explicit struct variant with `#[source]`. `anyhow::Result` is used exclusively in the `orno` binary crate at dispatch boundaries.
+One `thiserror` enum per subsystem (`CoreError`, `PipelineError`, `ScriptError`, `SandboxError`, `TapeError`, `WorktreeError`, `MergeError`, `NodeError`, `AgentError`, `ToolError`, `LlmError`, `McpError`) in `orno-core/src/error/`. `#[from]` only when the conversion is unambiguous and the variant carries no extra context; otherwise use an explicit struct variant with `#[source]`. `anyhow::Result` is used exclusively in the `orno` binary crate at dispatch boundaries.
 
 Use `#[error(transparent)]` on pass-through variants that wrap a foreign error (`std::io::Error`, `serde_json::Error`) without adding orno context — it forwards `Display` and `source()` cleanly. Reserve named struct variants with `#[source]` for errors that carry orno context (a pipeline path, a node id, a stage name). Every error enum is `#[non_exhaustive]` so new variants do not break downstream matches.
 
@@ -179,7 +179,7 @@ Use `#[error(transparent)]` on pass-through variants that wrap a foreign error (
 
 ## Tracing and logging
 
-Stream discipline is already fixed: stdout = NDJSON events, stderr = tracing JSON. `init_tracing` in `orno-cli/src/main.rs` is the single setup site — do not call `tracing_subscriber::fmt()` from anywhere else.
+Stream discipline is already fixed: stdout = NDJSON events, stderr = tracing JSON. `init_tracing` in `orno-cli/src/tracing_setup.rs` is the single setup site — do not call `tracing_subscriber::fmt()` from anywhere else.
 
 - **Structured fields, not format strings.** `info!(node.id = %id, attempt = i, "retrying")` — never `info!("retrying node {id}")`. Fields preserve types for downstream log pipelines.
 - **`%` for Display, `?` for Debug.** Prefer `%` on human-readable types (ids, paths, model names); `?` on structured values. Never `?` a struct with many fields — pick the fields you want.
@@ -205,16 +205,16 @@ Workspace lints live in root `Cargo.toml`'s `[workspace.lints.rust]` and `[works
 
 ## Testing patterns
 
-- **CLI integration tests use `assert_cmd` + `predicates`.** They live in `crates/orno-cli/tests/` and invoke `orno` as a subprocess. `tests/cli/run.rs` is the template — copy its pattern rather than starting a parallel one. Pipelines under test are small `.js` files written to a tempdir; `ORNO_TEST_LLM_TRANSPORT=dummy` (or `scripted` with `ORNO_TEST_SCRIPTED_TAPE`, a JSON array of canned responses) needs the `test-transport` feature.
+- **CLI integration tests use `assert_cmd` + `predicates`.** They live in `crates/orno-cli/tests/integration/` and invoke `orno` as a subprocess. `tests/integration/cli/run.rs` is the template — copy its pattern rather than starting a parallel one. Pipelines under test are small `.js` files written to a tempdir; `ORNO_TEST_LLM_TRANSPORT=dummy` (or `scripted` with `ORNO_TEST_SCRIPTED_TAPE`, a JSON array of canned responses) needs the `test-transport` feature.
 - **Event-stream assertions use `insta` YAML snapshots.** Snapshots contain `run_<ULID>` ids and RFC 3339 timestamps; redact with `insta::with_settings! { filters => vec![(regex, replacement)] }` alongside the test. The run_id redaction regex is `run_[0-9A-HJKMNP-TV-Z]{26}`; the timestamp regex matches the RFC 3339 form. Keep redactions next to the test, not in a shared helper — it makes the snapshot self-describing.
 - **Parametric tests use `rstest`.** Each strictness dimension (iteration limit, unknown tool, mutation denied, network denied, budget exceeded) lands as an `#[rstest]` + `#[case]` table. Async cases combine `#[rstest]` with `#[tokio::test]` and mark fixture args with `#[future]`.
 - **Hand-rolled fakes, not `mockall`.** The seam count is small enough that a fake struct in a `mod tests` block is clearer than derived mocks. `mockall` adds proc-macro latency and obscures intent.
 - **One test per terminal `AgentError` variant.** Every strictness dimension must have at least one test that asserts termination with the exact expected variant. The loop's contract is "bounded" — only a test that checks the bound actually proves it.
 - **Unit tests sit next to the code, not inside it.** Tests for `x.rs` go in `x/tests.rs`, and tests for `x/mod.rs` in the same `x/tests.rs`. A separate topic gets its own `x/<topic>_tests.rs`. Declare each file by its module name, such as `#[cfg(test)] mod tests;`, and put any platform or feature gate on that declaration. Tests for an inline `mod unix` in `x.rs` go in `x/unix/tests.rs`, declared inside that module.
-- **Structure tests.** `crates/orno-core/tests/architecture.rs` holds the module order, the imports that still point up it, and the production files still over 400 lines. Its entries only shrink. It also rejects inline test modules. `tests/public_paths.rs` imports every public path, so add new public items there.
+- **Structure tests.** `crates/orno-core/tests/integration/architecture/` enforces the acyclic module layering in both `orno-core` and `orno-cli`, the fixed 400-line production limit (single exemption `orno-core/src/events/event.rs` <= 444), the 800-line test file limit, the non-data type field/method guard, and no inline test modules. `tests/public_paths.rs` imports every public path, so add new public items there.
 - **`cargo insta review`** is the accept-new-snapshots workflow. Never edit `.snap` files by hand; run the review command or delete and re-run.
 - **Supplemental tooling.** `cargo-deny` (supply-chain, `deny.toml`), `typos` (`.typos.toml`), `cargo-machete` (unused deps), and dependabot (`.github/dependabot.yml`) back the CI workflow. Run locally before pushing if the change touches dependencies.
 
 ## Pipeline reference
 
-- `docs/reference/pipeline-js.md` — user-facing reference for the JS API. Examples in `examples/` are `pipeline.js` files and are validated by `every_example_validates` in `tests/cli/validate.rs`; `schemas/pipeline.schema.json` is the generated source of truth for the spec `plan()` returns.
+- `docs/reference/pipeline-js.md` — user-facing reference for the JS API. Examples in `examples/` are `pipeline.js` files and are validated by `every_example_validates` in `tests/integration/cli/validate.rs`; `schemas/pipeline.schema.json` is the generated source of truth for the spec `plan()` returns.

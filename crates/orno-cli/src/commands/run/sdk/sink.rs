@@ -13,7 +13,7 @@ use tokio::sync::OwnedSemaphorePermit;
 
 use super::super::sdk_out::SdkOut;
 use super::super::stdout_frame::{FrameGate, StdoutFrame};
-use super::stdout_stopped;
+use super::common::stdout_stopped;
 use crate::commands::INTERRUPTED_FAILED_NODE;
 
 pub(in crate::commands::run) struct SdkEventSink {

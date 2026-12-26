@@ -12,7 +12,7 @@ use orno_core::execution::{
     OnMiss, ReplayTape, ScriptRef, TAPE_FORMAT_VERSION, TapeHeader, TapeHost, TapeRecorder,
 };
 
-use super::RunFlags;
+use super::flags::RunFlags;
 
 /// The recording `--resume` names, loaded so a bad file fails the run
 /// before any side effect.

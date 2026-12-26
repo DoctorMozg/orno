@@ -19,7 +19,7 @@ use tokio::sync::{mpsc, oneshot};
 use super::super::sdk_hooks::SdkHooks;
 use super::super::sdk_out::SdkOut;
 use super::channels::ReplyChannels;
-use super::{INPUT_QUEUE_CAPACITY, STDOUT_STOPPED, send};
+use super::common::{INPUT_QUEUE_CAPACITY, STDOUT_STOPPED, send};
 
 macro_rules! sdk_debug {
     ($($tt:tt)*) => {

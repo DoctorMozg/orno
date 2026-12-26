@@ -6,9 +6,9 @@ Chat Completions fixture bound to `127.0.0.1`.
 
 ```sh
 CARGO_NET_OFFLINE=true cargo test -p orno --all-features --locked \
-  --test middleware_bench -- --nocapture
+  --test integration middleware_bench -- --nocapture
 CARGO_NET_OFFLINE=true cargo test -p orno --all-features --locked \
-  --test middleware_compat
+  --test integration middleware_compat
 ```
 
 The benchmark prints one `BENCH` JSON row per cell or counterfactual.

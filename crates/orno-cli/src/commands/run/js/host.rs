@@ -20,7 +20,7 @@ use super::super::file_output::FileOutput;
 use super::super::mcp::{check_startup_output, report_startup_interrupt};
 use super::super::sdk_out::SdkOut;
 use super::super::shared::{STREAM_WRITE_FAILED, finish_script_run};
-use super::super::{RunFlags, sdk};
+use super::super::{flags::RunFlags, sdk};
 use super::sdk_replay::{ManagedBridgeSlots, finish_sdk_outcome};
 use super::tape::{
     AdmittedTape, PreflightMeta, RecorderRequest, SdkPreflightFailure, SdkTapeRequest,
