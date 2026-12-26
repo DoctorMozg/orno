@@ -11,10 +11,10 @@ use std::process::Command;
 
 use serde_json::{Value, json};
 
-use super::{Case, Fault, INPUT_PII, INPUT_SAFE, Mode, REJECTED, SEED, Workload};
-use crate::{
+use super::super::{
     ASSERTION, HUNK, LOCATION, MCP_VALUE, MODEL, RESULT_PII, RESULT_SAFE, SECRET, SUPPRESSED_PII,
 };
+use super::{Case, Fault, INPUT_PII, INPUT_SAFE, Mode, REJECTED, SEED, Workload};
 
 pub(super) const DIFF_CONTEXT: &str =
     "unchanged ledger configuration for this synthetic pull request";

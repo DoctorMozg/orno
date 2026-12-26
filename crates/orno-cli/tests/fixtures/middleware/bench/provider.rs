@@ -9,10 +9,10 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use super::{Case, Fault, REJECTED, Rejection, SEED, Workload, sandbox::DIFF_CONTEXT};
-use crate::{
+use super::super::{
     DIFF_FILE, HUNK, ID, MCP_NAME, MODEL, RESULT_PII, answer, evaluate, evidence, tool_name,
 };
+use super::{Case, Fault, REJECTED, Rejection, SEED, Workload, sandbox::DIFF_CONTEXT};
 
 const TIMEOUT: Duration = Duration::from_secs(4);
 const INPUT: usize = 31;
